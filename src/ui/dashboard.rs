@@ -46,10 +46,6 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
     }
 
-    if s.show_welcome {
-        page = page.child(welcome_card(k));
-    }
-
     let releases = active_releases_card(s, k, query);
     let favourites = favourites_card(s, k, query);
     let pull_requests = my_pull_requests_card(s, k, query);
@@ -82,66 +78,6 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
         &[query],
         "filter-hit-dashboard",
     )
-}
-
-fn welcome_card(k: &Kit) -> El {
-    padded_card(k)
-        .key("dashboard-welcome")
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_start()
-                .child(icon_tile(
-                    30.0,
-                    &icons::DASHBOARD,
-                    16.0,
-                    k.c.icon_accent,
-                    k.c.bg_accent.alpha(0.12),
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("Welcome to DevBridge")
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("Your projects are connected.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        ),
-                )
-                .child(
-                    Button::new("Got it")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut State| s.dismiss_welcome())
-                        .build(k)
-                        .key("dashboard-welcome-dismiss"),
-                ),
-        )
-        .child(
-            text(if cfg!(target_os = "macos") {
-                "J/K move · Enter opens · A approves · ⌘K palette · ⌘⇧/ shortcuts"
-            } else {
-                "J/K move · Enter opens · A approves · Ctrl+K palette · Ctrl+Shift+/ shortcuts"
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
-        )
-        .child(
-            text("Open Repositories for README, files and branches.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap_anywhere(),
-        )
 }
 
 fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {

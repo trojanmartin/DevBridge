@@ -18,6 +18,7 @@ mod repos;
 mod settings;
 mod setup;
 mod sidebar;
+mod welcome;
 
 use rune::{Chord, Color, Cursor, Cx, El, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
@@ -1241,6 +1242,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.update.modal_open {
         if ev.key == rune::Key::Escape {
             s.dismiss_update();
+        }
+        return true;
+    }
+
+    // The one-time welcome owns the keyboard until it is saved or skipped. Escape is the same
+    // explicit skip action as the button and the backdrop, so it never writes or fetches.
+    if s.setup_welcome.open {
+        if ev.key == rune::Key::Escape {
+            s.skip_setup_welcome();
         }
         return true;
     }

@@ -32,7 +32,7 @@ use crate::state::{
     PrCommitsState, PrDetail, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
     ReleaseJiraGapState, ReleaseListState, RepoMode, RepoOverviewState, RepoTagState, RunLog,
     RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
-    TriggerForm, TriggerParameter, UpdatePhase,
+    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
 };
 use crate::updater;
 
@@ -1707,9 +1707,31 @@ pub fn dashboard(s: &mut State) {
     s.screen = Screen::Dashboard;
 }
 
-pub fn dashboard_welcome(s: &mut State) {
+pub fn setup_welcome(s: &mut State) {
     dashboard(s);
-    s.show_welcome = true;
+    s.welcome_seen = true;
+    s.jira_token = None;
+    s.jira_token_checked = false;
+    s.setup_welcome = WelcomeState {
+        open: true,
+        projects: 2,
+        repositories: 5,
+        ..WelcomeState::default()
+    };
+}
+
+/// The welcome with both optional sections expanded. Values are placeholders; the Jira token
+/// stays empty so no credential or token value exists in fixtures.
+pub fn setup_welcome_configured(s: &mut State) {
+    setup_welcome(s);
+    s.setup_welcome.configure_jira = true;
+    s.setup_welcome.configure_release_tracker = true;
+    s.jira.base_url = rune::TextEdit::new("https://contoso.atlassian.net");
+    s.jira.email = rune::TextEdit::new("alex@contoso.com");
+    s.jira.projects = rune::TextEdit::new("PROJ");
+    s.jira.platform_components = rune::TextEdit::new("Platform, Edge");
+    s.jira.token = rune::TextEdit::default();
+    s.release_tracker_url = rune::TextEdit::new("https://releases.contoso.com");
 }
 
 /// Dashboard with the sidebar in its persisted compact-rail mode, for visual review of the

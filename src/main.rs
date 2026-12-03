@@ -38,7 +38,11 @@ fn main() {
     let app = rune::App::new(AppSpec::<State> {
         scenes: &[
             ("dashboard", fixtures::dashboard),
-            ("dashboard-welcome", fixtures::dashboard_welcome),
+            ("setup-welcome", fixtures::setup_welcome),
+            (
+                "setup-welcome-configured",
+                fixtures::setup_welcome_configured,
+            ),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
             (
@@ -1469,7 +1473,11 @@ mod tests {
     fn every_scene_renders() {
         for (name, scene) in [
             ("dashboard", fixtures::dashboard as fn(&mut State)),
-            ("dashboard-welcome", fixtures::dashboard_welcome),
+            ("setup-welcome", fixtures::setup_welcome),
+            (
+                "setup-welcome-configured",
+                fixtures::setup_welcome_configured,
+            ),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
             (
@@ -16990,20 +16998,161 @@ mod tests {
     }
 
     #[test]
-    fn first_run_welcome_can_be_dismissed_without_network_work() {
+    fn welcome_modal_appears_after_repository_selection() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::dashboard_welcome, size);
-            assert!(runtime.find("dashboard-welcome").is_some());
-            assert!(runtime.find("dashboard-welcome-dismiss").is_some());
-            click(&mut runtime, "dashboard-welcome-dismiss");
-            assert!(runtime.find("dashboard-welcome").is_none());
-            assert!(!runtime.state.show_welcome);
-            assert!(runtime.state.welcome_seen);
+            let mut runtime = render_sized(fixtures::onboarding_repositories, size);
+            assert!(runtime.find("setup-welcome-modal").is_none());
+
+            // The compact setup page scrolls; invoke the same action the Start monitoring
+            // button runs so both sizes exercise the completion path.
+            runtime.update(|state, _| state.setup_continue());
+            settle(&mut runtime);
+
+            assert_eq!(runtime.state.screen, Screen::Dashboard, "{size:?}");
+            assert!(runtime.state.setup_welcome.open, "{size:?}");
+            assert!(runtime.state.welcome_seen, "{size:?}");
+            assert!(runtime.find("setup-welcome-modal").is_some(), "{size:?}");
+            assert!(runtime.find("setup-welcome-summary").is_some(), "{size:?}");
+            assert!(runtime.find("setup-welcome-save").is_some(), "{size:?}");
+            assert!(runtime.find("setup-welcome-skip").is_some(), "{size:?}");
             assert!(
-                runtime.take_url_requests().is_empty(),
-                "dismissing the welcome must not open or fetch anything"
+                runtime.find("dashboard-welcome").is_none(),
+                "the old Dashboard welcome card must not return"
+            );
+            assert!(
+                runtime.find("setup-welcome-jira-url").is_none(),
+                "optional Jira fields stay off until the user opts in"
             );
         }
+    }
+
+    #[test]
+    fn welcome_modal_skip_dismisses_without_network_or_saved_connections() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::setup_welcome, size);
+            assert!(runtime.find("setup-welcome-modal").is_some());
+            assert!(runtime.find("setup-welcome-jira-toggle").is_some());
+            assert!(runtime.find("setup-welcome-release-toggle").is_some());
+
+            click(&mut runtime, "setup-welcome-skip");
+            settle(&mut runtime);
+
+            assert!(runtime.find("setup-welcome-modal").is_none(), "{size:?}");
+            assert!(!runtime.state.setup_welcome.open, "{size:?}");
+            assert!(runtime.state.welcome_seen, "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("welcome_seen")
+                    .expect("welcome pref")
+                    .as_deref(),
+                Some("1")
+            );
+            assert!(
+                runtime
+                    .state
+                    .db
+                    .pref("jira_url")
+                    .expect("jira pref")
+                    .is_none(),
+                "skip must not write Jira settings"
+            );
+            assert!(
+                runtime
+                    .state
+                    .db
+                    .pref("release_tracker_url")
+                    .expect("release pref")
+                    .is_none(),
+                "skip must not write ReleaseTracker settings"
+            );
+            assert!(
+                runtime.take_url_requests().is_empty(),
+                "dismissing the welcome must not open anything"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "dismissing the welcome must not start a worker"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_modal_saves_optional_connections_through_settings_paths() {
+        let mut runtime = render_sized(fixtures::setup_welcome_configured, (1360.0, 860.0));
+        assert!(runtime.find("setup-welcome-jira-url").is_some());
+        assert!(runtime.find("setup-welcome-jira-email").is_some());
+        assert!(runtime.find("setup-welcome-jira-token").is_some());
+        assert!(runtime.find("setup-welcome-release-url").is_some());
+        assert!(runtime.find("setup-welcome-release-components").is_some());
+
+        click(&mut runtime, "setup-welcome-save");
+        settle(&mut runtime);
+
+        assert!(!runtime.state.setup_welcome.open);
+        assert!(runtime.find("setup-welcome-modal").is_none());
+        let db = &runtime.state.db;
+        assert_eq!(
+            db.pref("jira_url").unwrap().as_deref(),
+            Some("https://contoso.atlassian.net")
+        );
+        assert_eq!(
+            db.pref("jira_email").unwrap().as_deref(),
+            Some("alex@contoso.com")
+        );
+        assert_eq!(db.pref("jira_projects").unwrap().as_deref(), Some("PROJ"));
+        assert_eq!(
+            db.pref("jira_enabled").unwrap().as_deref(),
+            Some("1"),
+            "saving Jira from the welcome follows the same enabled preference"
+        );
+        assert_eq!(
+            db.pref("release_tracker_url").unwrap().as_deref(),
+            Some("https://releases.contoso.com")
+        );
+        assert_eq!(
+            db.pref("jira_platform_components").unwrap().as_deref(),
+            Some("Platform, Edge")
+        );
+        assert!(
+            runtime.state.jira.token.text.is_empty(),
+            "a draft token is cleared from the form after save/dismiss"
+        );
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "tests never start a Jira network test"
+        );
+        assert!(runtime.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn welcome_modal_escape_skips_without_network_work() {
+        let mut runtime = render_sized(fixtures::setup_welcome, (1040.0, 680.0));
+        assert!(runtime.find("setup-welcome-modal").is_some());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        settle(&mut runtime);
+        assert!(!runtime.state.setup_welcome.open);
+        assert!(runtime.find("setup-welcome-modal").is_none());
+        assert!(runtime.take_url_requests().is_empty());
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn welcome_modal_requires_a_complete_jira_connection_when_enabled() {
+        let mut runtime = render_sized(fixtures::setup_welcome, (1040.0, 680.0));
+        click(&mut runtime, "setup-welcome-jira-toggle");
+        runtime.update(|state, _| {
+            state.jira.base_url = rune::TextEdit::new("https://contoso.atlassian.net");
+            state.jira.email = rune::TextEdit::default();
+        });
+        runtime.update(|state, _| state.save_setup_welcome());
+        settle(&mut runtime);
+
+        assert!(runtime.find("setup-welcome-error").is_some());
+        assert!(runtime.state.setup_welcome.open, "the form stays open");
+        assert!(runtime.state.db.pref("jira_url").unwrap().is_none());
+        assert!(runtime.state.shared.drain().is_empty());
     }
 
     #[test]

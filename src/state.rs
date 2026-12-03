@@ -1116,6 +1116,22 @@ pub struct SetupRepoGroup {
     pub chosen: HashSet<String>,
 }
 
+/// The one-time welcome shown after onboarding's repository step. It reuses the Jira and
+/// ReleaseTracker fields from Settings, so the explicit save runs the same persistence paths and
+/// starts no work until the user opts in to either connection.
+#[derive(Clone, Debug, Default)]
+pub struct WelcomeState {
+    pub open: bool,
+    pub projects: usize,
+    pub repositories: usize,
+    /// Optional Jira section. Off by default; turning it on reveals the Settings fields.
+    pub configure_jira: bool,
+    /// Optional ReleaseTracker section. Off by default.
+    pub configure_release_tracker: bool,
+    /// Validation for the optional connections; shown inside the modal and never persisted.
+    pub error: Option<String>,
+}
+
 /// The transient Open Azure DevOps link form. It is never persisted.
 #[derive(Clone, Debug, Default)]
 pub struct AdoLinkForm {
@@ -2911,9 +2927,10 @@ pub struct State {
     pub pat_busy: bool,
     pub pat_saved: bool,
     pub pat_status: Option<(bool, String)>,
-    /// Whether the one-time post-onboarding Dashboard welcome has already been shown.
+    /// Whether the one-time post-onboarding welcome has already been shown.
     pub welcome_seen: bool,
-    pub show_welcome: bool,
+    /// The one-time welcome modal shown after the repository step. It is never persisted.
+    pub setup_welcome: WelcomeState,
     pub backend: Option<Backend>,
     pub orgs: Vec<Org>,
     pub projects: Vec<Project>,
@@ -3546,7 +3563,7 @@ impl State {
             pat_saved: false,
             pat_status: None,
             welcome_seen,
-            show_welcome: false,
+            setup_welcome: WelcomeState::default(),
             backend,
             orgs,
             projects,
@@ -4336,9 +4353,73 @@ impl State {
         self.recheck_environment();
     }
 
-    /// Hide the one-time post-onboarding Dashboard welcome.
-    pub fn dismiss_welcome(&mut self) {
-        self.show_welcome = false;
+    /// Hide the one-time post-onboarding welcome without saving anything. Closing through the
+    /// backdrop, × or Skip all take this path; it never writes credentials or starts a worker.
+    pub fn skip_setup_welcome(&mut self) {
+        if !self.setup_welcome.open {
+            return;
+        }
+        self.close_setup_welcome();
+        self.toast(
+            "Jira and ReleaseTracker can be connected anytime in Settings.",
+            false,
+        );
+    }
+
+    /// Save the optional Jira and ReleaseTracker values through the same methods Settings uses,
+    /// then finish the welcome. Only sections the user opted into are written. A Jira token is
+    /// written by `save_jira` to the OS credential store; it is never persisted in SQLite.
+    pub fn save_setup_welcome(&mut self) {
+        if !self.setup_welcome.open {
+            return;
+        }
+        let jira_base = self.jira.base_url.text.trim().to_string();
+        let jira_email = self.jira.email.text.trim().to_string();
+        if self.setup_welcome.configure_jira && (jira_base.is_empty() || jira_email.is_empty()) {
+            self.setup_welcome.error =
+                Some("Jira needs a site URL and an account email, or turn it off.".into());
+            return;
+        }
+        let release_input = self.release_tracker_url.text.trim().to_string();
+        let release_base = if self.setup_welcome.configure_release_tracker {
+            if release_input.is_empty() {
+                self.setup_welcome.error =
+                    Some("Add a ReleaseTracker URL, or turn the optional connection off.".into());
+                return;
+            }
+            match crate::release_tracker::normalize_base_url(&release_input) {
+                Ok(base) => {
+                    self.release_tracker_url = TextEdit::new(base.clone());
+                    Some(base)
+                }
+                Err(err) => {
+                    self.setup_welcome.error = Some(err.message());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        if release_base.is_some() {
+            self.save_release_tracker();
+        }
+        if self.setup_welcome.configure_jira {
+            self.jira.enabled = true;
+            self.save_jira();
+        }
+        if self.setup_welcome.configure_release_tracker
+            && !self.jira.platform_components.text.trim().is_empty()
+        {
+            self.save_release_components();
+        }
+        self.close_setup_welcome();
+    }
+
+    fn close_setup_welcome(&mut self) {
+        // A typed token is a draft even when it was not saved; never keep it after dismissal.
+        self.jira.token = TextEdit::default();
+        self.setup_welcome = WelcomeState::default();
         self.welcome_seen = true;
         let _ = self.db.set_pref(WELCOME_SEEN_PREF, "1");
     }
@@ -7050,7 +7131,8 @@ impl State {
     /// it can stack over Settings after an explicit manual check and is checked earlier in the
     /// UI key path.
     pub(crate) fn modal_overlay_open(&self) -> bool {
-        self.palette_open
+        self.setup_welcome.open
+            || self.palette_open
             || self.settings_open
             || self.shortcuts_open
             || self.confirm_remove_org.is_some()
@@ -11647,6 +11729,14 @@ impl State {
             self.jira.status = Some((false, "Add the Jira site URL and account email.".into()));
             return;
         }
+        if !jira_network_enabled() {
+            self.jira.busy = false;
+            self.jira.status = Some((
+                true,
+                "Jira settings saved. Network checks are disabled in tests.".into(),
+            ));
+            return;
+        }
         self.jira.busy = true;
         self.jira.status = None;
         let existing = self.jira_token.clone();
@@ -12048,11 +12138,6 @@ impl State {
         self.setup_repos.clear();
         self.setup_repos_loading = false;
         self.setup_repos_error = None;
-        if !self.welcome_seen {
-            self.show_welcome = true;
-            self.welcome_seen = true;
-            let _ = self.db.set_pref(WELCOME_SEEN_PREF, "1");
-        }
         self.toast(
             format!("Monitoring {} project(s) in {}", project_count, org.name),
             false,
@@ -12254,6 +12339,28 @@ impl State {
             .extend(selection);
         self.save_repo_selection();
         self.finish_onboarding_connection(&org, projects);
+        self.open_setup_welcome(projects, total);
+    }
+
+    fn open_setup_welcome(&mut self, projects: usize, repositories: usize) {
+        if self.welcome_seen {
+            return;
+        }
+        self.setup_welcome = WelcomeState {
+            open: true,
+            projects,
+            repositories,
+            ..WelcomeState::default()
+        };
+        // The example URL is a placeholder, not a saved connection. Leave the optional
+        // ReleaseTracker field empty instead of pre-filling a value the user never chose.
+        if self.release_tracker_url.text.trim() == DEFAULT_BASE_URL {
+            self.release_tracker_url = TextEdit::default();
+        }
+        // Follow the existing convention: a shown welcome is one-time even if the modal is
+        // closed with the window rather than the Skip button.
+        self.welcome_seen = true;
+        let _ = self.db.set_pref(WELCOME_SEEN_PREF, "1");
     }
 
     pub fn remove_org(&mut self, org_url: &str) {
@@ -16798,6 +16905,12 @@ impl State {
 /// Unit tests exercise rendering and classification without reaching ReleaseTracker or Jira.
 /// The native app and headless fixture commands still use the real background clients.
 fn release_network_enabled() -> bool {
+    !cfg!(test)
+}
+
+/// Tests must never touch Jira or the OS credential store; the explicit Settings and welcome
+/// saves remain available in the real app.
+fn jira_network_enabled() -> bool {
     !cfg!(test)
 }
 
