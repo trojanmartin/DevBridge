@@ -1734,6 +1734,13 @@ pub fn setup_welcome_configured(s: &mut State) {
     s.release_tracker_url = rune::TextEdit::new("https://releases.contoso.com");
 }
 
+/// Dashboard with the one-time post-onboarding tips card visible.
+pub fn dashboard_tips(s: &mut State) {
+    dashboard(s);
+    s.setup_tips_seen = true;
+    s.show_setup_tips = true;
+}
+
 /// Dashboard with the sidebar in its persisted compact-rail mode, for visual review of the
 /// collapsed shell. The width is unchanged; expanding restores it.
 pub fn sidebar_collapsed(s: &mut State) {

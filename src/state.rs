@@ -51,6 +51,8 @@ use crate::updater::{self, Release, StagedUpdate};
 const SESSION_PREF: &str = "ui_session";
 const AUTH_METHOD_PREF: &str = "auth_method";
 const WELCOME_SEEN_PREF: &str = "welcome_seen";
+/// The one-time Dashboard tips shown right after onboarding finishes.
+const SETUP_TIPS_SEEN_PREF: &str = "setup_tips_seen";
 const JIRA_LINKS_PREF: &str = "pr_jira_links";
 /// Project components and versions change rarely; keep the inline create form fast without
 /// re-reading them on every open.
@@ -2934,6 +2936,11 @@ pub struct State {
     pub welcome_seen: bool,
     /// The one-time welcome modal shown after the repository step. It is never persisted.
     pub setup_welcome: WelcomeState,
+    /// Whether the one-time Dashboard tips have already been shown.
+    pub setup_tips_seen: bool,
+    /// The onboarding tips card shown on the Dashboard after the welcome closes. It is a
+    /// read-only hint; it never fetches and is dismissed locally.
+    pub show_setup_tips: bool,
     pub backend: Option<Backend>,
     pub orgs: Vec<Org>,
     pub projects: Vec<Project>,
@@ -3523,6 +3530,7 @@ impl State {
             .unwrap_or_default();
         crate::az_rest::AuthConfig::shared().configure(auth_method);
         let welcome_seen = db.pref(WELCOME_SEEN_PREF).ok().flatten().as_deref() == Some("1");
+        let setup_tips_seen = db.pref(SETUP_TIPS_SEEN_PREF).ok().flatten().as_deref() == Some("1");
 
         let shared = Arc::new(Shared::default());
         let backend = Backend::detect();
@@ -3567,6 +3575,8 @@ impl State {
             pat_status: None,
             welcome_seen,
             setup_welcome: WelcomeState::default(),
+            setup_tips_seen,
+            show_setup_tips: false,
             backend,
             orgs,
             projects,
@@ -4430,6 +4440,18 @@ impl State {
         self.setup_welcome = WelcomeState::default();
         self.welcome_seen = true;
         let _ = self.db.set_pref(WELCOME_SEEN_PREF, "1");
+        // The Dashboard picks up a short, read-only tips card once the welcome is done. Like the
+        // welcome itself, it is one-time and only persisted as seen; it never starts work.
+        if !self.setup_tips_seen {
+            self.show_setup_tips = true;
+            self.setup_tips_seen = true;
+            let _ = self.db.set_pref(SETUP_TIPS_SEEN_PREF, "1");
+        }
+    }
+
+    /// Hide the one-time Dashboard tips after onboarding.
+    pub fn dismiss_setup_tips(&mut self) {
+        self.show_setup_tips = false;
     }
 
     /// Save a personal access token and, when an organization is known, verify it immediately.

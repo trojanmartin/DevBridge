@@ -1,11 +1,11 @@
 //! Minimal overview: active releases, favourites and the current user's pull requests.
 
 use rune::{El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
 use super::components::*;
-use super::open_favorite;
 use super::releases::is_rc_warning;
+use super::{open_favorite, shortcut_label};
 use crate::icons;
 use crate::model::{Favorite, PullRequest, contains_ignore_ascii_case, relative_time};
 use crate::release_tracker::ReleaseManifest;
@@ -46,6 +46,10 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
     }
 
+    if s.show_setup_tips {
+        page = page.child(setup_tips_card(k));
+    }
+
     let releases = active_releases_card(s, k, query);
     let favourites = favourites_card(s, k, query);
     let pull_requests = my_pull_requests_card(s, k, query);
@@ -78,6 +82,96 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
         &[query],
         "filter-hit-dashboard",
     )
+}
+
+/// A few one-time, read-only tips shown on the Dashboard right after onboarding. Dismissing is
+/// local only; nothing here fetches or navigates during render.
+fn setup_tips_card(k: &Kit) -> El {
+    let tips = [
+        (
+            "Move without the mouse",
+            "J/K or Alt+↑/↓ moves the selection, Enter opens it and Esc goes back.".to_string(),
+        ),
+        (
+            "Approve from the inbox",
+            "Press A on an eligible pull request, or open a row's ⋯ menu for the rest.".to_string(),
+        ),
+        (
+            "Explore a repository",
+            "Open Repositories for README, files, branches and pull request diffs.".to_string(),
+        ),
+        (
+            "Find anything",
+            format!(
+                "{} opens the command palette; the keyboard button in the sidebar lists every shortcut.",
+                shortcut_label("mod+k")
+            ),
+        ),
+    ];
+
+    let mut grid = row().w_full().gap(12.0).items_start().flex_wrap();
+    for (title, detail) in tips {
+        grid = grid.child(
+            col()
+                .grow(1.0)
+                .min_w(220.0)
+                .min_h(0.0)
+                .gap(3.0)
+                .child(text(title).font(k.ty.small_medium).color(k.c.text_base))
+                .child(
+                    text(detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+
+    padded_card(k)
+        .key("setup-tips")
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .child(icon_tile(
+                    30.0,
+                    &icons::INFO,
+                    16.0,
+                    k.c.icon_accent,
+                    k.c.bg_accent.alpha(0.12),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("A few tips to get started")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("A quick tour for the keyboard-first workflow.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Hide tips")
+                        .on_press(|s: &mut State| s.dismiss_setup_tips())
+                        .build(k)
+                        .key("setup-tips-dismiss"),
+                ),
+        )
+        .child(grid)
 }
 
 fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {

@@ -43,6 +43,7 @@ fn main() {
                 "setup-welcome-configured",
                 fixtures::setup_welcome_configured,
             ),
+            ("dashboard-tips", fixtures::dashboard_tips),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
             (
@@ -1478,6 +1479,7 @@ mod tests {
                 "setup-welcome-configured",
                 fixtures::setup_welcome_configured,
             ),
+            ("dashboard-tips", fixtures::dashboard_tips),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
             (
@@ -17236,6 +17238,49 @@ mod tests {
         assert!(runtime.find("setup-welcome-error").is_some());
         assert!(runtime.state.setup_welcome.open, "the form stays open");
         assert!(runtime.state.db.pref("jira_url").unwrap().is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn dashboard_tips_follow_the_welcome_and_dismiss_without_network_work() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::setup_welcome, size);
+            click(&mut runtime, "setup-welcome-skip");
+            settle(&mut runtime);
+
+            assert!(runtime.state.show_setup_tips, "{size:?}");
+            assert!(runtime.find("setup-tips").is_some(), "{size:?}");
+            assert!(runtime.find("setup-tips-dismiss").is_some(), "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("setup_tips_seen")
+                    .expect("tips pref")
+                    .as_deref(),
+                Some("1")
+            );
+
+            click(&mut runtime, "setup-tips-dismiss");
+            settle(&mut runtime);
+            assert!(!runtime.state.show_setup_tips, "{size:?}");
+            assert!(runtime.find("setup-tips").is_none(), "{size:?}");
+            assert!(
+                runtime.take_url_requests().is_empty(),
+                "tips and their dismissal must not open anything"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "tips and their dismissal must not start a worker"
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_tips_render_from_the_fixture_scene() {
+        let runtime = render_sized(fixtures::dashboard_tips, (1040.0, 680.0));
+        assert!(runtime.find("setup-tips").is_some());
+        assert!(runtime.find("setup-tips-dismiss").is_some());
         assert!(runtime.state.shared.drain().is_empty());
     }
 

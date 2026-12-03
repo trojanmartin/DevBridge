@@ -64,7 +64,7 @@ macOS beta build: `./scripts/install-dev-beta.sh` (unsigned arm64, installs `~/A
 
 1. Pick **Azure CLI** or **Personal access token**. The page shows the install/sign-in steps for the CLI, or a scope checklist and org-specific token link for a PAT.
 2. Connect an organization and choose the projects to monitor. Azure CLI sign-in prefills the organization from the CLI's defaults; a PAT starts from `https://dev.azure.com/` so you append the org name.
-3. Choose repositories and click **Start monitoring**. A one-time welcome confirms what is monitored and optionally connects **Jira** or **ReleaseTracker** before the Dashboard. Skipping saves nothing and starts no requests; both can be configured later in **Settings**.
+3. Choose repositories and click **Start monitoring**. A one-time welcome confirms what is monitored and optionally connects **Jira** or **ReleaseTracker** before the Dashboard. Skipping saves nothing and starts no requests; both can be configured later in **Settings**. Closing the welcome leaves a short, dismissible tips card on the Dashboard.
 
 Sign-in can be changed later in **Settings → Connections**.
 
