@@ -451,7 +451,7 @@ pub fn tips_modal(k: &Kit) -> El {
                 .radius(k.radius.md)
                 .child(
                     row()
-                        .w(112.0)
+                        .w(132.0)
                         .gap(5.0)
                         .items_center()
                         .child(shortcut_cap(k, &keys, false)),
@@ -573,4 +573,29 @@ fn shortcut_cap(k: &Kit, label: &str, hero: bool) -> El {
                 })
                 .color(if hero { k.c.text_accent } else { k.c.text_base }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    /// The tips modal must read correctly away from macOS too. Every advertised chord resolves
+    /// to a Windows label with no Apple glyphs, and "mod" is always Ctrl.
+    #[test]
+    fn tips_shortcuts_use_windows_labels() {
+        for spec in ["mod+k", "mod+f", "mod+1", "mod+,", "mod+shift+/"] {
+            let chord = rune::Chord::parse(spec).expect("valid tip chord");
+            let windows = chord.label_on(rune::KeyPlatform::Windows);
+            assert!(windows.starts_with("Ctrl"), "{spec} -> {windows}");
+            assert!(!windows.contains('⌘'), "{spec} -> {windows}");
+            assert!(!windows.contains('⇧'), "{spec} -> {windows}");
+        }
+        // The "Switch views" tip derives its range from the first navigation chord, so it must
+        // also stay in the platform's words.
+        let views = format!(
+            "{}–4",
+            rune::Chord::parse("mod+1")
+                .expect("valid nav chord")
+                .label_on(rune::KeyPlatform::Windows)
+        );
+        assert_eq!(views, "Ctrl+1–4");
+    }
 }
