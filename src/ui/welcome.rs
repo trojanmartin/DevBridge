@@ -375,54 +375,92 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
     card
 }
 
-/// The one-time post-onboarding tips modal. It is read-only: dismissing it only clears the
-/// transient flag, and nothing here fetches or starts a worker.
+/// The one-time post-onboarding tips modal. It leads with the command palette and a few other
+/// high-value shortcuts. It is read-only: dismissing it only clears the transient flag, and
+/// nothing here fetches or starts a worker.
 pub fn tips_modal(k: &Kit) -> El {
+    let hero = row()
+        .w_full()
+        .gap(14.0)
+        .items_center()
+        .padding(14.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_accent.alpha(0.1))
+        .border(1.0, k.c.border_active.alpha(0.35))
+        .child(shortcut_cap(k, &super::shortcut_label("mod+k"), true))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Command palette")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Jump to any screen, repository or pull request without leaving the keyboard.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
+        );
+
     let tips = [
         (
-            "Move without the mouse",
-            "J/K or Alt+↑/↓ moves the selection, Enter opens it and Esc goes back.".to_string(),
+            super::shortcut_label("mod+f"),
+            "Find",
+            "Find inside the open file, or focus the page search.".to_string(),
         ),
         (
-            "Approve from the inbox",
-            "Press A on an eligible pull request, or open a row's ⋯ menu for the rest.".to_string(),
+            "J / K".to_string(),
+            "Move between pull requests",
+            "J and K move the list cursor; Enter opens the focused row.".to_string(),
         ),
         (
-            "Explore a repository",
-            "Open Repositories for README, files, branches and pull request diffs.".to_string(),
+            "A".to_string(),
+            "Approve",
+            "Approve the focused pull request from the inbox.".to_string(),
         ),
         (
-            "Find anything",
-            format!(
-                "{} opens the command palette; the keyboard button in the sidebar lists every shortcut.",
-                super::shortcut_label("mod+k")
-            ),
+            format!("{}–4", super::shortcut_label("mod+1")),
+            "Switch views",
+            "Dashboard, pull requests, pipelines and releases.".to_string(),
+        ),
+        (
+            super::shortcut_label("mod+,"),
+            "Settings",
+            "Connections, appearance, storage and updates.".to_string(),
+        ),
+        (
+            super::shortcut_label("mod+shift+/"),
+            "All shortcuts",
+            "Open the full shortcut sheet at any time.".to_string(),
         ),
     ];
 
-    let mut list = col().w_full().gap(12.0);
-    for (index, (title, detail)) in tips.into_iter().enumerate() {
+    let mut list = col().w_full().gap(2.0);
+    for (keys, title, detail) in tips {
         list = list.child(
             row()
                 .w_full()
-                .gap(11.0)
-                .items_start()
+                .gap(12.0)
+                .items_center()
+                .padding(8.0)
+                .radius(k.radius.md)
                 .child(
-                    el().size(24.0, 24.0)
-                        .radius(12.0)
-                        .center()
-                        .fill(k.c.bg_accent.alpha(0.12))
-                        .child(
-                            text((index + 1).to_string())
-                                .font(ts(12.0, 600.0, 12.0))
-                                .color(k.c.text_accent),
-                        ),
+                    row()
+                        .w(112.0)
+                        .gap(5.0)
+                        .items_center()
+                        .child(shortcut_cap(k, &keys, false)),
                 )
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(2.0)
+                        .gap(1.0)
                         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
                         .child(
                             text(detail)
@@ -437,7 +475,7 @@ pub fn tips_modal(k: &Kit) -> El {
 
     let content = col()
         .w_full()
-        .gap(16.0)
+        .gap(14.0)
         .child(
             row()
                 .w_full()
@@ -445,7 +483,7 @@ pub fn tips_modal(k: &Kit) -> El {
                 .items_start()
                 .child(icon_tile(
                     38.0,
-                    &icons::INFO,
+                    &icons::KEYBOARD,
                     19.0,
                     k.c.icon_accent,
                     k.c.bg_accent.alpha(0.12),
@@ -456,12 +494,12 @@ pub fn tips_modal(k: &Kit) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("A few tips to get started")
+                            text("A few shortcuts to get started")
                                 .font(subpage(k))
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("You're all set. These shortcuts make the daily loop faster.")
+                            text("You're all set. These make the daily loop faster.")
                                 .font(k.ty.small)
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -477,6 +515,7 @@ pub fn tips_modal(k: &Kit) -> El {
                         .key("setup-tips-close"),
                 ),
         )
+        .child(hero)
         .child(list)
         .child(
             row()
@@ -484,12 +523,17 @@ pub fn tips_modal(k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text("Open Settings to change connections at any time.")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .wrap(),
+                    Button::new("All shortcuts")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::KEYBOARD)
+                        .on_press(|s: &mut State| {
+                            s.dismiss_setup_tips();
+                            s.shortcuts_open = true;
+                        })
+                        .build(k)
+                        .key("setup-tips-all"),
                 )
+                .child(el().grow(1.0))
                 .child(
                     Button::new("Got it")
                         .variant(ButtonVariant::Submit)
@@ -500,7 +544,33 @@ pub fn tips_modal(k: &Kit) -> El {
                 ),
         );
 
-    modal_frame(k, "setup-tips-modal", 580.0, content, |s: &mut State| {
+    modal_frame(k, "setup-tips-modal", 600.0, content, |s: &mut State| {
         s.dismiss_setup_tips()
     })
+}
+
+/// A compact key cap for the tips list. The hero variant is larger and uses the accent tint.
+fn shortcut_cap(k: &Kit, label: &str, hero: bool) -> El {
+    row()
+        .py(if hero { 8.0 } else { 4.0 })
+        .px(if hero { 14.0 } else { 8.0 })
+        .radius(if hero { k.radius.lg } else { k.radius.md })
+        .fill(k.c.layer_02)
+        .border(
+            1.0,
+            if hero {
+                k.c.border_active.alpha(0.45)
+            } else {
+                k.c.border_muted
+            },
+        )
+        .child(
+            text(label.to_string())
+                .font(if hero {
+                    ts(16.0, 600.0, 18.0)
+                } else {
+                    k.ty.mono
+                })
+                .color(if hero { k.c.text_accent } else { k.c.text_base }),
+        )
 }

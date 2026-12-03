@@ -17291,6 +17291,18 @@ mod tests {
     }
 
     #[test]
+    fn tips_modal_can_open_the_full_shortcut_sheet() {
+        let mut runtime = render_sized(fixtures::setup_tips, (1360.0, 860.0));
+        assert!(runtime.find("setup-tips-all").is_some());
+        click(&mut runtime, "setup-tips-all");
+        settle(&mut runtime);
+        assert!(!runtime.state.show_setup_tips);
+        assert!(runtime.state.shortcuts_open);
+        assert!(runtime.take_url_requests().is_empty());
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
     fn removing_an_organization_asks_for_confirmation() {
         let mut runtime = render(fixtures::org_form);
         let (x, y) = runtime.find("remove-org").expect("remove organization");
