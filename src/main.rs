@@ -16944,6 +16944,90 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_organization_prefills_the_cli_default_and_the_pat_base_url() {
+        // CLI sign-in carries the discovered default organization into the field on entry.
+        let mut cli = render(fixtures::onboarding);
+        cli.update(|state, _| {
+            state.auth_method = crate::az_rest::AuthMethod::AzureCli;
+            state.org_form.input = rune::TextEdit::default();
+            state.org_form.prefilled = None;
+            state.env.default_org = Some("https://dev.azure.com/contoso".into());
+        });
+        click(&mut cli, "setup-continue");
+        assert_eq!(cli.state.setup_step, crate::state::SetupStep::Organization);
+        assert_eq!(
+            cli.state.org_form.input.text, "https://dev.azure.com/contoso",
+            "the CLI default organization is prefilled automatically"
+        );
+        assert!(cli.find("org-input").is_some());
+        assert!(cli.take_url_requests().is_empty());
+
+        // PAT sign-in has no default organization: prefill the portal root to append to.
+        let mut pat = render(fixtures::onboarding_pat);
+        pat.update(|state, _| {
+            state.env.logged_in = true;
+            state.org_form.input = rune::TextEdit::default();
+            state.org_form.prefilled = None;
+        });
+        pat.frame(0.0);
+        click(&mut pat, "setup-continue");
+        assert_eq!(pat.state.setup_step, crate::state::SetupStep::Organization);
+        assert_eq!(pat.state.org_form.input.text, crate::az::DEVOPS_BASE_URL);
+        assert!(pat.find("org-input").is_some());
+        assert!(pat.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn onboarding_organization_keeps_user_input_when_a_probe_lands() {
+        let mut runtime = render(fixtures::onboarding_organization);
+        assert_eq!(
+            runtime.state.org_form.input.text,
+            "https://dev.azure.com/contoso"
+        );
+        runtime.update(|state, _| {
+            let env = crate::model::Environment {
+                installed: true,
+                logged_in: true,
+                default_org: Some("https://dev.azure.com/fabrikam".into()),
+                ..crate::model::Environment::default()
+            };
+            let seq = state.env_probe_seq;
+            let method = state.auth_method;
+            state.apply(state::Msg::Environment { seq, method, env });
+        });
+        assert_eq!(
+            runtime.state.org_form.input.text, "https://dev.azure.com/contoso",
+            "an async probe must not overwrite text the user typed"
+        );
+        assert!(runtime.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn onboarding_bare_base_url_shows_an_error_without_fetching() {
+        let mut runtime = render(fixtures::onboarding_pat);
+        runtime.update(|state, _| {
+            state.setup_step = crate::state::SetupStep::Organization;
+            state.org_form.input = rune::TextEdit::new(crate::az::DEVOPS_BASE_URL);
+            state.org_form.prefilled = Some(crate::az::DEVOPS_BASE_URL.to_string());
+        });
+        runtime.frame(0.0);
+        click(&mut runtime, "setup-continue");
+        let error = runtime
+            .state
+            .org_form
+            .error
+            .as_deref()
+            .expect("the bare base URL is rejected");
+        assert!(
+            error.contains("organization name"),
+            "unexpected error: {error}"
+        );
+        assert!(!runtime.state.org_form.loading);
+        assert!(runtime.state.org_form.org.is_none());
+        assert!(runtime.state.org_form.projects.is_empty());
+    }
+
+    #[test]
     fn personal_access_token_views_render_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let setup = render_sized(fixtures::onboarding_pat, size);

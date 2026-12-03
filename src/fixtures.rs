@@ -2441,6 +2441,7 @@ pub fn onboarding_projects(s: &mut State) {
             .into_iter()
             .collect(),
         projects: rows,
+        prefilled: None,
     };
 }
 
@@ -2522,6 +2523,7 @@ pub fn org_form(s: &mut State) {
                 "Analytics and reporting",
             ),
         ],
+        prefilled: None,
     };
 }
 
