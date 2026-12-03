@@ -27,9 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          # arm64 macOS runners are capacity-constrained; the release workflow builds and
-          # verifies the arm64 app, while CI covers macOS on the available Intel image.
-          - macos-15-intel
+          # Match the release runners: Apple-silicon macOS and 64-bit Windows.
+          - macos-15
           - windows-2022
     steps:
       - name: Check out
@@ -57,3 +56,6 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked

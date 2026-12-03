@@ -36,7 +36,7 @@ cargo run -- --scene pr-detail --snap detail.png --size 1040x680
 - Data flow: `backend.rs` → `az_rest.rs`; persistence and inline migrations are in `db.rs`; domain types/helpers in `model.rs`.
 - In-app update checks, checksum verification and platform install helpers live in `src/updater.rs`. They follow the same `Shared`/`Msg`/`poll` rule as every other network path.
 - Fixture scenes are registered twice in `src/main.rs` (the app scene list and the test scene list). Update both when adding a scene, plus the README scene list if public.
-- `.github/workflows/ci.yml` runs formatting, clippy and tests on macOS and Windows. `.github/workflows/release.yml` publishes the portable macOS arm64 and Windows x64 zips plus the Windows installer for a `v*` tag or a manual `workflow_dispatch`. `docs/releasing.md` is the release runbook.
+- `.github/workflows/ci.yml` runs formatting, clippy, tests and a release build on Apple-silicon macOS and Windows x64, matching the release runners. `.github/workflows/release.yml` publishes the portable macOS arm64 and Windows x64 zips plus the Windows installer for a `v*` tag or a manual `workflow_dispatch`. `docs/releasing.md` is the release runbook.
 
 ## Non-negotiable constraints
 

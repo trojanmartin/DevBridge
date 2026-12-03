@@ -109,7 +109,7 @@ Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to fo
 
 ## Releases and updates
 
-CI runs on macOS 15 Intel and Windows 2022. Releases are built by `.github/workflows/release.yml` from a `v{VERSION}` tag and publish the macOS arm64 zip, the Windows x64 installer, the Windows x64 portable zip and `SHA256SUMS.txt`.
+CI runs on macOS 15 Apple silicon and Windows 2022, builds the release profile on both, and covers the same targets as the release workflow. Releases are built by `.github/workflows/release.yml` from a `v{VERSION}` tag and publish the macOS arm64 zip, the Windows x64 installer, the Windows x64 portable zip and `SHA256SUMS.txt`.
 
 DevBridge checks the latest GitHub release at most once an hour and from **Settings → About**. Downloads are verified and installed only after an explicit action. `DEBRIDGE_DISABLE_UPDATE_CHECK=1` disables automatic checks.
 
