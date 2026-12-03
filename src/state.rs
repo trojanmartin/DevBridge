@@ -1074,6 +1074,48 @@ pub struct OrgForm {
     pub chosen: HashSet<String>,
 }
 
+/// The onboarding flow is one step at a time; set-up only reaches the Dashboard after the
+/// repository step is finished.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SetupStep {
+    #[default]
+    SignIn,
+    Organization,
+    Repositories,
+}
+
+impl SetupStep {
+    pub const ALL: [SetupStep; 3] = [
+        SetupStep::SignIn,
+        SetupStep::Organization,
+        SetupStep::Repositories,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            SetupStep::SignIn => 0,
+            SetupStep::Organization => 1,
+            SetupStep::Repositories => 2,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SetupStep::SignIn => "Sign in",
+            SetupStep::Organization => "Organization",
+            SetupStep::Repositories => "Repositories",
+        }
+    }
+}
+
+/// Repositories fetched for one chosen project during onboarding.
+#[derive(Clone, Debug, Default)]
+pub struct SetupRepoGroup {
+    pub project: String,
+    pub repos: Vec<Repo>,
+    pub chosen: HashSet<String>,
+}
+
 /// The transient Open Azure DevOps link form. It is never persisted.
 #[derive(Clone, Debug, Default)]
 pub struct AdoLinkForm {
@@ -2475,6 +2517,11 @@ pub enum Msg {
         org: Org,
         result: Result<Vec<Project>, String>,
     },
+    SetupRepos {
+        seq: u64,
+        org: Org,
+        result: Result<Vec<(String, Vec<Repo>)>, String>,
+    },
     Snapshot(Box<Snapshot>),
     RunsRefreshed {
         key: String,
@@ -3001,6 +3048,12 @@ pub struct State {
     pub trigger: Option<TriggerForm>,
     pub confirm_cancel: Option<PipelineRun>,
     pub org_form: OrgForm,
+    pub setup_step: SetupStep,
+    pub setup_repos: Vec<SetupRepoGroup>,
+    pub setup_repos_loading: bool,
+    pub setup_repos_error: Option<String>,
+    /// Monotonic token so a slow onboarding repository read cannot overwrite a newer one.
+    pub setup_repos_seq: u64,
     pub link_form: AdoLinkForm,
     /// A validated Azure DevOps link that cannot be navigated because its repository is not
     /// synced. The poll/UI handoff opens it in the browser instead.
@@ -3585,6 +3638,11 @@ impl State {
             trigger: None,
             confirm_cancel: None,
             org_form: OrgForm::reset(),
+            setup_step: SetupStep::SignIn,
+            setup_repos: Vec::new(),
+            setup_repos_loading: false,
+            setup_repos_error: None,
+            setup_repos_seq: 0,
             link_form: AdoLinkForm::default(),
             pending_external_url: None,
             merge_form: None,
@@ -11907,15 +11965,15 @@ impl State {
         }
     }
 
-    pub fn save_org(&mut self) {
-        let first_connection = self.selected.is_empty();
+    /// Persist the org form's organization and project choices without leaving onboarding.
+    fn persist_org_form(&mut self) -> Option<(Org, Vec<Project>)> {
         let Some(org) = self.org_form.org.clone() else {
             self.org_form.error = Some("Fetch the organization first.".into());
-            return;
+            return None;
         };
         if self.org_form.chosen.is_empty() {
             self.org_form.error = Some("Choose at least one project to monitor.".into());
-            return;
+            return None;
         }
         let mut rows = self.org_form.projects.clone();
         for row in &mut rows {
@@ -11925,11 +11983,11 @@ impl State {
 
         if let Err(err) = self.db.save_org(&org) {
             self.org_form.error = Some(err.to_string());
-            return;
+            return None;
         }
         if let Err(err) = self.db.save_projects(&org, &rows) {
             self.org_form.error = Some(err.to_string());
-            return;
+            return None;
         }
         for project in &chosen {
             let _ = self.db.set_project_selected(&org.url, &project.name, true);
@@ -11968,18 +12026,35 @@ impl State {
             }
         }
         self.expanded_orgs.insert(org.url.clone());
+        Some((org, chosen))
+    }
+
+    /// Persist the organization/project choice and leave setup immediately. Used by the
+    /// Workspace add-organization modal; onboarding itself goes through the repository step.
+    pub fn save_org(&mut self) {
+        let Some((org, chosen)) = self.persist_org_form() else {
+            return;
+        };
+        self.finish_onboarding_connection(&org, chosen.len());
+    }
+
+    fn finish_onboarding_connection(&mut self, org: &Org, project_count: usize) {
         self.begin_navigation(true);
         self.scope_org = Some(org.url.clone());
         self.scope_project = None;
         self.screen = Screen::Dashboard;
         self.org_form = OrgForm::reset();
-        if first_connection && !self.welcome_seen {
+        self.setup_step = SetupStep::SignIn;
+        self.setup_repos.clear();
+        self.setup_repos_loading = false;
+        self.setup_repos_error = None;
+        if !self.welcome_seen {
             self.show_welcome = true;
             self.welcome_seen = true;
             let _ = self.db.set_pref(WELCOME_SEEN_PREF, "1");
         }
         self.toast(
-            format!("Monitoring {} project(s) in {}", chosen.len(), org.name),
+            format!("Monitoring {} project(s) in {}", project_count, org.name),
             false,
         );
         if self.auth_method == AuthMethod::Pat && self.env.user.is_none() {
@@ -11988,6 +12063,197 @@ impl State {
             self.probe_environment();
         }
         self.refresh_all();
+    }
+
+    pub fn setup_back(&mut self) {
+        self.setup_step = match self.setup_step {
+            SetupStep::SignIn => SetupStep::SignIn,
+            SetupStep::Organization => SetupStep::SignIn,
+            SetupStep::Repositories => SetupStep::Organization,
+        };
+        // A repository read still in flight belongs to the step being left.
+        self.setup_repos_seq = self.setup_repos_seq.wrapping_add(1);
+        self.setup_repos_loading = false;
+        self.setup_repos_error = None;
+    }
+
+    pub fn setup_continue(&mut self) {
+        match self.setup_step {
+            SetupStep::SignIn => {
+                if self.ready() {
+                    self.prefill_default_org();
+                    self.setup_step = SetupStep::Organization;
+                    self.setup_repos_error = None;
+                }
+            }
+            SetupStep::Organization => {
+                if self.org_form.projects.is_empty() {
+                    self.fetch_org_projects();
+                } else {
+                    self.setup_fetch_repositories();
+                }
+            }
+            SetupStep::Repositories => self.finish_setup(),
+        }
+    }
+
+    fn prefill_default_org(&mut self) {
+        if self.org_form.input.text.trim().is_empty()
+            && let Some(default) = self.env.default_org.clone()
+        {
+            self.org_form.input = TextEdit::new(default);
+            self.org_form.error = None;
+        }
+    }
+
+    fn setup_fetch_repositories(&mut self) {
+        let Some(org) = self.org_form.org.clone() else {
+            self.org_form.error = Some("Fetch the organization first.".into());
+            return;
+        };
+        let projects: Vec<String> = self
+            .org_form
+            .projects
+            .iter()
+            .filter(|project| self.org_form.chosen.contains(&project.name))
+            .map(|project| project.name.clone())
+            .collect();
+        if projects.is_empty() {
+            self.org_form.error = Some("Choose at least one project to monitor.".into());
+            return;
+        }
+        self.setup_step = SetupStep::Repositories;
+        self.setup_repos_error = None;
+        self.setup_repos.clear();
+        let Some(backend) = self.backend.clone() else {
+            self.setup_repos_loading = false;
+            self.setup_repos_error = Some(
+                "Azure DevOps is not reachable yet. Check the Azure CLI session, then try again."
+                    .into(),
+            );
+            return;
+        };
+        self.setup_repos_seq = self.setup_repos_seq.wrapping_add(1);
+        let seq = self.setup_repos_seq;
+        self.setup_repos_loading = true;
+        let shared = Arc::clone(&self.shared);
+        let org_url = org.url.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-setup-repos".into())
+            .spawn(move || {
+                let mut groups = Vec::with_capacity(projects.len());
+                for project in projects {
+                    match backend.repos(&org_url, &project) {
+                        Ok(repos) => groups.push((project, repos)),
+                        Err(err) => {
+                            shared.post(Msg::SetupRepos {
+                                seq,
+                                org,
+                                result: Err(err.message()),
+                            });
+                            return;
+                        }
+                    }
+                }
+                shared.post(Msg::SetupRepos {
+                    seq,
+                    org,
+                    result: Ok(groups),
+                });
+            });
+        if spawned.is_err() {
+            self.setup_repos_loading = false;
+            self.setup_repos_error = Some(
+                "Could not start loading repositories. Press Retry or go back and try again."
+                    .into(),
+            );
+        }
+    }
+
+    pub fn setup_retry_repositories(&mut self) {
+        self.setup_fetch_repositories();
+    }
+
+    pub fn setup_change_organization(&mut self) {
+        self.org_form.projects.clear();
+        self.org_form.chosen.clear();
+        self.org_form.org = None;
+        self.org_form.filter = TextEdit::default();
+        self.org_form.error = None;
+        self.setup_repos_seq = self.setup_repos_seq.wrapping_add(1);
+        self.setup_repos_loading = false;
+        self.setup_repos.clear();
+        self.setup_repos_error = None;
+    }
+
+    pub fn toggle_setup_repo(&mut self, project: &str, repo_name: &str) {
+        if let Some(group) = self
+            .setup_repos
+            .iter_mut()
+            .find(|group| group.project == project)
+            && !group.chosen.remove(repo_name)
+        {
+            group.chosen.insert(repo_name.to_string());
+        }
+        self.setup_repos_error = None;
+    }
+
+    pub fn set_setup_project_repos(&mut self, project: &str, all: bool) {
+        if let Some(group) = self
+            .setup_repos
+            .iter_mut()
+            .find(|group| group.project == project)
+        {
+            group.chosen = if all {
+                group.repos.iter().map(|repo| repo.name.clone()).collect()
+            } else {
+                HashSet::new()
+            };
+        }
+        self.setup_repos_error = None;
+    }
+
+    pub fn set_all_setup_repos(&mut self, all: bool) {
+        for group in &mut self.setup_repos {
+            group.chosen = if all {
+                group.repos.iter().map(|repo| repo.name.clone()).collect()
+            } else {
+                HashSet::new()
+            };
+        }
+        self.setup_repos_error = None;
+    }
+
+    pub fn finish_setup(&mut self) {
+        if self.setup_repos_loading {
+            return;
+        }
+        let total: usize = self
+            .setup_repos
+            .iter()
+            .map(|group| group.chosen.len())
+            .sum();
+        if total == 0 {
+            self.setup_repos_error = Some("Choose at least one repository to monitor.".into());
+            return;
+        }
+        let Some((org, _)) = self.persist_org_form() else {
+            self.setup_repos_error = self.org_form.error.clone();
+            return;
+        };
+        let projects = self.setup_repos.len();
+        let mut selection: HashMap<String, Vec<String>> = HashMap::new();
+        for group in &self.setup_repos {
+            let mut names: Vec<String> = group.chosen.iter().cloned().collect();
+            names.sort_by_key(|name| name.to_ascii_lowercase());
+            selection.insert(group.project.clone(), names);
+        }
+        self.repo_selection
+            .entry(org.url.clone())
+            .or_default()
+            .extend(selection);
+        self.save_repo_selection();
+        self.finish_onboarding_connection(&org, projects);
     }
 
     pub fn remove_org(&mut self, org_url: &str) {
@@ -14096,11 +14362,14 @@ impl State {
                 self.pat_saved = crate::az_rest::AuthConfig::shared().has_pat();
                 self.backend = Backend::detect();
                 self.load_jira_for_visible_prs();
-                if self.screen == Screen::Setup && self.ready() && !self.selected.is_empty() {
-                    self.begin_navigation(true);
-                    self.screen = Screen::Dashboard;
+                if self.screen == Screen::Setup {
+                    self.prefill_default_org();
                 }
-                if self.ready() && !self.selected.is_empty() && self.next_auto_refresh.is_none() {
+                if self.screen != Screen::Setup
+                    && self.ready()
+                    && !self.selected.is_empty()
+                    && self.next_auto_refresh.is_none()
+                {
                     self.next_auto_refresh = Some(0.0);
                 }
                 true
@@ -14173,6 +14442,41 @@ impl State {
                         self.org_form.error = Some(err);
                         self.org_form.projects.clear();
                         self.org_form.org = None;
+                    }
+                }
+                true
+            }
+            Msg::SetupRepos { seq, org, result } => {
+                if seq != self.setup_repos_seq {
+                    return false;
+                }
+                self.setup_repos_loading = false;
+                if self
+                    .org_form
+                    .org
+                    .as_ref()
+                    .is_none_or(|form| form.url != org.url)
+                {
+                    return false;
+                }
+                match result {
+                    Ok(groups) => {
+                        self.setup_repos_error = None;
+                        self.setup_repos = groups
+                            .into_iter()
+                            .map(|(project, repos)| {
+                                let chosen = repos.iter().map(|repo| repo.name.clone()).collect();
+                                SetupRepoGroup {
+                                    project,
+                                    repos,
+                                    chosen,
+                                }
+                            })
+                            .collect();
+                    }
+                    Err(error) => {
+                        self.setup_repos_error = Some(error);
+                        self.setup_repos.clear();
                     }
                 }
                 true
@@ -16983,6 +17287,38 @@ mod tests {
             env: current_pat,
         }));
         assert!(state.env.logged_in);
+    }
+
+    #[test]
+    fn setup_repository_reply_populates_and_toggles_groups() {
+        let mut state = State::init();
+        state.screen = Screen::Setup;
+        state.setup_step = SetupStep::Repositories;
+        state.setup_repos_seq = 1;
+        state.org_form.org = Some(org());
+        let repo = Repo {
+            org_url: org().url,
+            org_name: org().name,
+            project: "Platform".into(),
+            id: "repo-1".into(),
+            name: "Catalog".into(),
+            default_branch: "main".into(),
+            ..Repo::default()
+        };
+        assert!(state.apply(Msg::SetupRepos {
+            seq: 1,
+            org: org(),
+            result: Ok(vec![("Platform".to_string(), vec![repo])]),
+        }));
+        assert_eq!(state.setup_repos.len(), 1);
+        assert!(state.setup_repos[0].chosen.contains("Catalog"));
+
+        state.toggle_setup_repo("Platform", "Catalog");
+        assert!(state.setup_repos[0].chosen.is_empty());
+        state.set_setup_project_repos("Platform", true);
+        assert!(state.setup_repos[0].chosen.contains("Catalog"));
+        state.set_all_setup_repos(false);
+        assert!(state.setup_repos[0].chosen.is_empty());
     }
 
     fn org() -> Org {

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::find::{FindAnchor, FindHit};
 use crate::icons;
-use crate::model::{PipelineRun, Project, PullRequest, external_web_url};
+use crate::model::{PipelineRun, Project, PullRequest, Repo, external_web_url};
 use crate::state::{Screen, State};
 
 /// The hit target for an inline icon or text action inside a row or card header.
@@ -367,6 +367,61 @@ pub fn project_option<S: 'static>(
             .child(text(visibility).font(k.ty.small).color(k.c.text_faint)),
     )
     .key(format!("project-{name}"))
+    .on_press(on_press)
+}
+
+/// A repository checkbox for onboarding. The key includes the project so equal repository names
+/// in different projects stay distinct.
+pub fn repo_option<S: 'static>(
+    k: &Kit,
+    repo: &Repo,
+    chosen: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let key = format!("setup-repo-{}-{}", repo.project, repo.name);
+    let branch = if repo.default_branch.is_empty() {
+        "No default branch".to_string()
+    } else {
+        repo.default_branch.clone()
+    };
+    k.interactive(
+        row()
+            .w_full()
+            .h(46.0)
+            .px(9.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.md)
+            .border(
+                1.0,
+                if chosen {
+                    k.c.border_active.alpha(0.45)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .fill(if chosen {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(checkbox(k, chosen))
+            .child(icon(&icons::REPO, 15.0).color(k.c.icon_accent))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(repo.name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(text(branch).font(small(k)).color(k.c.text_muted).truncate()),
+            ),
+    )
+    .key(key)
     .on_press(on_press)
 }
 

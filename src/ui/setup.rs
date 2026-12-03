@@ -1,7 +1,7 @@
 //! First-run setup: Azure CLI or personal access token sign-in, REST connection note, and
 //! connecting organizations.
 
-use rune::{Cx, El, Icon, col, el, icon, row, text};
+use rune::{Cx, El, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Field, IconButton, IconButtonVariant, Kit, ScrollBar,
     Spinner, TextInput,
@@ -10,7 +10,7 @@ use rune_kit::{
 use super::components::*;
 use crate::az_rest::AuthMethod;
 use crate::icons;
-use crate::state::State;
+use crate::state::{SetupStep, State};
 
 pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
     let inset = super::brand_leading(cx, 18.0);
@@ -66,29 +66,38 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
             ),
     );
 
-    let mut body = col().w(760.0).gap(22.0).child(
+    let (title, subtitle) = match s.setup_step {
+        SetupStep::SignIn => (
+            "One calm place for Azure DevOps.",
+            "Repositories, pull requests and pipelines in one calm view.",
+        ),
+        SetupStep::Organization => (
+            "Connect an organization.",
+            "Choose the projects DevBridge should monitor.",
+        ),
+        SetupStep::Repositories => (
+            "Choose what to sync.",
+            "Pick the repositories for each project. You can change this later in Workspace.",
+        ),
+    };
+    let mut body = col().w(760.0).gap(20.0).child(setup_steps(s, k)).child(
         col()
             .gap(7.0)
+            .child(text(title).font(headline(k)).color(k.c.text_base))
             .child(
-                text("One calm place for Azure DevOps.")
-                    .font(headline(k))
-                    .color(k.c.text_base),
-            )
-            .child(
-                text("Repositories, pull requests and pipelines in one calm view.")
+                text(subtitle)
                     .font(ts(14.0, 400.0, 21.0))
                     .color(k.c.text_muted)
                     .max_w(620.0),
             ),
     );
 
-    body = body.child(environment_card(s, k));
-
-    if s.ready() {
-        body = body.child(org_card(s, k));
-        body = body.child(explore_card(k));
-    }
-
+    body = body.child(match s.setup_step {
+        SetupStep::SignIn => environment_card(s, k),
+        SetupStep::Organization => org_card(s, k),
+        SetupStep::Repositories => repositories_card(s, k),
+    });
+    body = body.child(setup_nav(s, k));
     body = body.child(
         text("OAuth tokens stay in memory; a personal access token stays in your keychain.")
             .font(small(k))
@@ -122,13 +131,137 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
     )
 }
 
+fn setup_step_key(step: SetupStep) -> &'static str {
+    match step {
+        SetupStep::SignIn => "sign-in",
+        SetupStep::Organization => "organization",
+        SetupStep::Repositories => "repositories",
+    }
+}
+
+fn setup_steps(s: &State, k: &Kit) -> El {
+    let current = s.setup_step.index();
+    let mut bar = row().key("setup-steps").w_full().gap(10.0).center_y();
+    for (index, step) in SetupStep::ALL.into_iter().enumerate() {
+        let done = index < current;
+        let active = index == current;
+        let marker = if done {
+            el().size(24.0, 24.0)
+                .radius(12.0)
+                .center()
+                .fill(k.c.success.fg.alpha(0.14))
+                .child(icon(&icons::CHECK, 12.0).color(k.c.success.fg))
+        } else {
+            el().size(24.0, 24.0)
+                .radius(12.0)
+                .center()
+                .fill(if active { k.c.bg_accent } else { k.c.layer_01 })
+                .border(
+                    1.0,
+                    if active {
+                        k.c.border_active.alpha(0.5)
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .child(
+                    text((index + 1).to_string())
+                        .font(ts(12.0, 600.0, 12.0))
+                        .color(if active {
+                            k.c.text_contrast
+                        } else {
+                            k.c.text_faint
+                        }),
+                )
+        };
+        let item = row()
+            .gap(8.0)
+            .center_y()
+            .child(marker)
+            .child(
+                text(step.title())
+                    .font(if active {
+                        k.ty.ui_medium
+                    } else {
+                        k.ty.small_medium
+                    })
+                    .color(if active {
+                        k.c.text_base
+                    } else if done {
+                        k.c.text_muted
+                    } else {
+                        k.c.text_faint
+                    }),
+            )
+            .key(format!("setup-step-{}", setup_step_key(step)));
+        bar = bar.child(item);
+        if index + 1 < SetupStep::ALL.len() {
+            bar = bar.child(el().h(1.0).grow(1.0).fill(k.c.border_muted));
+        }
+    }
+    bar
+}
+
+fn setup_nav(s: &State, k: &Kit) -> El {
+    let mut nav = row().w_full().gap(8.0).center_y();
+    if s.setup_step != SetupStep::SignIn {
+        nav = nav.child(
+            Button::new("Back")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut State| s.setup_back())
+                .build(k)
+                .key("setup-back"),
+        );
+    }
+    if s.setup_step == SetupStep::Organization && !s.org_form.projects.is_empty() {
+        nav = nav.child(
+            Button::new("Change organization")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut State| s.setup_change_organization())
+                .build(k)
+                .key("setup-change-org"),
+        );
+    }
+    nav = nav.child(el().grow(1.0));
+
+    let (label, enabled) = match s.setup_step {
+        SetupStep::SignIn => ("Continue", s.ready() && !s.env_loading && !s.pat_busy),
+        SetupStep::Organization if s.org_form.projects.is_empty() => (
+            if s.org_form.loading {
+                "Fetching…"
+            } else {
+                "Fetch projects"
+            },
+            !s.org_form.input.text.trim().is_empty() && !s.org_form.loading,
+        ),
+        SetupStep::Organization => (
+            "Continue to repositories",
+            !s.org_form.chosen.is_empty() && !s.org_form.loading,
+        ),
+        SetupStep::Repositories => (
+            "Start monitoring",
+            !s.setup_repos_loading
+                && s.setup_repos_error.is_none()
+                && s.setup_repos.iter().any(|group| !group.chosen.is_empty()),
+        ),
+    };
+    nav.child(
+        Button::new(label)
+            .variant(ButtonVariant::Submit)
+            .disabled(!enabled)
+            .on_press(|s: &mut State| s.setup_continue())
+            .build(k)
+            .key("setup-continue"),
+    )
+}
+
 fn environment_card(s: &State, k: &Kit) -> El {
-    let mut card = padded_card(k).gap(14.0).child(
+    let mut card = padded_card(k).key("setup-sign-in").gap(14.0).child(
         row()
             .w_full()
             .gap(10.0)
             .center_y()
-            .child(card_title(k, "1 · Sign in to Azure DevOps").grow(1.0))
+            .child(card_title(k, "Sign in to Azure DevOps").grow(1.0))
             .child(if s.env_loading {
                 Spinner::new().size(14.0).color(k.c.icon_muted).build(k)
             } else {
@@ -151,6 +284,42 @@ fn environment_card(s: &State, k: &Kit) -> El {
             .w_full()
             .wrap_anywhere(),
     );
+    if s.env_loading {
+        card = card.child(
+            row()
+                .key("setup-checking")
+                .w_full()
+                .gap(12.0)
+                .padding(12.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .child(Spinner::new().size(20.0).color(k.c.icon_accent).build(k))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text(if s.auth_method == AuthMethod::AzureCli {
+                                "Checking Azure CLI…"
+                            } else {
+                                "Checking your saved token…"
+                            })
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                        )
+                        .child(
+                            text(if s.auth_method == AuthMethod::AzureCli {
+                                "Looking for `az` and your signed-in account."
+                            } else {
+                                "Testing the token with Azure DevOps."
+                            })
+                            .font(small(k))
+                            .color(k.c.text_muted),
+                        ),
+                ),
+        );
+    }
     card = card.child(
         row()
             .w_full()
@@ -270,7 +439,8 @@ fn cli_auth(s: &State, k: &Kit) -> El {
             "Not installed.".into()
         },
         installed,
-        if installed {
+        s.env_loading,
+        if installed || s.env_loading {
             None
         } else {
             Some(
@@ -313,6 +483,7 @@ fn cli_auth(s: &State, k: &Kit) -> El {
             "Run `az login`, then Recheck.".into()
         },
         logged_in,
+        s.env_loading,
         None,
     ));
     if installed && !logged_in && !s.env_loading {
@@ -349,6 +520,7 @@ fn pat_auth(s: &State, k: &Kit) -> El {
             "Paste a token to sign in.".into()
         },
         connected,
+        s.env_loading,
         None,
     ));
 
@@ -443,35 +615,44 @@ pub(super) fn pat_guidance(s: &State, k: &Kit) -> El {
         ))
 }
 
-fn step_row(k: &Kit, title: &str, detail: String, ok: bool, action: Option<El>) -> El {
-    let mut row = row()
-        .w_full()
-        .gap(11.0)
-        .center_y()
-        .child(
-            el().size(22.0, 22.0)
-                .radius(11.0)
-                .center()
-                .fill(if ok {
-                    k.c.success.fg.alpha(0.15)
+fn step_row(
+    k: &Kit,
+    title: &str,
+    detail: String,
+    ok: bool,
+    checking: bool,
+    action: Option<El>,
+) -> El {
+    let marker = if checking {
+        el().size(22.0, 22.0)
+            .radius(11.0)
+            .center()
+            .fill(k.c.layer_02)
+            .child(Spinner::new().size(12.0).color(k.c.icon_muted).build(k))
+    } else {
+        el().size(22.0, 22.0)
+            .radius(11.0)
+            .center()
+            .fill(if ok {
+                k.c.success.fg.alpha(0.15)
+            } else {
+                k.c.warning.fg.alpha(0.15)
+            })
+            .child(
+                icon(if ok { &icons::CHECK } else { &icons::WARNING }, 13.0).color(if ok {
+                    k.c.success.fg
                 } else {
-                    k.c.warning.fg.alpha(0.15)
-                })
-                .child(
-                    icon(if ok { &icons::CHECK } else { &icons::WARNING }, 13.0).color(if ok {
-                        k.c.success.fg
-                    } else {
-                        k.c.warning.fg
-                    }),
-                ),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(detail).font(small(k)).color(k.c.text_muted)),
-        );
+                    k.c.warning.fg
+                }),
+            )
+    };
+    let mut row = row().w_full().gap(11.0).center_y().child(marker).child(
+        col()
+            .grow(1.0)
+            .gap(2.0)
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text(detail).font(small(k)).color(k.c.text_muted)),
+    );
     if let Some(action) = action {
         row = row.child(action);
     }
@@ -495,59 +676,6 @@ fn command(k: &Kit, command: &str, hint: &str) -> El {
         .child(text(hint).font(k.ty.small).color(k.c.text_faint))
 }
 
-fn explore_card(k: &Kit) -> El {
-    let mut card = padded_card(k).key("setup-explore").gap(10.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(card_title(k, "3 · Explore").grow(1.0))
-            .child(badge(k, "Next", Tone::Accent)),
-    );
-    card = card.child(
-        text("Start with Pull requests, Repositories or Pipelines.")
-            .font(small(k))
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
-    );
-    card = card.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .flex_wrap()
-            .child(explore_chip(k, &icons::DASHBOARD, "Dashboard"))
-            .child(explore_chip(k, &icons::PULL_REQUEST, "Pull requests"))
-            .child(explore_chip(k, &icons::REPO, "Repositories"))
-            .child(explore_chip(k, &icons::PIPELINE, "Pipelines")),
-    );
-    card = card.child(
-        text(if cfg!(target_os = "macos") {
-            "⌘K palette · ⌘⇧/ shortcuts"
-        } else {
-            "Ctrl+K palette · Ctrl+Shift+/ shortcuts"
-        })
-        .font(k.ty.small)
-        .color(k.c.text_faint)
-        .w_full()
-        .wrap_anywhere(),
-    );
-    card
-}
-
-fn explore_chip(k: &Kit, glyph: &'static Icon, label: &str) -> El {
-    row()
-        .h(28.0)
-        .px(9.0)
-        .gap(6.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(icon(glyph, 13.0).color(k.c.icon_accent))
-        .child(text(label).font(k.ty.small_medium).color(k.c.text_muted))
-}
-
 fn org_card(s: &State, k: &Kit) -> El {
     let form = &s.org_form;
     let filter = form.filter.text.trim().to_ascii_lowercase();
@@ -560,12 +688,12 @@ fn org_card(s: &State, k: &Kit) -> El {
                 || project.description.to_ascii_lowercase().contains(&filter)
         })
         .collect();
-    let mut card = padded_card(k).gap(14.0).child(
+    let mut card = padded_card(k).key("setup-organization").gap(14.0).child(
         row()
             .w_full()
             .gap(10.0)
             .center_y()
-            .child(card_title(k, "2 · Connect an organization").grow(1.0)),
+            .child(card_title(k, "Organization and projects").grow(1.0)),
     );
 
     if form.projects.is_empty() {
@@ -590,36 +718,22 @@ fn org_card(s: &State, k: &Kit) -> El {
                 )
                 .build(k),
         );
-        let mut actions = row().w_full().gap(8.0).center_y();
-        actions = actions.child(
-            Button::new(if form.loading {
-                "Fetching…"
-            } else {
-                "Fetch projects"
-            })
-            .variant(ButtonVariant::Submit)
-            .disabled(form.loading)
-            .on_press(|s: &mut State| s.fetch_org_projects())
-            .build(k),
-        );
-        if let Some(default) = &s.env.default_org {
-            actions = actions.child(
+        if let Some(default) = s
+            .env
+            .default_org
+            .as_deref()
+            .filter(|default| !form.input.text.trim().eq_ignore_ascii_case(default))
+        {
+            card = card.child(
                 Button::new(format!("Use {}", crate::az::org_name_from_url(default)))
                     .variant(ButtonVariant::Outline)
                     .disabled(form.loading)
-                    .on_press(|s: &mut State| {
-                        s.use_default_org();
-                        s.fetch_org_projects();
-                    })
-                    .build(k),
+                    .on_press(|s: &mut State| s.use_default_org())
+                    .build(k)
+                    .key("setup-use-default-org"),
             );
         }
-        if form.loading {
-            actions = actions.child(Spinner::new().size(14.0).color(k.c.icon_muted).build(k));
-        }
-        card = card.child(actions);
     } else {
-        let selected = form.chosen.len();
         card = card.child(
             row()
                 .w_full()
@@ -733,38 +847,194 @@ fn org_card(s: &State, k: &Kit) -> El {
                     ),
             );
         }
+    }
+
+    if let Some(error) = &form.error {
+        card = card.child(banner(k, Tone::Danger, "Could not connect", error, None));
+    }
+    card
+}
+
+fn repositories_card(s: &State, k: &Kit) -> El {
+    let total: usize = s.setup_repos.iter().map(|group| group.repos.len()).sum();
+    let chosen: usize = s.setup_repos.iter().map(|group| group.chosen.len()).sum();
+    let mut card = padded_card(k)
+        .key("setup-repositories")
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(card_title(k, "Repositories to sync").grow(1.0))
+                .child(badge(
+                    k,
+                    format!("{chosen} of {total} selected"),
+                    if chosen > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
+                )),
+        )
+        .child(
+            text("Only selected repositories appear in the sidebar, pull requests, pipelines and search. Change this later in Workspace.")
+                .font(small(k))
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere(),
+        );
+
+    if s.setup_repos_loading {
+        card = card.child(
+            row()
+                .key("setup-repos-loading")
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .padding(12.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .child(Spinner::new().size(18.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text("Loading repositories for your projects…")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if let Some(error) = &s.setup_repos_error {
+        card = card.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Could not load repositories",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut State| s.setup_retry_repositories())
+                        .build(k)
+                        .key("setup-repos-retry"),
+                ),
+            )
+            .key("setup-repos-error"),
+        );
+    } else if s.setup_repos.is_empty() {
+        card = card.child(
+            banner(
+                k,
+                Tone::Warning,
+                "No repositories found",
+                "The selected projects returned no repositories. Go back to change the project selection.",
+                None,
+            )
+            .key("setup-repos-empty"),
+        );
+    } else {
         card = card.child(
             row()
                 .w_full()
                 .gap(8.0)
                 .center_y()
                 .child(
-                    Button::new(if selected == 1 {
-                        "Start monitoring 1 project".to_string()
-                    } else {
-                        format!("Start monitoring {selected} projects")
-                    })
-                    .variant(ButtonVariant::Submit)
-                    .disabled(selected == 0)
-                    .on_press(|s: &mut State| s.save_org())
-                    .build(k),
+                    text(format!(
+                        "{} project{}",
+                        s.setup_repos.len(),
+                        if s.setup_repos.len() == 1 { "" } else { "s" }
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .grow(1.0),
                 )
                 .child(
-                    Button::new("Change organization")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| {
-                            s.org_form.projects.clear();
-                            s.org_form.chosen.clear();
-                            s.org_form.org = None;
-                            s.org_form.filter = rune::TextEdit::default();
-                        })
-                        .build(k),
+                    text_action(k, "Select all", k.c.text_accent, |s: &mut State| {
+                        s.set_all_setup_repos(true)
+                    })
+                    .key("setup-repos-all"),
+                )
+                .child(
+                    text_action(k, "Clear", k.c.text_faint, |s: &mut State| {
+                        s.set_all_setup_repos(false)
+                    })
+                    .key("setup-repos-none"),
                 ),
         );
+
+        for (index, group) in s.setup_repos.iter().enumerate() {
+            let project_all = group.project.clone();
+            let project_none = group.project.clone();
+            card = card.child(divider(k));
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(group.project.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(format!("{} of {}", group.chosen.len(), group.repos.len()))
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                    )
+                    .child(
+                        text_action(k, "All", k.c.text_accent, move |s: &mut State| {
+                            s.set_setup_project_repos(&project_all, true)
+                        })
+                        .key(format!("setup-repos-project-all-{index}")),
+                    )
+                    .child(
+                        text_action(k, "None", k.c.text_faint, move |s: &mut State| {
+                            s.set_setup_project_repos(&project_none, false)
+                        })
+                        .key(format!("setup-repos-project-none-{index}")),
+                    ),
+            );
+
+            if group.repos.is_empty() {
+                card = card.child(
+                    text("No repositories in this project.")
+                        .font(small(k))
+                        .color(k.c.text_faint)
+                        .padding(10.0),
+                );
+                continue;
+            }
+
+            let mut list = col().w_full().gap(2.0);
+            for repo in &group.repos {
+                let selected = group.chosen.contains(&repo.name);
+                let project = group.project.clone();
+                let name = repo.name.clone();
+                list = list.child(repo_option(k, repo, selected, move |s: &mut State| {
+                    s.toggle_setup_repo(&project, &name)
+                }));
+            }
+            card = card.child(
+                el().w_full()
+                    .h(project_list_height(group.repos.len()))
+                    .child(
+                        col()
+                            .w_full()
+                            .h_full()
+                            .scroll(rune::ScrollSpec::default())
+                            .scroll_edge_fade(18.0)
+                            .child(list)
+                            .scroll_bar_styled(
+                                rune_kit::ScrollBarStyle::from_kit(k)
+                                    .always_visible()
+                                    .thumb(k.c.text_faint)
+                                    .thumb_hover(k.c.text_muted)
+                                    .track(k.c.layer_02),
+                            ),
+                    ),
+            );
+        }
     }
 
-    if let Some(error) = &form.error {
-        card = card.child(banner(k, Tone::Danger, "Could not connect", error, None));
-    }
     card
 }

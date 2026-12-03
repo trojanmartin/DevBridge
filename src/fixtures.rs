@@ -31,8 +31,8 @@ use crate::state::{
     DiffListMode, DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments,
     PrCommitsState, PrDetail, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
     ReleaseJiraGapState, ReleaseListState, RepoMode, RepoOverviewState, RepoTagState, RunLog,
-    RunView, Screen, SettingsCategory, State, SyncState, ThemeChoice, TriggerForm,
-    TriggerParameter, UpdatePhase,
+    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
+    TriggerForm, TriggerParameter, UpdatePhase,
 };
 use crate::updater;
 
@@ -2329,9 +2329,27 @@ pub fn onboarding(s: &mut State) {
     s.recents.clear();
     s.sync = SyncState::default();
     s.screen = Screen::Setup;
+    s.setup_step = SetupStep::SignIn;
+    s.setup_repos.clear();
+    s.setup_repos_loading = false;
+    s.setup_repos_error = None;
+    s.setup_repos_seq = 0;
     s.org_form = OrgForm::reset();
     s.confirm_remove_org = None;
     s.org_form.input = rune::TextEdit::new("contoso");
+}
+
+pub fn onboarding_checking(s: &mut State) {
+    onboarding(s);
+    s.env = crate::model::Environment::default();
+    s.env_loading = true;
+    s.env_checked = false;
+}
+
+pub fn onboarding_organization(s: &mut State) {
+    onboarding(s);
+    s.setup_step = SetupStep::Organization;
+    s.org_form.input = rune::TextEdit::new(CONTOSO);
 }
 
 pub fn onboarding_cli_missing(s: &mut State) {
@@ -2359,6 +2377,7 @@ pub fn onboarding_pat(s: &mut State) {
 
 pub fn onboarding_projects(s: &mut State) {
     onboarding(s);
+    s.setup_step = SetupStep::Organization;
     let org = org_contoso();
     let names = [
         ("Platform", "Core services and shared libraries"),
@@ -2401,6 +2420,41 @@ pub fn onboarding_projects(s: &mut State) {
             .collect(),
         projects: rows,
     };
+}
+
+pub fn onboarding_repositories(s: &mut State) {
+    onboarding_projects(s);
+    s.setup_step = SetupStep::Repositories;
+    let groups = [
+        (
+            "Platform",
+            vec![
+                repo("Platform", "repo-catalog", "Catalog", "main"),
+                repo("Platform", "repo-gateway", "GatewayApi", "main"),
+                repo("Platform", "repo-shared", "Shared", "main"),
+            ],
+        ),
+        (
+            "Web",
+            vec![
+                repo("Web", "repo-storefront", "Storefront", "main"),
+                repo("Web", "repo-designsystem", "DesignSystem", "main"),
+            ],
+        ),
+    ];
+    s.setup_repos = groups
+        .into_iter()
+        .map(|(project, repos)| {
+            let chosen = repos.iter().map(|repo| repo.name.clone()).collect();
+            SetupRepoGroup {
+                project: project.into(),
+                repos,
+                chosen,
+            }
+        })
+        .collect();
+    s.setup_repos_loading = false;
+    s.setup_repos_error = None;
 }
 
 pub fn org_form(s: &mut State) {

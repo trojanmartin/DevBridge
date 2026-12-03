@@ -10,7 +10,7 @@ use crate::diff::{FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFil
 use crate::explorer::{RepoRefKind, RepoTreePage};
 use crate::model::{
     IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy, Project, PullRequest,
-    RepoTag, Reviewer, RunDetail, Snapshot,
+    Repo, RepoTag, Reviewer, RunDetail, Snapshot,
 };
 
 #[derive(Clone)]
@@ -87,6 +87,11 @@ impl Backend {
 
     pub fn projects(&self, org_url: &str) -> Result<Vec<Project>, AzRestError> {
         self.rest.projects(org_url)
+    }
+
+    /// Repositories for onboarding's repository step. Read-only GET.
+    pub fn repos(&self, org_url: &str, project: &str) -> Result<Vec<Repo>, AzRestError> {
+        self.rest.repos(org_url, project)
     }
 
     #[cfg(test)]

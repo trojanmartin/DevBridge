@@ -79,9 +79,12 @@ fn main() {
             ),
             ("trigger", fixtures::trigger),
             ("onboarding", fixtures::onboarding),
+            ("onboarding-checking", fixtures::onboarding_checking),
+            ("onboarding-organization", fixtures::onboarding_organization),
             ("onboarding-cli-missing", fixtures::onboarding_cli_missing),
             ("onboarding-pat", fixtures::onboarding_pat),
             ("onboarding-projects", fixtures::onboarding_projects),
+            ("onboarding-repositories", fixtures::onboarding_repositories),
             ("org-form", fixtures::org_form),
             ("remove-org", fixtures::remove_org),
             ("settings", fixtures::settings),
@@ -1506,9 +1509,12 @@ mod tests {
             ),
             ("trigger", fixtures::trigger),
             ("onboarding", fixtures::onboarding),
+            ("onboarding-checking", fixtures::onboarding_checking),
+            ("onboarding-organization", fixtures::onboarding_organization),
             ("onboarding-cli-missing", fixtures::onboarding_cli_missing),
             ("onboarding-pat", fixtures::onboarding_pat),
             ("onboarding-projects", fixtures::onboarding_projects),
+            ("onboarding-repositories", fixtures::onboarding_repositories),
             ("org-form", fixtures::org_form),
             ("remove-org", fixtures::remove_org),
             ("settings", fixtures::settings),
@@ -16861,7 +16867,8 @@ mod tests {
         assert!(setup.find("rest-connection").is_some());
         assert!(setup.find("setup-auth-azure-cli").is_some());
         assert!(setup.find("setup-auth-pat").is_some());
-        assert!(setup.find("setup-explore").is_some());
+        assert!(setup.find("setup-steps").is_some());
+        assert!(setup.find("setup-sign-in").is_some());
         assert!(setup.find("source-cli").is_none());
         assert!(setup.find("source-rest").is_none());
 
@@ -16875,6 +16882,57 @@ mod tests {
         let general = render(fixtures::settings);
         assert!(general.find("settings-appearance").is_some());
         assert!(general.find("rest-connection").is_none());
+    }
+
+    #[test]
+    fn onboarding_steps_advance_to_repository_selection() {
+        let checking = render(fixtures::onboarding_checking);
+        assert!(checking.find("setup-checking").is_some());
+
+        let organization = render(fixtures::onboarding_organization);
+        assert!(organization.find("org-input").is_some());
+        assert_eq!(
+            organization.state.org_form.input.text, "https://dev.azure.com/contoso",
+            "the default organization URL is prefilled"
+        );
+
+        let mut setup = render(fixtures::onboarding);
+        assert_eq!(setup.state.setup_step, crate::state::SetupStep::SignIn);
+        click(&mut setup, "setup-continue");
+        assert_eq!(
+            setup.state.setup_step,
+            crate::state::SetupStep::Organization
+        );
+        assert!(setup.find("setup-organization").is_some());
+        assert!(setup.find("org-input").is_some());
+        assert!(setup.find("setup-step-organization").is_some());
+
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let repos = render_sized(fixtures::onboarding_repositories, size);
+            assert!(repos.find("setup-repositories").is_some());
+            assert!(repos.find("setup-repos-all").is_some());
+            assert!(repos.find("setup-repo-Platform-Catalog").is_some());
+            assert!(repos.find("setup-continue").is_some());
+        }
+
+        let mut repos = render(fixtures::onboarding_repositories);
+        click(&mut repos, "setup-repo-Platform-Catalog");
+        let platform = repos
+            .state
+            .setup_repos
+            .iter()
+            .find(|group| group.project == "Platform")
+            .expect("Platform repositories");
+        assert!(!platform.chosen.contains("Catalog"));
+        click(&mut repos, "setup-repos-all");
+        assert!(
+            repos
+                .state
+                .setup_repos
+                .iter()
+                .all(|group| group.chosen.len() == group.repos.len()),
+            "Select all checks every repository"
+        );
     }
 
     #[test]
