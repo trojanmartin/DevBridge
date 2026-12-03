@@ -1,0 +1,140 @@
+# DevBridge
+
+A local-first Azure DevOps desktop client for repositories, pull requests, pipelines and platform releases. Built with Rust and [Rune](https://github.com/anomalyco/rune).
+
+![DevBridge dashboard](docs/dashboard-dark.png)
+
+DevBridge is a native viewer, not a replacement for Azure DevOps. It reads through the Azure DevOps REST API, caches data in local SQLite, and authenticates with either a short-lived OAuth token from the Azure CLI or a personal access token stored in the OS credential store.
+
+## Features
+
+- **Dashboard** across every selected project: active releases, favourites and your open pull requests.
+- **Pull requests** inbox with review progress, readiness, filters, sorting, grouping and lazy merged history.
+- **Repository workspace** with Overview, a lazy read-only file browser and a repository-scoped PR queue.
+- **Review-first PR detail** with checks, policies, reviewers, comments, commits, updates, Jira links and explicit completion, abandon, draft and auto-complete actions.
+- **Diff viewer** with unified/split, whole-file/source modes, inline threads, viewed tracking and per-push scopes.
+- **Pipelines** with project/folder grouping, run detail, bounded log search, manual triggering and cancellation.
+- **Platform releases** from ReleaseTracker, including service evidence and Jira issue pairings.
+- **Desktop extras**: command palette, keyboard-first navigation, themes, session restore and in-app updates.
+
+| Pull requests | Diff viewer |
+| --- | --- |
+| ![Pull request inbox](docs/pull-requests.png) | ![Diff viewer](docs/diff-viewer-comments-1360x860.png) |
+
+| Releases | Links routing |
+| --- | --- |
+| ![Release evidence](docs/releases-detail-dark-1360x860.png) | ![Windows link routing](docs/settings-links-windows-1360x860.png) |
+
+## Requirements
+
+- Rust **1.100.1** (pinned by `rust-toolchain.toml`) and [Rune](https://github.com/anomalyco/rune).
+- One Azure DevOps credential, chosen on the onboarding page or in **Settings → Connections**:
+  - **Azure CLI**, signed in:
+
+    ```sh
+    az login
+    ```
+
+    macOS: `brew install azure-cli`. Windows: `winget install Microsoft.AzureCLI`.
+  - **Personal access token**, saved in the app. Use Code (Read & Write), Build (Read & Execute), Project and Team (Read), Identity (Read) and Policy (Read & Write) scopes, and **All accessible organizations** if you monitor more than one.
+
+The `azure-devops` extension is not required. DevBridge uses the CLI only to check sign-in and mint a token; every Azure DevOps read and write goes through REST.
+
+## Run
+
+```sh
+cargo run
+```
+
+For Rune's development loop:
+
+```sh
+rune dev
+```
+
+`rune dev` hot-patches when Dioxus CLI `0.7.10` is installed and otherwise watch-restarts:
+
+```sh
+cargo install dioxus-cli --version 0.7.10 --locked
+```
+
+macOS beta build: `./scripts/install-dev-beta.sh` (unsigned arm64, installs `~/Applications/DevBridge Beta.app`).
+
+## First launch
+
+1. Pick **Azure CLI** or **Personal access token**. The page shows the install/sign-in steps for the CLI, or a scope checklist and org-specific token link for a PAT.
+2. Connect an organization and choose the projects to monitor.
+3. After the first project is saved, the Dashboard shows a one-time welcome card with the PR shortcuts, repository browser tip and command palette hint.
+
+Sign-in can be changed later in **Settings → Connections**.
+
+![First-run welcome on the Dashboard](docs/dashboard-welcome-1360x860.png)
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+rune check --pins-only
+```
+
+Headless snapshot or element-tree renders:
+
+```sh
+cargo run -- --scene dashboard --snap preview.png
+cargo run -- --scene pr-detail --snap detail.png --size 1040x680
+cargo run -- --scene pull-requests --tree prs.json
+```
+
+CI runs formatting, clippy and tests on macOS and Windows for every push and pull request. Releases are tag-driven; see [docs/releasing.md](docs/releasing.md).
+
+Architecture: UI in `src/ui/`, state and actions in `src/state.rs`, REST clients in `src/backend.rs` and `src/az_rest.rs`, PAT credential storage in `src/pat.rs`, persistence in `src/db.rs`, deterministic scenes in `src/fixtures.rs`. Network work runs off the UI thread.
+
+## Links from other apps
+
+**Settings → Links** registers the `devbridge://` scheme. macOS uses [Finicky](https://finicky.dev); Windows uses [Browser Tamer](https://www.aloneguid.uk/projects/bt/) and writes only the per-user scheme registration. Either router must be the default browser; every other link keeps opening in your normal browser.
+
+Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to force DevBridge. In-app Azure DevOps links already add `devbridge=web`.
+
+## Data and security
+
+- OAuth access tokens stay in memory. A saved personal access token lives in the OS credential store and is sent only as Basic auth; it is never written to SQLite, logs or fixtures.
+- SQLite stores configuration, favourites, recents, preferences, sync metadata, cached REST responses and cached Jira summaries.
+- Jira tokens live in the OS credential store. Jira reads are GET-only; creating an issue is the only write and requires an explicit **Create & link** action.
+- ReleaseTracker is read-only.
+- Update checks use the public GitHub Releases API; downloads must match `SHA256SUMS.txt`. No GitHub token is stored.
+- Database paths: macOS `~/Library/Application Support/DevBridge/devbridge.db`, Windows `%APPDATA%\DevBridge\devbridge.db`, Linux `$XDG_DATA_HOME/DevBridge/devbridge.db`. Override with `DEBRIDGE_DB` (`:memory:` is supported).
+- Cached data renders immediately and refreshes in the background. Refresh runs every 120 seconds, with 15-second polling only for running checks and pipeline runs.
+
+## Releases and updates
+
+CI runs on macOS 15 Intel and Windows 2022. Releases are built by `.github/workflows/release.yml` from a `v{VERSION}` tag and publish the macOS arm64 zip, the Windows x64 installer, the Windows x64 portable zip and `SHA256SUMS.txt`.
+
+DevBridge checks the latest GitHub release at most once an hour and from **Settings → About**. Downloads are verified and installed only after an explicit action. `DEBRIDGE_DISABLE_UPDATE_CHECK=1` disables automatic checks.
+
+macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows builds are unsigned, so SmartScreen may warn on first launch.
+
+## Configuration
+
+- `DEBRIDGE_DB` — SQLite path (`:memory:` supported).
+- `DEBRIDGE_AZ` — custom `az` executable.
+- `DEBRIDGE_DISABLE_UPDATE_CHECK=1` — disable automatic update checks.
+- **Settings → Connections** — choose Azure CLI or a saved personal access token.
+- **Settings** (`⌘,`) — theme, startup, diff defaults, connections, ReleaseTracker/Jira, link routing, storage and updates.
+
+## Keyboard
+
+`⌘K` command palette · `⌘1`–`⌘4` main screens · `⌘L` open Azure DevOps link · `⌘,` settings · `⌘B` sidebar · `J`/`K` + `Enter` move/open pull requests · `A` approve · `M` row actions · `⌘⇧/` shortcut sheet. On Windows/Linux use `Ctrl`/`Alt`.
+
+## Known limitations
+
+- Review requests assigned to Azure DevOps groups are not expanded; *Awaiting my review* matches individual reviewers.
+- PR writes stay within Azure DevOps pull requests: no work-item transitions, reviewer-group management or separate delete-source-branch action.
+- Jira detection expects uppercase keys such as `PROJ-1234`; search returns at most five issues.
+- Repository Overview is bounded: three recent open PRs, a README preview and the latest cached pipeline run.
+- Updates install on Apple Silicon macOS and 64-bit Windows; both release assets are published.
+
+## Rune pin
+
+Rune is pinned to revision `7e4730f0559b`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`.

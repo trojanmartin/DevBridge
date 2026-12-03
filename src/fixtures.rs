@@ -1,0 +1,3875 @@
+//! Deterministic sample data for headless scenes and empty/error states.
+//! None of this is written to Azure DevOps, and it is never persisted in normal runs.
+
+use chrono::{Duration, Utc};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::az_rest::AuthMethod;
+use crate::comments::{
+    CommentSide, PrLinePosition, PrThread, PrThreadAuthor, PrThreadComment, PrThreadContext,
+    ThreadIndex,
+};
+use crate::deep_links::{ConfigState, DeepLinkStatus};
+use crate::diff::{
+    DiffLine, DiffLineKind, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrIteration,
+};
+use crate::explorer::{RepoExplorerState, RepoRef, RepoRefKind, RepoTreeEntry, RepoTreePage};
+use crate::jira::{JiraIssue, JiraProjectMetadata};
+use crate::model::RepoTag;
+use crate::model::{
+    Favorite, Me, MergeStrategy, Org, Pipeline, PipelineRun, Policy, Project, PullRequest, Recent,
+    Repo, RepoReadme, Reviewer, RunDetail, Snapshot, TimelineRecord, order_timeline,
+    sort_tags_newest_first,
+};
+use crate::release_tracker::{
+    ReleaseComponent, ReleaseDetail, ReleaseJiraInformation, ReleaseJiraIssue, ReleaseJiraItem,
+    ReleaseJiraReference, ReleaseManifest, ReleasePullRequest,
+};
+use crate::state::{
+    AdoLinkForm, BranchState, CommentComposer, DashboardChecks, DiffContentMode, DiffLayout,
+    DiffListMode, DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments,
+    PrCommitsState, PrDetail, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
+    ReleaseJiraGapState, ReleaseListState, RepoMode, RepoOverviewState, RepoTagState, RunLog,
+    RunView, Screen, SettingsCategory, State, SyncState, ThemeChoice, TriggerForm,
+    TriggerParameter, UpdatePhase,
+};
+use crate::updater;
+
+const CONTOSO: &str = "https://dev.azure.com/contoso";
+const FABRIKAM: &str = "https://dev.azure.com/fabrikam";
+
+fn ago(minutes: i64) -> String {
+    (Utc::now() - Duration::minutes(minutes)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn org_contoso() -> Org {
+    Org::new("contoso", CONTOSO)
+}
+
+fn org_fabrikam() -> Org {
+    Org::new("fabrikam", FABRIKAM)
+}
+
+fn orgs() -> Vec<Org> {
+    vec![org_contoso(), org_fabrikam()]
+}
+
+fn projects() -> Vec<Project> {
+    let mut rows = vec![
+        project(
+            "contoso",
+            CONTOSO,
+            "Platform",
+            "proj-platform",
+            "Core services and shared libraries",
+        ),
+        project(
+            "contoso",
+            CONTOSO,
+            "Web",
+            "proj-web",
+            "Customer-facing web applications",
+        ),
+        project(
+            "fabrikam",
+            FABRIKAM,
+            "Mobile",
+            "proj-mobile",
+            "iOS and Android clients",
+        ),
+    ];
+    for row in &mut rows {
+        row.selected = true;
+    }
+    rows
+}
+
+fn project(org_name: &str, org_url: &str, name: &str, id: &str, description: &str) -> Project {
+    Project {
+        org_url: org_url.into(),
+        org_name: org_name.into(),
+        name: name.into(),
+        id: id.into(),
+        description: description.into(),
+        visibility: "private".into(),
+        last_update: Some(ago(12_000)),
+        selected: false,
+    }
+}
+
+fn repos() -> Vec<Repo> {
+    vec![
+        repo("Platform", "repo-gateway", "GatewayApi", "main"),
+        repo("Platform", "repo-catalog", "Catalog", "main"),
+        repo("Platform", "repo-shared", "Shared", "main"),
+        repo("Web", "repo-storefront", "Storefront", "main"),
+        repo("Web", "repo-design", "DesignSystem", "main"),
+        repo("Mobile", "repo-mobile-app", "MobileApp", "develop"),
+        repo("Mobile", "repo-mobile-kit", "MobileKit", "main"),
+    ]
+}
+
+fn repo(project: &str, id: &str, name: &str, branch: &str) -> Repo {
+    let (org_url, org_name) = if project == "Mobile" {
+        (FABRIKAM, "fabrikam")
+    } else {
+        (CONTOSO, "contoso")
+    };
+    Repo {
+        org_url: org_url.into(),
+        org_name: org_name.into(),
+        project: project.into(),
+        id: id.into(),
+        name: name.into(),
+        default_branch: branch.into(),
+        web_url: format!(
+            "{}/{}/_git/{name}",
+            org_url,
+            crate::model::encode_component(project)
+        ),
+        size: 8_420_000,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pr(
+    project: &str,
+    project_id: &str,
+    repo: &str,
+    id: i64,
+    title: &str,
+    author: &str,
+    author_unique: &str,
+    source: &str,
+    target: &str,
+    created_min: i64,
+    status: &str,
+    merge: &str,
+    draft: bool,
+    reviewers: Vec<Reviewer>,
+    closed_min: Option<i64>,
+) -> PullRequest {
+    let (org_url, org_name) = if project == "Mobile" {
+        (FABRIKAM, "fabrikam")
+    } else {
+        (CONTOSO, "contoso")
+    };
+    PullRequest {
+        org_url: org_url.into(),
+        org_name: org_name.into(),
+        project: project.into(),
+        project_id: project_id.into(),
+        repo: repo.into(),
+        id,
+        title: title.into(),
+        description: String::new(),
+        author: author.into(),
+        author_unique: author_unique.into(),
+        source: source.into(),
+        target: target.into(),
+        created: ago(created_min),
+        updated: ago(created_min / 2),
+        closed: closed_min.map(ago),
+        status: status.into(),
+        merge_status: merge.into(),
+        draft,
+        reviewers,
+        web_url: crate::model::pr_web_url(org_url, project, repo, id),
+        last_merge_source_commit: format!("{id:040x}"),
+        auto_complete: None,
+    }
+}
+
+fn reviewer(name: &str, unique: &str, vote: i32, required: bool) -> Reviewer {
+    Reviewer {
+        id: format!("id-{unique}"),
+        name: name.into(),
+        unique_name: unique.into(),
+        vote,
+        required,
+    }
+}
+
+fn open_prs() -> Vec<PullRequest> {
+    let mut rows = vec![
+        pr(
+            "Platform",
+            "proj-platform",
+            "Catalog",
+            31915,
+            "feat: PROJ-41851 expose catalog pagination in the public API",
+            "Marta Kovač",
+            "marta.kovac@contoso.com",
+            "feat/PROJ-41851-catalog-pagination",
+            "main",
+            185,
+            "active",
+            "succeeded",
+            false,
+            vec![
+                reviewer("Alex Morgan", "alex@contoso.com", 0, true),
+                reviewer("Marta Kovač", "marta.kovac@contoso.com", 10, false),
+            ],
+            None,
+        ),
+        pr(
+            "Platform",
+            "proj-platform",
+            "GatewayApi",
+            31931,
+            "fix: PROJ-41053 retry gateway timeouts with jitter",
+            "Alex Morgan",
+            "alex@contoso.com",
+            "fix/PROJ-41053-gateway-retry",
+            "main",
+            42,
+            "active",
+            "succeeded",
+            false,
+            vec![
+                reviewer("Elena Rossi", "elena.rossi@contoso.com", 10, true),
+                reviewer("Kenji Sato", "kenji.sato@contoso.com", 5, false),
+            ],
+            None,
+        ),
+        pr(
+            "Web",
+            "proj-web",
+            "Storefront",
+            812,
+            "chore: bump design tokens to 4.8",
+            "Jonas Berg",
+            "jonas.berg@contoso.com",
+            "chore/tokens-4.8",
+            "main",
+            95,
+            "active",
+            "conflicts",
+            true,
+            vec![reviewer("Alex Morgan", "alex@contoso.com", 0, true)],
+            None,
+        ),
+        pr(
+            "Mobile",
+            "proj-mobile",
+            "MobileApp",
+            1207,
+            "feat: PROJ-42007 offline sync queue for field technicians",
+            "Priya Nair",
+            "priya.nair@fabrikam.com",
+            "feat/PROJ-42007-offline-sync",
+            "develop",
+            330,
+            "active",
+            "succeeded",
+            false,
+            vec![
+                reviewer("Alex Morgan", "alex@contoso.com", 0, true),
+                reviewer("Priya Nair", "priya.nair@fabrikam.com", 10, false),
+                reviewer("Sam Okafor", "sam.okafor@fabrikam.com", -5, false),
+            ],
+            None,
+        ),
+        pr(
+            "Platform",
+            "proj-platform",
+            "Shared",
+            31944,
+            "build(deps): bump OpenTelemetry group to 1.9",
+            "Dependabot",
+            "bot@contoso.com",
+            "dependabot/otel-1.9",
+            "main",
+            720,
+            "active",
+            "succeeded",
+            false,
+            vec![reviewer("Alex Morgan", "alex@contoso.com", 0, true)],
+            None,
+        ),
+    ];
+    if let Some(catalog) = rows.iter_mut().find(|pr| pr.id == 31915) {
+        catalog.description =
+            "Expose catalog pagination through the public API. Adds cursor metadata \
+            to the catalog response, keeps the existing page-size limit and documents the new \
+            `continuationToken` contract.\n\n- Cursor-based paging for `/catalog/items`\n- Stable \
+            ordering by catalog item id\n- OpenAPI and migration notes updated"
+                .into();
+    }
+    rows
+}
+
+fn merged_prs() -> Vec<PullRequest> {
+    vec![
+        pr(
+            "Platform",
+            "proj-platform",
+            "Catalog",
+            31893,
+            "feat: PROJ-40522 add SKU search filters to catalog",
+            "Alex Morgan",
+            "alex@contoso.com",
+            "feat/PROJ-40522-sku-filters",
+            "main",
+            1_440,
+            "completed",
+            "succeeded",
+            false,
+            vec![reviewer("Marta Kovač", "marta.kovac@contoso.com", 10, true)],
+            Some(122),
+        ),
+        pr(
+            "Web",
+            "proj-web",
+            "Storefront",
+            805,
+            "fix: cart badge count after partial returns",
+            "Elena Rossi",
+            "elena.rossi@contoso.com",
+            "fix/cart-badge",
+            "main",
+            2_100,
+            "completed",
+            "succeeded",
+            false,
+            vec![reviewer("Alex Morgan", "alex@contoso.com", 10, true)],
+            Some(1_340),
+        ),
+        pr(
+            "Mobile",
+            "proj-mobile",
+            "MobileApp",
+            1192,
+            "perf: lazy home feed and image cache",
+            "Priya Nair",
+            "priya.nair@fabrikam.com",
+            "perf/home-feed",
+            "develop",
+            5_200,
+            "completed",
+            "succeeded",
+            false,
+            vec![reviewer("Alex Morgan", "alex@contoso.com", 10, true)],
+            Some(4_300),
+        ),
+        pr(
+            "Platform",
+            "proj-platform",
+            "GatewayApi",
+            31860,
+            "refactor: split request routing from auth",
+            "Kenji Sato",
+            "kenji.sato@contoso.com",
+            "refactor/routing",
+            "main",
+            8_600,
+            "completed",
+            "succeeded",
+            false,
+            vec![reviewer("Alex Morgan", "alex@contoso.com", 10, true)],
+            Some(7_900),
+        ),
+    ]
+}
+
+fn pipeline_data() -> Vec<Pipeline> {
+    let mut rows = vec![
+        pipeline("Platform", "Catalog CI", 101, ""),
+        pipeline("Platform", "Gateway API", 102, "Services/API"),
+        pipeline("Platform", "Shared Build", 103, "Libraries"),
+        pipeline("Platform", "Billing worker", 104, "Services"),
+        pipeline("Platform", "Identity API", 105, "Services/Identity"),
+        pipeline("Web", "Storefront CI", 201, ""),
+        pipeline("Web", "Design tokens", 202, "Frontend/Design"),
+        pipeline("Mobile", "MobileApp CI", 301, ""),
+        pipeline("Mobile", "MobileKit", 302, "Libraries"),
+    ];
+    // A deterministic paused definition for the Disabled filter and status label.
+    if let Some(design) = rows.iter_mut().find(|pipeline| pipeline.id == 202) {
+        design.disabled = true;
+    }
+    rows
+}
+
+fn pipeline(project: &str, name: &str, id: i64, folder: &str) -> Pipeline {
+    let (org_url, org_name) = if project == "Mobile" {
+        (FABRIKAM, "fabrikam")
+    } else {
+        (CONTOSO, "contoso")
+    };
+    Pipeline {
+        org_url: org_url.into(),
+        org_name: org_name.into(),
+        project: project.into(),
+        id,
+        name: name.into(),
+        folder: folder.into(),
+        web_url: crate::model::pipeline_web_url(org_url, project, id),
+        disabled: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    project: &str,
+    pipeline_id: i64,
+    pipeline_name: &str,
+    id: i64,
+    build: &str,
+    status: &str,
+    result: &str,
+    queue_min: i64,
+    duration_min: Option<i64>,
+    branch: &str,
+    repo: &str,
+    requested: &str,
+) -> PipelineRun {
+    let (org_url, org_name) = if project == "Mobile" {
+        (FABRIKAM, "fabrikam")
+    } else {
+        (CONTOSO, "contoso")
+    };
+    let queue_time = ago(queue_min);
+    let start = if status == "completed" || status == "inProgress" {
+        Some(ago(queue_min - 1))
+    } else {
+        None
+    };
+    let finish = duration_min.map(|d| ago(queue_min - 1 - d));
+    PipelineRun {
+        org_url: org_url.into(),
+        org_name: org_name.into(),
+        project: project.into(),
+        pipeline_id,
+        pipeline_name: pipeline_name.into(),
+        id,
+        build_number: build.into(),
+        status: status.into(),
+        result: result.into(),
+        queue_time,
+        start_time: start,
+        finish_time: finish,
+        source_branch: branch.into(),
+        requested_by: requested.into(),
+        repo: repo.into(),
+        web_url: crate::model::run_web_url(org_url, project, id),
+    }
+}
+
+fn runs() -> Vec<PipelineRun> {
+    vec![
+        run(
+            "Platform",
+            101,
+            "Catalog CI",
+            8842,
+            "20261129.4",
+            "inProgress",
+            "none",
+            4,
+            None,
+            "main",
+            "Catalog",
+            "Marta Kovač",
+        ),
+        run(
+            "Platform",
+            102,
+            "Gateway API",
+            3120,
+            "20261129.11",
+            "completed",
+            "failed",
+            22,
+            Some(3),
+            "main",
+            "GatewayApi",
+            "Kenji Sato",
+        ),
+        run(
+            "Platform",
+            103,
+            "Shared Build",
+            771,
+            "20261129.2",
+            "completed",
+            "succeeded",
+            61,
+            Some(6),
+            "main",
+            "Shared",
+            "CI",
+        ),
+        run(
+            "Web",
+            201,
+            "Storefront CI",
+            551,
+            "20261129.8",
+            "completed",
+            "succeeded",
+            35,
+            Some(4),
+            "main",
+            "Storefront",
+            "Elena Rossi",
+        ),
+        run(
+            "Web",
+            202,
+            "Design tokens",
+            88,
+            "20261129.1",
+            "completed",
+            "succeeded",
+            121,
+            Some(2),
+            "main",
+            "DesignSystem",
+            "Jonas Berg",
+        ),
+        run(
+            "Mobile",
+            301,
+            "MobileApp CI",
+            1204,
+            "20261129.6",
+            "inProgress",
+            "none",
+            12,
+            None,
+            "develop",
+            "MobileApp",
+            "Priya Nair",
+        ),
+        run(
+            "Mobile",
+            302,
+            "MobileKit",
+            640,
+            "20261129.3",
+            "completed",
+            "failed",
+            188,
+            Some(5),
+            "main",
+            "MobileKit",
+            "Sam Okafor",
+        ),
+        run(
+            "Platform",
+            101,
+            "Catalog CI",
+            8841,
+            "20261129.3",
+            "completed",
+            "succeeded",
+            240,
+            Some(7),
+            "main",
+            "Catalog",
+            "CI",
+        ),
+        run(
+            "Web",
+            201,
+            "Storefront CI",
+            550,
+            "20261128.7",
+            "completed",
+            "succeeded",
+            1_360,
+            Some(4),
+            "main",
+            "Storefront",
+            "CI",
+        ),
+        run(
+            "Mobile",
+            301,
+            "MobileApp CI",
+            1203,
+            "20261128.5",
+            "completed",
+            "succeeded",
+            1_500,
+            Some(9),
+            "develop",
+            "MobileApp",
+            "CI",
+        ),
+        run(
+            "Platform",
+            102,
+            "Gateway API",
+            3119,
+            "20261128.10",
+            "completed",
+            "canceled",
+            2_900,
+            Some(1),
+            "main",
+            "GatewayApi",
+            "Alex Morgan",
+        ),
+        run(
+            "Platform",
+            103,
+            "Shared Build",
+            770,
+            "20261128.2",
+            "completed",
+            "succeeded",
+            3_100,
+            Some(6),
+            "main",
+            "Shared",
+            "CI",
+        ),
+        run(
+            "Platform",
+            101,
+            "Catalog CI",
+            8840,
+            "20261128.2",
+            "completed",
+            "failed",
+            3_400,
+            Some(8),
+            "main",
+            "Catalog",
+            "Marta Kovač",
+        ),
+        run(
+            "Platform",
+            101,
+            "Catalog CI",
+            8839,
+            "20261127.1",
+            "completed",
+            "succeeded",
+            4_700,
+            Some(6),
+            "main",
+            "Catalog",
+            "CI",
+        ),
+        run(
+            "Platform",
+            102,
+            "Gateway API",
+            3118,
+            "20261127.9",
+            "completed",
+            "succeeded",
+            5_000,
+            Some(4),
+            "main",
+            "GatewayApi",
+            "CI",
+        ),
+        run(
+            "Web",
+            201,
+            "Storefront CI",
+            549,
+            "20261128.6",
+            "completed",
+            "failed",
+            2_700,
+            Some(3),
+            "main",
+            "Storefront",
+            "Elena Rossi",
+        ),
+        run(
+            "Web",
+            202,
+            "Design tokens",
+            87,
+            "20261128.0",
+            "completed",
+            "succeeded",
+            3_800,
+            Some(2),
+            "main",
+            "DesignSystem",
+            "CI",
+        ),
+        run(
+            "Mobile",
+            301,
+            "MobileApp CI",
+            1202,
+            "20261127.4",
+            "completed",
+            "failed",
+            4_200,
+            Some(10),
+            "develop",
+            "MobileApp",
+            "Priya Nair",
+        ),
+    ]
+}
+
+fn snapshots() -> Vec<Snapshot> {
+    let mut snapshots = Vec::new();
+    for row in projects() {
+        let key_project = row.name.clone();
+        let repos: Vec<Repo> = repos()
+            .into_iter()
+            .filter(|r| r.project == key_project)
+            .collect();
+        let open: Vec<PullRequest> = open_prs()
+            .into_iter()
+            .filter(|p| p.project == key_project)
+            .collect();
+        let merged: Vec<PullRequest> = merged_prs()
+            .into_iter()
+            .filter(|p| p.project == key_project)
+            .collect();
+        let pipes: Vec<Pipeline> = pipeline_data()
+            .into_iter()
+            .filter(|p| p.project == key_project)
+            .collect();
+        let runs: Vec<PipelineRun> = runs()
+            .into_iter()
+            .filter(|r| r.project == key_project)
+            .collect();
+        snapshots.push(Snapshot {
+            org_url: row.org_url.clone(),
+            project: key_project,
+            repos,
+            prs_open: open,
+            prs_merged: merged,
+            pipelines: pipes,
+            runs,
+            fetched_at: ago(2),
+            errors: Vec::new(),
+            from_cache: false,
+        });
+    }
+    snapshots
+}
+
+fn favorites() -> Vec<Favorite> {
+    vec![
+        fav("repo", "Platform", "repo-catalog", "Catalog"),
+        fav("repo", "Web", "repo-storefront", "Storefront"),
+        fav("pipeline", "Platform", "101", "Catalog CI"),
+        fav("pipeline", "Mobile", "301", "MobileApp CI"),
+    ]
+}
+
+fn fav(kind: &str, project: &str, id: &str, name: &str) -> Favorite {
+    let (org_url, _) = if project == "Mobile" {
+        (FABRIKAM, "fabrikam")
+    } else {
+        (CONTOSO, "contoso")
+    };
+    Favorite {
+        kind: kind.into(),
+        org_url: org_url.into(),
+        project: project.into(),
+        item_id: id.into(),
+        name: name.into(),
+    }
+}
+
+fn build_policy(name: &str, status: &str) -> Policy {
+    Policy {
+        name: name.into(),
+        kind: "Build".into(),
+        status: status.into(),
+        blocking: true,
+        detail: String::new(),
+        evaluation_id: String::new(),
+        build_id: None,
+    }
+}
+
+fn recents() -> Vec<Recent> {
+    vec![
+        recent("repo", "Platform", "repo-gateway", "GatewayApi", 8),
+        recent("repo", "Mobile", "repo-mobile-app", "MobileApp", 21),
+        recent("pipeline", "Platform", "101", "Catalog CI", 33),
+        recent("repo", "Web", "repo-storefront", "Storefront", 90),
+    ]
+}
+
+fn recent(kind: &str, project: &str, id: &str, name: &str, minutes: i64) -> Recent {
+    let (org_url, _) = if project == "Mobile" {
+        (FABRIKAM, "fabrikam")
+    } else {
+        (CONTOSO, "contoso")
+    };
+    Recent {
+        kind: kind.into(),
+        org_url: org_url.into(),
+        project: project.into(),
+        item_id: id.into(),
+        name: name.into(),
+        accessed_at: ago(minutes),
+    }
+}
+
+fn base_env() -> crate::model::Environment {
+    crate::model::Environment {
+        installed: true,
+        version: Some("2.91.0".into()),
+        logged_in: true,
+        user: Some(Me {
+            display_name: "Alex Morgan".into(),
+            unique_name: "alex@contoso.com".into(),
+        }),
+        default_org: Some(CONTOSO.into()),
+        default_project: Some("Platform".into()),
+        checked_at: ago(1),
+        error: None,
+    }
+}
+
+fn install(s: &mut State) {
+    s.env = base_env();
+    s.env_loading = false;
+    s.env_checked = true;
+    s.backend = None;
+    s.orgs = orgs();
+    s.projects = projects();
+    s.selected = s.projects.iter().map(Project::key).collect();
+    s.snapshots = snapshots()
+        .into_iter()
+        .map(|snap| (Snapshot::key(&snap.org_url, &snap.project), snap))
+        .collect();
+    s.favorites = favorites();
+    let checks = s
+        .dashboard_my_pull_requests()
+        .into_iter()
+        .map(|pr| {
+            (
+                pr.key(),
+                DashboardChecks {
+                    policies: vec![
+                        build_policy("Gateway API build", "approved"),
+                        build_policy("Unit tests", "approved"),
+                    ],
+                    loading: false,
+                    error: None,
+                    refresh_at: None,
+                },
+            )
+        })
+        .collect();
+    s.dashboard_checks = checks;
+    s.recents = recents();
+    s.theme = ThemeChoice::Dark;
+    s.sync = SyncState {
+        last_synced: Some(ago(2)),
+        ..SyncState::default()
+    };
+    s.scope_org = None;
+    s.scope_project = None;
+    s.search = rune::TextEdit::default();
+    s.palette_open = false;
+    s.palette = rune::TextEdit::default();
+    s.palette_index = 0;
+    s.pr_view = PrView::Open;
+    s.pr_repo = None;
+    s.pr_author = None;
+    s.pr_seen.clear();
+    s.selected_pr = None;
+    s.pr_detail = None;
+    s.jira_detail_open = true;
+    s.selected_repo = None;
+    s.repo_tags.clear();
+    for repo in repos() {
+        let versions: &[(&str, &str)] = match repo.name.as_str() {
+            "Catalog" => &[
+                ("v1.10.2", "399d4437"),
+                ("v1.10.1", "1b80a51e"),
+                ("v1.9.8", "77c2c0aa"),
+            ],
+            "GatewayApi" => &[
+                ("v2.4.0", "a1d2c3e4"),
+                ("v2.3.1", "b2e3f4a5"),
+                ("v2.2.7", "c3f4a5b6"),
+            ],
+            "Storefront" => &[("v4.8.0", "d4a5b6c7"), ("v4.7.2", "e5b6c7d8")],
+            "MobileApp" => &[("v1.4.59", "f6c7d8e9"), ("v1.4.58", "a7d8e9f0")],
+            _ => &[("v1.0.0", "01234567")],
+        };
+        let mut tags: Vec<RepoTag> = versions
+            .iter()
+            .map(|(name, commit)| RepoTag {
+                name: (*name).into(),
+                commit: (*commit).into(),
+            })
+            .collect();
+        sort_tags_newest_first(&mut tags);
+        s.repo_tags.insert(
+            repo.key(),
+            RepoTagState {
+                tags,
+                loading: false,
+                error: None,
+            },
+        );
+    }
+    s.repo_explorer.clear();
+    s.repo_branches.clear();
+    for repo in repos() {
+        let branches = vec![
+            repo.default_branch.clone(),
+            "release/7.2".into(),
+            "feature/proj-41851-catalog".into(),
+            "feature/login-redirect".into(),
+        ];
+        s.repo_branches.insert(
+            crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
+            BranchState {
+                branches,
+                loading: false,
+                error: None,
+            },
+        );
+    }
+    s.selected_pipeline = None;
+    s.selected_pipeline_run = None;
+    s.pipeline_filter = rune::TextEdit::default();
+    s.pipeline_project = None;
+    s.pipeline_folder = None;
+    s.pipeline_status = crate::state::PipelineStatusFilter::All;
+    s.pipeline_mine_only = false;
+    s.pipeline_recent_only = false;
+    s.pipeline_problems_only = false;
+    s.pipeline_detail_open = false;
+    s.collapsed_pipeline_projects.clear();
+    s.collapsed_pipeline_folders.clear();
+    s.run_view = None;
+    s.trigger = None;
+    s.confirm_cancel = None;
+    s.org_form = OrgForm::reset();
+    s.confirm_remove_org = None;
+    s.shortcuts_open = false;
+    s.toast = None;
+    s.next_auto_refresh = None;
+    s.scheme_applied = false;
+    for org in &s.orgs {
+        s.expanded_orgs.insert(org.url.clone());
+    }
+}
+
+fn policy(name: &str, status: &str, kind: &str) -> Policy {
+    Policy {
+        name: name.into(),
+        kind: kind.into(),
+        status: status.into(),
+        blocking: true,
+        detail: String::new(),
+        evaluation_id: String::new(),
+        build_id: None,
+    }
+}
+
+fn evaluated_policy(
+    name: &str,
+    status: &str,
+    kind: &str,
+    evaluation_id: &str,
+    build_id: Option<i64>,
+) -> Policy {
+    Policy {
+        evaluation_id: evaluation_id.into(),
+        build_id,
+        ..policy(name, status, kind)
+    }
+}
+
+fn catalog_pr() -> Option<PullRequest> {
+    open_prs().into_iter().find(|p| p.id == 31915)
+}
+
+fn running_run_detail() -> RunDetail {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.id == 8842)
+        .expect("fixture run");
+    let mut records = vec![
+        record("1", None, "Stage", "Build", "inProgress", "", 0, 0.0),
+        record(
+            "2",
+            Some("1"),
+            "Phase",
+            "Build solution",
+            "inProgress",
+            "",
+            1,
+            1.0,
+        ),
+        record(
+            "3",
+            Some("2"),
+            "Job",
+            "Agent job 1",
+            "inProgress",
+            "",
+            2,
+            2.0,
+        ),
+        record(
+            "4",
+            Some("3"),
+            "Task",
+            "Checkout",
+            "completed",
+            "succeeded",
+            150,
+            3.0,
+        ),
+        record(
+            "5",
+            Some("3"),
+            "Task",
+            "Restore packages",
+            "completed",
+            "succeeded",
+            840,
+            4.0,
+        ),
+        record(
+            "6",
+            Some("3"),
+            "Task",
+            "Build solution",
+            "completed",
+            "failed",
+            1_640,
+            5.0,
+        ),
+        record(
+            "7",
+            Some("3"),
+            "Task",
+            "Run tests",
+            "inProgress",
+            "",
+            2_000,
+            6.0,
+        ),
+    ];
+    for record in &mut records {
+        if record.state.eq_ignore_ascii_case("inprogress") {
+            record.finish_time = None;
+        }
+    }
+    RunDetail {
+        run,
+        records: order_timeline(records),
+        fetched_at: ago(1),
+        error: None,
+    }
+}
+
+fn failed_run_detail() -> RunDetail {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.id == 3120)
+        .expect("fixture run");
+    let records = vec![
+        record("1", None, "Build", "Build", "completed", "failed", 0, 0.0),
+        record(
+            "2",
+            Some("1"),
+            "Phase",
+            "Build solution",
+            "completed",
+            "failed",
+            1,
+            1.0,
+        ),
+        record(
+            "3",
+            Some("2"),
+            "Job",
+            "Agent job 1",
+            "completed",
+            "failed",
+            2,
+            2.0,
+        ),
+        record(
+            "4",
+            Some("3"),
+            "Task",
+            "Checkout",
+            "completed",
+            "succeeded",
+            150,
+            3.0,
+        ),
+        record(
+            "5",
+            Some("3"),
+            "Task",
+            "Restore packages",
+            "completed",
+            "succeeded",
+            840,
+            4.0,
+        ),
+        record(
+            "6",
+            Some("3"),
+            "Task",
+            "Build solution",
+            "completed",
+            "failed",
+            1_640,
+            5.0,
+        ),
+        record(
+            "7",
+            Some("3"),
+            "Task",
+            "Publish artifacts",
+            "completed",
+            "succeeded",
+            300,
+            6.0,
+        ),
+        record("8", None, "Stage", "Test", "completed", "abandoned", 0, 7.0),
+        record(
+            "9",
+            Some("8"),
+            "Job",
+            "Agent job 2",
+            "completed",
+            "abandoned",
+            0,
+            8.0,
+        ),
+        record(
+            "10",
+            None,
+            "Stage",
+            "Deploy",
+            "completed",
+            "abandoned",
+            0,
+            9.0,
+        ),
+    ];
+    RunDetail {
+        run,
+        records: order_timeline(records),
+        fetched_at: ago(22),
+        error: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record(
+    id: &str,
+    parent: Option<&str>,
+    kind: &str,
+    name: &str,
+    state: &str,
+    result: &str,
+    log_id: i64,
+    order: f64,
+) -> TimelineRecord {
+    TimelineRecord {
+        id: id.into(),
+        parent: parent.map(str::to_string),
+        kind: kind.into(),
+        name: name.into(),
+        state: state.into(),
+        result: result.into(),
+        start_time: Some(ago(25)),
+        finish_time: Some(ago(22)),
+        log_id: (log_id > 0).then_some(log_id),
+        order,
+        depth: 0,
+    }
+}
+
+fn log_lines() -> Vec<String> {
+    let mut lines = vec![
+        "##[section]Starting: Build solution".to_string(),
+        "##[command]/usr/bin/dotnet build GatewayApi.sln -c Release".to_string(),
+        "MSBuild version 17.12.6 for .NET".to_string(),
+        "  Determining projects to restore...".to_string(),
+        "  All projects are up-to-date for restore.".to_string(),
+        "  GatewayApi -> /agent/_work/1/s/src/GatewayApi/bin/Release/net9.0/GatewayApi.dll".to_string(),
+        "  GatewayApi.Tests -> /agent/_work/1/s/tests/GatewayApi.Tests/bin/Release/net9.0/GatewayApi.Tests.dll".to_string(),
+        "".to_string(),
+        "Build FAILED.".to_string(),
+        "".to_string(),
+        "/agent/_work/1/s/src/GatewayApi/Retry/RetryPolicy.cs(84,17): error CS0246: The type or namespace name 'Jitter' could not be found (are you missing a using directive or an assembly reference?)".to_string(),
+        "".to_string(),
+        "0 Warning(s)".to_string(),
+        "1 Error(s)".to_string(),
+        "".to_string(),
+        "Time Elapsed 00:00:27.41".to_string(),
+        "##[error]Dotnet command failed with non-zero exit code on the following projects: GatewayApi.csproj".to_string(),
+        "##[section]Finishing: Build solution".to_string(),
+    ];
+    lines.truncate(120);
+    lines
+}
+
+fn release_component(
+    image: &str,
+    repository: &str,
+    requested: &str,
+    resolved: Option<&str>,
+    changed: bool,
+    rc: bool,
+    branch: &str,
+) -> ReleaseComponent {
+    ReleaseComponent {
+        image_name: image.into(),
+        repository: repository.into(),
+        requested_version: requested.into(),
+        resolved_version: resolved.map(str::to_string),
+        is_changed: changed,
+        is_release_candidate: rc,
+        source_branch: branch.into(),
+        service_display_name: Some(
+            match repository {
+                "GatewayApi" => "Gateway API",
+                "Catalog" => "Catalog API",
+                other => other,
+            }
+            .to_string(),
+        ),
+        azure_project: Some("Platform".into()),
+        candidate_kind: Some(if rc { "ReleaseCandidate" } else { "Main" }.into()),
+        state: Some(if rc { "CandidateReady" } else { "Stable" }.into()),
+        ..ReleaseComponent::default()
+    }
+}
+
+fn release_manifests() -> Vec<ReleaseManifest> {
+    vec![
+        ReleaseManifest {
+            version: "2.10.0".into(),
+            path: "releases/2.10.0.yaml".into(),
+            manifest_url:
+                "https://dev.azure.com/contoso/Platform/_git/Release?path=releases/2.10.0.yaml"
+                    .into(),
+            commit_id: "9f1c2ab".into(),
+            committed_at: Some(ago(180)),
+            platform_helm_version: "4.2.0-rc.1".into(),
+            warning: Some("Catalog API is on an RC selector; the candidate is not stable.".into()),
+            components: vec![
+                release_component(
+                    "catalog-api",
+                    "Catalog",
+                    "v1.11.0-rc",
+                    None,
+                    true,
+                    true,
+                    "rc/v1.11.0",
+                ),
+                release_component(
+                    "gateway-api",
+                    "GatewayApi",
+                    "v2.5.0-rc",
+                    None,
+                    true,
+                    true,
+                    "rc/v2.5.0",
+                ),
+                release_component(
+                    "storefront",
+                    "Storefront",
+                    "v4.9.0",
+                    Some("v4.9.0"),
+                    false,
+                    false,
+                    "main",
+                ),
+            ],
+            jira_key: None,
+            jira_url: None,
+        },
+        ReleaseManifest {
+            version: "2.9.0".into(),
+            path: "releases/2.9.0.yaml".into(),
+            manifest_url:
+                "https://dev.azure.com/contoso/Platform/_git/Release?path=releases/2.9.0.yaml"
+                    .into(),
+            commit_id: "abc123".into(),
+            committed_at: Some(ago(1_440)),
+            platform_helm_version: "4.1.0".into(),
+            warning: None,
+            components: vec![
+                release_component(
+                    "catalog-api",
+                    "Catalog",
+                    "v1.10.2",
+                    Some("v1.10.2"),
+                    true,
+                    false,
+                    "main",
+                ),
+                release_component(
+                    "gateway-api",
+                    "GatewayApi",
+                    "v2.4.0",
+                    Some("v2.4.0"),
+                    true,
+                    false,
+                    "main",
+                ),
+                release_component(
+                    "storefront",
+                    "Storefront",
+                    "v4.8.0",
+                    Some("v4.8.0"),
+                    false,
+                    false,
+                    "main",
+                ),
+            ],
+            jira_key: None,
+            jira_url: None,
+        },
+        ReleaseManifest {
+            version: "2.8.0".into(),
+            path: "releases/2.8.0.yaml".into(),
+            manifest_url:
+                "https://dev.azure.com/contoso/Platform/_git/Release?path=releases/2.8.0.yaml"
+                    .into(),
+            commit_id: "771d9c0".into(),
+            committed_at: Some(ago(12_960)),
+            platform_helm_version: "4.0.1".into(),
+            warning: Some("Storefront build tag is missing.".into()),
+            components: vec![
+                release_component(
+                    "catalog-api",
+                    "Catalog",
+                    "v1.10.1",
+                    Some("v1.10.1"),
+                    true,
+                    false,
+                    "main",
+                ),
+                release_component(
+                    "gateway-api",
+                    "GatewayApi",
+                    "v2.3.1",
+                    Some("v2.3.1"),
+                    false,
+                    false,
+                    "main",
+                ),
+            ],
+            jira_key: None,
+            jira_url: None,
+        },
+        ReleaseManifest {
+            version: "dev".into(),
+            path: "releases/dev.yaml".into(),
+            platform_helm_version: "4.2.0-dev".into(),
+            ..ReleaseManifest::default()
+        },
+    ]
+}
+
+fn release_reference(version: &str, key: &str, fix: &str) -> ReleaseJiraReference {
+    ReleaseJiraReference {
+        version: version.into(),
+        key: key.into(),
+        url: format!("https://contoso.atlassian.net/browse/{key}"),
+        fix_versions: vec![fix.into()],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn release_pull_request(
+    service: &str,
+    id: i64,
+    title: &str,
+    repository: &str,
+    source: &str,
+    jira_keys: &[&str],
+    jira_issues: Vec<ReleaseJiraIssue>,
+    maintenance: bool,
+) -> ReleasePullRequest {
+    ReleasePullRequest {
+        service_display_name: service.into(),
+        id,
+        title: title.into(),
+        url: format!("https://dev.azure.com/contoso/Platform/_git/{repository}/pullrequest/{id}"),
+        source_branch: source.into(),
+        target_branch: "main".into(),
+        merge_commit_id: Some(format!("{id:x}")),
+        jira_keys: jira_keys.iter().map(|key| (*key).to_string()).collect(),
+        created_by: Some("Alex Morgan".into()),
+        jira_issues: Some(jira_issues),
+        is_maintenance: maintenance,
+        state: None,
+    }
+}
+
+fn release_jira_issue(key: &str, status: &str) -> ReleaseJiraIssue {
+    ReleaseJiraIssue {
+        key: key.into(),
+        status: status.into(),
+        assignee: Some("Alex Morgan".into()),
+        url: format!("https://contoso.atlassian.net/browse/{key}"),
+    }
+}
+
+fn release_gap_item(key: &str, summary: &str, status: &str, issue_type: &str) -> ReleaseJiraItem {
+    ReleaseJiraItem {
+        key: key.into(),
+        summary: summary.into(),
+        status: status.into(),
+        assignee: Some("Alex Morgan".into()),
+        issue_type: issue_type.into(),
+        url: format!("https://contoso.atlassian.net/browse/{key}"),
+        fix_versions: vec!["2.9.0".into()],
+        components: vec!["Platform".into()],
+    }
+}
+
+fn release_detail_fixture() -> ReleaseDetail {
+    let mut open_pr = release_pull_request(
+        "Catalog API",
+        29850,
+        "feat: PROJ-43010 checkout pricing preview",
+        "Catalog",
+        "feature/PROJ-43010-pricing",
+        &["PROJ-43010"],
+        vec![release_jira_issue("PROJ-43010", "In Progress")],
+        false,
+    );
+    open_pr.state = Some("Active".into());
+    ReleaseDetail {
+        version: "2.9.0".into(),
+        state: "Stable".into(),
+        platform_helm_version: "4.1.0".into(),
+        manifest_yaml:
+            "platform:\n  catalog-api:\n    version: v1.10.2\n  gateway-api:\n    version: v2.4.0\n"
+                .into(),
+        git_path: Some("releases/2.9.0.yaml".into()),
+        git_branch: Some("main".into()),
+        git_commit: Some("abc123".into()),
+        git_url: Some(
+            "https://dev.azure.com/contoso/Platform/_git/Release?path=releases/2.9.0.yaml".into(),
+        ),
+        git_commit_url: Some(
+            "https://dev.azure.com/contoso/Platform/_git/Release/commit/abc123".into(),
+        ),
+        jira_key: Some("PROJ-900".into()),
+        jira_url: Some("https://contoso.atlassian.net/browse/PROJ-900".into()),
+        jira: Some(ReleaseJiraInformation {
+            key: "PROJ-900".into(),
+            summary: "Platform 2.9.0 release".into(),
+            status: "In Progress".into(),
+            url: "https://contoso.atlassian.net/browse/PROJ-900".into(),
+            fix_versions: vec!["2.9.0".into()],
+        }),
+        created_by: "azure-devops".into(),
+        created_at: Some(ago(1_440)),
+        updated_at: Some(ago(1_440)),
+        is_imported: true,
+        components: vec![
+            {
+                let mut component = release_component(
+                    "catalog-api",
+                    "Catalog",
+                    "v1.10.2",
+                    Some("v1.10.2"),
+                    true,
+                    false,
+                    "main",
+                );
+                component.jira_key = Some("PROJ-42007".into());
+                component.jira_url = Some("https://contoso.atlassian.net/browse/PROJ-42007".into());
+                component
+            },
+            release_component(
+                "gateway-api",
+                "GatewayApi",
+                "v2.4.0",
+                Some("v2.4.0"),
+                true,
+                false,
+                "main",
+            ),
+            release_component(
+                "storefront",
+                "Storefront",
+                "v4.8.0",
+                Some("v4.8.0"),
+                false,
+                false,
+                "main",
+            ),
+            release_component(
+                "shared-lib",
+                "Shared",
+                "v3.2.1",
+                Some("v3.2.1"),
+                false,
+                false,
+                "main",
+            ),
+        ],
+        pull_requests: vec![
+            release_pull_request(
+                "Catalog API",
+                29840,
+                "feat: PROJ-41851 catalog pagination",
+                "Catalog",
+                "feature/PROJ-41851-catalog",
+                &["PROJ-41851"],
+                vec![release_jira_issue("PROJ-41851", "In Progress")],
+                false,
+            ),
+            release_pull_request(
+                "Catalog API",
+                29844,
+                "chore: update Catalog dependencies",
+                "Catalog",
+                "chore/dependencies",
+                &[],
+                vec![],
+                false,
+            ),
+            release_pull_request(
+                "Gateway API",
+                29841,
+                "fix: PROJ-41053 gateway timeout retries",
+                "GatewayApi",
+                "feature/PROJ-41053-retry",
+                &["PROJ-41053"],
+                vec![release_jira_issue("PROJ-41053", "Ready for QA")],
+                false,
+            ),
+            // A second image owned by the same service contributes the same PR URL. The UI
+            // dedupes it instead of showing the evidence twice.
+            release_pull_request(
+                "Catalog Search",
+                29840,
+                "feat: PROJ-41851 catalog pagination",
+                "Catalog",
+                "feature/PROJ-41851-catalog",
+                &[],
+                vec![release_jira_issue("PROJ-41851", "In Progress")],
+                false,
+            ),
+            open_pr,
+            release_pull_request(
+                "Storefront",
+                29842,
+                "chore: bump OpenTelemetry",
+                "Storefront",
+                "chore/otel-1.9",
+                &[],
+                vec![],
+                false,
+            ),
+            release_pull_request(
+                "Storefront",
+                29843,
+                "chore: PROJ-43014 release branch maintenance",
+                "Storefront",
+                "chore/PROJ-43014-maintenance",
+                &["PROJ-43014"],
+                vec![release_jira_issue("PROJ-43014", "In Progress")],
+                true,
+            ),
+        ],
+        ..ReleaseDetail::default()
+    }
+}
+
+fn release_detail_state(version: &str, detail: ReleaseDetail) -> ReleaseDetailState {
+    ReleaseDetailState {
+        version: version.into(),
+        detail: Some(detail),
+        fetched_at: Some(ago(1)),
+        loading: false,
+        error: None,
+        gap: ReleaseJiraGapState {
+            issues: vec![
+                release_gap_item(
+                    "PROJ-41851",
+                    "Catalog pagination API",
+                    "In Progress",
+                    "Story",
+                ),
+                release_gap_item(
+                    "PROJ-41053",
+                    "Gateway timeout retries",
+                    "Ready for QA",
+                    "Bug",
+                ),
+                release_gap_item(
+                    "PROJ-43010",
+                    "Checkout pricing preview",
+                    "In Progress",
+                    "Story",
+                ),
+                release_gap_item("PROJ-42007", "Offline sync queue", "In Review", "Story"),
+                release_gap_item("PROJ-42007", "Offline sync queue", "In Review", "Story"),
+                release_gap_item(
+                    "PROJ-43014",
+                    "Release branch maintenance",
+                    "In Progress",
+                    "Task",
+                ),
+                release_gap_item("PROJ-40522", "SKU search filters", "Done", "Story"),
+                {
+                    let mut issue =
+                        release_gap_item("PROJ-43011", "Loyalty ledger import", "To Do", "Task");
+                    issue.components = vec!["Payments".into()];
+                    issue
+                },
+                {
+                    let mut issue =
+                        release_gap_item("PROJ-43012", "Next release planning", "To Do", "Task");
+                    issue.fix_versions = vec!["2.10.0".into()];
+                    issue
+                },
+                {
+                    let mut issue = release_gap_item(
+                        "PROJ-43013",
+                        "Storefront edge cache",
+                        "Ready for QA",
+                        "Story",
+                    );
+                    issue.fix_versions = vec!["2.9.0".into(), "2.10.0".into()];
+                    issue.components = vec!["Platform".into(), "Edge".into()];
+                    issue
+                },
+            ]
+            .into_iter()
+            .filter(|issue| issue.fix_versions.iter().any(|version| version == "2.9.0"))
+            .collect(),
+            fix_versions: vec!["2.9.0".into()],
+            components: vec!["Platform".into()],
+            fetched_at: Some(ago(1)),
+            loading: false,
+            error: None,
+            checked: true,
+        },
+    }
+}
+
+fn install_releases(s: &mut State) {
+    install(s);
+    s.screen = Screen::Releases;
+    s.release_tracker_base = crate::release_tracker::DEFAULT_BASE_URL.into();
+    s.release_tracker_url = rune::TextEdit::new(crate::release_tracker::DEFAULT_BASE_URL);
+    s.release_tracker_status = Some((true, "ReleaseTracker URL saved.".into()));
+    s.releases = ReleaseListState {
+        releases: release_manifests()
+            .into_iter()
+            .filter(|release| crate::release_tracker::is_platform_version(&release.version))
+            .collect(),
+        fetched_at: Some(ago(1)),
+        loading: false,
+        error: None,
+        jira_references: [
+            release_reference("2.10.0", "PROJ-910", "2.10.0"),
+            release_reference("2.9.0", "PROJ-900", "2.9.0"),
+            release_reference("2.8.0", "PROJ-880", "2.8.0"),
+        ]
+        .into_iter()
+        .map(|reference| (reference.version.clone(), reference))
+        .collect(),
+        jira_refs_loading: false,
+        jira_refs_error: None,
+    };
+    s.selected_release = None;
+    s.release_detail = None;
+    s.next_release_refresh = None;
+    s.jira.enabled = true;
+    s.jira.base_url = rune::TextEdit::new("https://contoso.atlassian.net");
+    s.jira.email = rune::TextEdit::new("alex@contoso.com");
+    s.jira.projects = rune::TextEdit::new("PROJ");
+    s.jira.platform_components =
+        rune::TextEdit::new(crate::release_tracker::DEFAULT_PLATFORM_COMPONENTS);
+    s.jira_token = Some("fixture-token".into());
+    s.jira_token_checked = true;
+}
+
+pub fn dashboard(s: &mut State) {
+    install_releases(s);
+    s.screen = Screen::Dashboard;
+}
+
+pub fn dashboard_welcome(s: &mut State) {
+    dashboard(s);
+    s.show_welcome = true;
+}
+
+/// Dashboard with the sidebar in its persisted compact-rail mode, for visual review of the
+/// collapsed shell. The width is unchanged; expanding restores it.
+pub fn sidebar_collapsed(s: &mut State) {
+    dashboard(s);
+    s.sidebar_collapsed = true;
+}
+
+pub fn repositories(s: &mut State) {
+    install(s);
+    s.screen = Screen::Repositories;
+    s.repo_mode = RepoMode::Overview;
+    if let Some(repo) = repos().into_iter().find(|r| r.name == "Catalog") {
+        s.selected_repo = Some(repo.key());
+        install_repo_overview(s, &repo);
+    }
+}
+
+/// The Overview is preloaded in fixtures so rendering never starts a worker.
+fn install_repo_overview(s: &mut State, repo: &Repo) {
+    s.repo_overview.insert(
+        repo.key(),
+        RepoOverviewState {
+            key: repo.key(),
+            request: 1,
+            loading: false,
+            readme: Some(RepoReadme {
+                path: "/README.md".into(),
+                content: "# Catalog\n\n\
+                    The catalog service owns products, pricing and availability for every storefront.\n\n\
+                    ## Local development\n\n\
+                    - `dotnet run --project src/Catalog.Api` starts the API on port 5180.\n\
+                    - The catalog-db container is started by Aspire.\n\n\
+                    ## Deploy\n\n\
+                    `azure-pipelines.yml` builds, tests and publishes the API. Deployments wait for the\n\
+                    Platform approval gate before rolling out.\n\n\
+                    ## Ownership\n\n\
+                    Catalog Platform · [#catalog-support](https://contoso.slack.com/channels/catalog-support)\n"
+                    .into(),
+                truncated: false,
+            }),
+            readme_error: None,
+            loaded_at: Some(Instant::now()),
+        },
+    );
+}
+
+/// Overview with no README and no open pull requests: both cards show their empty states.
+pub fn repository_overview_empty(s: &mut State) {
+    repositories(s);
+    if let Some(repo) = s.selected_repo_ref().cloned() {
+        if let Some(snapshot) = s
+            .snapshots
+            .get_mut(&Snapshot::key(&repo.org_url, &repo.project))
+        {
+            snapshot.prs_open.retain(|pr| pr.repo != repo.name);
+        }
+        s.repo_overview.insert(
+            repo.key(),
+            RepoOverviewState {
+                key: repo.key(),
+                request: 1,
+                loading: false,
+                readme: None,
+                readme_error: None,
+                loaded_at: Some(Instant::now()),
+            },
+        );
+    }
+}
+
+/// Overview with a README failure, for the error card and retry action.
+pub fn repository_overview_error(s: &mut State) {
+    repositories(s);
+    if let Some(repo) = s.selected_repo_ref().cloned() {
+        s.repo_overview.insert(
+            repo.key(),
+            RepoOverviewState {
+                key: repo.key(),
+                request: 1,
+                loading: false,
+                readme: None,
+                readme_error: Some("README.md could not be read at the default branch.".into()),
+                loaded_at: Some(Instant::now()),
+            },
+        );
+    }
+}
+
+/// A repository with a loaded read-only file tree, an expanded API folder and a selected C#
+/// file. The state is populated directly so rendering never has to call Azure DevOps.
+pub fn repository_files(s: &mut State) {
+    repositories(s);
+    s.repo_mode = RepoMode::Files;
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let mut explorer = RepoExplorerState::new(Some(RepoRef::new(
+        RepoRefKind::Branch,
+        repo.default_branch.clone(),
+    )));
+    explorer.apply_tree_page(
+        "/",
+        RepoTreePage {
+            entries: vec![
+                tree_entry("/.github", true, None),
+                tree_entry("/docs", true, None),
+                tree_entry("/src", true, None),
+                tree_entry("/README.md", false, Some(2_148)),
+                tree_entry("/azure-pipelines.yml", false, Some(1_284)),
+                tree_entry("/Catalog.sln", false, Some(3_902)),
+            ],
+            truncated: false,
+        },
+    );
+    explorer.apply_tree_page(
+        "/.github",
+        RepoTreePage {
+            entries: vec![tree_entry("/.github/workflows", true, None)],
+            truncated: false,
+        },
+    );
+    explorer.apply_tree_page(
+        "/.github/workflows",
+        RepoTreePage {
+            entries: vec![tree_entry("/.github/workflows/ci.yml", false, Some(920))],
+            truncated: false,
+        },
+    );
+    explorer.apply_tree_page(
+        "/docs",
+        RepoTreePage {
+            entries: vec![
+                tree_entry("/docs/architecture.md", false, Some(6_420)),
+                tree_entry("/docs/getting-started.md", false, Some(4_120)),
+            ],
+            truncated: false,
+        },
+    );
+    explorer.apply_tree_page(
+        "/src",
+        RepoTreePage {
+            entries: vec![
+                tree_entry("/src/Catalog.Api", true, None),
+                tree_entry("/src/Catalog.Core", true, None),
+                tree_entry("/src/Catalog.sln.DotSettings", false, Some(512)),
+            ],
+            truncated: false,
+        },
+    );
+    explorer.apply_tree_page(
+        "/src/Catalog.Api",
+        RepoTreePage {
+            entries: vec![
+                tree_entry("/src/Catalog.Api/Controllers", true, None),
+                tree_entry("/src/Catalog.Api/Startup.cs", false, Some(2_736)),
+                tree_entry("/src/Catalog.Api/appsettings.json", false, Some(742)),
+            ],
+            truncated: false,
+        },
+    );
+    explorer.expanded.insert("/src".into());
+    explorer.expanded.insert("/src/Catalog.Api".into());
+    explorer.selected = Some("/src/Catalog.Api/Startup.cs".into());
+    explorer.files.insert(
+        "/src/Catalog.Api/Startup.cs".into(),
+        Arc::new(FileContent::text(
+            "using Microsoft.AspNetCore.Builder;\n\
+             using Microsoft.Extensions.DependencyInjection;\n\
+             \n\
+             namespace Catalog.Api;\n\
+             \n\
+             public sealed class Startup\n\
+             {\n\
+                 public void ConfigureServices(IServiceCollection services)\n\
+                 {\n\
+                     services.AddControllers();\n\
+                     services.AddHealthChecks();\n\
+                 }\n\
+             \n\
+                 public void Configure(IApplicationBuilder app)\n\
+                 {\n\
+                     app.UseRouting();\n\
+                     app.UseEndpoints(endpoints => endpoints.MapControllers());\n\
+                 }\n\
+             }\n",
+        )),
+    );
+    explorer.files.insert(
+        "/README.md".into(),
+        Arc::new(FileContent::text(
+            "# Catalog\n\nThe catalog service owns products, pricing and availability.\n",
+        )),
+    );
+    s.repo_explorer.insert(repo.key(), explorer);
+}
+
+/// Repository detail with the explicit New pull request form filled from cached branches.
+pub fn pr_create(s: &mut State) {
+    repositories(s);
+    s.repo_mode = RepoMode::PullRequests;
+    s.open_pr_create_form();
+    if let Some(form) = s.pr_create.as_mut() {
+        form.source = rune::TextEdit::new("feature/proj-41851-catalog");
+        form.title = rune::TextEdit::new("Warm the catalog page cache after deploys");
+        form.description = rune::TextEdit::new(
+            "Warm the catalog page cache after a deploy so the first pagination request is fast.",
+        );
+        form.draft = false;
+    }
+}
+
+fn tree_entry(path: &str, is_folder: bool, size: Option<u64>) -> RepoTreeEntry {
+    RepoTreeEntry {
+        path: path.into(),
+        name: path.rsplit('/').next().unwrap_or(path).into(),
+        is_folder,
+        object_id: None,
+        size,
+    }
+}
+
+/// A sidebar scene with a collapsed project and a non-alphabetical project and repository
+/// order, used for screenshots and the drag/order regression tests.
+pub fn sidebar_reordered(s: &mut State) {
+    repositories(s);
+    let platform = s
+        .projects
+        .iter()
+        .find(|project| project.name == "Platform")
+        .map(Project::key)
+        .expect("Platform fixture");
+    let web = s
+        .projects
+        .iter()
+        .find(|project| project.name == "Web")
+        .map(Project::key)
+        .expect("Web fixture");
+    s.move_project(&web, &platform, false);
+    s.move_repo(CONTOSO, "Platform", "Shared", "Catalog", false);
+    s.toggle_sidebar_project(&web);
+}
+
+pub fn repository_prs(s: &mut State) {
+    repositories(s);
+    s.repo_mode = RepoMode::PullRequests;
+    if let Some(pr) = catalog_pr() {
+        s.selected_pr = Some(pr.key());
+        s.pr_detail = Some(PrDetail {
+            key: pr.key(),
+            policies: vec![
+                evaluated_policy(
+                    "Build · Catalog CI",
+                    "rejected",
+                    "Build",
+                    "eval-catalog-ci",
+                    Some(8842),
+                ),
+                policy("Required reviewers", "queued", "Required reviewers"),
+                policy("Comment requirements", "approved", "Comment requirements"),
+            ],
+            ..PrDetail::default()
+        });
+        s.pr_comments = Some(fixture_pr_comments(&pr));
+    }
+}
+
+pub fn repository_prs_detail(s: &mut State) {
+    repository_prs(s);
+    if let Some(pr) = catalog_pr() {
+        s.diff_stats.insert(
+            pr.key(),
+            DiffStats {
+                files: 118,
+                viewed: 2,
+                threads: 5,
+            },
+        );
+    }
+}
+
+/// Repository-scoped diff workspace with the queue column visible. Used for the wide and compact
+/// queue-visibility screenshots and regressions.
+pub fn repository_diff(s: &mut State) {
+    repository_prs_detail(s);
+    diff_viewer(s);
+    s.screen = Screen::Repositories;
+    s.repo_mode = RepoMode::PullRequests;
+    if let Some(repo) = repos().into_iter().find(|repo| repo.name == "Catalog") {
+        s.selected_repo = Some(repo.key());
+    }
+    s.repo_pr_list_collapsed = false;
+}
+
+pub fn pull_requests(s: &mut State) {
+    install(s);
+    s.screen = Screen::PullRequests;
+    s.pr_view = PrView::Open;
+    if let Some(pr) = catalog_pr() {
+        s.selected_pr = Some(pr.key());
+        s.pr_detail = Some(PrDetail {
+            key: pr.key(),
+            policies: vec![
+                evaluated_policy(
+                    "Build · Catalog CI",
+                    "rejected",
+                    "Build",
+                    "eval-catalog-ci",
+                    Some(8842),
+                ),
+                policy("Required reviewers", "queued", "Required reviewers"),
+                policy("Comment requirements", "approved", "Comment requirements"),
+            ],
+            ..PrDetail::default()
+        });
+        s.pr_comments = Some(fixture_pr_comments(&pr));
+        s.diff_stats.insert(
+            pr.key(),
+            DiffStats {
+                files: 118,
+                viewed: 2,
+                threads: 5,
+            },
+        );
+    }
+}
+
+/// The global pull-request inbox with the detail pane closed so row quick actions are visible.
+pub fn pull_requests_inbox(s: &mut State) {
+    pull_requests(s);
+    s.close_pr();
+}
+
+/// Older completed pull requests already loaded past the recent snapshot, shown with the lazy
+/// history footer at its end state. The rows are clones with old timestamps so the scene is
+/// deterministic and never asks Azure DevOps for a page.
+pub fn pull_requests_history(s: &mut State) {
+    pull_requests_inbox(s);
+    let template = merged_prs()
+        .into_iter()
+        .next()
+        .expect("fixture merged pull request");
+    let older = |id: i64, title: &str, source: &str, updated_secs: i64, closed_secs: i64| {
+        let mut pr = template.clone();
+        pr.id = id;
+        pr.title = title.into();
+        pr.source = source.into();
+        pr.created = ago(updated_secs + 600);
+        pr.updated = ago(updated_secs);
+        pr.closed = Some(ago(closed_secs));
+        pr.auto_complete = None;
+        pr
+    };
+    s.pr_view = PrView::Merged;
+    s.pr_cursor = None;
+    s.pr_inbox_history = crate::state::PrInboxHistory {
+        rows: vec![
+            older(
+                24_817,
+                "feat: PROJ-39510 archived catalog search",
+                "feat/PROJ-39510-archived-search",
+                43_300,
+                43_200,
+            ),
+            older(
+                24_703,
+                "fix: PROJ-39488 archived pricing cache",
+                "fix/PROJ-39488-pricing-cache",
+                61_400,
+                61_200,
+            ),
+        ],
+        scope: "fixture".into(),
+        loading: false,
+        error: None,
+        exhausted: true,
+        capped: true,
+        page: 5,
+    };
+}
+
+pub fn pull_requests_review(s: &mut State) {
+    install(s);
+    s.screen = Screen::PullRequests;
+    s.pr_view = PrView::Review;
+}
+
+/// A deterministic unread inbox: three never-opened PRs are New, two opened PRs changed after
+/// their seen snapshot are Updated, and everything else is already read. The scene opens the
+/// global Pull requests view where the markers and summary are rendered.
+pub fn pr_activity(s: &mut State) {
+    install(s);
+    s.screen = Screen::PullRequests;
+    s.pr_view = PrView::Open;
+    let new_ids = [31931, 812, 1207];
+    let seen: Vec<PullRequest> = s
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
+        .filter(|pr| !new_ids.contains(&pr.id))
+        .cloned()
+        .collect();
+    for pr in seen {
+        s.mark_pr_seen(&pr);
+    }
+    for snapshot in s.snapshots.values_mut() {
+        for pr in snapshot
+            .prs_open
+            .iter_mut()
+            .chain(snapshot.prs_merged.iter_mut())
+        {
+            match pr.id {
+                31915 => {
+                    pr.updated = ago(3);
+                    if let Some(reviewer) = pr
+                        .reviewers
+                        .iter_mut()
+                        .find(|reviewer| reviewer.unique_name == "alex@contoso.com")
+                    {
+                        reviewer.vote = 10;
+                    }
+                }
+                31944 => {
+                    pr.updated = ago(18);
+                    if let Some(reviewer) = pr
+                        .reviewers
+                        .iter_mut()
+                        .find(|reviewer| reviewer.unique_name == "alex@contoso.com")
+                    {
+                        reviewer.vote = 10;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn pipelines(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    if let Some(pipeline) = pipeline_data().into_iter().find(|p| p.id == 102) {
+        s.selected_pipeline = Some(pipeline.key());
+    }
+    let detail = failed_run_detail();
+    s.run_view = Some(RunView {
+        key: detail.run.key(),
+        detail: Some(detail),
+        loading: false,
+        error: None,
+        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
+    });
+}
+
+pub fn pipelines_overview(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+}
+
+/// The overview with a selected pipeline, for the wide master-detail layout.
+pub fn pipelines_detail(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    if let Some(pipeline) = s
+        .all_pipelines()
+        .into_iter()
+        .find(|pipeline| pipeline.id == 101)
+        .cloned()
+    {
+        s.selected_pipeline_run = s.pipeline_runs(&pipeline).first().map(|run| run.key());
+        s.selected_pipeline = Some(pipeline.key());
+    }
+    s.pipeline_detail_open = true;
+}
+
+/// Folder grouping across projects, with a wider tree for checking shared folder rows.
+pub fn pipelines_folders(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+}
+
+pub fn pipelines_live(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    let detail = running_run_detail();
+    let key = detail.run.key();
+    let cache_key = format!(
+        "runlog|{}|{}|{}|1640",
+        detail.run.org_url, detail.run.project, detail.run.id
+    );
+    let payload = serde_json::json!({
+        "fetched_at": crate::model::now_iso(),
+        "lines": log_lines(),
+    });
+    let _ = s.db.cache_put(&cache_key, &payload.to_string());
+    s.run_view = Some(RunView {
+        key: key.clone(),
+        loading: false,
+        ..RunView::default()
+    });
+    // Route through the normal message path so the scene shows the same automatic failed-log
+    // selection the app performs after a poll.
+    s.apply(crate::state::Msg::RunDetail {
+        key,
+        result: Ok(detail),
+    });
+}
+
+pub fn releases(s: &mut State) {
+    install_releases(s);
+}
+
+pub fn releases_detail(s: &mut State) {
+    install_releases(s);
+    let detail = release_detail_fixture();
+    s.selected_release = Some(detail.version.clone());
+    s.release_detail = Some(release_detail_state("2.9.0", detail));
+}
+
+pub fn releases_detail_jira(s: &mut State) {
+    releases_detail(s);
+    s.release_detail_tab = crate::state::ReleaseDetailTab::Jira;
+}
+
+pub fn releases_light(s: &mut State) {
+    releases_detail(s);
+    s.theme = ThemeChoice::Light;
+}
+
+pub fn releases_list_light(s: &mut State) {
+    releases(s);
+    s.theme = ThemeChoice::Light;
+}
+
+pub fn releases_empty(s: &mut State) {
+    install_releases(s);
+    s.releases.releases.clear();
+    s.releases.jira_references.clear();
+    s.releases.fetched_at = Some(ago(1));
+}
+
+pub fn releases_error(s: &mut State) {
+    install_releases(s);
+    s.releases.error = Some(
+        "ReleaseTracker took too long to respond. Check the URL and network connection. \
+         (https://release-tracker.example.com/api/releases)"
+            .into(),
+    );
+    s.releases.jira_refs_error = Some("Jira release items could not be loaded.".into());
+}
+
+pub fn settings_release_tracker(s: &mut State) {
+    settings(s);
+    s.settings_category = SettingsCategory::Releases;
+    s.release_tracker_url = rune::TextEdit::new("release-tracker");
+    s.release_tracker_status = Some((
+        false,
+        "The ReleaseTracker URL is not valid: relative URL without a base".into(),
+    ));
+}
+
+pub fn trigger(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    if let Some(pipeline) = pipeline_data().into_iter().find(|p| p.id == 101) {
+        s.selected_pipeline = Some(pipeline.key());
+        s.trigger = Some(TriggerForm {
+            org_url: pipeline.org_url.clone(),
+            org_name: pipeline.org_name.clone(),
+            project: pipeline.project.clone(),
+            pipeline_id: pipeline.id,
+            pipeline_name: pipeline.name.clone(),
+            repo: "GatewayApi".into(),
+            // Start empty so the scenes show the full picker; the placeholder still reads "main".
+            branch: rune::TextEdit::default(),
+            parameters: rune::TextEdit::default(),
+            parameter_fields: vec![
+                TriggerParameter {
+                    definition: PipelineParameter {
+                        name: "deployEnvironment".into(),
+                        display_name: Some("Deploy environment".into()),
+                        kind: "string".into(),
+                        default: Some("staging".into()),
+                        values: vec!["staging".into(), "production".into()],
+                        help: Some("Target environment for this run.".into()),
+                    },
+                    value: rune::TextEdit::new("staging"),
+                },
+                TriggerParameter {
+                    definition: PipelineParameter {
+                        name: "runSmokeTests".into(),
+                        display_name: Some("Run smoke tests".into()),
+                        kind: "boolean".into(),
+                        default: Some("false".into()),
+                        values: Vec::new(),
+                        help: Some("Run the post-deploy smoke test suite.".into()),
+                    },
+                    value: rune::TextEdit::new("false"),
+                },
+            ],
+            parameters_loading: false,
+            parameters_error: None,
+            error: None,
+            running: false,
+        });
+    }
+}
+
+pub fn onboarding(s: &mut State) {
+    install(s);
+    s.orgs.clear();
+    s.projects.clear();
+    s.selected.clear();
+    s.snapshots.clear();
+    s.favorites.clear();
+    s.recents.clear();
+    s.sync = SyncState::default();
+    s.screen = Screen::Setup;
+    s.org_form = OrgForm::reset();
+    s.confirm_remove_org = None;
+    s.org_form.input = rune::TextEdit::new("contoso");
+}
+
+pub fn onboarding_cli_missing(s: &mut State) {
+    onboarding(s);
+    s.env = crate::model::Environment {
+        installed: false,
+        checked_at: ago(1),
+        error: Some("Azure CLI (`az`) was not found on PATH.".into()),
+        ..crate::model::Environment::default()
+    };
+}
+
+pub fn onboarding_pat(s: &mut State) {
+    onboarding(s);
+    s.auth_method = AuthMethod::Pat;
+    s.env = crate::model::Environment {
+        installed: true,
+        version: Some("Personal access token".into()),
+        checked_at: ago(1),
+        ..crate::model::Environment::default()
+    };
+    s.pat_saved = false;
+    s.pat_status = None;
+}
+
+pub fn onboarding_projects(s: &mut State) {
+    onboarding(s);
+    let org = org_contoso();
+    let names = [
+        ("Platform", "Core services and shared libraries"),
+        ("Web", "Customer-facing web applications"),
+        ("Operations", "Support scripts and tooling"),
+        ("Data", "Analytics and reporting"),
+        ("Mobile", "iOS and Android clients"),
+        ("Payments", "Billing and settlement"),
+        ("Identity", "Authentication and access"),
+        ("Search", "Catalog search and indexing"),
+        ("Notifications", "Email, push and SMS delivery"),
+        ("Reporting", "Operational reporting"),
+        ("Integrations", "Partner APIs and connectors"),
+        ("Infrastructure", "Cloud infrastructure as code"),
+        ("Quality", "Test automation and release gates"),
+        ("Security", "Security scanning and compliance"),
+        ("Developer Experience", "Internal developer platform"),
+        ("Observability", "Metrics, logs and tracing"),
+        ("Documentation", "Architecture and runbooks"),
+        ("Legacy", "Maintenance-only systems"),
+    ];
+    let mut rows: Vec<Project> = names
+        .iter()
+        .enumerate()
+        .map(|(i, (name, description))| {
+            project("contoso", CONTOSO, name, &format!("proj-{i}"), description)
+        })
+        .collect();
+    rows[0].selected = true;
+    rows[1].selected = true;
+    s.org_form = OrgForm {
+        open: true,
+        input: rune::TextEdit::new("contoso"),
+        filter: rune::TextEdit::default(),
+        loading: false,
+        error: None,
+        org: Some(org),
+        chosen: ["Platform".to_string(), "Web".to_string()]
+            .into_iter()
+            .collect(),
+        projects: rows,
+    };
+}
+
+pub fn org_form(s: &mut State) {
+    repositories(s);
+    let org = org_contoso();
+    s.org_form = OrgForm {
+        open: true,
+        input: rune::TextEdit::new("contoso"),
+        filter: rune::TextEdit::default(),
+        loading: false,
+        error: None,
+        org: Some(org),
+        chosen: ["Platform".to_string(), "Web".to_string()]
+            .into_iter()
+            .collect(),
+        projects: vec![
+            project(
+                "contoso",
+                CONTOSO,
+                "Platform",
+                "proj-platform",
+                "Core services and shared libraries",
+            ),
+            project(
+                "contoso",
+                CONTOSO,
+                "Web",
+                "proj-web",
+                "Customer-facing web applications",
+            ),
+            project(
+                "contoso",
+                CONTOSO,
+                "Operations",
+                "proj-ops",
+                "Support scripts and tooling",
+            ),
+            project(
+                "contoso",
+                CONTOSO,
+                "Data",
+                "proj-data",
+                "Analytics and reporting",
+            ),
+        ],
+    };
+}
+
+pub fn empty(s: &mut State) {
+    install(s);
+    for snapshot in s.snapshots.values_mut() {
+        snapshot.repos.clear();
+        snapshot.prs_open.clear();
+        snapshot.prs_merged.clear();
+        snapshot.pipelines.clear();
+        snapshot.runs.clear();
+    }
+    s.favorites.clear();
+    s.recents.clear();
+    s.screen = Screen::Dashboard;
+}
+
+pub fn error(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    s.sync.last_synced = Some(ago(48));
+    s.sync.error = Some("Azure DevOps is unreachable. Showing cached data.".into());
+    for snapshot in s.snapshots.values_mut() {
+        snapshot.from_cache = true;
+        snapshot
+            .errors
+            .push("Azure DevOps request timed out.".into());
+    }
+}
+
+pub fn light(s: &mut State) {
+    install_releases(s);
+    s.theme = ThemeChoice::Light;
+    s.screen = Screen::Dashboard;
+}
+
+pub fn remove_org(s: &mut State) {
+    org_form(s);
+    if let Some(org) = s.org_form.org.clone() {
+        s.confirm_remove_org = Some(org);
+    }
+}
+
+pub fn settings(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    s.settings_open = true;
+    s.settings_category = SettingsCategory::General;
+    for index in 0..12 {
+        let payload = format!("{{\"fixture\":\"{}\"}}", "x".repeat(360));
+        let _ = s.db.cache_put(&format!("run|fixture-{index}"), &payload);
+    }
+}
+
+pub fn settings_connections(s: &mut State) {
+    settings(s);
+    s.settings_category = SettingsCategory::Connections;
+    s.jira.enabled = true;
+    s.jira.base_url = rune::TextEdit::new("https://contoso.atlassian.net");
+    s.jira.email = rune::TextEdit::new("alex@contoso.com");
+    s.jira.projects = rune::TextEdit::new("PROJ");
+    s.jira.status = Some((true, "Connected as Alex Morgan (alex@contoso.com)".into()));
+    s.jira_token = Some("fixture-token".into());
+    s.env_checked_at = Some(ago(60));
+}
+
+pub fn settings_connections_pat(s: &mut State) {
+    settings_connections(s);
+    s.auth_method = AuthMethod::Pat;
+    s.env = crate::model::Environment {
+        installed: true,
+        version: Some("Personal access token".into()),
+        logged_in: true,
+        user: Some(Me {
+            display_name: "Alex Morgan".into(),
+            unique_name: "alex@contoso.com".into(),
+        }),
+        checked_at: ago(60),
+        ..crate::model::Environment::default()
+    };
+    s.pat_saved = true;
+    s.pat_status = Some((true, "Personal access token accepted.".into()));
+}
+
+pub fn settings_releases(s: &mut State) {
+    settings(s);
+    s.settings_category = SettingsCategory::Releases;
+    s.release_tracker_status = Some((true, "ReleaseTracker URL saved.".into()));
+    s.release_tracker_verified_at = Some(ago(120));
+    s.jira_components_status = Some((true, "Jira Platform components saved.".into()));
+}
+
+pub fn settings_storage(s: &mut State) {
+    settings(s);
+    s.settings_category = SettingsCategory::Storage;
+}
+
+pub fn settings_about(s: &mut State) {
+    settings(s);
+    s.settings_category = SettingsCategory::About;
+}
+
+fn update_release() -> updater::Release {
+    updater::Release {
+        tag_name: "v0.2.0".into(),
+        name: Some("DevBridge 0.2.0".into()),
+        body: Some(
+            "What's new in 0.2.0\n\n\
+             • Faster pull-request refresh and diff prefetch\n\
+             • Verified in-app update downloads\n\
+             • Clearer review readiness and keyboard focus\n\n\
+             macOS 13 or newer. Azure CLI sign-in is required for Azure DevOps access."
+                .into(),
+        ),
+        html_url: "https://github.com/trojanmartin/DevBridge/releases/tag/v0.2.0".into(),
+        published_at: Some(ago(180)),
+        assets: vec![updater::ReleaseAsset {
+            name: "DevBridge-0.2.0-macos-arm64.zip".into(),
+            browser_download_url:
+                "https://github.com/trojanmartin/DevBridge/releases/download/v0.2.0/DevBridge-0.2.0-macos-arm64.zip"
+                    .into(),
+            size: 21_208_349,
+        }],
+    }
+}
+
+/// The startup update notification over the Dashboard.
+pub fn update_prompt(s: &mut State) {
+    dashboard(s);
+    s.update.phase = UpdatePhase::Available;
+    s.update.release = Some(update_release());
+    s.update.last_checked = Some(ago(1));
+    s.update.modal_open = true;
+}
+
+/// The same prompt after the download was verified and staged.
+pub fn update_ready(s: &mut State) {
+    update_prompt(s);
+    s.update.phase = UpdatePhase::Ready;
+    s.update.staged = Some(updater::StagedUpdate {
+        version: updater::Version::parse("0.2.0").expect("fixture update version"),
+        target: updater::Target::MacOsArm64,
+        staged_path: std::path::PathBuf::from("/private/tmp/DevBridge.app"),
+        temp_dir: std::path::PathBuf::from("/private/tmp/devbridge-update-fixture"),
+    });
+}
+
+pub fn settings_search(s: &mut State) {
+    settings(s);
+    s.settings_search = rune::TextEdit::new("release tracker");
+}
+
+pub fn settings_search_empty(s: &mut State) {
+    settings(s);
+    s.settings_search = rune::TextEdit::new("no such setting");
+}
+
+pub fn settings_links(s: &mut State) {
+    settings(s);
+    s.settings_category = SettingsCategory::Links;
+    s.deep_links.status = Some(DeepLinkStatus {
+        supported: true,
+        brew: Some("/opt/homebrew/bin/brew".into()),
+        finicky_app: Some("/Applications/Finicky.app".into()),
+        config_path: Some("/Users/alex/.finicky.js".into()),
+        config_state: ConfigState::Missing,
+        default_browser: Some("com.microsoft.edgemac".into()),
+        default_browser_name: "Microsoft Edge".into(),
+        finicky_default: false,
+        devbridge_bundle_id: Some("com.trojanmartin.devbridge.beta".into()),
+        app_bundle: Some("/Applications/DevBridge Beta.app".into()),
+        scheme_registered: true,
+        browser_tamer: Some(r"C:\Program Files\Browser Tamer\bt.exe".into()),
+    });
+}
+
+pub fn settings_links_confirm(s: &mut State) {
+    settings_links(s);
+    s.deep_links.confirm = true;
+}
+
+pub fn settings_links_enabled(s: &mut State) {
+    settings_links(s);
+    s.deep_links.enabled = true;
+    s.deep_links.fallback_browser = Some("com.microsoft.edgemac".into());
+    if let Some(status) = &mut s.deep_links.status {
+        if cfg!(windows) {
+            status.default_browser_name = "Browser Tamer".into();
+        } else {
+            status.config_state = ConfigState::Managed;
+            status.default_browser = Some("se.johnste.finicky".into());
+            status.default_browser_name = "Finicky".into();
+            status.finicky_default = true;
+        }
+    }
+}
+
+fn diff_line(kind: DiffLineKind, old: Option<u32>, new: Option<u32>, text: &str) -> DiffLine {
+    DiffLine {
+        kind,
+        old_no: old,
+        new_no: new,
+        text: text.into(),
+    }
+}
+
+fn catalog_diff() -> FileDiff {
+    FileDiff {
+        path: "src/Catalog.Api/Program.cs".into(),
+        old_path: None,
+        change_type: "edit".into(),
+        additions: 4,
+        deletions: 2,
+        old_line_count: 120,
+        new_line_count: 120,
+        lines: vec![
+            diff_line(DiffLineKind::Hunk, None, None, "@@ -84,7 +84,9 @@"),
+            diff_line(
+                DiffLineKind::Context,
+                Some(84),
+                Some(84),
+                "builder.Services.AddCatalogModules();",
+            ),
+            diff_line(
+                DiffLineKind::Context,
+                Some(85),
+                Some(85),
+                "builder.Services.AddCatalogMessaging();",
+            ),
+            diff_line(
+                DiffLineKind::Removed,
+                Some(86),
+                None,
+                "builder.Services.AddGastroLegacy();",
+            ),
+            diff_line(
+                DiffLineKind::Removed,
+                Some(87),
+                None,
+                "builder.Services.AddGastroApi();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(86),
+                "builder.Services.AddGastroModule();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(87),
+                "builder.Services.AddGastroConsumers();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(88),
+                "builder.Services.AddGastroHealthChecks();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(89),
+                "builder.Services.AddGastroOpenApi();",
+            ),
+            diff_line(
+                DiffLineKind::Context,
+                Some(88),
+                Some(90),
+                "builder.Services.AddOutbox();",
+            ),
+            diff_line(
+                DiffLineKind::Context,
+                Some(89),
+                Some(91),
+                "var app = builder.Build();",
+            ),
+            diff_line(DiffLineKind::Hunk, None, None, "@@ -112,3 +114,4 @@"),
+            diff_line(
+                DiffLineKind::Context,
+                Some(112),
+                Some(114),
+                "app.MapCatalogEndpoints();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(115),
+                "app.MapGastroEndpoints();",
+            ),
+            diff_line(DiffLineKind::Context, Some(113), Some(116), "app.Run();"),
+        ],
+        ..FileDiff::default()
+    }
+}
+
+fn gastro_module_diff() -> FileDiff {
+    FileDiff {
+        path: "src/Catalog.Modules/Gastro/GastroModule.cs".into(),
+        change_type: "add".into(),
+        additions: 9,
+        deletions: 0,
+        old_line_count: 0,
+        new_line_count: 9,
+        lines: vec![
+            diff_line(DiffLineKind::Hunk, None, None, "@@ -0,0 +1,9 @@"),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(1),
+                "namespace Catalog.Modules.Gastro;",
+            ),
+            diff_line(DiffLineKind::Added, None, Some(2), ""),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(3),
+                "public static class GastroModule",
+            ),
+            diff_line(DiffLineKind::Added, None, Some(4), "{"),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(5),
+                "    public static IServiceCollection AddGastroModule(this IServiceCollection services)",
+            ),
+            diff_line(DiffLineKind::Added, None, Some(6), "    {"),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(7),
+                "        return services.AddGastroConsumers();",
+            ),
+            diff_line(DiffLineKind::Added, None, Some(8), "    }"),
+            diff_line(DiffLineKind::Added, None, Some(9), "}"),
+        ],
+        ..FileDiff::default()
+    }
+}
+
+fn line_position(line: u32) -> Option<PrLinePosition> {
+    Some(PrLinePosition {
+        line: Some(line),
+        offset: Some(1),
+    })
+}
+
+fn comment_author(name: &str) -> PrThreadAuthor {
+    PrThreadAuthor {
+        display_name: Some(name.into()),
+        unique_name: Some(format!(
+            "{}@contoso.com",
+            name.to_ascii_lowercase().replace(' ', ".")
+        )),
+    }
+}
+
+fn fixture_comment(id: i64, author: &str, content: &str, minutes: i64) -> PrThreadComment {
+    PrThreadComment {
+        id,
+        parent_comment_id: Some(0),
+        author: Some(comment_author(author)),
+        content: Some(content.into()),
+        published_date: Some(ago(minutes)),
+        last_updated_date: Some(ago(minutes)),
+        is_deleted: false,
+    }
+}
+
+fn line_thread_context(path: &str, side: CommentSide, line: u32) -> PrThreadContext {
+    let (left_start, left_end, right_start, right_end) = match side {
+        CommentSide::Left => (line_position(line), line_position(line), None, None),
+        CommentSide::Right => (None, None, line_position(line), line_position(line)),
+    };
+    PrThreadContext {
+        file_path: Some(path.into()),
+        left_file_start: left_start,
+        left_file_end: left_end,
+        right_file_start: right_start,
+        right_file_end: right_end,
+    }
+}
+
+fn fixture_thread(
+    id: i64,
+    status: &str,
+    context: Option<PrThreadContext>,
+    comments: Vec<PrThreadComment>,
+) -> PrThread {
+    PrThread {
+        id,
+        status: Some(status.into()),
+        published_date: Some(ago(180)),
+        last_updated_date: Some(ago(40)),
+        is_deleted: false,
+        comments,
+        thread_context: context,
+    }
+}
+
+fn diff_threads() -> ThreadIndex {
+    ThreadIndex::from_threads(vec![
+        fixture_thread(
+            9_101,
+            "active",
+            Some(line_thread_context(
+                "/src/Catalog.Api/Program.cs",
+                CommentSide::Right,
+                86,
+            )),
+            vec![
+                fixture_comment(
+                    91_011,
+                    "Priya Raman",
+                    "This replaces both legacy registrations; keep the health check here too.",
+                    180,
+                ),
+                fixture_comment(
+                    91_012,
+                    "Alex Morgan",
+                    "Good catch — the health check registration moved down.",
+                    42,
+                ),
+            ],
+        ),
+        fixture_thread(
+            9_102,
+            "resolved",
+            Some(line_thread_context(
+                "/src/Catalog.Api/Program.cs",
+                CommentSide::Right,
+                87,
+            )),
+            vec![fixture_comment(
+                91_021,
+                "Sam Lee",
+                "The module now owns consumer registration.",
+                120,
+            )],
+        ),
+        fixture_thread(
+            9_103,
+            "wontFix",
+            Some(PrThreadContext {
+                file_path: Some("/src/Catalog.Api/Program.cs".into()),
+                ..PrThreadContext::default()
+            }),
+            vec![fixture_comment(
+                91_031,
+                "Alex Morgan",
+                "Keep the legacy registration documented for one release.",
+                600,
+            )],
+        ),
+        fixture_thread(
+            9_104,
+            "active",
+            Some(line_thread_context(
+                "/src/Catalog.Api/Program.cs",
+                CommentSide::Left,
+                86,
+            )),
+            vec![fixture_comment(
+                91_041,
+                "Priya Raman",
+                "This removed line is still referenced by the deployment steps.",
+                240,
+            )],
+        ),
+        fixture_thread(
+            9_105,
+            "active",
+            Some(line_thread_context(
+                "/src/Catalog.Modules/Gastro/GastroModule.cs",
+                CommentSide::Right,
+                3,
+            )),
+            vec![fixture_comment(
+                91_051,
+                "Sam Lee",
+                "Please add XML docs for the public module entry point.",
+                90,
+            )],
+        ),
+        fixture_thread(
+            9_106,
+            "active",
+            None,
+            vec![fixture_comment(
+                91_061,
+                "Priya Raman",
+                "Deployment steps are in a follow-up PR; this one stays focused.",
+                300,
+            )],
+        ),
+        fixture_thread(
+            9_107,
+            "active",
+            None,
+            vec![PrThreadComment {
+                id: 91_071,
+                parent_comment_id: Some(0),
+                author: Some(PrThreadAuthor {
+                    display_name: Some("Microsoft.VisualStudio.Services.TFS".into()),
+                    unique_name: Some("Microsoft.VisualStudio.Services.TFS".into()),
+                }),
+                content: Some("Alex Morgan approved this pull request.".into()),
+                published_date: Some(ago(30)),
+                last_updated_date: Some(ago(30)),
+                is_deleted: false,
+            }],
+        ),
+    ])
+}
+
+fn fixture_pr_comments(pr: &PullRequest) -> PrComments {
+    PrComments {
+        key: pr.key(),
+        pr: pr.clone(),
+        threads: diff_threads(),
+        loading: false,
+        ..PrComments::default()
+    }
+}
+
+fn viewed_fixture_files() -> std::collections::HashSet<String> {
+    [
+        "Catalog.AppHost/AppHost.cs",
+        "src/Catalog.Modules/Gastro/GastroEndpoints.cs",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn diff_fixture_files() -> Vec<PrChange> {
+    let mut files = vec![
+        PrChange {
+            path: "/Catalog.AppHost/AppHost.cs".into(),
+            change_type: "edit".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Api/Program.cs".into(),
+            change_type: "edit".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Modules/Gastro/GastroModule.cs".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Modules/Gastro/GastroEndpoints.cs".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/ocelot/ocelot.catalog.gastro.json".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Api/Deployment/Steps/GastroDeploymentSteps.cs".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Modules/Gastro/Catalog.Modules.Gastro.csproj".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/tests/Catalog.Modules.Gastro.Tests/GastroApiTests.cs".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Contracts/Gastro/GastroDtos.cs".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/ocelot/ocelot.catalog.json".into(),
+            original_path: Some("/ocelot/ocelot.catalog.legacy.json".into()),
+            change_type: "rename".into(),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/src/Catalog.Modules/Gastro/Legacy/GastroLegacyClient.cs".into(),
+            change_type: "delete".into(),
+            original_path: Some("/src/Catalog.Modules/Gastro/Legacy/GastroLegacyClient.cs".into()),
+            ..PrChange::default()
+        },
+        PrChange {
+            path: "/docs/gastro-migration.md".into(),
+            change_type: "add".into(),
+            ..PrChange::default()
+        },
+    ];
+    for index in 0..106 {
+        files.push(PrChange {
+            path: format!("/src/Catalog.Modules/Gastro/Generated/Handler{index:03}.cs"),
+            change_type: if index % 19 == 0 { "add" } else { "edit" }.into(),
+            ..PrChange::default()
+        });
+    }
+    files
+}
+
+pub fn diff_viewer(s: &mut State) {
+    pull_requests(s);
+    let Some(pr) = catalog_pr() else {
+        return;
+    };
+    let files = diff_fixture_files();
+    let all_files = files.clone();
+    let selected = "/src/Catalog.Api/Program.cs".to_string();
+    let mut file_cache = std::collections::HashMap::new();
+    file_cache.insert(selected.clone(), Arc::new(catalog_diff()));
+    file_cache.insert(
+        "/src/Catalog.Modules/Gastro/GastroModule.cs".into(),
+        Arc::new(gastro_module_diff()),
+    );
+    let mut expanded_folders = std::collections::HashSet::new();
+    expanded_folders.insert("/src".to_string());
+    expanded_folders.insert("/src/Catalog.Api".to_string());
+    let mut file_contents = std::collections::HashMap::new();
+    file_contents.insert(
+        FileSide::Source,
+        Arc::new(FileContent::text(
+            "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nvar app = builder.Build();\n\napp.MapGastroEndpoints();\napp.Run();\n",
+        )),
+    );
+    file_contents.insert(
+        FileSide::Base,
+        Arc::new(FileContent::text(
+            "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nvar app = builder.Build();\n\napp.Run();\n",
+        )),
+    );
+    let latest_iteration = PrIteration {
+        id: 7,
+        source_commit: "213612f86b2919e08b3ea598b83ee16e321b6263".into(),
+        target_commit: "66f708c2fa07dc97e48b770bd3e1c0fa870c3263".into(),
+        common_commit: "a5ced4cb02e5c63410b27c3dbd92750820d951a6".into(),
+        created: ago(180),
+    };
+    let iterations = vec![
+        PrIteration {
+            id: 5,
+            source_commit: "70385a2a0b9a7f85a2b5cbb6b1b2a6d53b7c9f11".into(),
+            target_commit: latest_iteration.target_commit.clone(),
+            common_commit: latest_iteration.common_commit.clone(),
+            created: ago(320),
+        },
+        PrIteration {
+            id: 6,
+            source_commit: "f4e95d1e6e24a2e75f0be83c99f1d7aeb5c9f102".into(),
+            target_commit: latest_iteration.target_commit.clone(),
+            common_commit: latest_iteration.common_commit.clone(),
+            created: ago(240),
+        },
+        latest_iteration.clone(),
+    ];
+    s.diff_view = Some(DiffView {
+        key: pr.key(),
+        pr,
+        iteration: Some(latest_iteration.clone()),
+        files,
+        iterations,
+        all_iteration: Some(latest_iteration),
+        all_files,
+        loading_files: false,
+        error: None,
+        filter: rune::TextEdit::default(),
+        expanded_folders,
+        list_mode: DiffListMode::Changed,
+        selected: Some(selected.clone()),
+        file_loading: false,
+        file_error: None,
+        file: Some(Arc::new(catalog_diff())),
+        file_cache,
+        content_mode: DiffContentMode::Diff,
+        file_side: FileSide::Source,
+        file_contents,
+        file_content_loading: None,
+        file_content_error: None,
+        source: None,
+        threads: diff_threads(),
+        threads_loading: false,
+        threads_error: None,
+        thread_busy: None,
+        thread_error: None,
+        selected_line: None,
+        composer: None,
+        viewed: viewed_fixture_files(),
+        show_all_inline_threads: false,
+        files_open: false,
+        source_user_collapsed: std::collections::HashSet::new(),
+        source_auto_expanded: 0,
+        source_auto_stopped: false,
+        pending_jump: None,
+        ..DiffView::default()
+    });
+    s.pr_tab = crate::state::PrTab::Diff;
+}
+
+/// Compact diff layout with the changed-file drawer open, used for screenshots and the
+/// master-detail regression at the minimum window size.
+pub fn diff_viewer_files(s: &mut State) {
+    diff_viewer(s);
+    if let Some(view) = &mut s.diff_view {
+        view.files_open = true;
+    }
+}
+
+/// Whole-file mode with a small, fully loaded file whose first hunks are visible without
+/// scrolling. Used for the changed-line screenshot and layout regression.
+pub fn diff_viewer_file(s: &mut State) {
+    diff_viewer(s);
+    let Some(view) = &mut s.diff_view else {
+        return;
+    };
+    let selected = "/src/Catalog.Api/Program.cs".to_string();
+    let diff = FileDiff {
+        path: "src/Catalog.Api/Program.cs".into(),
+        change_type: "edit".into(),
+        additions: 3,
+        deletions: 1,
+        old_line_count: 6,
+        new_line_count: 8,
+        lines: vec![
+            diff_line(DiffLineKind::Hunk, None, None, "@@ -1,6 +1,8 @@"),
+            diff_line(
+                DiffLineKind::Context,
+                Some(1),
+                Some(1),
+                "using Catalog.Contracts;",
+            ),
+            diff_line(
+                DiffLineKind::Context,
+                Some(2),
+                Some(2),
+                "var builder = WebApplication.CreateBuilder(args);",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(3),
+                "builder.Services.AddCatalogModules();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(4),
+                "builder.Services.AddGastroModule();",
+            ),
+            diff_line(
+                DiffLineKind::Context,
+                Some(3),
+                Some(5),
+                "var app = builder.Build();",
+            ),
+            diff_line(
+                DiffLineKind::Removed,
+                Some(4),
+                None,
+                "app.MapLegacyEndpoints();",
+            ),
+            diff_line(
+                DiffLineKind::Context,
+                Some(5),
+                Some(6),
+                "app.MapCatalogEndpoints();",
+            ),
+            diff_line(
+                DiffLineKind::Added,
+                None,
+                Some(7),
+                "app.MapGastroEndpoints();",
+            ),
+            diff_line(DiffLineKind::Context, Some(6), Some(8), "app.Run();"),
+        ],
+        ..FileDiff::default()
+    };
+    view.content_mode = DiffContentMode::File;
+    view.file_side = FileSide::Source;
+    view.files_open = false;
+    view.file_content_loading = None;
+    view.file_content_error = None;
+    view.file_contents.clear();
+    view.file_contents.insert(
+        FileSide::Source,
+        Arc::new(FileContent::text(
+            "using Catalog.Contracts;\n\
+             var builder = WebApplication.CreateBuilder(args);\n\
+             builder.Services.AddCatalogModules();\n\
+             builder.Services.AddGastroModule();\n\
+             var app = builder.Build();\n\
+             app.MapCatalogEndpoints();\n\
+             app.MapGastroEndpoints();\n\
+             app.Run();\n",
+        )),
+    );
+    view.file_contents.insert(
+        FileSide::Base,
+        Arc::new(FileContent::text(
+            "using Catalog.Contracts;\n\
+             var builder = WebApplication.CreateBuilder(args);\n\
+             var app = builder.Build();\n\
+             app.MapLegacyEndpoints();\n\
+             app.MapCatalogEndpoints();\n\
+             app.Run();\n",
+        )),
+    );
+    view.file_cache.insert(selected, Arc::new(diff.clone()));
+    view.file = Some(Arc::new(diff));
+    view.threads = ThreadIndex::default();
+    view.threads_loading = false;
+    view.threads_error = None;
+    view.composer = None;
+    view.selected_line = None;
+}
+
+/// Side-by-side layout using the same loaded fixture diff.
+pub fn diff_viewer_split(s: &mut State) {
+    diff_viewer(s);
+    if let Some(view) = &mut s.diff_view {
+        view.diff_layout = DiffLayout::SideBySide;
+    }
+}
+
+/// Commits tab with a deterministic read-only history.
+pub fn pr_commits_tab(s: &mut State) {
+    pr_detail(s);
+    s.pr_tab = PrTab::Commits;
+    let Some(pr) = catalog_pr() else {
+        return;
+    };
+    s.pr_commits = Some(PrCommitsState {
+        key: pr.key(),
+        pr,
+        commits: vec![
+            PrCommit {
+                id: "8c41f2a6d0e4b7c9a1f3e5d7c9b1a3f5e7d9c1b3".into(),
+                message: "Expose catalog pagination in the public API".into(),
+                author_name: "Marta Kovač".into(),
+                author_email: "marta@contoso.com".into(),
+                authored: ago(180),
+            },
+            PrCommit {
+                id: "2b7e9d1c3a5f7e9b1d3c5a7f9e1b3d5c7a9f1e3b".into(),
+                message: "Add cursor metadata to catalog responses".into(),
+                author_name: "Marta Kovač".into(),
+                author_email: "marta@contoso.com".into(),
+                authored: ago(240),
+            },
+            PrCommit {
+                id: "f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9".into(),
+                message: "Document continuationToken and migration notes".into(),
+                author_name: "Alex Morgan".into(),
+                author_email: "alex@contoso.com".into(),
+                authored: ago(300),
+            },
+        ],
+        loading: false,
+        loaded: true,
+        ..PrCommitsState::default()
+    });
+}
+
+/// Updates tab with the latest iteration plus two earlier updates.
+pub fn pr_updates_tab(s: &mut State) {
+    pr_detail(s);
+    s.pr_tab = PrTab::Updates;
+    let Some(pr) = catalog_pr() else {
+        return;
+    };
+    s.pr_updates = Some(PrUpdatesState {
+        key: pr.key(),
+        pr,
+        iterations: vec![
+            PrIteration {
+                id: 5,
+                source_commit: "18b2e4a6c8d0f2a4b6c8e0d2f4a6b8c0d2e4f6a8".into(),
+                target_commit: "66f708c2fa07dc97e48b770bd3e1c0fa870c3263".into(),
+                common_commit: "a5ced4cb02e5c63410b27c3dbd92750820d951a6".into(),
+                created: ago(420),
+            },
+            PrIteration {
+                id: 6,
+                source_commit: "42d4f6a8b0c2e4d6f8a0b2c4d6e8f0a2b4c6d8e0".into(),
+                target_commit: "66f708c2fa07dc97e48b770bd3e1c0fa870c3263".into(),
+                common_commit: "a5ced4cb02e5c63410b27c3dbd92750820d951a6".into(),
+                created: ago(300),
+            },
+            PrIteration {
+                id: 7,
+                source_commit: "213612f86b2919e08b3ea598b83ee16e321b6263".into(),
+                target_commit: "66f708c2fa07dc97e48b770bd3e1c0fa870c3263".into(),
+                common_commit: "a5ced4cb02e5c63410b27c3dbd92750820d951a6".into(),
+                created: ago(180),
+            },
+        ],
+        loading: false,
+        loaded: true,
+        ..PrUpdatesState::default()
+    });
+}
+
+pub fn diff_viewer_comments(s: &mut State) {
+    diff_viewer(s);
+    if let Some(view) = &mut s.diff_view {
+        view.selected_line = Some(crate::state::DiffLineSelection {
+            side: CommentSide::Right,
+            line: 86,
+        });
+        view.composer = Some(CommentComposer {
+            target: crate::comments::ThreadTarget::Line {
+                path: "src/Catalog.Api/Program.cs".into(),
+                side: CommentSide::Right,
+                line: 86,
+            },
+            reply: Some(crate::state::ThreadReply {
+                thread_id: 9_101,
+                parent_comment_id: 91_012,
+                parent_author: Some("Alex Morgan".into()),
+                parent_body: Some("Good catch — the health check registration moved down.".into()),
+            }),
+            text: rune::TextEdit::new(
+                "Thanks — I will keep the health check with the new registration.",
+            ),
+            posting: false,
+            error: None,
+        });
+    }
+}
+
+pub fn diff_viewer_comments_light(s: &mut State) {
+    diff_viewer_comments(s);
+    s.theme = ThemeChoice::Light;
+}
+
+pub fn diff_viewer_light(s: &mut State) {
+    diff_viewer(s);
+    s.theme = ThemeChoice::Light;
+}
+
+/// A repository-scoped PR detail in the light theme. Used for UX screenshots and detail-layout
+/// regression tests.
+pub fn pr_detail_light(s: &mut State) {
+    pr_detail(s);
+    s.theme = ThemeChoice::Light;
+}
+
+pub fn pr_detail_queue_collapsed(s: &mut State) {
+    pr_detail(s);
+    s.repo_pr_list_collapsed = true;
+}
+
+/// PR detail with the explicit complete/merge confirmation open.
+pub fn pr_merge(s: &mut State) {
+    pr_detail(s);
+    if let Some(detail) = s.pr_detail.as_mut() {
+        for policy in &mut detail.policies {
+            policy.status = "approved".into();
+        }
+    }
+    if let Some(pr) = catalog_pr() {
+        s.merge_form = Some(MergeForm {
+            pr,
+            strategy: MergeStrategy::Squash,
+            delete_source_branch: false,
+            bypass_policy: false,
+            bypass_reason: rune::TextEdit::default(),
+            busy: false,
+            error: None,
+        });
+    }
+}
+
+/// Linked Jira issues with the inline search collapsed, so the issue list is the card's focus.
+pub fn jira_linked(s: &mut State) {
+    jira_prs(s);
+    s.close_jira_link_search();
+}
+
+/// The inline Jira link search with representative results inside the linked-issues card.
+pub fn jira_link(s: &mut State) {
+    jira_prs(s);
+    if let Some(pr) = catalog_pr() {
+        let results = ["PROJ-41851", "PROJ-41053"]
+            .into_iter()
+            .filter_map(|key| s.jira_issues.get(key).cloned())
+            .collect();
+        s.jira_detail_open = true;
+        s.jira_link.pr_key = pr.key();
+        s.jira_link.query = rune::TextEdit::new("catalog");
+        s.jira_link.results = results;
+    }
+}
+
+/// The inline new-issue form filled in with a representative Story.
+pub fn jira_create(s: &mut State) {
+    jira_prs(s);
+    s.jira_detail_open = true;
+    s.cache_jira_project_metadata(
+        "PROJ",
+        JiraProjectMetadata {
+            components: vec!["Platform".into(), "Checkout".into(), "Catalog API".into()],
+            fix_versions: vec!["1.4.59".into(), "1.5.0".into(), "1.5.1".into()],
+            epics: vec![
+                JiraIssue {
+                    key: "PROJ-40000".into(),
+                    summary: "Catalog API foundations".into(),
+                    status: "In Progress".into(),
+                    status_category_key: "indeterminate".into(),
+                    status_category_name: "In Progress".into(),
+                    issue_type: "Epic".into(),
+                    assignee: Some("Marta Kovač".into()),
+                    priority: Some("High".into()),
+                    updated: ago(240),
+                    web_url: "https://contoso.atlassian.net/browse/PROJ-40000".into(),
+                    ..JiraIssue::default()
+                },
+                JiraIssue {
+                    key: "PROJ-40001".into(),
+                    summary: "Storefront performance".into(),
+                    status: "To Do".into(),
+                    status_category_key: "new".into(),
+                    status_category_name: "To Do".into(),
+                    issue_type: "Epic".into(),
+                    assignee: Some("Jonas Berg".into()),
+                    updated: ago(480),
+                    web_url: "https://contoso.atlassian.net/browse/PROJ-40001".into(),
+                    ..JiraIssue::default()
+                },
+            ],
+        },
+    );
+    s.open_jira_create_form();
+    if let Some(form) = s.jira_create.as_mut() {
+        form.project = "PROJ".into();
+        form.matched_project = Some("PROJ".into());
+        form.summary = rune::TextEdit::new("Catalog pagination cache warmup");
+        form.description = rune::TextEdit::new(
+            "Warm the catalog page cache after a deploy so the first pagination request is fast.",
+        );
+        form.selected_component = Some("Platform".into());
+        form.selected_fix_version = Some("1.4.59".into());
+    }
+    s.jira_user = Some(crate::jira::JiraUser {
+        account_id: "5b10ac8d82e05b22cc7d4ef5".into(),
+        display_name: "Alex Morgan".into(),
+        email: "alex@contoso.com".into(),
+        name: "alex".into(),
+    });
+}
+
+/// The opened PR with the ADO-style action menu visible.
+pub fn pr_actions_menu(s: &mut State) {
+    pr_detail(s);
+    if let Some(pr) = catalog_pr() {
+        s.pr_action_menu = Some(pr);
+    }
+}
+
+pub fn pr_detail(s: &mut State) {
+    jira_prs(s);
+    s.screen = Screen::Repositories;
+    if let Some(repo) = repos().into_iter().find(|repo| repo.name == "Catalog") {
+        s.selected_repo = Some(repo.key());
+        install_repo_overview(s, &repo);
+    }
+    s.repo_mode = RepoMode::PullRequests;
+    if let Some(pr) = catalog_pr() {
+        s.diff_stats.insert(
+            pr.key(),
+            DiffStats {
+                files: 118,
+                viewed: 2,
+                threads: 5,
+            },
+        );
+    }
+}
+
+pub fn jira_prs(s: &mut State) {
+    pull_requests(s);
+    s.jira.enabled = true;
+    s.jira_link.open = true;
+    s.jira_token = Some("fixture-token".into());
+    s.jira.base_url = rune::TextEdit::new("https://contoso.atlassian.net");
+    s.jira.email = rune::TextEdit::new("alex@contoso.com");
+    s.jira.projects = rune::TextEdit::new("PROJ");
+    for (key, summary, status, category, kind) in [
+        (
+            "PROJ-41851",
+            "Catalog pagination API",
+            "In Progress",
+            "indeterminate",
+            "Story",
+        ),
+        (
+            "PROJ-41053",
+            "Gateway timeout retries",
+            "Ready for QA",
+            "indeterminate",
+            "Bug",
+        ),
+        (
+            "PROJ-42007",
+            "Offline sync queue",
+            "In Review",
+            "indeterminate",
+            "Story",
+        ),
+        ("PROJ-40522", "SKU search filters", "Done", "done", "Story"),
+    ] {
+        s.jira_issues.insert(
+            key.into(),
+            JiraIssue {
+                key: key.into(),
+                summary: summary.into(),
+                status: status.into(),
+                status_category_key: category.into(),
+                status_category_name: category.into(),
+                issue_type: kind.into(),
+                assignee: Some("Alex Morgan".into()),
+                priority: Some("Medium".into()),
+                description: format!(
+                    "As a catalog operator I want {summary} so that storefront data stays consistent.\n\nAcceptance criteria: API, UI and tests are updated."
+                ),
+                fix_versions: vec!["1.4.59".into()],
+                components: vec!["Platform".into()],
+                epic: (key == "PROJ-41851").then(|| "PROJ-40000".into()),
+                updated: ago(120),
+                web_url: format!("https://contoso.atlassian.net/browse/{key}"),
+            },
+        );
+    }
+}
+
+pub fn shortcuts(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    s.shortcuts_open = true;
+}
+
+/// The command palette open on a realistic query, so the cached groups all contribute.
+pub fn palette(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    if let Some(repo) = repos().into_iter().find(|repo| repo.name == "Catalog") {
+        s.selected_repo = Some(repo.key());
+    }
+    s.open_palette();
+    s.palette = rune::TextEdit::new("catalog");
+}
+
+pub fn palette_light(s: &mut State) {
+    palette(s);
+    s.theme = ThemeChoice::Light;
+}
+
+/// An empty palette showing every command and a taste of each cached group.
+pub fn palette_empty(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    s.open_palette();
+}
+
+/// The Azure DevOps link form, pre-filled with a cached pull request URL.
+pub fn ado_link(s: &mut State) {
+    pull_requests(s);
+    s.close_pr();
+    s.link_form = AdoLinkForm {
+        open: true,
+        url: rune::TextEdit::new(
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915",
+        ),
+        ..AdoLinkForm::default()
+    };
+}
+
+/// The link form reporting a workspace error.
+pub fn ado_link_error(s: &mut State) {
+    ado_link(s);
+    s.link_form.error = Some(
+        "Repository Catalog is not synced. Select it in Workspace to open this pull request."
+            .into(),
+    );
+}
+
+/// The link form while a direct fetch is in flight.
+pub fn ado_link_loading(s: &mut State) {
+    ado_link(s);
+    s.link_form.busy = true;
+    s.link_form.pending = Some(crate::ado_link::AdoPrLink {
+        org_name: "contoso".into(),
+        org_url: CONTOSO.into(),
+        project: "Platform".into(),
+        repository: "Catalog".into(),
+        id: 31999,
+        web_url: "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31999".into(),
+    });
+}
+
+/// The link form in the light theme.
+pub fn ado_link_light(s: &mut State) {
+    ado_link(s);
+    s.theme = ThemeChoice::Light;
+}
+
+pub fn loading(s: &mut State) {
+    install(s);
+    s.snapshots.clear();
+    s.sync.in_flight = 3;
+    s.sync.last_synced = None;
+    s.screen = Screen::Dashboard;
+}
+
+/// Read-only live scene for development: `DEBRIDGE_LIVE=1 cargo run -- --scene live --snap live.png`.
+/// It reads from the REST API using the Azure CLI's default organization/project and never
+/// mutates anything.
+pub fn live(s: &mut State) {
+    if !live_base(s) {
+        return;
+    }
+    if let Some(pr) = s
+        .snapshots
+        .values()
+        .flat_map(|snap| snap.prs_open.iter())
+        .next()
+        .cloned()
+    {
+        let project_id = s.project_id(&pr.org_url, &pr.project);
+        let policies = s
+            .backend
+            .as_ref()
+            .and_then(|backend| {
+                backend
+                    .policies(&pr.org_url, &pr.project, &project_id, pr.id)
+                    .ok()
+            })
+            .unwrap_or_default();
+        s.screen = Screen::PullRequests;
+        s.selected_pr = Some(pr.key());
+        s.pr_detail = Some(PrDetail {
+            key: pr.key(),
+            policies,
+            loading: false,
+            error: None,
+        });
+    }
+}
+
+pub fn live_dashboard(s: &mut State) {
+    if live_base(s) {
+        s.screen = Screen::Dashboard;
+    }
+}
+
+pub fn live_repositories(s: &mut State) {
+    if live_base(s) {
+        s.screen = Screen::Repositories;
+        if let Some(repo) = s
+            .snapshots
+            .values()
+            .flat_map(|snap| snap.repos.iter())
+            .next()
+            .cloned()
+        {
+            s.select_repo(&repo);
+        }
+    }
+}
+
+pub fn live_pipelines(s: &mut State) {
+    if !live_base(s) {
+        return;
+    }
+    s.screen = Screen::Pipelines;
+}
+
+pub fn live_run(s: &mut State) {
+    if !live_base(s) {
+        return;
+    }
+    let run = s
+        .snapshots
+        .values()
+        .flat_map(|snap| snap.runs.iter())
+        .find(|run| run.failed())
+        .cloned();
+    if let Some(run) = run {
+        s.screen = Screen::Pipelines;
+        if let Some(backend) = &s.backend {
+            match backend.run_detail(&run.org_url, &run.project, run.id) {
+                Ok(detail) => {
+                    s.run_view = Some(RunView {
+                        key: run.key(),
+                        detail: Some(detail),
+                        loading: false,
+                        error: None,
+                        log: None,
+                    });
+                }
+                Err(err) => {
+                    s.run_view = Some(RunView {
+                        key: run.key(),
+                        loading: false,
+                        error: Some(err.message()),
+                        ..RunView::default()
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn live_base(s: &mut State) -> bool {
+    if std::env::var("DEBRIDGE_LIVE").is_err() {
+        dashboard(s);
+        return false;
+    }
+    let Some(backend) = crate::backend::Backend::detect() else {
+        error(s);
+        return false;
+    };
+    let env = crate::az::Az::probe_environment();
+    let Some(default_org) = env.default_org.clone() else {
+        error(s);
+        return false;
+    };
+    let Ok(org) = crate::az::normalize_org(&default_org) else {
+        error(s);
+        return false;
+    };
+    let mut projects = match backend.projects(&org.url) {
+        Ok(projects) => projects,
+        Err(err) => {
+            error(s);
+            s.sync.error = Some(err.message());
+            return false;
+        }
+    };
+    let chosen = env
+        .default_project
+        .clone()
+        .filter(|name| projects.iter().any(|p| &p.name == name))
+        .or_else(|| projects.first().map(|p| p.name.clone()));
+    for project in &mut projects {
+        project.selected = Some(&project.name) == chosen.as_ref();
+    }
+    let Some(project) = projects.iter().find(|p| p.selected).cloned() else {
+        error(s);
+        return false;
+    };
+
+    install(s);
+    s.env = env;
+    s.env_loading = false;
+    s.env_checked = true;
+    s.backend = Some(backend.clone());
+    s.expanded_orgs.insert(org.url.clone());
+    s.orgs = vec![org.clone()];
+    s.projects = projects;
+    s.selected = s
+        .projects
+        .iter()
+        .filter(|p| p.selected)
+        .map(Project::key)
+        .collect();
+    let snapshot = backend.snapshot(&org, &project);
+    s.sync.last_synced = Some(ago(0));
+    s.sync.error = snapshot.errors.first().cloned();
+    s.snapshots.clear();
+    s.snapshots.insert(
+        Snapshot::key(&snapshot.org_url, &snapshot.project),
+        snapshot,
+    );
+    s.favorites.clear();
+    s.recents.clear();
+    s.theme = ThemeChoice::Dark;
+    s.screen = Screen::Dashboard;
+    s.selected_pr = None;
+    s.pr_detail = None;
+    s.jira_detail_open = true;
+    s.org_form = OrgForm::reset();
+    s.confirm_remove_org = None;
+    true
+}
+
+/// Used by tests: the fixture snapshots must agree with the fixture project list.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::favorite_key;
+    use std::collections::HashSet;
+
+    #[test]
+    fn fixtures_cover_every_selected_project() {
+        let snaps = snapshots();
+        let projects = projects();
+        assert_eq!(snaps.len(), projects.len());
+        for project in &projects {
+            let snap = snaps
+                .iter()
+                .find(|s| s.project == project.name && s.org_url == project.org_url)
+                .expect("snapshot for project");
+            assert!(!snap.repos.is_empty());
+            assert!(!snap.prs_open.is_empty());
+        }
+    }
+
+    #[test]
+    fn favourite_keys_are_stable() {
+        let fav = fav("repo", "Platform", "repo-catalog", "Catalog");
+        assert_eq!(
+            fav.key(),
+            favorite_key("repo", CONTOSO, "Platform", "repo-catalog")
+        );
+        let chosen: HashSet<String> = ["Platform".to_string()].into_iter().collect();
+        assert!(chosen.contains("Platform"));
+    }
+}

@@ -1,0 +1,2044 @@
+//! Optional Jira Server / Data Center integration.
+//!
+//! Talks to the Jira REST API 8.2.0 (`/rest/api/2`) over HTTPS using HTTP Basic auth
+//! (`email:api_token`). Reads are `GET` requests. The only write this module can make is
+//! [`JiraClient::create_issue`], which posts a new issue after an explicit user action; there are
+//! no update, delete, transition or comment methods, and nothing in a render, refresh or test
+//! path calls the create method. The caller owns caching (SQLite); [`JiraClient`] is stateless
+//! apart from its HTTP connection pool and the in-memory auth header.
+//!
+//! Tokens live only in the platform credential store under [`CREDENTIAL_SERVICE`], keyed by the
+//! configured email. [`read_token`], [`write_token`] and [`delete_token`] block on that store and
+//! must be called off the UI thread.
+
+// The client intentionally exposes a small general read API (batch issues, JQL search) beyond
+// what the current screen uses.
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use regex::Regex;
+use reqwest::StatusCode;
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, RETRY_AFTER};
+use rune::credentials::Credentials;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::model::encode_component;
+
+/// Service name used in the platform credential store.
+pub const CREDENTIAL_SERVICE: &str = "dev.devbridge.jira";
+/// Jira Server / Data Center 8.2.0 exposes the stable REST API at `/rest/api/2`.
+pub const DEFAULT_API_VERSION: u8 = 2;
+/// `User-Agent` sent with every request.
+pub const USER_AGENT: &str = "DevBridge/0.1";
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const ISSUE_FIELDS: &str =
+    "summary,status,issuetype,assignee,priority,updated,description,fixVersions,components";
+/// At most this many issue requests are in flight at once.
+const MAX_PARALLEL_REQUESTS: usize = 4;
+/// Jira 8.2.0 returns at most 100 results per search page.
+const MAX_SEARCH_RESULTS: u32 = 100;
+
+/// One scoped worker's indexed issues, including a possible panic from `join`.
+type IssueBatch = std::thread::Result<Result<Vec<(usize, JiraIssue)>, JiraError>>;
+
+/// `PROJECT-123` style keys. Jira project keys are conventionally upper-case; keeping the
+/// detector case-sensitive prevents lower-case branch words such as `tokens-4` from looking
+/// like issue keys.
+static ISSUE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^A-Za-z0-9])([A-Z][A-Z0-9]{1,9})-([0-9]{1,9})(?:_|\b)")
+        .expect("valid issue key regex")
+});
+
+/// Connection settings. These contain no secret and are safe for the caller to persist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraConfig {
+    /// Site root such as `https://company.atlassian.net`, without an `/rest` suffix.
+    pub base_url: String,
+    /// The Jira account email used as the Basic auth username.
+    pub email: String,
+    /// REST API version; defaults to [`DEFAULT_API_VERSION`]. `0` also means the default.
+    pub api_version: u8,
+}
+
+impl Default for JiraConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            email: String::new(),
+            api_version: DEFAULT_API_VERSION,
+        }
+    }
+}
+
+impl JiraConfig {
+    pub fn new(base_url: impl Into<String>, email: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            email: email.into(),
+            api_version: DEFAULT_API_VERSION,
+        }
+    }
+
+    pub fn with_api_version(mut self, api_version: u8) -> Self {
+        self.api_version = api_version;
+        self
+    }
+}
+
+/// An issue as DevBridge renders and caches it. Timestamps stay in Jira's wire format.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraIssue {
+    pub key: String,
+    pub summary: String,
+    /// Status name, such as `In Progress`.
+    pub status: String,
+    /// Status category key, such as `indeterminate`.
+    pub status_category_key: String,
+    /// Status category name, such as `In Progress`.
+    pub status_category_name: String,
+    pub issue_type: String,
+    pub assignee: Option<String>,
+    pub priority: Option<String>,
+    /// Jira's description, plain text (Jira wiki markup or flattened ADF).
+    #[serde(default)]
+    pub description: String,
+    /// Names of the `fixVersions` entries.
+    #[serde(default)]
+    pub fix_versions: Vec<String>,
+    /// Names of the Jira `components` entries, used to scope the Platform release view.
+    #[serde(default)]
+    pub components: Vec<String>,
+    /// The Epic Link issue key, when the issue has one.
+    #[serde(default)]
+    pub epic: Option<String>,
+    /// Jira's `updated` timestamp normalized to RFC 3339, such as
+    /// `2026-11-20T09:14:00.000+00:00`, so [`crate::model::parse_time`] understands it.
+    pub updated: String,
+    /// `{base_url}/browse/{key}`.
+    pub web_url: String,
+}
+
+/// The account behind the configured token, as returned by `/myself`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraUser {
+    /// Jira Cloud account id. Empty on Jira Server / Data Center.
+    #[serde(default)]
+    pub account_id: String,
+    pub display_name: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// The standard issue types DevBridge offers when creating an issue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JiraIssueType {
+    #[default]
+    Story,
+    Task,
+    Bug,
+}
+
+impl JiraIssueType {
+    pub const ALL: [JiraIssueType; 3] = [Self::Story, Self::Task, Self::Bug];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            JiraIssueType::Story => "Story",
+            JiraIssueType::Task => "Task",
+            JiraIssueType::Bug => "Bug",
+        }
+    }
+
+    /// Stable lower-case suffix for UI element keys.
+    pub fn key(self) -> &'static str {
+        match self {
+            JiraIssueType::Story => "story",
+            JiraIssueType::Task => "task",
+            JiraIssueType::Bug => "bug",
+        }
+    }
+}
+
+/// The assignee identity accepted by the Jira create endpoint. Jira Cloud requires `accountId`;
+/// Jira Server / Data Center only knows the user name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JiraAssignee {
+    AccountId(String),
+    Name(String),
+}
+
+impl JiraAssignee {
+    /// Prefer the Cloud account id, then fall back to the Server user name.
+    pub fn from_user(user: &JiraUser) -> Option<Self> {
+        let account_id = user.account_id.trim();
+        if !account_id.is_empty() {
+            return Some(JiraAssignee::AccountId(account_id.to_string()));
+        }
+        let name = user.name.trim();
+        (!name.is_empty()).then(|| JiraAssignee::Name(name.to_string()))
+    }
+
+    pub fn body(&self) -> Value {
+        match self {
+            JiraAssignee::AccountId(account_id) => json!({ "accountId": account_id }),
+            JiraAssignee::Name(name) => json!({ "name": name }),
+        }
+    }
+}
+
+/// The selectable project metadata used by the inline create form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JiraProjectMetadata {
+    pub components: Vec<String>,
+    pub fix_versions: Vec<String>,
+    /// Epics available in the project, used by the create form's searchable selector.
+    pub epics: Vec<JiraIssue>,
+}
+
+/// Everything the user selected in the inline create form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JiraIssueDraft {
+    pub project_key: String,
+    pub issue_type: JiraIssueType,
+    pub summary: String,
+    pub description: String,
+    pub components: Vec<String>,
+    pub fix_versions: Vec<String>,
+    /// Optional Epic Link key selected in the create form.
+    pub epic: Option<String>,
+}
+
+impl JiraIssueDraft {
+    pub fn new(
+        project_key: impl Into<String>,
+        issue_type: JiraIssueType,
+        summary: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_key: project_key.into(),
+            issue_type,
+            summary: summary.into(),
+            description: description.into(),
+            components: Vec::new(),
+            fix_versions: Vec::new(),
+            epic: None,
+        }
+    }
+
+    pub fn with_selections(mut self, components: Vec<String>, fix_versions: Vec<String>) -> Self {
+        self.components = components;
+        self.fix_versions = fix_versions;
+        self
+    }
+
+    pub fn with_epic(mut self, epic: Option<String>) -> Self {
+        self.epic = epic.filter(|key| !key.trim().is_empty());
+        self
+    }
+
+    /// Required fields are a project, one of the three issue types and a summary. The assignee
+    /// is always the authenticated user and is therefore not part of the draft.
+    pub fn validate(&self) -> Result<(), JiraError> {
+        if self.project_key.trim().is_empty() {
+            return Err(JiraError::Config(
+                "Choose a Jira project before creating an issue.".into(),
+            ));
+        }
+        if self.summary.trim().is_empty() {
+            return Err(JiraError::Config(
+                "Add a summary before creating a Jira issue.".into(),
+            ));
+        }
+        if self.summary.chars().count() > 255 {
+            return Err(JiraError::Config(
+                "Keep the Jira summary under 255 characters.".into(),
+            ));
+        }
+        validate_project_key(&self.project_key)?;
+        Ok(())
+    }
+}
+
+/// Build the `POST /rest/api/2/issue` body. Kept pure so request-shape tests never touch Jira.
+pub fn create_issue_body(draft: &JiraIssueDraft, assignee: &JiraAssignee) -> Value {
+    create_issue_body_with_epic(draft, assignee, None)
+}
+
+/// Build the POST body with the discovered Epic Link custom field. The field id comes from
+/// `/rest/api/2/field`; when the project does not expose it, a selected epic is rejected before
+/// the write.
+pub fn create_issue_body_with_epic(
+    draft: &JiraIssueDraft,
+    assignee: &JiraAssignee,
+    epic_field: Option<&str>,
+) -> Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert("project".into(), json!({ "key": draft.project_key.trim() }));
+    fields.insert(
+        "issuetype".into(),
+        json!({ "name": draft.issue_type.name() }),
+    );
+    fields.insert("summary".into(), json!(draft.summary.trim()));
+    if !draft.description.trim().is_empty() {
+        fields.insert("description".into(), json!(draft.description.trim()));
+    }
+    let components = selected_names(&draft.components);
+    if !components.is_empty() {
+        fields.insert("components".into(), json!(components));
+    }
+    let fix_versions = selected_names(&draft.fix_versions);
+    if !fix_versions.is_empty() {
+        fields.insert("fixVersions".into(), json!(fix_versions));
+    }
+    if let (Some(field), Some(epic)) = (
+        epic_field.map(str::trim).filter(|field| !field.is_empty()),
+        draft
+            .epic
+            .as_deref()
+            .map(str::trim)
+            .filter(|epic| !epic.is_empty()),
+    ) {
+        fields.insert(field.to_string(), json!(epic));
+    }
+    fields.insert("assignee".into(), assignee.body());
+    json!({ "fields": fields })
+}
+
+fn selected_names(values: &[String]) -> Vec<Value> {
+    let mut names: Vec<&str> = values
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| json!({ "name": name }))
+        .collect()
+}
+
+fn validate_project_key(project_key: &str) -> Result<(), JiraError> {
+    let project_key = project_key.trim();
+    if project_key.is_empty()
+        || project_key.chars().count() > 32
+        || project_key
+            .chars()
+            .any(|ch| ch.is_whitespace() || !(ch.is_ascii_alphanumeric() || ch == '_'))
+    {
+        return Err(JiraError::Config(format!(
+            "`{project_key}` is not a valid Jira project key."
+        )));
+    }
+    Ok(())
+}
+
+/// Failures are already user-facing through [`JiraError::message`]. No variant includes the API
+/// token or the Authorization header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JiraError {
+    /// No site URL, email or token has been supplied yet.
+    NotConfigured(String),
+    /// The server answered 401 or 403.
+    Unauthorized(String),
+    /// The server answered 404.
+    NotFound(String),
+    /// The server answered 429; `retry_after` is the numeric `Retry-After` header, if any.
+    RateLimited { retry_after: Option<u64> },
+    /// Jira answered 400 or 422, typically with per-field validation messages.
+    Rejected(String),
+    /// The request exceeded the 20 second timeout.
+    Timeout(String),
+    /// Any other HTTP or transport failure.
+    Http(String),
+    /// A successful response could not be decoded.
+    Parse(String),
+    /// Invalid connection settings or issue key.
+    Config(String),
+}
+
+impl JiraError {
+    /// A sentence suitable for a banner or toast. Never contains the API token.
+    pub fn message(&self) -> String {
+        match self {
+            JiraError::NotConfigured(detail) => {
+                if detail.is_empty() {
+                    "Jira is not configured. Add the site URL, email and API token in Settings."
+                        .into()
+                } else {
+                    detail.clone()
+                }
+            }
+            JiraError::Unauthorized(detail) => with_detail(
+                "Jira rejected the credentials. Check the email and API token, and that the account can view the issue.",
+                detail,
+            ),
+            JiraError::NotFound(detail) => with_detail(
+                "The Jira issue was not found, or this account cannot view it.",
+                detail,
+            ),
+            JiraError::RateLimited { retry_after } => match retry_after {
+                Some(seconds) => {
+                    format!("Jira is rate limiting requests. Try again in {seconds}s.")
+                }
+                None => "Jira is rate limiting requests. Try again later.".into(),
+            },
+            JiraError::Rejected(detail) => with_detail(
+                "Jira rejected the request. Check the project, issue type and fix version.",
+                detail,
+            ),
+            JiraError::Timeout(detail) => with_detail(
+                "Jira took too long to respond. Check the site URL and network connection.",
+                detail,
+            ),
+            JiraError::Http(detail) => {
+                if detail.is_empty() {
+                    "The request to Jira failed.".into()
+                } else {
+                    detail.clone()
+                }
+            }
+            JiraError::Parse(detail) => with_detail(
+                "Jira returned a response DevBridge could not read. Check that the site URL points at Jira.",
+                detail,
+            ),
+            JiraError::Config(detail) => {
+                if detail.is_empty() {
+                    "The Jira settings are not valid.".into()
+                } else {
+                    detail.clone()
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for JiraError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for JiraError {}
+
+/// A Jira client. Reads are `GET` requests; [`create_issue`](Self::create_issue) is the only
+/// write and must only run from an explicit user action. Cheap to clone; clones share the HTTP
+/// connection pool.
+///
+/// The token is only kept as a derived Basic auth header and is redacted from `Debug`.
+/// Construction validates the site URL and requires HTTPS.
+#[derive(Clone)]
+pub struct JiraClient {
+    base_url: String,
+    email: String,
+    api_version: u8,
+    http: Client,
+    authorization: String,
+    epic_field: Arc<Mutex<Option<Option<String>>>>,
+}
+
+impl fmt::Debug for JiraClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JiraClient")
+            .field("base_url", &self.base_url)
+            .field("email", &self.email)
+            .field("api_version", &self.api_version)
+            .field("authorization", &"<redacted>")
+            .finish()
+    }
+}
+
+impl JiraClient {
+    /// Build a client from settings and an in-memory API token.
+    ///
+    /// The token is never persisted here; use [`write_token`] for that. The base URL must use
+    /// `https` and is trimmed of trailing slashes.
+    pub fn new(config: &JiraConfig, api_token: impl AsRef<str>) -> Result<JiraClient, JiraError> {
+        let base_url = normalize_base_url(&config.base_url)?;
+        let email = config.email.trim();
+        if email.is_empty() {
+            return Err(JiraError::NotConfigured(
+                "Add the email address for the Jira account.".into(),
+            ));
+        }
+        let token = api_token.as_ref().trim();
+        if token.is_empty() {
+            return Err(JiraError::NotConfigured("Add a Jira API token.".into()));
+        }
+        let api_version = if config.api_version == 0 {
+            DEFAULT_API_VERSION
+        } else {
+            config.api_version
+        };
+        let http = Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .gzip(true)
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|err| {
+                JiraError::Config(format!("Could not prepare the Jira HTTP client: {err}"))
+            })?;
+
+        Ok(JiraClient {
+            base_url,
+            email: email.to_string(),
+            api_version,
+            http,
+            authorization: basic_auth_header(email, token),
+            epic_field: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Convenience constructor when the caller is not keeping a [`JiraConfig`] around.
+    pub fn from_parts(
+        base_url: &str,
+        email: &str,
+        api_token: &str,
+    ) -> Result<JiraClient, JiraError> {
+        Self::new(&JiraConfig::new(base_url, email), api_token)
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    pub fn api_version(&self) -> u8 {
+        self.api_version
+    }
+
+    /// The non-secret settings, suitable for saving by the caller.
+    pub fn config(&self) -> JiraConfig {
+        JiraConfig {
+            base_url: self.base_url.clone(),
+            email: self.email.clone(),
+            api_version: self.api_version,
+        }
+    }
+
+    /// `GET /rest/api/2/myself`; a cheap credentials check.
+    pub fn test_connection(&self) -> Result<JiraUser, JiraError> {
+        let value = self.get_json("myself", &[])?;
+        Ok(parse_user(&value))
+    }
+
+    /// `GET /rest/api/2/issue/{key}` with only the fields DevBridge renders.
+    pub fn issue(&self, key: &str) -> Result<JiraIssue, JiraError> {
+        let key = normalize_issue_key(key)?;
+        let path = format!("issue/{}", encode_component(&key));
+        let epic_field = self.epic_field();
+        let fields = match &epic_field {
+            Some(field) => format!("{ISSUE_FIELDS},{field}"),
+            None => ISSUE_FIELDS.to_string(),
+        };
+        let value = self.get_json(&path, &[("fields", fields.as_str())])?;
+        Ok(parse_issue_with_epic(
+            &value,
+            &self.base_url,
+            epic_field.as_deref(),
+        ))
+    }
+
+    /// The custom field holding the Epic Link, discovered once from `/rest/api/2/field`.
+    fn epic_field(&self) -> Option<String> {
+        if let Ok(cache) = self.epic_field.lock()
+            && let Some(field) = &*cache
+        {
+            return field.clone();
+        }
+        let found = self.get_json("field", &[]).ok().and_then(|value| {
+            value.as_array().and_then(|fields| {
+                fields.iter().find_map(|field| {
+                    let name = text(field, "name");
+                    let custom = field
+                        .get("schema")
+                        .map(|schema| text(schema, "custom"))
+                        .unwrap_or_default();
+                    let is_epic = name.eq_ignore_ascii_case("Epic Link")
+                        || custom.eq_ignore_ascii_case("com.pyxis.greenhopper.jira:gh-epic-link")
+                        || custom.to_ascii_lowercase().contains("gh-epic-link");
+                    is_epic
+                        .then(|| text(field, "id"))
+                        .filter(|id| !id.is_empty())
+                })
+            })
+        });
+        if let Ok(mut cache) = self.epic_field.lock() {
+            *cache = Some(found.clone());
+        }
+        found
+    }
+
+    /// Fetch several issues, de-duplicating keys and keeping the caller's order.
+    ///
+    /// Uses one request per unique key with at most `MAX_PARALLEL_REQUESTS` in flight. Keys
+    /// that are not shaped like Jira keys and issues answered with 404 are skipped so one stale
+    /// PR reference cannot fail the whole batch; any other error aborts the batch. This is
+    /// read-only and the caller is responsible for caching the result.
+    pub fn issues(&self, keys: &[String]) -> Result<Vec<JiraIssue>, JiraError> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for key in keys {
+            let Ok(key) = normalize_issue_key(key) else {
+                continue;
+            };
+            if seen.insert(key.clone()) {
+                unique.push(key);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let workers = unique.len().min(MAX_PARALLEL_REQUESTS);
+        let chunk_size = unique.len().div_ceil(workers);
+        let results: Vec<IssueBatch> = std::thread::scope(|scope| {
+            let handles: Vec<_> = unique
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_index, chunk)| {
+                    scope.spawn(move || {
+                        let mut found = Vec::with_capacity(chunk.len());
+                        for (offset, key) in chunk.iter().enumerate() {
+                            match self.issue(key) {
+                                Ok(issue) => {
+                                    found.push((chunk_index * chunk_size + offset, issue));
+                                }
+                                Err(JiraError::NotFound(_)) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Ok(found)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join()).collect()
+        });
+
+        let mut found = Vec::new();
+        for result in results {
+            match result {
+                Ok(Ok(mut issues)) => found.append(&mut issues),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(JiraError::Http(
+                        "A Jira request worker stopped unexpectedly.".into(),
+                    ));
+                }
+            }
+        }
+        found.sort_by_key(|(index, _)| *index);
+        Ok(found.into_iter().map(|(_, issue)| issue).collect())
+    }
+
+    /// `GET /rest/api/2/search` with a URL-encoded JQL query.
+    ///
+    /// `max` is clamped to 1..=`MAX_SEARCH_RESULTS`. An empty query returns no issues without
+    /// a request. This is read-only and intended for future project-wide views.
+    pub fn search(&self, jql: &str, max: u32) -> Result<Vec<JiraIssue>, JiraError> {
+        let jql = jql.trim();
+        if jql.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max = max.clamp(1, MAX_SEARCH_RESULTS);
+        let max_text = max.to_string();
+        let epic_field = self.epic_field();
+        let fields = match &epic_field {
+            Some(field) => format!("{ISSUE_FIELDS},{field}"),
+            None => ISSUE_FIELDS.to_string(),
+        };
+        let value = self.get_json(
+            "search",
+            &[
+                ("jql", jql),
+                ("maxResults", &max_text),
+                ("fields", fields.as_str()),
+            ],
+        )?;
+        Ok(parse_search_with_epic(
+            &value,
+            &self.base_url,
+            epic_field.as_deref(),
+        ))
+    }
+
+    /// Epics available in a project, used by the create form's searchable selector.
+    pub fn epics(&self, project_key: &str) -> Result<Vec<JiraIssue>, JiraError> {
+        validate_project_key(project_key)?;
+        let jql = format!(
+            "project = \"{}\" AND issuetype = Epic ORDER BY summary ASC",
+            project_key.trim()
+        );
+        self.search(&jql, MAX_SEARCH_RESULTS)
+    }
+
+    /// `GET /rest/api/2/project/{key}/components`, `/versions` and the project's epics.
+    /// Read-only project metadata for the inline create form; archived versions are omitted.
+    pub fn project_metadata(&self, project_key: &str) -> Result<JiraProjectMetadata, JiraError> {
+        validate_project_key(project_key)?;
+        let project = encode_component(project_key.trim());
+        let components = self.get_json(&format!("project/{project}/components"), &[])?;
+        let versions = self.get_json(&format!("project/{project}/versions"), &[])?;
+        let mut metadata = parse_project_metadata(&components, &versions);
+        metadata.epics = self.epics(project_key).unwrap_or_default();
+        Ok(metadata)
+    }
+
+    /// `POST /rest/api/2/issue` for an explicit, user-initiated issue creation.
+    ///
+    /// The assignee is always the authenticated `/myself` account: Jira Cloud uses `accountId`,
+    /// Jira Server / Data Center falls back to `name`. After Jira accepts the issue the client
+    /// tries one normal read so the card gets the real status; if that read fails, a locally
+    /// composed issue is returned because the creation itself already succeeded.
+    pub fn create_issue(
+        &self,
+        draft: &JiraIssueDraft,
+        user: &JiraUser,
+    ) -> Result<JiraIssue, JiraError> {
+        draft.validate()?;
+        let assignee = JiraAssignee::from_user(user).ok_or_else(|| {
+            JiraError::Config(
+                "Jira did not return an accountId or user name for the current account. Check that /myself is available for this token."
+                    .into(),
+            )
+        })?;
+        let epic_field = self.epic_field();
+        if draft
+            .epic
+            .as_deref()
+            .is_some_and(|epic| !epic.trim().is_empty())
+            && epic_field.is_none()
+        {
+            return Err(JiraError::Config(
+                "This Jira project does not expose an Epic Link field.".into(),
+            ));
+        }
+        let body = create_issue_body_with_epic(draft, &assignee, epic_field.as_deref());
+        let value = self.post_json("issue", &body)?;
+        let key = text(&value, "key").trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return Err(JiraError::Parse(
+                "Jira accepted the issue but did not return its key.".into(),
+            ));
+        }
+        match self.issue(&key) {
+            Ok(issue) => Ok(issue),
+            Err(_) => Ok(issue_from_draft(&self.base_url, &key, draft, user)),
+        }
+    }
+
+    fn post_json(&self, path: &str, body: &Value) -> Result<Value, JiraError> {
+        let url = endpoint_url(&self.base_url, self.api_version, path, &[]);
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, &self.authorization)
+            .header(ACCEPT, "application/json")
+            .json(body)
+            .send()
+            .map_err(map_request_error)?;
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let body = response.text().map_err(map_request_error)?;
+        if !status.is_success() {
+            return Err(error_for_status(status, retry_after, &body));
+        }
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&body).map_err(|err| JiraError::Parse(err.to_string()))
+    }
+
+    fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, JiraError> {
+        let url = endpoint_url(&self.base_url, self.api_version, path, query);
+        let response = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, &self.authorization)
+            .header(ACCEPT, "application/json")
+            .send()
+            .map_err(map_request_error)?;
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let body = response.text().map_err(map_request_error)?;
+        if !status.is_success() {
+            return Err(error_for_status(status, retry_after, &body));
+        }
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&body).map_err(|err| JiraError::Parse(err.to_string()))
+    }
+}
+
+/// Read the saved API token for `email`.
+///
+/// Blocking: the platform credential store may show an unlock or access prompt, so call this
+/// off the UI thread. Returns `Ok(None)` when nothing is stored or the stored credential belongs
+/// to a different account; change the account by writing a new token.
+pub fn read_token(email: &str) -> Result<Option<String>, JiraError> {
+    let email = email.trim();
+    if email.is_empty() {
+        return Ok(None);
+    }
+    let credential = Credentials::system()
+        .read(CREDENTIAL_SERVICE)
+        .map_err(|err| {
+            JiraError::Config(format!(
+                "Could not read the Jira token from the system credential store: {err}"
+            ))
+        })?;
+    let Some(credential) = credential else {
+        return Ok(None);
+    };
+    if credential.account() != email {
+        return Ok(None);
+    }
+    let token = std::str::from_utf8(credential.secret()).map_err(|_| {
+        JiraError::Config("The saved Jira token is not valid UTF-8. Save it again.".into())
+    })?;
+    Ok(Some(token.to_string()))
+}
+
+/// Save `token` for `email` in the platform credential store, replacing any previous token.
+///
+/// Blocking: call off the UI thread. Surrounding whitespace is trimmed. Tokens are never written
+/// to SQLite or anywhere else by this module.
+pub fn write_token(email: &str, token: &str) -> Result<(), JiraError> {
+    let email = email.trim();
+    let token = token.trim();
+    if email.is_empty() {
+        return Err(JiraError::NotConfigured(
+            "Add the email address for the Jira account.".into(),
+        ));
+    }
+    if token.is_empty() {
+        return Err(JiraError::NotConfigured("Add a Jira API token.".into()));
+    }
+    Credentials::system()
+        .write(CREDENTIAL_SERVICE, email, token.as_bytes())
+        .map_err(|err| {
+            JiraError::Config(format!(
+                "Could not save the Jira token in the system credential store: {err}"
+            ))
+        })
+}
+
+/// Remove the saved Jira credential. Nothing stored is not an error.
+///
+/// Blocking: call off the UI thread. The credential store keys by service, so this clears the
+/// token for whichever account was saved.
+pub fn delete_token() -> Result<(), JiraError> {
+    Credentials::system()
+        .delete(CREDENTIAL_SERVICE)
+        .map_err(|err| {
+            JiraError::Config(format!(
+                "Could not remove the Jira token from the system credential store: {err}"
+            ))
+        })
+}
+
+/// Find `PROJECT-1234` keys in free text (PR titles, branch names), upper-cased and de-duplicated
+/// in first-seen order. Matching is heuristic: anything shaped like a Jira key, including some
+/// non-Jira identifiers such as `UTF-8`, will be returned.
+pub fn extract_keys(text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for found in ISSUE_KEY.captures_iter(text) {
+        let Some(project) = found.get(1) else {
+            continue;
+        };
+        let Some(number) = found.get(2) else {
+            continue;
+        };
+        let key = format!("{}-{}", project.as_str(), number.as_str()).to_ascii_uppercase();
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Like [`extract_keys`], but only keeps keys whose project appears in `projects`
+/// (case-insensitive). An empty project list yields no keys.
+pub fn extract_keys_for(text: &str, projects: &[String]) -> Vec<String> {
+    let wanted: HashSet<String> = projects
+        .iter()
+        .map(|project| project.trim().to_ascii_uppercase())
+        .filter(|project| !project.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    extract_keys(text)
+        .into_iter()
+        .filter(|key| {
+            key.split_once('-')
+                .is_some_and(|(project, _)| wanted.contains(project))
+        })
+        .collect()
+}
+
+/// Keys mentioned by a pull request title or its source branch, title first.
+pub fn pr_keys(title: &str, source_branch: &str) -> Vec<String> {
+    extract_keys(&format!("{title}\n{source_branch}"))
+}
+
+/// The Summary prefix used when the PR-detail Jira create form opens.
+///
+/// Repositories are named by their API area, so the convention is `<Area>Api: `:
+/// a leading `Ids` team token is dropped (`Ids Sales`, `IDS Sales` and `ids-sales` all become
+/// `SalesApi: `), separators are collapsed and each remaining word is capitalized, and an
+/// existing trailing `Api` is kept rather than doubled (`GatewayApi: `). Any other repository
+/// name gets the suffix, so `Catalog` becomes `CatalogApi: `. Empty names and names made only of
+/// separators have no prefix. The trailing space is part of the prefix so typing continues the
+/// summary immediately.
+pub fn summary_prefix_for_repo(repo_name: &str) -> Option<String> {
+    let words: Vec<&str> = repo_name
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let words = match words.as_slice() {
+        [] => return None,
+        [first, rest @ ..] if first.eq_ignore_ascii_case("ids") && !rest.is_empty() => rest,
+        all => all,
+    };
+    let mut name: String = words.iter().map(|word| capitalize_first(word)).collect();
+    if !name.to_ascii_lowercase().ends_with("api") {
+        name.push_str("Api");
+    }
+    Some(format!("{name}: "))
+}
+
+/// Uppercase the first character and leave the rest of the word as entered, so repository names
+/// such as `GatewayApi` keep their internal capitalization.
+fn capitalize_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// JQL for the bounded PR issue-link autocomplete. Exact issue keys use the key field;
+/// arbitrary text uses Jira's full-text `text` field, covering summary, description and
+/// comments. Each word is a separate bounded prefix clause so multi-word searches do not need
+/// an exact phrase match. Configured project keys narrow the result set when present.
+pub fn link_search_jql(query: &str, projects: &[String]) -> String {
+    let query = query.trim();
+    if query.is_empty() {
+        return String::new();
+    }
+    let key_match = extract_keys(query)
+        .into_iter()
+        .find(|key| key.eq_ignore_ascii_case(query));
+    let search = match key_match {
+        Some(key) => format!("key = \"{key}\""),
+        None => {
+            let clauses: Vec<String> = query
+                .split_whitespace()
+                .filter_map(clean_search_term)
+                .take(8)
+                .map(|term| {
+                    format!(
+                        "text ~ \"{}*\"",
+                        term.replace('\\', "\\\\").replace('"', "\\\"")
+                    )
+                })
+                .collect();
+            if clauses.is_empty() {
+                return String::new();
+            }
+            if clauses.len() == 1 {
+                clauses[0].clone()
+            } else {
+                format!("({})", clauses.join(" AND "))
+            }
+        }
+    };
+    let projects: Vec<String> = projects
+        .iter()
+        .map(|project| project.trim().to_ascii_uppercase())
+        .filter(|project| !project.is_empty())
+        .collect();
+    if projects.is_empty() {
+        format!("{search} ORDER BY updated DESC")
+    } else {
+        format!(
+            "project in ({}) AND {search} ORDER BY updated DESC",
+            projects.join(", ")
+        )
+    }
+}
+
+/// Strip punctuation that users naturally type around search terms. Quotes are escaped rather
+/// than kept when they occur inside a word; a term that is only punctuation disappears.
+fn clean_search_term(term: &str) -> Option<String> {
+    let term = term.trim_matches(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | ';'
+                    | ':'
+                    | '.'
+                    | '!'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '/'
+                    | '"'
+            )
+    });
+    let term = term.trim_end_matches('*');
+    (!term.is_empty()).then(|| term.to_string())
+}
+
+/// `{base}/browse/{key}`.
+fn issue_web_url(base_url: &str, key: &str) -> String {
+    format!("{}/browse/{key}", base_url.trim_end_matches('/'))
+}
+
+fn endpoint_url(base_url: &str, api_version: u8, path: &str, query: &[(&str, &str)]) -> String {
+    let mut url = format!(
+        "{}/rest/api/{}/{}",
+        base_url.trim_end_matches('/'),
+        api_version,
+        path.trim_start_matches('/')
+    );
+    if !query.is_empty() {
+        url.push('?');
+        for (index, (key, value)) in query.iter().enumerate() {
+            if index > 0 {
+                url.push('&');
+            }
+            url.push_str(&encode_component(key));
+            url.push('=');
+            url.push_str(&encode_component(value));
+        }
+    }
+    url
+}
+
+fn normalize_base_url(input: &str) -> Result<String, JiraError> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(JiraError::NotConfigured(
+            "Add the Jira site URL, for example https://company.atlassian.net.".into(),
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|_| {
+        JiraError::Config(
+            "The Jira site URL is not a valid URL. Use https://company.atlassian.net.".into(),
+        )
+    })?;
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            return Err(JiraError::Config(
+                "Jira must use https://. DevBridge will not send an API token over plain HTTP."
+                    .into(),
+            ));
+        }
+        _ => {
+            return Err(JiraError::Config(
+                "The Jira site URL must start with https://.".into(),
+            ));
+        }
+    }
+    if url.host_str().is_none() {
+        return Err(JiraError::Config(
+            "The Jira site URL does not name a host.".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(JiraError::Config(
+            "Remove the username and password from the Jira site URL; use the email and API token fields instead."
+                .into(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(JiraError::Config(
+            "The Jira site URL cannot include a query or fragment.".into(),
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+fn normalize_issue_key(key: &str) -> Result<String, JiraError> {
+    let key = key.trim().to_ascii_uppercase();
+    let valid = ISSUE_KEY
+        .find(&key)
+        .is_some_and(|found| found.start() == 0 && found.end() == key.len());
+    if valid {
+        Ok(key)
+    } else {
+        Err(JiraError::Config(format!(
+            "`{key}` is not a Jira issue key such as PROJ-1234."
+        )))
+    }
+}
+
+/// Basic auth for `email:api_token`. The returned header is redacted from [`JiraClient`] debug
+/// output and never appears in errors.
+fn basic_auth_header(email: &str, api_token: &str) -> String {
+    let encoded = STANDARD.encode(format!("{email}:{api_token}").as_bytes());
+    format!("Basic {encoded}")
+}
+
+fn parse_issue(value: &Value, base_url: &str) -> JiraIssue {
+    parse_issue_with_epic(value, base_url, None)
+}
+
+fn parse_issue_with_epic(value: &Value, base_url: &str, epic_field: Option<&str>) -> JiraIssue {
+    let fields = value.get("fields").unwrap_or(&Value::Null);
+    let status = fields.get("status").unwrap_or(&Value::Null);
+    let category = status.get("statusCategory").unwrap_or(&Value::Null);
+    let key = text(value, "key");
+    let web_url = issue_web_url(base_url, &key);
+    JiraIssue {
+        key,
+        summary: text(fields, "summary"),
+        status: text(status, "name"),
+        status_category_key: text(category, "key"),
+        status_category_name: text(category, "name"),
+        issue_type: fields
+            .get("issuetype")
+            .map(|issue_type| text(issue_type, "name"))
+            .unwrap_or_default(),
+        assignee: fields
+            .get("assignee")
+            .and_then(|assignee| opt_text(assignee, "displayName")),
+        priority: fields
+            .get("priority")
+            .and_then(|priority| opt_text(priority, "name")),
+        description: description_text(fields.get("description").unwrap_or(&Value::Null)),
+        fix_versions: fields
+            .get("fixVersions")
+            .and_then(Value::as_array)
+            .map(|versions| {
+                versions
+                    .iter()
+                    .map(|version| text(version, "name"))
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        components: fields
+            .get("components")
+            .and_then(Value::as_array)
+            .map(|components| {
+                components
+                    .iter()
+                    .map(|component| text(component, "name"))
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        epic: epic_field
+            .and_then(|field| fields.get(field))
+            .and_then(epic_key),
+        updated: normalize_updated(&text(fields, "updated")),
+        web_url,
+    }
+}
+
+fn epic_key(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// Jira Server returns a wiki-markup string; newer instances may return ADF JSON. Keep both
+/// readable as plain text for the narrow detail pane.
+fn description_text(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.trim().to_string();
+    }
+    fn walk(value: &Value, out: &mut String) {
+        if let Some(text) = value.get("text").and_then(Value::as_str) {
+            out.push_str(text);
+        }
+        if let Some(content) = value.get("content").and_then(Value::as_array) {
+            for child in content {
+                walk(child, out);
+                if child.get("type").and_then(Value::as_str) == Some("paragraph") {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(value, &mut out);
+    out.trim().to_string()
+}
+
+fn parse_user(value: &Value) -> JiraUser {
+    JiraUser {
+        account_id: text(value, "accountId"),
+        display_name: text(value, "displayName"),
+        email: text(value, "emailAddress"),
+        name: text(value, "name"),
+    }
+}
+
+/// The local view of a just-created issue when the follow-up detail read fails. The key, fields
+/// and assignee are known from the successful POST; the status is left empty until Jira answers.
+fn issue_from_draft(
+    base_url: &str,
+    key: &str,
+    draft: &JiraIssueDraft,
+    user: &JiraUser,
+) -> JiraIssue {
+    let assignee = user.display_name.trim();
+    JiraIssue {
+        key: key.to_string(),
+        summary: draft.summary.trim().to_string(),
+        status: String::new(),
+        status_category_key: String::new(),
+        status_category_name: String::new(),
+        issue_type: draft.issue_type.name().to_string(),
+        assignee: (!assignee.is_empty()).then(|| assignee.to_string()),
+        priority: None,
+        description: draft.description.trim().to_string(),
+        fix_versions: draft.fix_versions.clone(),
+        components: draft.components.clone(),
+        epic: None,
+        updated: crate::model::now_iso(),
+        web_url: issue_web_url(base_url, key),
+    }
+}
+
+fn parse_project_metadata(components: &Value, versions: &Value) -> JiraProjectMetadata {
+    let mut component_names: Vec<String> = components
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| text(item, "name").trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    component_names.sort_by_key(|name| name.to_ascii_lowercase());
+    component_names.dedup();
+
+    let mut fix_versions: Vec<String> = versions
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    !item
+                        .get("archived")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .map(|item| text(item, "name").trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    fix_versions.sort_by_key(|name| name.to_ascii_lowercase());
+    fix_versions.dedup();
+
+    JiraProjectMetadata {
+        components: component_names,
+        fix_versions,
+        epics: Vec::new(),
+    }
+}
+
+fn parse_search(value: &Value, base_url: &str) -> Vec<JiraIssue> {
+    parse_search_with_epic(value, base_url, None)
+}
+
+fn parse_search_with_epic(
+    value: &Value,
+    base_url: &str,
+    epic_field: Option<&str>,
+) -> Vec<JiraIssue> {
+    value
+        .get("issues")
+        .and_then(Value::as_array)
+        .map(|issues| {
+            issues
+                .iter()
+                .map(|item| parse_issue_with_epic(item, base_url, epic_field))
+                .filter(|issue| !issue.key.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn opt_text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// Jira Server writes offsets as `+0000`; the app's time helpers want RFC 3339 `+00:00`.
+/// Anything else (including `Z`) is left untouched.
+fn normalize_updated(updated: &str) -> String {
+    let bytes = updated.as_bytes();
+    if bytes.len() > 5 {
+        let split = updated.len() - 5;
+        if updated.is_char_boundary(split)
+            && matches!(bytes[split], b'+' | b'-')
+            && bytes[split + 1..].iter().all(u8::is_ascii_digit)
+        {
+            return format!(
+                "{}{}:{}",
+                &updated[..=split],
+                &updated[split + 1..split + 3],
+                &updated[split + 3..]
+            );
+        }
+    }
+    updated.to_string()
+}
+
+fn map_request_error(err: reqwest::Error) -> JiraError {
+    if err.is_timeout() {
+        JiraError::Timeout(String::new())
+    } else {
+        JiraError::Http(format!("Could not reach Jira: {err}"))
+    }
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
+}
+
+fn error_for_status(status: StatusCode, retry_after: Option<u64>, body: &str) -> JiraError {
+    let detail = body_detail(body);
+    match status.as_u16() {
+        401 | 403 => JiraError::Unauthorized(detail),
+        404 => JiraError::NotFound(detail),
+        429 => JiraError::RateLimited { retry_after },
+        400 | 422 => JiraError::Rejected(detail),
+        _ => {
+            if detail.is_empty() {
+                JiraError::Http(format!("Jira returned HTTP {}.", status.as_u16()))
+            } else {
+                JiraError::Http(format!("Jira returned HTTP {}: {detail}", status.as_u16()))
+            }
+        }
+    }
+}
+
+/// Prefer Jira's own `errorMessages` / `errors` text, then fall back to the raw body. Capped at
+/// 240 characters and whitespace-collapsed so banners stay readable.
+fn body_detail(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let detail = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|value| {
+            let messages = value
+                .get("errorMessages")
+                .and_then(Value::as_array)
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .unwrap_or_default();
+            if !messages.is_empty() {
+                return Some(messages);
+            }
+            value
+                .get("errors")
+                .and_then(Value::as_object)
+                .map(|errors| {
+                    errors
+                        .iter()
+                        .map(|(field, message)| {
+                            format!("{field}: {}", message.as_str().unwrap_or_default())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|errors| !errors.is_empty())
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    let collapsed = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let capped: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        format!("{capped}…")
+    } else {
+        capped
+    }
+}
+
+fn with_detail(base: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} {detail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> JiraClient {
+        JiraClient::from_parts(
+            "https://example.atlassian.net/",
+            "dev@example.com",
+            "test-token",
+        )
+        .expect("client")
+    }
+
+    #[test]
+    fn client_is_clone_send_and_sync() {
+        fn assert_traits<T: Clone + Send + Sync>() {}
+        assert_traits::<JiraClient>();
+    }
+
+    const ISSUE_JSON: &str = r#"
+    {
+      "expand": "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations",
+      "id": "10042",
+      "self": "https://example.atlassian.net/rest/api/2/issue/10042",
+      "key": "PROJ-1234",
+      "fields": {
+        "summary": "Checkout fails when the cart is empty",
+        "status": {
+          "self": "https://example.atlassian.net/rest/api/2/status/3",
+          "description": "This issue is being actively worked on.",
+          "iconUrl": "https://example.atlassian.net/images/icons/statuses/inprogress.png",
+          "name": "In Progress",
+          "id": "3",
+          "statusCategory": {
+            "self": "https://example.atlassian.net/rest/api/2/statuscategory/4",
+            "id": 4,
+            "key": "indeterminate",
+            "colorName": "yellow",
+            "name": "In Progress"
+          }
+        },
+        "issuetype": {
+          "self": "https://example.atlassian.net/rest/api/2/issuetype/1",
+          "id": "1",
+          "description": "A problem which impairs or prevents the functions of the product.",
+          "iconUrl": "https://example.atlassian.net/images/icons/issuetypes/bug.png",
+          "name": "Bug",
+          "subtask": false
+        },
+        "assignee": {
+          "self": "https://example.atlassian.net/rest/api/2/user?username=alex",
+          "name": "alex",
+          "key": "alex",
+          "emailAddress": "alex@example.com",
+          "displayName": "Alex Doe",
+          "active": true,
+          "timeZone": "Europe/London"
+        },
+        "priority": {
+          "self": "https://example.atlassian.net/rest/api/2/priority/2",
+          "iconUrl": "https://example.atlassian.net/images/icons/priorities/high.png",
+          "name": "High",
+          "id": "2"
+        },
+        "description": "1. Add a product to the cart\n2. Remove it\n3. Checkout",
+        "fixVersions": [
+          { "self": "https://example.atlassian.net/rest/api/2/version/101", "name": "1.4.59" }
+        ],
+        "components": [
+          { "self": "https://example.atlassian.net/rest/api/2/component/100", "name": "Platform" },
+          { "self": "https://example.atlassian.net/rest/api/2/component/101", "name": "Checkout" }
+        ],
+        "customfield_10008": "PROJ-40000",
+        "updated": "2026-11-20T09:14:00.000+0000"
+      }
+    }
+    "#;
+
+    const MINIMAL_ISSUE_JSON: &str = r#"
+    {
+      "key": "ABC-7",
+      "fields": {
+        "summary": "No owner yet",
+        "status": {
+          "name": "Open",
+          "statusCategory": { "key": "new", "name": "To Do" }
+        },
+        "issuetype": { "name": "Task" },
+        "assignee": null,
+        "priority": null,
+        "updated": "2026-11-21T10:00:00.000+0000"
+      }
+    }
+    "#;
+
+    #[test]
+    fn extracts_keys_from_titles_and_branches() {
+        assert_eq!(extract_keys("PROJ-1234: fix the cart"), vec!["PROJ-1234"]);
+        assert_eq!(
+            extract_keys("proj-1234 and PROJ-1234, abc-9"),
+            vec!["PROJ-1234"]
+        );
+        assert_eq!(extract_keys("feature/PROJ-1234-thing"), vec!["PROJ-1234"]);
+        assert_eq!(
+            extract_keys("refs/heads/bugfix/ABC-42_more"),
+            vec!["ABC-42"]
+        );
+        assert!(extract_keys("no keys in this sentence").is_empty());
+        assert!(extract_keys("PROJ-1234abc").is_empty());
+    }
+
+    #[test]
+    fn link_search_jql_is_bounded_and_escaped() {
+        assert_eq!(link_search_jql("", &[]), "");
+        assert_eq!(link_search_jql("   ", &[]), "");
+        assert_eq!(link_search_jql("...", &[]), "");
+        assert_eq!(
+            link_search_jql("gateway", &[]),
+            "text ~ \"gateway*\" ORDER BY updated DESC"
+        );
+        assert_eq!(
+            link_search_jql("catalog pagination", &["PROJ".into(), "abc".into()]),
+            "project in (PROJ, ABC) AND (text ~ \"catalog*\" AND text ~ \"pagination*\") ORDER BY updated DESC"
+        );
+        assert_eq!(
+            link_search_jql("PROJ-123", &["PROJ".into()]),
+            "project in (PROJ) AND key = \"PROJ-123\" ORDER BY updated DESC"
+        );
+        assert_eq!(
+            link_search_jql("quote \" and \\ slash, (v2)!", &[]),
+            "(text ~ \"quote*\" AND text ~ \"and*\" AND text ~ \"\\\\*\" AND text ~ \"slash*\" AND text ~ \"v2*\") ORDER BY updated DESC"
+        );
+        assert_eq!(
+            link_search_jql("one two three four five six seven eight nine ten", &[]),
+            "(text ~ \"one*\" AND text ~ \"two*\" AND text ~ \"three*\" AND text ~ \"four*\" AND text ~ \"five*\" AND text ~ \"six*\" AND text ~ \"seven*\" AND text ~ \"eight*\") ORDER BY updated DESC"
+        );
+    }
+
+    #[test]
+    fn key_extraction_can_be_limited_to_configured_projects() {
+        let text = "PROJ-1 and ABC-2, then proj-3";
+        assert_eq!(
+            extract_keys_for(text, &["proj".to_string()]),
+            vec!["PROJ-1"]
+        );
+        assert!(extract_keys_for(text, &[]).is_empty());
+    }
+
+    #[test]
+    fn pr_keys_reads_the_title_before_the_branch() {
+        assert_eq!(
+            pr_keys("Fix PROJ-1234", "feature/PROJ-1234-cart"),
+            vec!["PROJ-1234"]
+        );
+        assert_eq!(
+            pr_keys("ABC-1 cleanup", "feature/PROJ-2-cart"),
+            vec!["ABC-1", "PROJ-2"]
+        );
+    }
+
+    #[test]
+    fn issue_keys_are_normalized_and_validated() {
+        assert_eq!(normalize_issue_key(" proj-1234 ").unwrap(), "PROJ-1234");
+        assert!(normalize_issue_key("PROJ-1234/extra").is_err());
+        assert!(normalize_issue_key("not-a-key").is_err());
+        assert!(normalize_issue_key("").is_err());
+    }
+
+    #[test]
+    fn jira_timestamps_are_compatible_with_the_model_helpers() {
+        assert_eq!(
+            normalize_updated("2026-11-20T09:14:00.000+0000"),
+            "2026-11-20T09:14:00.000+00:00"
+        );
+        assert_eq!(
+            normalize_updated("2026-11-20T09:14:00.000-0500"),
+            "2026-11-20T09:14:00.000-05:00"
+        );
+        assert_eq!(
+            normalize_updated("2026-11-20T09:14:00.000Z"),
+            "2026-11-20T09:14:00.000Z"
+        );
+        assert_eq!(
+            normalize_updated("2026-11-20T09:14:00"),
+            "2026-11-20T09:14:00"
+        );
+        assert!(
+            crate::model::parse_time(&normalize_updated("2026-11-20T09:14:00.000+0000")).is_some(),
+            "Jira's +0000 offset should parse for relative time display"
+        );
+    }
+
+    #[test]
+    fn json_parses_a_jira_8_2_issue() {
+        let value: Value = serde_json::from_str(ISSUE_JSON).expect("fixture");
+        let issue = parse_issue(&value, "https://example.atlassian.net");
+        assert_eq!(issue.key, "PROJ-1234");
+        assert_eq!(issue.summary, "Checkout fails when the cart is empty");
+        assert_eq!(issue.status, "In Progress");
+        assert_eq!(issue.status_category_key, "indeterminate");
+        assert_eq!(issue.status_category_name, "In Progress");
+        assert_eq!(issue.issue_type, "Bug");
+        assert_eq!(issue.assignee.as_deref(), Some("Alex Doe"));
+        assert_eq!(issue.priority.as_deref(), Some("High"));
+        assert_eq!(
+            issue.description,
+            "1. Add a product to the cart\n2. Remove it\n3. Checkout"
+        );
+        assert_eq!(issue.fix_versions, vec!["1.4.59"]);
+        assert_eq!(issue.components, vec!["Platform", "Checkout"]);
+        assert_eq!(issue.epic, None);
+        assert_eq!(issue.updated, "2026-11-20T09:14:00.000+00:00");
+        assert!(crate::model::parse_time(&issue.updated).is_some());
+        assert_eq!(
+            issue.web_url,
+            "https://example.atlassian.net/browse/PROJ-1234"
+        );
+    }
+
+    #[test]
+    fn json_parses_epic_link_field() {
+        let value: Value = serde_json::from_str(ISSUE_JSON).expect("fixture");
+        let issue = parse_issue_with_epic(
+            &value,
+            "https://example.atlassian.net",
+            Some("customfield_10008"),
+        );
+        assert_eq!(issue.epic.as_deref(), Some("PROJ-40000"));
+    }
+
+    #[test]
+    fn json_parses_null_assignee_and_priority() {
+        let value: Value = serde_json::from_str(MINIMAL_ISSUE_JSON).expect("fixture");
+        let issue = parse_issue(&value, "https://jira.example.com/jira/");
+        assert_eq!(issue.key, "ABC-7");
+        assert_eq!(issue.status, "Open");
+        assert_eq!(issue.status_category_key, "new");
+        assert_eq!(issue.status_category_name, "To Do");
+        assert_eq!(issue.issue_type, "Task");
+        assert_eq!(issue.assignee, None);
+        assert_eq!(issue.priority, None);
+        assert_eq!(issue.web_url, "https://jira.example.com/jira/browse/ABC-7");
+    }
+
+    #[test]
+    fn search_and_user_responses_parse() {
+        let search: Value = serde_json::from_str(
+            r#"{
+              "startAt": 0,
+              "maxResults": 50,
+              "total": 1,
+              "issues": [
+                {
+                  "key": "PROJ-9",
+                  "fields": {
+                    "summary": "One result",
+                    "status": { "name": "Done", "statusCategory": { "key": "done", "name": "Done" } },
+                    "issuetype": { "name": "Story" },
+                    "assignee": { "displayName": "Sam" },
+                    "priority": { "name": "Low" },
+                    "updated": "2026-11-22T08:00:00.000+0000"
+                  }
+                }
+              ]
+            }"#,
+        )
+        .expect("fixture");
+        let issues = parse_search(&search, "https://example.atlassian.net");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].key, "PROJ-9");
+        assert_eq!(issues[0].status_category_key, "done");
+
+        let user: Value = serde_json::from_str(
+            r#"{
+              "self": "https://example.atlassian.net/rest/api/2/user?username=dev",
+              "accountId": "5b10ac8d82e05b22cc7d4ef5",
+              "name": "dev",
+              "emailAddress": "dev@example.com",
+              "displayName": "Dev Example",
+              "active": true
+            }"#,
+        )
+        .expect("fixture");
+        let user = parse_user(&user);
+        assert_eq!(user.account_id, "5b10ac8d82e05b22cc7d4ef5");
+        assert_eq!(user.display_name, "Dev Example");
+        assert_eq!(user.email, "dev@example.com");
+        assert_eq!(user.name, "dev");
+    }
+
+    #[test]
+    fn server_users_parse_without_an_account_id() {
+        let user: Value = serde_json::from_str(
+            r#"{
+              "self": "https://jira.example.com/jira/rest/api/2/user?username=alex",
+              "name": "alex",
+              "emailAddress": "alex@example.com",
+              "displayName": "Alex Doe",
+              "active": true
+            }"#,
+        )
+        .expect("fixture");
+        let user = parse_user(&user);
+        assert!(user.account_id.is_empty());
+        assert_eq!(
+            JiraAssignee::from_user(&user),
+            Some(JiraAssignee::Name("alex".into()))
+        );
+    }
+
+    #[test]
+    fn create_assignee_prefers_the_cloud_account_id() {
+        let cloud = JiraUser {
+            account_id: "5b10ac8d82e05b22cc7d4ef5".into(),
+            display_name: "Dev Example".into(),
+            email: "dev@example.com".into(),
+            name: "dev".into(),
+        };
+        assert_eq!(
+            JiraAssignee::from_user(&cloud),
+            Some(JiraAssignee::AccountId("5b10ac8d82e05b22cc7d4ef5".into()))
+        );
+        let server = JiraUser {
+            account_id: "  ".into(),
+            name: "alex".into(),
+            ..cloud
+        };
+        assert_eq!(
+            JiraAssignee::from_user(&server),
+            Some(JiraAssignee::Name("alex".into()))
+        );
+        let anonymous = JiraUser::default();
+        assert_eq!(JiraAssignee::from_user(&anonymous), None);
+    }
+
+    #[test]
+    fn create_issue_body_carries_the_selected_fields_and_assignee() {
+        let draft = JiraIssueDraft::new(
+            " PROJ ",
+            JiraIssueType::Bug,
+            "  Gateway timeout retries ",
+            " Retry 502s with jitter. ",
+        )
+        .with_selections(
+            vec!["Checkout".into(), " Platform ".into()],
+            vec!["1.5.0".into(), "1.4.59".into()],
+        );
+        assert_eq!(
+            create_issue_body(
+                &draft,
+                &JiraAssignee::AccountId("5b10ac8d82e05b22cc7d4ef5".into())
+            ),
+            json!({
+                "fields": {
+                    "project": { "key": "PROJ" },
+                    "issuetype": { "name": "Bug" },
+                    "summary": "Gateway timeout retries",
+                    "description": "Retry 502s with jitter.",
+                    "components": [{ "name": "Checkout" }, { "name": "Platform" }],
+                    "fixVersions": [{ "name": "1.4.59" }, { "name": "1.5.0" }],
+                    "assignee": { "accountId": "5b10ac8d82e05b22cc7d4ef5" }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn create_issue_body_writes_the_epic_link_field() {
+        let draft = JiraIssueDraft::new("PROJ", JiraIssueType::Story, "Catalog cache", "")
+            .with_epic(Some("PROJ-40000".into()));
+        let body = create_issue_body_with_epic(
+            &draft,
+            &JiraAssignee::AccountId("account".into()),
+            Some("customfield_10008"),
+        );
+        assert_eq!(body["fields"]["customfield_10008"], "PROJ-40000");
+        let body_without_field = create_issue_body(&draft, &JiraAssignee::Name("alex".into()));
+        assert!(
+            body_without_field["fields"]
+                .as_object()
+                .is_some_and(|fields| !fields.keys().any(|key| key.starts_with("customfield_"))),
+            "the helper without a discovered field omits the epic"
+        );
+    }
+
+    #[test]
+    fn create_issue_body_omits_empty_optional_fields_and_uses_server_names() {
+        for issue_type in JiraIssueType::ALL {
+            let draft = JiraIssueDraft::new("PROJ", issue_type, "A summary", "");
+            let body = create_issue_body(&draft, &JiraAssignee::Name("alex".into()));
+            assert_eq!(
+                body["fields"]["issuetype"]["name"],
+                Value::String(issue_type.name().into())
+            );
+            assert!(body["fields"].get("description").is_none());
+            assert!(body["fields"].get("components").is_none());
+            assert!(body["fields"].get("fixVersions").is_none());
+            assert_eq!(body["fields"]["assignee"], json!({ "name": "alex" }));
+        }
+    }
+
+    #[test]
+    fn create_draft_requires_project_type_and_summary() {
+        let valid = JiraIssueDraft::new("PROJ", JiraIssueType::Story, "Summary", "");
+        assert!(valid.validate().is_ok());
+        assert!(matches!(
+            JiraIssueDraft::new("", JiraIssueType::Story, "Summary", "").validate(),
+            Err(JiraError::Config(_))
+        ));
+        assert!(matches!(
+            JiraIssueDraft::new("PROJ", JiraIssueType::Story, "   ", "").validate(),
+            Err(JiraError::Config(_))
+        ));
+        assert!(matches!(
+            JiraIssueDraft::new("POS 2", JiraIssueType::Story, "Summary", "").validate(),
+            Err(JiraError::Config(_))
+        ));
+        assert!(matches!(
+            JiraIssueDraft::new("PROJ", JiraIssueType::Story, "x".repeat(256), "").validate(),
+            Err(JiraError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn project_metadata_parses_components_and_skips_archived_versions() {
+        let components: Value = serde_json::from_str(
+            r#"[
+              { "id": "101", "name": "Platform" },
+              { "id": "102", "name": "Checkout" },
+              { "id": "103", "name": "Platform" },
+              { "id": "104", "name": "" }
+            ]"#,
+        )
+        .expect("components fixture");
+        let versions: Value = serde_json::from_str(
+            r#"[
+              { "id": "201", "name": "1.5.0", "released": false, "archived": false },
+              { "id": "202", "name": "1.4.59", "released": true, "archived": false },
+              { "id": "203", "name": "0.9.0", "released": true, "archived": true },
+              { "id": "204", "name": "", "released": false, "archived": false }
+            ]"#,
+        )
+        .expect("versions fixture");
+        let metadata = parse_project_metadata(&components, &versions);
+        assert_eq!(
+            metadata.components,
+            vec!["Checkout".to_string(), "Platform".to_string()]
+        );
+        assert_eq!(
+            metadata.fix_versions,
+            vec!["1.4.59".to_string(), "1.5.0".to_string()]
+        );
+    }
+
+    #[test]
+    fn urls_trim_slashes_and_encode_queries() {
+        assert_eq!(
+            endpoint_url(
+                "https://example.atlassian.net/",
+                2,
+                "issue/PROJ-1234",
+                &[("fields", ISSUE_FIELDS)]
+            ),
+            "https://example.atlassian.net/rest/api/2/issue/PROJ-1234?fields=summary%2Cstatus%2Cissuetype%2Cassignee%2Cpriority%2Cupdated%2Cdescription%2CfixVersions%2Ccomponents"
+        );
+        assert_eq!(
+            endpoint_url(
+                "https://example.atlassian.net",
+                2,
+                "/search",
+                &[
+                    ("jql", "project = PROJ AND status != Done"),
+                    ("maxResults", "50"),
+                ]
+            ),
+            "https://example.atlassian.net/rest/api/2/search?jql=project%20%3D%20PROJ%20AND%20status%20%21%3D%20Done&maxResults=50"
+        );
+    }
+
+    #[test]
+    fn base_urls_require_https_and_drop_trailing_slashes() {
+        assert_eq!(
+            normalize_base_url(" https://example.atlassian.net/ ").unwrap(),
+            "https://example.atlassian.net"
+        );
+        assert_eq!(
+            normalize_base_url("https://jira.example.com/jira///").unwrap(),
+            "https://jira.example.com/jira"
+        );
+        assert!(normalize_base_url("http://example.atlassian.net").is_err());
+        assert!(normalize_base_url("example.atlassian.net").is_err());
+        assert!(normalize_base_url("ftp://example.atlassian.net").is_err());
+        assert!(normalize_base_url("").is_err());
+        assert!(normalize_base_url("https://user:pass@example.atlassian.net").is_err());
+        assert!(normalize_base_url("https://example.atlassian.net/?x=1").is_err());
+    }
+
+    #[test]
+    fn basic_auth_is_base64_and_never_debugged() {
+        let header = basic_auth_header("dev@example.com", "test-token");
+        assert_eq!(header, "Basic ZGV2QGV4YW1wbGUuY29tOnRlc3QtdG9rZW4=");
+        assert!(!header.contains("test-token"));
+
+        let debug = format!("{:?}", client());
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("test-token"));
+        assert!(!debug.contains("ZGV2QGV4YW1wbGUuY29tOnRlc3QtdG9rZW4="));
+    }
+
+    #[test]
+    fn config_defaults_and_validates() {
+        let config = JiraConfig {
+            base_url: "https://example.atlassian.net".into(),
+            email: "dev@example.com".into(),
+            api_version: 0,
+        };
+        let client = JiraClient::new(&config, "test-token").expect("client");
+        assert_eq!(client.api_version(), DEFAULT_API_VERSION);
+        assert_eq!(client.base_url(), "https://example.atlassian.net");
+        assert_eq!(
+            client.config(),
+            JiraConfig::new("https://example.atlassian.net", "dev@example.com")
+        );
+
+        assert!(matches!(
+            JiraClient::new(&config, "  "),
+            Err(JiraError::NotConfigured(_))
+        ));
+        assert!(matches!(
+            JiraClient::new(
+                &JiraConfig {
+                    email: String::new(),
+                    ..config
+                },
+                "test-token"
+            ),
+            Err(JiraError::NotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn http_statuses_map_to_specific_errors() {
+        let unauthorized = error_for_status(
+            StatusCode::UNAUTHORIZED,
+            None,
+            r#"{"errorMessages":["You are not authenticated."]}"#,
+        );
+        assert!(matches!(unauthorized, JiraError::Unauthorized(_)));
+        assert!(unauthorized.message().contains("not authenticated"));
+
+        let forbidden = error_for_status(StatusCode::FORBIDDEN, None, "");
+        assert!(matches!(forbidden, JiraError::Unauthorized(_)));
+
+        let missing = error_for_status(StatusCode::NOT_FOUND, None, "");
+        assert!(matches!(missing, JiraError::NotFound(_)));
+
+        let limited = error_for_status(StatusCode::TOO_MANY_REQUESTS, Some(17), "");
+        assert!(matches!(
+            limited,
+            JiraError::RateLimited {
+                retry_after: Some(17)
+            }
+        ));
+        assert!(limited.message().contains("17s"));
+
+        let rejected = error_for_status(
+            StatusCode::BAD_REQUEST,
+            None,
+            r#"{"errors":{"fixVersions":"Version name '9.9.9' is invalid."}}"#,
+        );
+        assert!(matches!(rejected, JiraError::Rejected(_)));
+        assert!(rejected.message().contains("Jira rejected the request"));
+        assert!(rejected.message().contains("9.9.9"));
+
+        let server = error_for_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            r#"{"errorMessages":["boom"]}"#,
+        );
+        assert!(matches!(server, JiraError::Http(_)));
+        assert!(server.message().contains("HTTP 500"));
+        assert!(server.message().contains("boom"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "17".parse().expect("header value"));
+        assert_eq!(parse_retry_after(&headers), Some(17));
+        assert_eq!(parse_retry_after(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn summary_prefix_follows_the_repository_api_convention() {
+        for (repo, expected) in [
+            ("User", Some("UserApi: ")),
+            ("Ids Sales", Some("SalesApi: ")),
+            ("IDS Sales", Some("SalesApi: ")),
+            ("ids-sales", Some("SalesApi: ")),
+            ("Ids_Sales", Some("SalesApi: ")),
+            (" ids - sales ", Some("SalesApi: ")),
+            ("ids-sales-api", Some("SalesApi: ")),
+            ("Ids Sales Api", Some("SalesApi: ")),
+            ("GatewayApi", Some("GatewayApi: ")),
+            ("gateway-api", Some("GatewayApi: ")),
+            ("GatewayAPI", Some("GatewayAPI: ")),
+            ("Catalog", Some("CatalogApi: ")),
+            ("catalog", Some("CatalogApi: ")),
+            ("Mobile App", Some("MobileAppApi: ")),
+            ("Ids", Some("IdsApi: ")),
+            ("", None),
+            ("   ", None),
+            (" - _ . ", None),
+        ] {
+            assert_eq!(
+                summary_prefix_for_repo(repo).as_deref(),
+                expected,
+                "repository {repo:?}"
+            );
+        }
+    }
+}

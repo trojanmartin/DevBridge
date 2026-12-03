@@ -1,0 +1,1244 @@
+//! Shared application models. These are the shapes the UI renders and the cache stores.
+
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// An Azure DevOps organization, identified by its normalized URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Org {
+    pub name: String,
+    pub url: String,
+}
+
+impl Org {
+    pub fn new(name: impl Into<String>, url: impl Into<String>) -> Org {
+        Org {
+            name: name.into(),
+            url: url.into(),
+        }
+    }
+}
+
+/// A project that belongs to an organization. `selected` is app state and never cached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub org_url: String,
+    pub org_name: String,
+    pub name: String,
+    pub id: String,
+    pub description: String,
+    pub visibility: String,
+    pub last_update: Option<String>,
+    #[serde(skip)]
+    pub selected: bool,
+}
+
+impl Project {
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.org_url, self.name)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Repo {
+    pub org_url: String,
+    pub org_name: String,
+    pub project: String,
+    pub id: String,
+    pub name: String,
+    pub default_branch: String,
+    pub web_url: String,
+    pub size: u64,
+}
+
+impl Repo {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.org_url, self.project, self.id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Reviewer {
+    /// Azure DevOps identity id. Older cached snapshots may not have it.
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub unique_name: String,
+    pub vote: i32,
+    pub required: bool,
+}
+
+impl Reviewer {
+    /// Azure DevOps vote values: 10 approved, 5 approved with suggestions, 0 no vote,
+    /// -5 waiting, -10 rejected.
+    pub fn vote_label(&self) -> &'static str {
+        match self.vote {
+            10 => "Approved",
+            5 => "Approved with suggestions",
+            0 => "No vote",
+            -5 => "Waiting",
+            -10 => "Rejected",
+            _ => "No vote",
+        }
+    }
+
+    pub fn approved(&self) -> bool {
+        self.vote >= 5
+    }
+
+    pub fn rejected(&self) -> bool {
+        self.vote <= -10
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoTag {
+    pub name: String,
+    pub commit: String,
+}
+
+/// A README found at the repository's default branch, already bounded for rendering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoReadme {
+    pub path: String,
+    pub content: String,
+    /// The file was longer than the overview render budget.
+    pub truncated: bool,
+}
+
+/// Compare tag names as versions when possible, ignoring a leading `v` and a prerelease suffix.
+/// Azure DevOps' refs endpoint does not return tag creation dates, so version order is the most
+/// reliable "newest first" order available.
+fn tag_version(name: &str) -> Option<Vec<u64>> {
+    let name = name.trim();
+    let name = name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix('V'))
+        .unwrap_or(name);
+    let core = name.split(['-', '+']).next().unwrap_or(name);
+    core.split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+fn compare_tag_names(a: &str, b: &str) -> std::cmp::Ordering {
+    match (tag_version(a), tag_version(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+    }
+}
+
+/// Newest versions first. Non-version tags fall back to descending case-insensitive order.
+pub fn sort_tags_newest_first(tags: &mut [RepoTag]) {
+    tags.sort_by(|a, b| compare_tag_names(&b.name, &a.name));
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub org_url: String,
+    pub org_name: String,
+    pub project: String,
+    pub project_id: String,
+    pub repo: String,
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub author_unique: String,
+    pub source: String,
+    pub target: String,
+    pub created: String,
+    pub updated: String,
+    pub closed: Option<String>,
+    pub status: String,
+    pub merge_status: String,
+    pub draft: bool,
+    pub reviewers: Vec<Reviewer>,
+    pub web_url: String,
+    /// The source commit Azure DevOps expects back when completing the PR. Empty in old cached
+    /// snapshots until the next refresh.
+    #[serde(default)]
+    pub last_merge_source_commit: String,
+    /// Azure DevOps auto-complete state, when one has been set.
+    #[serde(default)]
+    pub auto_complete: Option<PrAutoComplete>,
+}
+
+/// Explicit fields for creating a pull request. Branch values may be typed with or without the
+/// `refs/heads/` prefix; [`crate::az_rest::AzRest::create_pull_request`] normalizes them.
+#[derive(Clone, Copy, Debug)]
+pub struct NewPullRequest<'a> {
+    pub source: &'a str,
+    pub target: &'a str,
+    pub title: &'a str,
+    pub description: &'a str,
+    pub draft: bool,
+}
+
+/// The completion options stored with an Azure DevOps auto-complete request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrAutoComplete {
+    /// Display name or unique name of the user who set auto-complete.
+    pub set_by: String,
+    /// API merge-strategy value, such as `squash`.
+    pub merge_strategy: String,
+    pub delete_source_branch: bool,
+}
+
+/// An Azure DevOps identity returned by the identity picker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityRef {
+    pub id: String,
+    pub display_name: String,
+    pub unique_name: String,
+}
+
+impl IdentityRef {
+    pub fn label(&self) -> String {
+        if self.display_name.trim().is_empty() {
+            self.unique_name.clone()
+        } else if self.unique_name.trim().is_empty()
+            || self
+                .unique_name
+                .eq_ignore_ascii_case(self.display_name.trim())
+        {
+            self.display_name.clone()
+        } else {
+            format!("{} · {}", self.display_name, self.unique_name)
+        }
+    }
+}
+
+/// The merge strategy sent when completing a pull request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeStrategy {
+    #[default]
+    NoFastForward,
+    Squash,
+    Rebase,
+    RebaseMerge,
+}
+
+impl MergeStrategy {
+    pub const ALL: [MergeStrategy; 4] = [
+        MergeStrategy::NoFastForward,
+        MergeStrategy::Squash,
+        MergeStrategy::Rebase,
+        MergeStrategy::RebaseMerge,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeStrategy::NoFastForward => "Merge (no fast-forward)",
+            MergeStrategy::Squash => "Squash merge",
+            MergeStrategy::Rebase => "Rebase and fast-forward",
+            MergeStrategy::RebaseMerge => "Rebase with merge commit",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            MergeStrategy::NoFastForward => {
+                "Creates a merge commit and keeps the source branch history."
+            }
+            MergeStrategy::Squash => {
+                "Combines all source commits into one commit on the target branch."
+            }
+            MergeStrategy::Rebase => {
+                "Rebases the source commits and fast-forwards the target branch."
+            }
+            MergeStrategy::RebaseMerge => {
+                "Rebases the source commits, then creates a merge commit on the target."
+            }
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            MergeStrategy::NoFastForward => "no-fast-forward",
+            MergeStrategy::Squash => "squash",
+            MergeStrategy::Rebase => "rebase",
+            MergeStrategy::RebaseMerge => "rebase-merge",
+        }
+    }
+
+    /// The value Azure DevOps' `completionOptions.mergeStrategy` expects.
+    pub fn api_value(self) -> &'static str {
+        match self {
+            MergeStrategy::NoFastForward => "noFastForward",
+            MergeStrategy::Squash => "squash",
+            MergeStrategy::Rebase => "rebase",
+            MergeStrategy::RebaseMerge => "rebaseMerge",
+        }
+    }
+
+    pub fn from_api_value(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nofastforward" | "no-fast-forward" => Some(MergeStrategy::NoFastForward),
+            "squash" => Some(MergeStrategy::Squash),
+            "rebase" => Some(MergeStrategy::Rebase),
+            "rebasemerge" | "rebase-merge" => Some(MergeStrategy::RebaseMerge),
+            _ => None,
+        }
+    }
+}
+
+impl PullRequest {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.org_url, self.project, self.id)
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.merge_status.eq_ignore_ascii_case("conflicts")
+    }
+
+    /// A short, human-readable merge readiness label. Draft state wins over the REST merge
+    /// status, and an empty/notSet status means Azure DevOps has not evaluated the PR yet.
+    pub fn merge_label(&self) -> &'static str {
+        if self.draft {
+            "Draft"
+        } else if self.has_conflicts() {
+            "Conflicts"
+        } else {
+            match self.merge_status.to_ascii_lowercase().as_str() {
+                "succeeded" => "Mergeable",
+                "rejectedbypolicy" | "blocked" => "Blocked by policy",
+                "failure" | "failed" => "Merge blocked",
+                "" | "notset" => "Merge status pending",
+                _ => "Merge status unknown",
+            }
+        }
+    }
+
+    /// A stable signature of the pull-request fields a reviewer actually cares about. Local
+    /// timestamps, labels, descriptions and unrelated metadata are deliberately excluded so a
+    /// refresh only turns a read row into "Updated" when its meaningful state changed.
+    pub fn fingerprint(&self) -> String {
+        let mut reviewers: Vec<String> = self
+            .reviewers
+            .iter()
+            .map(|reviewer| {
+                let identity = if reviewer.unique_name.is_empty() {
+                    reviewer.name.to_ascii_lowercase()
+                } else {
+                    reviewer.unique_name.to_ascii_lowercase()
+                };
+                format!("{identity}:{}:{}", reviewer.vote, reviewer.required)
+            })
+            .collect();
+        reviewers.sort();
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            self.updated.trim(),
+            self.status.to_ascii_lowercase(),
+            self.merge_status.to_ascii_lowercase(),
+            self.draft,
+            self.title,
+            self.source,
+            self.target,
+            reviewers.join(",")
+        )
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status.eq_ignore_ascii_case("active")
+    }
+
+    /// The green "Mergeable" state used by the PR header. Drafts and conflicts are never
+    /// mergeable; an empty/notSet status means Azure DevOps has not finished evaluating the PR.
+    pub fn is_mergeable(&self) -> bool {
+        self.merge_label() == "Mergeable"
+    }
+
+    /// Whether the explicit Complete action can be offered. Azure DevOps still validates
+    /// policies and branch state; this only filters states the API always rejects.
+    pub fn can_complete(&self) -> bool {
+        self.complete_block_reason().is_none()
+    }
+
+    pub fn complete_block_reason(&self) -> Option<&'static str> {
+        if !self.is_active() {
+            Some("Only active pull requests can be completed.")
+        } else if self.draft {
+            Some("Publish the draft before completing this pull request.")
+        } else if self.has_conflicts() {
+            Some("Resolve the merge conflicts before completing this pull request.")
+        } else if self.last_merge_source_commit.trim().is_empty() {
+            Some("Refresh the pull request before completing it.")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_merged(&self) -> bool {
+        self.status.eq_ignore_ascii_case("completed")
+    }
+
+    pub fn is_mine(&self, me: Option<&Me>) -> bool {
+        me.is_some_and(|me| {
+            let mine = me.unique_name.to_ascii_lowercase();
+            self.author_unique.to_ascii_lowercase() == mine
+                || self.author.eq_ignore_ascii_case(&me.display_name)
+        })
+    }
+
+    pub fn awaiting_my_review(&self, me: Option<&Me>) -> bool {
+        let Some(me) = me else { return false };
+        let mine = me.unique_name.to_ascii_lowercase();
+        self.reviewers.iter().any(|r| {
+            let them = r.unique_name.to_ascii_lowercase();
+            (them == mine || r.name.eq_ignore_ascii_case(&me.display_name)) && r.vote <= 0
+        })
+    }
+
+    pub fn approvals(&self) -> usize {
+        self.reviewers.iter().filter(|r| r.approved()).count()
+    }
+
+    /// Whether a local page filter matches this row. The filter covers the fields the inbox
+    /// lists: title, author, repository, project and both branch refs.
+    pub fn matches_search(&self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() {
+            return true;
+        }
+        [
+            self.title.as_str(),
+            self.repo.as_str(),
+            self.project.as_str(),
+            self.author.as_str(),
+            self.source.as_str(),
+            self.target.as_str(),
+        ]
+        .iter()
+        .any(|field| contains_ignore_ascii_case(field, query))
+    }
+
+    /// The date used for "recently merged" and activity ordering.
+    pub fn activity_time(&self) -> &str {
+        self.closed
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.updated)
+    }
+}
+
+/// The last state of a pull request the user opened. The fingerprint is compared with the
+/// current snapshot row to classify activity as New, Updated or Read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrSeen {
+    pub org_url: String,
+    pub project: String,
+    pub pr_id: i64,
+    pub fingerprint: String,
+    pub seen_at: String,
+}
+
+impl PrSeen {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.org_url, self.project, self.pr_id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Pipeline {
+    pub org_url: String,
+    pub org_name: String,
+    pub project: String,
+    pub id: i64,
+    pub name: String,
+    pub folder: String,
+    pub web_url: String,
+    /// The definition is paused/disabled in Azure DevOps. Defaults keep old snapshots readable.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl Pipeline {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.org_url, self.project, self.id)
+    }
+}
+
+/// Azure DevOps returns folder paths with either slash style, and a leading separator. Grouping
+/// and the persisted collapse keys use one canonical `Parent/Child` form without the prefix.
+pub fn normalize_pipeline_folder(folder: &str) -> String {
+    let mut out = String::with_capacity(folder.len());
+    for segment in folder
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+    {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PipelineRun {
+    pub org_url: String,
+    pub org_name: String,
+    pub project: String,
+    pub pipeline_id: i64,
+    pub pipeline_name: String,
+    pub id: i64,
+    pub build_number: String,
+    pub status: String,
+    pub result: String,
+    pub queue_time: String,
+    pub start_time: Option<String>,
+    pub finish_time: Option<String>,
+    pub source_branch: String,
+    pub requested_by: String,
+    pub repo: String,
+    pub web_url: String,
+}
+
+impl PipelineRun {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.org_url, self.project, self.id)
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "inprogress" | "cancelling" | "notstarted" | "postponed"
+        )
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.result.to_ascii_lowercase().as_str(),
+            "failed" | "partiallysucceeded"
+        )
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.result.eq_ignore_ascii_case("succeeded")
+    }
+
+    pub fn duration(&self) -> String {
+        let Some(start) = self.start_time.as_deref().and_then(parse_time) else {
+            return "—".to_string();
+        };
+        let end = self.finish_time.as_deref().and_then(parse_time);
+        let secs = match end {
+            Some(end) => (end - start).num_seconds().max(0),
+            None => (Utc::now() - start).num_seconds().max(0),
+        };
+        format_duration(secs as u64)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TimelineRecord {
+    pub id: String,
+    pub parent: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub state: String,
+    pub result: String,
+    pub start_time: Option<String>,
+    pub finish_time: Option<String>,
+    pub log_id: Option<i64>,
+    pub order: f64,
+    pub depth: usize,
+}
+
+impl TimelineRecord {
+    pub fn duration(&self) -> String {
+        let Some(start) = self.start_time.as_deref().and_then(parse_time) else {
+            return String::new();
+        };
+        let Some(end) = self.finish_time.as_deref().and_then(parse_time) else {
+            return String::new();
+        };
+        format_duration((end - start).num_seconds().max(0) as u64)
+    }
+}
+
+/// Reorder timeline records into parent-first depth-first order, with children in `order`.
+pub fn order_timeline(records: Vec<TimelineRecord>) -> Vec<TimelineRecord> {
+    use std::collections::{HashMap, HashSet};
+
+    let ids: HashSet<String> = records.iter().map(|r| r.id.clone()).collect();
+    let order: HashMap<String, f64> = records.iter().map(|r| (r.id.clone(), r.order)).collect();
+    let mut roots = Vec::new();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for record in &records {
+        match record
+            .parent
+            .as_deref()
+            .filter(|parent| ids.contains(*parent))
+        {
+            Some(parent) => children
+                .entry(parent.to_string())
+                .or_default()
+                .push(record.id.clone()),
+            None => roots.push(record.id.clone()),
+        }
+    }
+    let sort_key = |a: &String, b: &String| match (order.get(a), order.get(b)) {
+        (Some(a), Some(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+        _ => std::cmp::Ordering::Equal,
+    };
+    roots.sort_by(sort_key);
+    for list in children.values_mut() {
+        list.sort_by(sort_key);
+    }
+
+    let mut nodes: HashMap<String, TimelineRecord> = records
+        .into_iter()
+        .map(|record| (record.id.clone(), record))
+        .collect();
+    let mut out = Vec::with_capacity(nodes.len());
+    fn walk(
+        id: &str,
+        depth: usize,
+        nodes: &mut HashMap<String, TimelineRecord>,
+        children: &mut HashMap<String, Vec<String>>,
+        out: &mut Vec<TimelineRecord>,
+    ) {
+        let Some(mut record) = nodes.remove(id) else {
+            return;
+        };
+        record.depth = depth;
+        out.push(record);
+        if let Some(kids) = children.remove(id) {
+            for kid in kids {
+                walk(&kid, depth + 1, nodes, children, out);
+            }
+        }
+    }
+    for root in roots {
+        walk(&root, 0, &mut nodes, &mut children, &mut out);
+    }
+    // Defensive: cycles or missing links still render every record once.
+    let mut leftovers: Vec<TimelineRecord> = nodes.into_values().collect();
+    leftovers.sort_by(|a, b| {
+        a.order
+            .partial_cmp(&b.order)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.extend(leftovers);
+    out
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunDetail {
+    pub run: PipelineRun,
+    pub records: Vec<TimelineRecord>,
+    pub fetched_at: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Policy {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub blocking: bool,
+    pub detail: String,
+    /// Azure DevOps policy evaluation id used by the explicit re-run endpoint.
+    #[serde(default)]
+    pub evaluation_id: String,
+    /// The build run attached to a build-validation policy, when the evaluation reports one.
+    #[serde(default)]
+    pub build_id: Option<i64>,
+}
+
+impl Policy {
+    /// A failed evaluation with an id can be requeued explicitly. Older cached payloads and
+    /// non-build policies have no evaluation id and therefore no action.
+    pub fn can_rerun(&self) -> bool {
+        self.failed() && !self.evaluation_id.trim().is_empty()
+    }
+
+    pub fn passed(&self) -> bool {
+        matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "approved" | "notapplicable"
+        )
+    }
+
+    pub fn failed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("rejected")
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "queued" | "running"
+        )
+    }
+
+    pub fn is_build(&self) -> bool {
+        self.kind.to_ascii_lowercase().contains("build")
+    }
+}
+
+/// Everything fetched for one organization project at one point in time.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub org_url: String,
+    pub project: String,
+    pub repos: Vec<Repo>,
+    pub prs_open: Vec<PullRequest>,
+    pub prs_merged: Vec<PullRequest>,
+    pub pipelines: Vec<Pipeline>,
+    pub runs: Vec<PipelineRun>,
+    pub fetched_at: String,
+    pub errors: Vec<String>,
+    #[serde(skip)]
+    pub from_cache: bool,
+}
+
+impl Snapshot {
+    pub fn key(org_url: &str, project: &str) -> String {
+        format!("{org_url}|{project}")
+    }
+
+    pub fn open_prs_for_repo(&self, repo: &str) -> usize {
+        self.prs_open.iter().filter(|p| p.repo == repo).count()
+    }
+
+    pub fn latest_run_for_repo(&self, repo: &str) -> Option<&PipelineRun> {
+        self.runs
+            .iter()
+            .filter(|r| r.repo == repo)
+            .max_by_key(|r| r.queue_time.clone())
+    }
+
+    pub fn latest_run_for_pipeline(&self, pipeline_id: i64) -> Option<&PipelineRun> {
+        self.runs
+            .iter()
+            .filter(|r| r.pipeline_id == pipeline_id)
+            .max_by_key(|r| r.queue_time.clone())
+    }
+
+    pub fn running_runs(&self) -> impl Iterator<Item = &PipelineRun> {
+        self.runs.iter().filter(|r| r.running())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Me {
+    pub display_name: String,
+    pub unique_name: String,
+}
+
+/// The result of probing the local Azure CLI for installation and sign-in state.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Environment {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub logged_in: bool,
+    pub user: Option<Me>,
+    pub default_org: Option<String>,
+    pub default_project: Option<String>,
+    pub checked_at: String,
+    pub error: Option<String>,
+}
+
+impl Environment {
+    pub fn summary(&self) -> String {
+        if !self.installed {
+            "Azure CLI not found".into()
+        } else if !self.logged_in {
+            "Not signed in".into()
+        } else {
+            "Connected".into()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Favorite {
+    pub kind: String,
+    pub org_url: String,
+    pub project: String,
+    pub item_id: String,
+    pub name: String,
+}
+
+impl Favorite {
+    pub fn key(&self) -> String {
+        favorite_key(&self.kind, &self.org_url, &self.project, &self.item_id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Recent {
+    pub kind: String,
+    pub org_url: String,
+    pub project: String,
+    pub item_id: String,
+    pub name: String,
+    pub accessed_at: String,
+}
+
+impl Recent {
+    pub fn key(&self) -> String {
+        favorite_key(&self.kind, &self.org_url, &self.project, &self.item_id)
+    }
+}
+
+pub fn favorite_key(kind: &str, org_url: &str, project: &str, item_id: &str) -> String {
+    format!("{kind}|{org_url}|{project}|{item_id}")
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Whether `haystack` contains `needle`, ignoring ASCII case. `needle` must already be
+/// lowercased (the page search is normalized once); this avoids allocating a lowercase copy of
+/// every field for every row on every frame.
+pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(t) = DateTime::parse_from_rfc3339(value) {
+        return Some(t.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%:z",
+        "%Y-%m-%dT%H:%M:%S%.fZ",
+        "%Y-%m-%d %H:%M:%S%.f",
+    ] {
+        if let Ok(t) = DateTime::parse_from_str(value, fmt) {
+            return Some(t.with_timezone(&Utc));
+        }
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(t) = NaiveDateTime::parse_from_str(value, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(t, Utc));
+        }
+    }
+    None
+}
+
+/// "just now", "4m ago", "3h ago", "2d ago", then a calendar date.
+pub fn relative_time(value: &str) -> String {
+    let Some(t) = parse_time(value) else {
+        return "—".into();
+    };
+    let secs = (Utc::now() - t).num_seconds();
+    if secs <= 30 {
+        "just now".into()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3_600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3_600)
+    } else if secs < 7 * 86_400 {
+        format!("{}d ago", secs / 86_400)
+    } else {
+        format!("{} {}", month_name(t.month()), t.day())
+    }
+}
+
+pub fn age_secs(value: &str) -> Option<i64> {
+    parse_time(value).map(|t| (Utc::now() - t).num_seconds())
+}
+
+fn month_name(month: u32) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("—")
+}
+
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
+pub fn initials(name: &str) -> String {
+    let parts: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    match (parts.first(), parts.get(1)) {
+        (Some(a), Some(b)) => format!("{}{}", first_char(a), first_char(b)).to_ascii_uppercase(),
+        (Some(a), None) => first_char(a).to_ascii_uppercase().to_string(),
+        _ => "?".into(),
+    }
+}
+
+fn first_char(s: &str) -> char {
+    s.chars().next().unwrap_or('?')
+}
+
+pub fn strip_ref(value: &str) -> String {
+    value
+        .strip_prefix("refs/heads/")
+        .unwrap_or(value)
+        .to_string()
+}
+
+pub fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub fn pr_web_url(org_url: &str, project: &str, repo: &str, id: i64) -> String {
+    format!(
+        "{}/{}/_git/{}/pullrequest/{id}",
+        org_url.trim_end_matches('/'),
+        encode_component(project),
+        encode_component(repo)
+    )
+}
+
+pub fn pipeline_web_url(org_url: &str, project: &str, id: i64) -> String {
+    format!(
+        "{}/{}/_build?definitionId={id}",
+        org_url.trim_end_matches('/'),
+        encode_component(project)
+    )
+}
+
+pub fn run_web_url(org_url: &str, project: &str, id: i64) -> String {
+    format!(
+        "{}/{}/_build/results?buildId={id}",
+        org_url.trim_end_matches('/'),
+        encode_component(project)
+    )
+}
+
+pub fn repo_web_url(org_url: &str, project: &str, repo: &str) -> String {
+    format!(
+        "{}/{}/_git/{}",
+        org_url.trim_end_matches('/'),
+        encode_component(project),
+        encode_component(repo)
+    )
+}
+
+pub fn project_web_url(org_url: &str, project: &str) -> String {
+    format!(
+        "{}/{}",
+        org_url.trim_end_matches('/'),
+        encode_component(project)
+    )
+}
+
+/// Append the Finicky override that forces an Azure DevOps link into the normal browser. Any
+/// existing `devbridge` route parameter is replaced so a stale `devbridge=app` cannot win.
+pub fn browser_web_url(url: &str) -> String {
+    let url = url.trim();
+    if url.is_empty() {
+        return String::new();
+    }
+    let (base, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let (path, query) = base.split_once('?').unwrap_or((base, ""));
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|param| {
+            !param.is_empty() && param.split_once('=').map_or(*param, |(key, _)| key) != "devbridge"
+        })
+        .collect();
+    params.push("devbridge=web");
+    let query = params.join("&");
+    if fragment.is_empty() {
+        format!("{path}?{query}")
+    } else {
+        format!("{path}?{query}#{fragment}")
+    }
+}
+
+/// Whether a URL points at an Azure DevOps host whose pull requests, runs or repositories the
+/// macOS link router can rewrite back into DevBridge.
+fn is_azure_devops_url(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    host.eq_ignore_ascii_case("dev.azure.com")
+        || host.to_ascii_lowercase().ends_with(".visualstudio.com")
+}
+
+/// The URL to hand to the system browser. Azure DevOps links get the browser override so the
+/// link router cannot hand them straight back to DevBridge; every other link is unchanged.
+pub fn external_web_url(url: &str) -> String {
+    if is_azure_devops_url(url) {
+        browser_web_url(url)
+    } else {
+        url.trim().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pr() -> PullRequest {
+        PullRequest {
+            org_url: "https://dev.azure.com/contoso".into(),
+            project: "Platform".into(),
+            repo: "GatewayApi".into(),
+            id: 31_931,
+            title: "Retry gateway timeouts".into(),
+            author: "Alex Morgan".into(),
+            author_unique: "alex@contoso.com".into(),
+            source: "fix/retry".into(),
+            target: "main".into(),
+            created: "2026-11-29T08:00:00Z".into(),
+            updated: "2026-11-29T09:00:00Z".into(),
+            status: "active".into(),
+            merge_status: "succeeded".into(),
+            draft: false,
+            reviewers: vec![
+                Reviewer {
+                    id: "id-marta".into(),
+                    name: "Marta Kovač".into(),
+                    unique_name: "marta@contoso.com".into(),
+                    vote: 10,
+                    required: false,
+                },
+                Reviewer {
+                    id: "id-alex".into(),
+                    name: "Alex Morgan".into(),
+                    unique_name: "alex@contoso.com".into(),
+                    vote: 0,
+                    required: true,
+                },
+            ],
+            web_url: "https://example.test/pr/31931".into(),
+            ..PullRequest::default()
+        }
+    }
+
+    #[test]
+    fn tags_sort_newest_version_first_without_a_v_prefix() {
+        let mut tags = vec![
+            RepoTag {
+                name: "v1.9.8".into(),
+                commit: "a".into(),
+            },
+            RepoTag {
+                name: "v1.10.2".into(),
+                commit: "b".into(),
+            },
+            RepoTag {
+                name: "2.0.0-rc.1".into(),
+                commit: "c".into(),
+            },
+            RepoTag {
+                name: "release".into(),
+                commit: "d".into(),
+            },
+        ];
+        sort_tags_newest_first(&mut tags);
+        assert_eq!(
+            tags.iter().map(|tag| tag.name.as_str()).collect::<Vec<_>>(),
+            ["2.0.0-rc.1", "v1.10.2", "v1.9.8", "release"]
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_unrelated_metadata_and_reviewer_order() {
+        let pr = sample_pr();
+        let mut same = pr.clone();
+        same.project_id = "different-project-id".into();
+        same.author = "Someone Else".into();
+        same.created = "2020-01-01T00:00:00Z".into();
+        same.closed = Some("2026-11-30T00:00:00Z".into());
+        same.web_url = "https://example.test/other".into();
+        same.reviewers.reverse();
+        assert_eq!(pr.fingerprint(), same.fingerprint());
+    }
+
+    #[test]
+    fn fingerprint_tracks_each_meaningful_field() {
+        let pr = sample_pr();
+        let baseline = pr.fingerprint();
+
+        let mut updated = pr.clone();
+        updated.updated = "2026-11-29T10:00:00Z".into();
+        assert_ne!(baseline, updated.fingerprint());
+
+        let mut status = pr.clone();
+        status.status = "completed".into();
+        assert_ne!(baseline, status.fingerprint());
+
+        let mut merge = pr.clone();
+        merge.merge_status = "conflicts".into();
+        assert_ne!(baseline, merge.fingerprint());
+
+        let mut draft = pr.clone();
+        draft.draft = true;
+        assert_ne!(baseline, draft.fingerprint());
+
+        let mut title = pr.clone();
+        title.title = "Retry gateway timeouts with jitter".into();
+        assert_ne!(baseline, title.fingerprint());
+
+        let mut branches = pr.clone();
+        branches.source = "fix/retry-v2".into();
+        assert_ne!(baseline, branches.fingerprint());
+
+        let mut vote = pr.clone();
+        vote.reviewers[1].vote = 10;
+        assert_ne!(baseline, vote.fingerprint());
+
+        let mut required = pr.clone();
+        required.reviewers[1].required = false;
+        assert_ne!(baseline, required.fingerprint());
+
+        let mut reviewer = pr.clone();
+        reviewer.reviewers.pop();
+        assert_ne!(baseline, reviewer.fingerprint());
+    }
+
+    #[test]
+    fn browser_override_appends_the_magic_query_parameter() {
+        assert_eq!(
+            browser_web_url("https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1"),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?devbridge=web"
+        );
+        assert_eq!(
+            browser_web_url("https://example.test/pr?x=1#discussion"),
+            "https://example.test/pr?x=1&devbridge=web#discussion"
+        );
+        assert_eq!(browser_web_url(""), "");
+    }
+
+    #[test]
+    fn browser_override_replaces_an_existing_route_parameter() {
+        assert_eq!(
+            browser_web_url(
+                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?devbridge=app&view=files#discussion"
+            ),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?view=files&devbridge=web#discussion"
+        );
+        assert_eq!(
+            browser_web_url(
+                "https://dev.azure.com/contoso/Platform/_build/results?buildId=1&devbridge=app"
+            ),
+            "https://dev.azure.com/contoso/Platform/_build/results?buildId=1&devbridge=web"
+        );
+    }
+
+    #[test]
+    fn external_urls_force_only_azure_devops_links_into_the_browser() {
+        assert_eq!(
+            external_web_url("https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1"),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?devbridge=web"
+        );
+        assert_eq!(
+            external_web_url(
+                "https://contoso.visualstudio.com/DefaultCollection/Platform/_build/results?buildId=1"
+            ),
+            "https://contoso.visualstudio.com/DefaultCollection/Platform/_build/results?buildId=1&devbridge=web"
+        );
+        assert_eq!(
+            external_web_url("https://contoso.atlassian.net/browse/PROJ-1"),
+            "https://contoso.atlassian.net/browse/PROJ-1"
+        );
+        assert_eq!(
+            external_web_url("https://example.test/dev.azure.com/Platform/_git/Catalog"),
+            "https://example.test/dev.azure.com/Platform/_git/Catalog"
+        );
+        assert_eq!(external_web_url(""), "");
+    }
+
+    #[test]
+    fn merge_strategies_have_distinct_api_values() {
+        for strategy in MergeStrategy::ALL {
+            assert!(!strategy.label().is_empty());
+            assert!(!strategy.description().is_empty());
+            assert!(!strategy.slug().is_empty());
+            assert!(!strategy.api_value().is_empty());
+        }
+        assert_eq!(MergeStrategy::NoFastForward.api_value(), "noFastForward");
+        assert_eq!(MergeStrategy::Squash.api_value(), "squash");
+        assert_eq!(MergeStrategy::Rebase.api_value(), "rebase");
+        assert_eq!(MergeStrategy::RebaseMerge.api_value(), "rebaseMerge");
+    }
+
+    #[test]
+    fn pipeline_folders_normalize_both_separators_without_empty_segments() {
+        assert_eq!(normalize_pipeline_folder(""), "");
+        assert_eq!(normalize_pipeline_folder("\\"), "");
+        assert_eq!(normalize_pipeline_folder("/Services/API/"), "Services/API");
+        assert_eq!(
+            normalize_pipeline_folder("\\Services\\\\API\\"),
+            "Services/API"
+        );
+        assert_eq!(
+            normalize_pipeline_folder("./Services/./API/."),
+            "Services/API"
+        );
+        assert_eq!(normalize_pipeline_folder("Root"), "Root");
+    }
+
+    #[test]
+    fn case_insensitive_contains_matches_lowercased_needle() {
+        assert!(contains_ignore_ascii_case(
+            "Retry Gateway timeouts",
+            "gateway"
+        ));
+        assert!(contains_ignore_ascii_case("PROJ-41851", "proj"));
+        assert!(contains_ignore_ascii_case("anything", ""));
+        assert!(!contains_ignore_ascii_case("Catalog", "gateway"));
+        assert!(contains_ignore_ascii_case("Café", "café"));
+        assert!(!contains_ignore_ascii_case("Café", "cafe"));
+        assert!(contains_ignore_ascii_case("prefix-Foo-suffix", "foo"));
+        assert!(!contains_ignore_ascii_case("short", "longer"));
+    }
+
+    #[test]
+    fn complete_blockers_cover_closed_draft_conflict_and_missing_commit() {
+        let mut pr = sample_pr();
+        pr.last_merge_source_commit = "abc123".into();
+        assert!(pr.can_complete());
+
+        pr.draft = true;
+        assert!(pr.complete_block_reason().unwrap().contains("draft"));
+        pr.draft = false;
+        pr.merge_status = "conflicts".into();
+        assert!(pr.complete_block_reason().unwrap().contains("conflicts"));
+        pr.merge_status = "succeeded".into();
+        pr.status = "completed".into();
+        assert!(pr.complete_block_reason().unwrap().contains("active"));
+        pr.status = "active".into();
+        pr.last_merge_source_commit.clear();
+        assert!(pr.complete_block_reason().unwrap().contains("Refresh"));
+    }
+}

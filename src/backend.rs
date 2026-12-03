@@ -1,0 +1,575 @@
+//! REST-only Azure DevOps backend facade.
+//!
+//! Every data request goes through [`AzRest`]. The Azure CLI is not a data source; it is only
+//! used by [`AzRest`] to mint a short-lived OAuth bearer token. A saved personal access token is
+//! the alternate credential.
+
+use crate::az_rest::{AzRest, AzRestError};
+use crate::comments::{self, PrThread, ThreadStatus, ThreadTarget};
+use crate::diff::{FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration};
+use crate::explorer::{RepoRefKind, RepoTreePage};
+use crate::model::{
+    IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy, Project, PullRequest,
+    RepoTag, Reviewer, RunDetail, Snapshot,
+};
+
+#[derive(Clone)]
+pub struct Backend {
+    rest: AzRest,
+}
+
+/// Why a pull-request review vote was not sent. Votes are a write and only reach the network
+/// after an explicit Approve/Reject action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoteError {
+    /// A value outside Azure DevOps' vote set (10, 5, -5, -10 or 0).
+    InvalidVote(i32),
+    /// The signed-in user's Azure DevOps identity id could not be read.
+    CurrentUser(String),
+    /// Azure DevOps rejected or could not receive the review update.
+    Request(String),
+}
+
+impl VoteError {
+    pub fn message(&self) -> String {
+        match self {
+            VoteError::InvalidVote(vote) => {
+                format!("A pull-request vote must be 10, 5, -5, -10 or 0, not {vote}.")
+            }
+            VoteError::CurrentUser(message) => {
+                format!("Could not identify the signed-in Azure DevOps user. {message}")
+            }
+            VoteError::Request(message) => message.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for VoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for VoteError {}
+
+/// Why a pull-request comment was not sent. Comments are a write and the payload is validated
+/// before the request leaves the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentError {
+    /// The draft or target is incomplete.
+    Invalid(String),
+    /// Azure DevOps rejected or could not receive the thread.
+    Request(String),
+}
+
+impl CommentError {
+    pub fn message(&self) -> String {
+        match self {
+            CommentError::Invalid(message) | CommentError::Request(message) => message.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for CommentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for CommentError {}
+
+impl Backend {
+    /// Build the REST provider. The credential may arrive later: a PAT can be saved after launch
+    /// and the Azure CLI can be installed later, so construction never fails on authentication.
+    pub fn detect() -> Option<Backend> {
+        AzRest::detect().map(|rest| Backend { rest })
+    }
+
+    pub fn projects(&self, org_url: &str) -> Result<Vec<Project>, AzRestError> {
+        self.rest.projects(org_url)
+    }
+
+    #[cfg(test)]
+    pub fn pull_requests(
+        &self,
+        org_url: &str,
+        project: &str,
+        status: &str,
+        top: u32,
+    ) -> Result<Vec<crate::model::PullRequest>, AzRestError> {
+        self.rest.pull_requests(org_url, project, status, top)
+    }
+
+    pub fn snapshot(&self, org: &Org, project: &Project) -> Snapshot {
+        self.rest.snapshot(org, project)
+    }
+
+    /// Refresh only a project's run list for the running-pipeline poll.
+    pub fn runs(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+    ) -> Result<Vec<crate::model::PipelineRun>, crate::az_rest::AzRestError> {
+        self.rest.runs(org_url, project, top)
+    }
+
+    /// One page of completed pull requests for lazy inbox history. Only the history loader calls
+    /// this; rendering and refresh never do.
+    pub fn completed_pull_requests(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+        skip: u32,
+    ) -> Result<Vec<crate::model::PullRequest>, AzRestError> {
+        self.rest
+            .pull_requests_page(org_url, project, "completed", top, skip)
+    }
+
+    /// Create a pull request from the repository's explicit creation form.
+    pub fn create_pull_request(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        request: NewPullRequest<'_>,
+    ) -> Result<PullRequest, AzRestError> {
+        self.rest
+            .create_pull_request(org_url, project, repository, request)
+    }
+
+    /// Fetch one pull request directly for the Azure DevOps link opener.
+    pub fn pull_request(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<PullRequest, AzRestError> {
+        self.rest
+            .pull_request(org_url, project, repository, pull_request_id)
+    }
+
+    pub fn tags(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<RepoTag>, AzRestError> {
+        self.rest.tags(org_url, project, repository)
+    }
+
+    /// Branch names for a repository, used by the pipeline branch picker and the file explorer.
+    pub fn branches(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<String>, AzRestError> {
+        self.rest.branches(org_url, project, repository)
+    }
+
+    /// The README variant at the repository's default branch, capped for rendering.
+    pub fn repo_readme(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        default_branch: &str,
+    ) -> Result<Option<crate::model::RepoReadme>, AzRestError> {
+        self.rest
+            .repo_readme(org_url, project, repository, default_branch)
+    }
+
+    /// One read-only directory of a repository at a branch or tag.
+    pub fn repo_tree(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        scope_path: &str,
+        reference: &str,
+        kind: RepoRefKind,
+    ) -> Result<RepoTreePage, AzRestError> {
+        self.rest
+            .repo_tree(org_url, project, repository, scope_path, reference, kind)
+    }
+
+    /// One read-only file at a branch or tag for the repository explorer.
+    pub fn repo_file_content(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        reference: &str,
+        kind: RepoRefKind,
+    ) -> Result<FileContent, AzRestError> {
+        self.rest
+            .repo_file_content(org_url, project, repository, path, reference, kind)
+    }
+
+    pub fn run_detail(
+        &self,
+        org_url: &str,
+        project: &str,
+        id: i64,
+    ) -> Result<RunDetail, AzRestError> {
+        self.rest.run_detail(org_url, project, id)
+    }
+
+    pub fn run_log(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+        log_id: i64,
+    ) -> Result<Vec<String>, AzRestError> {
+        self.rest.run_log(org_url, project, build_id, log_id)
+    }
+
+    pub fn policies(
+        &self,
+        org_url: &str,
+        project: &str,
+        project_id: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<Policy>, AzRestError> {
+        self.rest
+            .policies(org_url, project, project_id, pull_request_id)
+    }
+
+    /// Requeue one failed policy evaluation with the bodyless preview PATCH.
+    pub fn requeue_policy_evaluation(
+        &self,
+        org_url: &str,
+        project: &str,
+        evaluation_id: &str,
+    ) -> Result<(), AzRestError> {
+        self.rest
+            .requeue_policy_evaluation(org_url, project, evaluation_id)
+    }
+
+    /// The latest iteration and changed-file list for the PR diff viewer.
+    pub fn diff_files(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<PrDiffFiles, AzRestError> {
+        self.rest
+            .pr_diff_files(org_url, project, repository, pull_request_id)
+    }
+
+    /// Changed files introduced by one iteration, optionally compared with a previous iteration.
+    pub fn diff_iteration_files(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        iteration_id: i32,
+        compare_to: Option<i32>,
+    ) -> Result<Vec<PrChange>, AzRestError> {
+        self.rest.pr_changes(
+            org_url,
+            project,
+            repository,
+            pull_request_id,
+            iteration_id,
+            compare_to,
+        )
+    }
+
+    /// Read-only pull-request commit history for the Commits tab.
+    pub fn pr_commits(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrCommit>, AzRestError> {
+        self.rest
+            .pr_commits(org_url, project, repository, pull_request_id)
+    }
+
+    /// Read-only iteration history for the Updates tab.
+    pub fn pr_iterations(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrIteration>, AzRestError> {
+        self.rest
+            .pr_iterations(org_url, project, repository, pull_request_id)
+    }
+
+    /// Lazily load and locally diff one changed file.
+    pub fn diff_file(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        change: &PrChange,
+        iteration: &PrIteration,
+    ) -> Result<FileDiff, AzRestError> {
+        self.rest
+            .pr_file_diff(org_url, project, repository, change, iteration)
+    }
+
+    /// Lazily read the whole source or base side of one changed file at the PR iteration.
+    pub fn diff_file_content(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        change: &PrChange,
+        iteration: &PrIteration,
+        side: FileSide,
+    ) -> Result<FileContent, AzRestError> {
+        self.rest
+            .pr_file_content(org_url, project, repository, change, iteration, side)
+    }
+
+    /// Every visible comment thread on a pull request.
+    pub fn pr_threads(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrThread>, AzRestError> {
+        self.rest
+            .pr_threads(org_url, project, repository, pull_request_id)
+    }
+
+    /// Post one explicit user comment to a pull request, file or diff line.
+    ///
+    /// The body is validated and built before any network call. Never call this during refresh,
+    /// tests or live read-only verification.
+    pub fn post_pr_comment(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        content: &str,
+        target: &ThreadTarget,
+    ) -> Result<(), CommentError> {
+        let body = comments::new_thread_body(content, target).map_err(CommentError::Invalid)?;
+        self.rest
+            .create_pr_thread(org_url, project, repository, pull_request_id, &body)
+            .map_err(|err| CommentError::Request(err.message()))
+    }
+
+    /// Reply to one existing review thread.
+    ///
+    /// The reply body is validated before any network call. Only an explicitly submitted reply
+    /// composer reaches this method; refreshes and selection never do.
+    pub fn reply_to_pr_thread(
+        &self,
+        pr: &PullRequest,
+        thread_id: i64,
+        parent_comment_id: i64,
+        content: &str,
+    ) -> Result<(), CommentError> {
+        let body =
+            comments::reply_body(content, parent_comment_id).map_err(CommentError::Invalid)?;
+        self.rest
+            .create_pr_thread_comment(&pr.org_url, &pr.project, &pr.repo, pr.id, thread_id, &body)
+            .map_err(|err| CommentError::Request(err.message()))
+    }
+
+    /// Set an existing review thread's status (`active`, `fixed` or `closed`).
+    ///
+    /// Mutating. Only the explicit Resolve/Close/Reopen actions call this; refreshes never do.
+    pub fn set_pr_thread_status(
+        &self,
+        pr: &PullRequest,
+        thread_id: i64,
+        status: ThreadStatus,
+    ) -> Result<(), CommentError> {
+        self.rest
+            .update_pr_thread(
+                &pr.org_url,
+                &pr.project,
+                &pr.repo,
+                pr.id,
+                thread_id,
+                &status.body(),
+            )
+            .map_err(|err| CommentError::Request(err.message()))
+    }
+
+    /// Approve (+10) or reject (-10) a pull request as the signed-in user.
+    /// Explicit user action only. The caller prevents concurrent votes and never calls this
+    /// during refresh or verification.
+    pub fn vote_pull_request(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        vote: i32,
+    ) -> Result<(), VoteError> {
+        if !matches!(vote, 10 | 5 | -5 | -10 | 0) {
+            return Err(VoteError::InvalidVote(vote));
+        }
+        let reviewer_id = self
+            .rest
+            .current_user_id(org_url)
+            .map_err(|err| VoteError::CurrentUser(err.message()))?;
+        self.rest
+            .vote_pull_request(
+                org_url,
+                project,
+                repository,
+                pull_request_id,
+                &reviewer_id,
+                vote,
+            )
+            .map_err(|err| VoteError::Request(err.message()))
+    }
+
+    /// Abandon an active pull request after explicit confirmation.
+    pub fn abandon_pull_request(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
+        self.rest.abandon_pull_request(pr)
+    }
+
+    /// Set auto-complete as the signed-in identity. The identity id comes from the existing
+    /// connectionData cache; no separate identity picker is needed for this action.
+    pub fn set_auto_complete(
+        &self,
+        pr: &PullRequest,
+        strategy: MergeStrategy,
+        delete_source_branch: bool,
+    ) -> Result<PullRequest, AzRestError> {
+        let identity_id = self.rest.current_user_id(&pr.org_url)?;
+        self.rest
+            .set_auto_complete(pr, &identity_id, strategy, delete_source_branch)
+    }
+
+    pub fn cancel_auto_complete(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
+        self.rest.cancel_auto_complete(pr)
+    }
+
+    pub fn set_pull_request_draft(
+        &self,
+        pr: &PullRequest,
+        draft: bool,
+    ) -> Result<PullRequest, AzRestError> {
+        self.rest.set_pull_request_draft(pr, draft)
+    }
+
+    pub fn edit_pull_request(
+        &self,
+        pr: &PullRequest,
+        title: &str,
+        description: &str,
+    ) -> Result<PullRequest, AzRestError> {
+        self.rest.edit_pull_request(pr, title, description)
+    }
+
+    pub fn search_identities(
+        &self,
+        org_url: &str,
+        query: &str,
+    ) -> Result<Vec<IdentityRef>, AzRestError> {
+        self.rest.search_identities(org_url, query)
+    }
+
+    pub fn add_pull_request_reviewer(
+        &self,
+        pr: &PullRequest,
+        identity_id: &str,
+    ) -> Result<(), AzRestError> {
+        self.rest.add_pull_request_reviewer(pr, identity_id)
+    }
+
+    /// Remove a reviewer by id, or resolve the id by unique name for older cached snapshots.
+    pub fn remove_pull_request_reviewer(
+        &self,
+        pr: &PullRequest,
+        reviewer: &Reviewer,
+    ) -> Result<(), AzRestError> {
+        let id = if reviewer.id.trim().is_empty() {
+            let identities = self
+                .rest
+                .search_identities(&pr.org_url, &reviewer.unique_name)?;
+            identities
+                .into_iter()
+                .find(|identity| {
+                    (!reviewer.unique_name.trim().is_empty()
+                        && identity
+                            .unique_name
+                            .eq_ignore_ascii_case(reviewer.unique_name.trim()))
+                        || identity
+                            .display_name
+                            .eq_ignore_ascii_case(reviewer.name.trim())
+                })
+                .map(|identity| identity.id)
+                .ok_or_else(|| {
+                    AzRestError::Command(format!(
+                        "Could not resolve the Azure DevOps identity for {}.",
+                        reviewer.unique_name
+                    ))
+                })?
+        } else {
+            reviewer.id.clone()
+        };
+        self.rest.remove_pull_request_reviewer(pr, &id)
+    }
+
+    /// Explicit user action only. The caller confirms the merge strategy and never calls this
+    /// during refresh.
+    pub fn complete_pull_request(
+        &self,
+        pr: &PullRequest,
+        strategy: MergeStrategy,
+        delete_source_branch: bool,
+        bypass_policy: bool,
+        bypass_reason: Option<&str>,
+    ) -> Result<(), AzRestError> {
+        self.rest.complete_pull_request(
+            pr,
+            strategy,
+            delete_source_branch,
+            bypass_policy,
+            bypass_reason,
+        )
+    }
+
+    pub fn trigger(
+        &self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+        branch: &str,
+        parameters: &str,
+    ) -> Result<PipelineRun, AzRestError> {
+        self.rest
+            .trigger(org_url, project, pipeline_id, branch, parameters)
+    }
+
+    /// The YAML definition used to discover runtime parameters for the run dialog.
+    pub fn pipeline_yaml(
+        &self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+    ) -> Result<String, AzRestError> {
+        self.rest.pipeline_yaml(org_url, project, pipeline_id)
+    }
+
+    pub fn cancel_run(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+    ) -> Result<(), AzRestError> {
+        self.rest.cancel_run(org_url, project, build_id)
+    }
+}

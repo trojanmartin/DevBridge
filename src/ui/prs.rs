@@ -1,0 +1,5177 @@
+//! Unified pull-request inbox with the milestone's five predefined views.
+
+use std::collections::{BTreeMap, HashSet};
+
+use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, IconButton,
+    IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, Spinner, TextArea, TextInput,
+};
+
+use super::components::*;
+use crate::comments::{PrThread, ThreadStatus};
+use crate::icons;
+use crate::jira::{JiraIssue, JiraIssueType};
+use crate::model::{
+    MergeStrategy, Policy, PullRequest, Reviewer, encode_component, external_web_url, relative_time,
+};
+use crate::state::{
+    CommentComposer, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView, RepoMode,
+    Screen, State,
+};
+
+/// Option id for a filter combobox's "all" row. Filter values never use it.
+const PR_FILTER_ALL: &str = "__all__";
+
+/// Column geometry shared by the wide inbox header, rows and their sticky offset.
+const PR_TABLE_HEADER_H: f32 = 30.0;
+const PR_REVIEW_COLUMN_W: f32 = 120.0;
+const PR_READINESS_COLUMN_W: f32 = 150.0;
+const PR_ROW_ACTIONS_W: f32 = 112.0;
+const PR_ROW_ACTIONS_COMPACT_W: f32 = 56.0;
+const PR_UPDATED_COLUMN_W: f32 = 70.0;
+
+/// The pull requests in the order the current screen shows them, used by next/previous
+/// navigation so it can never drift from the list. The global inbox applies its view,
+/// project/repository/author filters and page filter; the repository workspace applies its section
+/// filter, local search and sort, then lists open pull requests before merged ones.
+pub(crate) fn visible_prs(s: &State) -> Vec<&PullRequest> {
+    match s.screen {
+        Screen::PullRequests => {
+            let (open, merged) = s.all_prs();
+            filtered_prs(s, &open, &merged)
+        }
+        Screen::Repositories if s.repo_mode == RepoMode::PullRequests => repo_visible_prs(s),
+        _ => Vec::new(),
+    }
+}
+
+fn filtered_prs<'a>(
+    s: &'a State,
+    open: &[&'a PullRequest],
+    merged: &[&'a PullRequest],
+) -> Vec<&'a PullRequest> {
+    let query = s.search.text.trim();
+    let me = s.env.user.as_ref();
+    let mut prs: Vec<&PullRequest> = match s.pr_view {
+        PrView::Open => open.to_vec(),
+        PrView::Merged => merged.to_vec(),
+        PrView::Mine => open
+            .iter()
+            .chain(merged.iter())
+            .copied()
+            .filter(|p| p.is_mine(me))
+            .collect(),
+        PrView::Review => open
+            .iter()
+            .copied()
+            .filter(|p| p.awaiting_my_review(me))
+            .collect(),
+        PrView::Updated => open.iter().chain(merged.iter()).copied().collect(),
+    };
+    // Older completed rows loaded while scrolling join every view that already includes merged
+    // pull requests. The history read already drops cached duplicates, so one key set is enough
+    // to keep this linear instead of scanning the growing list for every older row.
+    if matches!(s.pr_view, PrView::Merged | PrView::Mine | PrView::Updated) {
+        let mut seen: HashSet<(&str, &str, i64)> = prs
+            .iter()
+            .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
+            .collect();
+        for pr in s.pr_inbox_history_rows_for_view() {
+            if s.pr_view == PrView::Mine && !pr.is_mine(me) {
+                continue;
+            }
+            if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
+                prs.push(pr);
+            }
+        }
+    }
+
+    if let Some(project) = &s.pr_project {
+        let (project_org, project_name) = project
+            .split_once('|')
+            .map_or((project.as_str(), ""), |(org, name)| (org, name));
+        prs.retain(|p| p.org_url == project_org && p.project == project_name);
+    }
+    if let Some(repo) = &s.pr_repo {
+        prs.retain(|p| &p.repo == repo);
+    }
+    if let Some(author) = &s.pr_author {
+        prs.retain(|p| &p.author_unique == author || &p.author == author);
+    }
+    prs.retain(|pr| pr.matches_search(query));
+
+    match s.pr_sort {
+        PrSort::Updated => prs.sort_by(|a, b| b.activity_time().cmp(a.activity_time())),
+        PrSort::Created => prs.sort_by(|a, b| b.created.cmp(&a.created)),
+        PrSort::Number => prs.sort_by_key(|a| std::cmp::Reverse(a.id)),
+        PrSort::Title => prs.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| b.id.cmp(&a.id))
+        }),
+    }
+    // Keep each group's rows together while preserving the chosen sort inside it. `sort_by_key`
+    // and `sort_by` are stable, so rows that already share a group keep the order above.
+    match s.pr_group {
+        PrGroup::Project => {
+            let rank = project_rank(s);
+            prs.sort_by_key(|pr| rank(pr));
+        }
+        PrGroup::Repository => {
+            let rank = project_rank(s);
+            prs.sort_by(|a, b| {
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| a.repo.to_lowercase().cmp(&b.repo.to_lowercase()))
+            });
+        }
+        PrGroup::None => {}
+    }
+    prs
+}
+
+/// Project order for grouping matches the sidebar, so a grouped inbox and the navigation column
+/// agree. Built only when a grouped view actually needs it.
+fn project_rank(s: &State) -> impl Fn(&PullRequest) -> usize + '_ {
+    let ranks: std::collections::HashMap<(&str, &str), usize> = s
+        .sidebar_projects()
+        .into_iter()
+        .enumerate()
+        .map(|(index, project)| ((project.org_url.as_str(), project.name.as_str()), index))
+        .collect();
+    move |pr: &PullRequest| {
+        ranks
+            .get(&(pr.org_url.as_str(), pr.project.as_str()))
+            .copied()
+            .unwrap_or(usize::MAX)
+    }
+}
+
+fn repo_visible_prs(s: &State) -> Vec<&PullRequest> {
+    let Some(repo) = s.selected_repo_ref() else {
+        return Vec::new();
+    };
+    let mut rows = s.repo_pr_rows(repo, false);
+    rows.extend(s.repo_pr_rows(repo, true));
+    rows
+}
+
+/// The stable key of one inbox row. Tests and keyboard focus share this format.
+pub(crate) fn pr_row_key(pr: &PullRequest) -> String {
+    format!("pr-{}-{}-{}", pr.org_url, pr.project, pr.id)
+}
+
+/// Select the previous pull request in the visible list, clamping at the top. With no
+/// cursor this starts at the bottom. Returns whether a PR list was on screen.
+pub(crate) fn pr_prev(s: &mut State) -> bool {
+    step(s, -1)
+}
+
+/// Select the next pull request in the visible list, clamping at the bottom. With no
+/// cursor this starts at the top. Returns whether a PR list was on screen.
+pub(crate) fn pr_next(s: &mut State) -> bool {
+    step(s, 1)
+}
+
+/// Move the list cursor without opening detail. When a PR detail already owns the page, J/K and
+/// Alt+↑/↓ keep their established meaning and switch the open PR instead.
+fn step(s: &mut State, delta: isize) -> bool {
+    let prs = visible_prs(s);
+    if prs.is_empty() {
+        return false;
+    }
+    let current = if s.screen == Screen::Repositories || s.selected_pr.is_some() {
+        s.selected_pr
+            .as_ref()
+            .and_then(|key| prs.iter().position(|pr| &pr.key() == key))
+    } else {
+        s.pr_cursor
+            .as_ref()
+            .and_then(|key| prs.iter().position(|pr| &pr.key() == key))
+    };
+    let index = match current {
+        Some(index) => index.saturating_add_signed(delta).min(prs.len() - 1),
+        None if delta < 0 => prs.len() - 1,
+        None => 0,
+    };
+    let target = (*prs[index]).clone();
+    if s.screen == Screen::Repositories || s.selected_pr.is_some() {
+        if s.selected_pr.as_deref() != Some(target.key().as_str()) {
+            s.select_pr(&target);
+        }
+        return true;
+    }
+    s.set_pr_cursor(target.key());
+    if !s.pr_navigation_field_focused() {
+        s.request_key_focus(pr_row_key(&target));
+    }
+    true
+}
+
+/// The row Enter should open or A should approve: the keyed row that owns focus when it is one
+/// of the visible inbox rows, otherwise the list cursor.
+fn focused_pr(s: &State, focused: Option<&str>) -> Option<PullRequest> {
+    let rows = visible_prs(s);
+    if let Some(focused) = focused
+        && focused != "pr-inbox-list"
+    {
+        return rows
+            .iter()
+            .find(|pr| pr_row_key(pr) == focused)
+            .map(|pr| (*pr).clone());
+    }
+    s.pr_cursor
+        .as_ref()
+        .and_then(|key| rows.iter().find(|pr| &pr.key() == key))
+        .map(|pr| (*pr).clone())
+}
+
+/// Enter on a focused or cursor row. Row activation itself also handles Enter; this fallback
+/// covers a cursor whose row lost focus after a filter change. Returns whether it opened one.
+pub(crate) fn open_focused_pr(s: &mut State, focused: Option<&str>) -> bool {
+    if s.screen != Screen::PullRequests || s.selected_pr.is_some() {
+        return false;
+    }
+    let Some(pr) = focused_pr(s, focused) else {
+        return false;
+    };
+    s.activate_pr(&pr);
+    true
+}
+
+/// A approves the focused or cursor PR when the row has an Approve action. Inapplicable rows
+/// (draft, merged, already approved) are left alone, matching the row action's visibility.
+pub(crate) fn approve_focused_pr(s: &mut State, focused: Option<&str>) -> bool {
+    if s.screen != Screen::PullRequests || s.selected_pr.is_some() {
+        return false;
+    }
+    let Some(pr) = focused_pr(s, focused) else {
+        return false;
+    };
+    if !pr.is_active() || pr.draft || s.current_user_vote(&pr).is_some_and(|vote| vote >= 5) {
+        return false;
+    }
+    s.vote_pr(&pr, 10);
+    true
+}
+
+/// M opens the row-level `⋯` menu for the focused or cursor PR.
+pub(crate) fn open_focused_row_menu(s: &mut State, focused: Option<&str>) -> bool {
+    if s.screen != Screen::PullRequests || s.selected_pr.is_some() {
+        return false;
+    }
+    let Some(pr) = focused_pr(s, focused) else {
+        return false;
+    };
+    if !row_actions(s, &pr).menu_any() {
+        return false;
+    }
+    s.open_pr_row_menu(&pr);
+    true
+}
+
+fn pr_project_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_project_filter
+}
+
+fn pr_repo_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_repo_filter
+}
+
+fn pr_author_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_author_filter
+}
+
+fn pr_sort_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_sort_filter
+}
+
+fn pr_group_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_group_filter
+}
+
+fn pr_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 pull request".into()
+    } else {
+        format!("{count} pull requests")
+    }
+}
+
+struct PrFilterSelectOptions<'a> {
+    key: &'a str,
+    label: &'a str,
+    all_label: &'a str,
+    all_detail: String,
+    search_placeholder: &'a str,
+    empty_message: &'a str,
+    options: Vec<ComboboxOption>,
+    selected: Option<&'a str>,
+    selected_label: String,
+    width: f32,
+}
+
+fn pr_filter_select(
+    k: &Kit,
+    select: PrFilterSelectOptions<'_>,
+    state: &ComboboxState,
+    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, Option<String>) + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let PrFilterSelectOptions {
+        key,
+        label,
+        all_label,
+        all_detail,
+        search_placeholder,
+        empty_message,
+        mut options,
+        selected,
+        selected_label,
+        width,
+    } = select;
+    let mut choices = Vec::with_capacity(options.len() + 2);
+    choices.push(ComboboxOption {
+        id: PR_FILTER_ALL.into(),
+        label: all_label.into(),
+        detail: all_detail,
+        disabled: false,
+    });
+    if let Some(value) = selected
+        && !options.iter().any(|option| option.id == value)
+    {
+        options.push(ComboboxOption::new(value, selected_label));
+    }
+    choices.extend(options);
+    let current = selected.map(str::to_owned);
+    let toggle = current.clone();
+    let combo = Combobox::new(key, state, &choices, access)
+        .label(label)
+        .current(Some(current.as_deref().unwrap_or(PR_FILTER_ALL)))
+        .placeholder(all_label)
+        .search_placeholder(search_placeholder)
+        .empty_message(empty_message)
+        .width(width)
+        .max_height(260.0)
+        .on_choose(move |s: &mut State, id: &str, _| {
+            let next = if id == PR_FILTER_ALL || toggle.as_deref() == Some(id) {
+                None
+            } else {
+                Some(id.to_string())
+            };
+            on_choose(s, next);
+        })
+        .build(k, layers);
+    col()
+        .gap(4.0)
+        .child(section_label(k, label).key(format!("{key}-label")))
+        .child(combo)
+}
+
+/// A compact single-choice select for the inbox's Sort and Group by controls. Unlike the filter
+/// comboboxes there is no "all" row: one option is always current.
+#[allow(clippy::too_many_arguments)]
+fn pr_choice_select(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    width: f32,
+    options: Vec<ComboboxOption>,
+    selected_id: &str,
+    state: &ComboboxState,
+    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, &str) + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let combo = Combobox::new(key, state, &options, access)
+        .label(label)
+        .current(Some(selected_id))
+        .placeholder(label)
+        .search_placeholder(format!("Search {label}…"))
+        .empty_message("No matching options")
+        .width(width)
+        .max_height(200.0)
+        .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
+        .build(k, layers);
+    col()
+        .key(format!("{key}-field"))
+        .gap(4.0)
+        .child(section_label(k, label).key(format!("{key}-label")))
+        .child(combo)
+}
+
+fn project_filter_options(
+    s: &State,
+    open: &[&PullRequest],
+    merged: &[&PullRequest],
+    history: &[&PullRequest],
+) -> Vec<ComboboxOption> {
+    let mut options = Vec::new();
+    for project in s.sidebar_projects() {
+        let count = open
+            .iter()
+            .chain(merged.iter())
+            .chain(history.iter())
+            .filter(|pr| pr.org_url == project.org_url && pr.project == project.name)
+            .count();
+        if count == 0 {
+            continue;
+        }
+        options.push(ComboboxOption {
+            id: project.key(),
+            label: format!("{} ({count})", project.name),
+            detail: project.org_name.clone(),
+            disabled: false,
+        });
+    }
+    options
+}
+
+fn repo_filter_options(
+    open: &[&PullRequest],
+    merged: &[&PullRequest],
+    history: &[&PullRequest],
+) -> Vec<ComboboxOption> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for pr in open.iter().chain(merged.iter()).chain(history.iter()) {
+        *counts.entry(pr.repo.clone()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(repo, count)| ComboboxOption {
+            id: repo.clone(),
+            label: format!("{repo} ({count})"),
+            detail: String::new(),
+            disabled: false,
+        })
+        .collect()
+}
+
+fn author_filter_options(
+    s: &State,
+    open: &[&PullRequest],
+    merged: &[&PullRequest],
+    history: &[&PullRequest],
+) -> Vec<ComboboxOption> {
+    let mut authors: Vec<(String, String, usize)> = Vec::new();
+    for pr in open.iter().chain(merged.iter()).chain(history.iter()) {
+        if pr.author_unique.is_empty() {
+            continue;
+        }
+        if let Some((_, _, count)) = authors
+            .iter_mut()
+            .find(|(unique, _, _)| unique == &pr.author_unique)
+        {
+            *count += 1;
+        } else {
+            authors.push((pr.author_unique.clone(), pr.author.clone(), 1));
+        }
+    }
+    authors
+        .into_iter()
+        .map(|(unique, name, count)| {
+            let me = s.env.user.as_ref().is_some_and(|me| {
+                me.unique_name.eq_ignore_ascii_case(&unique)
+                    || me.display_name.eq_ignore_ascii_case(&name)
+            });
+            let (label, detail) = if me {
+                (
+                    "Me".to_string(),
+                    format!("{name} · {}", pr_count_label(count)),
+                )
+            } else if name.eq_ignore_ascii_case(&unique) {
+                (name, pr_count_label(count))
+            } else {
+                (name, format!("{} · {unique}", pr_count_label(count)))
+            };
+            ComboboxOption {
+                id: unique,
+                label,
+                detail,
+                disabled: false,
+            }
+        })
+        .collect()
+}
+
+fn pr_filter_chip(
+    k: &Kit,
+    key: String,
+    label: String,
+    help: String,
+    clear: impl Fn(&mut State) + 'static,
+) -> El {
+    let accessible = label.clone();
+    let text_key = format!("{key}-label");
+    k.interactive(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .gap(6.0)
+            .center()
+            .radius(13.0)
+            .border(1.0, k.c.border_active)
+            .fill(k.c.bg_accent.alpha(0.10))
+            .child(
+                text(label)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_accent)
+                    .truncate()
+                    .max_w(180.0)
+                    .key(text_key),
+            )
+            .child(icon(&icons::CLOSE, 10.0).color(k.c.text_muted)),
+    )
+    .help(help)
+    .key(key)
+    .label(accessible)
+    .on_press(clear)
+}
+
+/// The inbox's page-level view tabs. The strip spans the content grid, the active tab is marked
+/// by a bottom rule, and the full labels stay the stable keys at every window size.
+fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 5]) -> El {
+    let mut tabs = page_tab_strip(k)
+        .key("pr-view-tabs")
+        .role("tablist")
+        .label("Pull request views")
+        .on_visible(|s: &mut State, on, _| s.pr_inbox_scrolled = !on);
+    for view in PrView::ALL {
+        let label = if compact { view.short() } else { view.label() };
+        let count = counts[view.index()];
+        tabs = tabs.child(
+            page_tab(
+                k,
+                label,
+                Some(count),
+                s.pr_view == view,
+                format!("tab-{}", view.label()),
+                move |s: &mut State| s.pr_view = view,
+            )
+            .label(format!("{}, {count}", view.label())),
+        );
+    }
+    tabs
+}
+
+/// The lazy history footer under the merged inbox. It shows progress, an end state or a retry,
+/// and its visible callback loads the next page only after the inbox has been scrolled.
+fn pr_inbox_history_footer(s: &State, k: &Kit) -> El {
+    let history = &s.pr_inbox_history;
+    let mut footer = row()
+        .key("pr-inbox-history-footer")
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .on_visible(|s: &mut State, on, _| {
+            if on {
+                s.maybe_load_older_inbox_prs();
+            }
+        });
+    if history.loading {
+        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
+            text("Loading older pull requests…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("pr-inbox-history-loading"),
+        );
+    } else if let Some(error) = &history.error {
+        footer = footer
+            .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+            .child(
+                text("Couldn't load older pull requests.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("pr-inbox-history-error")
+                    .help(error.clone()),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.retry_inbox_history())
+                    .build(k)
+                    .key("pr-inbox-history-retry"),
+            );
+    } else if history.exhausted {
+        footer = footer.child(
+            text(if history.capped {
+                "End of loaded history"
+            } else {
+                "End of merged history"
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .key("pr-inbox-history-end"),
+        );
+    } else {
+        footer = footer.child(
+            Button::new("Load older pull requests")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CLOCK)
+                .control_size(ControlSize::Small)
+                .help("Load the next page of older completed pull requests")
+                .on_press(|s: &mut State| s.load_older_inbox_prs())
+                .build(k)
+                .key("pr-inbox-history-load"),
+        );
+    }
+    footer
+}
+
+pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
+    let query = s.search.text.trim();
+    let me = s.env.user.as_ref();
+    let (open, merged) = s.all_prs();
+    let history_only = s.pr_inbox_history_rows_for_view();
+    let mine_history = history_only.iter().filter(|p| p.is_mine(me)).count();
+
+    let counts = [
+        open.len(),
+        merged.len() + history_only.len(),
+        open.iter()
+            .chain(merged.iter())
+            .filter(|p| p.is_mine(me))
+            .count()
+            + mine_history,
+        open.iter().filter(|p| p.awaiting_my_review(me)).count(),
+        open.iter().chain(merged.iter()).count() + history_only.len(),
+    ];
+
+    let prs = filtered_prs(s, &open, &merged);
+    let selected = s
+        .selected_pr
+        .as_ref()
+        .and_then(|key| prs.iter().find(|pr| &pr.key() == key))
+        .copied();
+    let (unread_new, unread_updated) = s.pr_activity_counts();
+
+    let total = open.len() + merged.len() + history_only.len();
+    let has_prs = total > 0;
+    // Building the filter options scans every PR. Do it only when a filter is applied or its
+    // combobox is open; the trigger itself only needs the "All" row.
+    let project_options = if s.pr_project.is_some() || s.pr_project_filter.is_open() {
+        project_filter_options(s, &open, &merged, &history_only)
+    } else {
+        Vec::new()
+    };
+    let repo_options = if s.pr_repo.is_some() || s.pr_repo_filter.is_open() {
+        repo_filter_options(&open, &merged, &history_only)
+    } else {
+        Vec::new()
+    };
+    let author_options = if s.pr_author.is_some() || s.pr_author_filter.is_open() {
+        author_filter_options(s, &open, &merged, &history_only)
+    } else {
+        Vec::new()
+    };
+
+    let mut page = col().key("screen-prs").gap(14.0);
+
+    let mut summary = row()
+        .key("pr-unread-summary")
+        .w_full()
+        .gap(7.0)
+        .center_y()
+        .child(text("Unread").font(k.ty.small_medium).color(k.c.text_faint));
+    if unread_new > 0 {
+        summary = summary.child(badge(k, format!("{unread_new} new"), Tone::Info));
+    }
+    if unread_updated > 0 {
+        summary = summary.child(badge(k, format!("{unread_updated} updated"), Tone::Warning));
+    }
+    if unread_new == 0 && unread_updated == 0 {
+        summary = summary.child(badge(k, "All read", Tone::Success));
+    }
+    summary = summary.child(el().grow(1.0));
+    if unread_new > 0 || unread_updated > 0 {
+        summary = summary.child(
+            text_action(k, "Mark all read", k.c.text_accent, |s: &mut State| {
+                s.mark_all_prs_read();
+            })
+            .key("pr-mark-all-read")
+            .help("Mark every unread pull request as read"),
+        );
+    }
+    if s.has_seen_prs() {
+        summary = summary.child(
+            text_action(k, "Mark all unread", k.c.text_muted, |s: &mut State| {
+                s.mark_all_prs_unread();
+            })
+            .key("pr-mark-all-unread")
+            .help("Forget the seen state and mark every pull request unread"),
+        );
+    }
+    let mut header = col()
+        .w_full()
+        .gap(8.0)
+        .child(pr_view_tabs(s, k, compact, &counts));
+    if s.show_unread_markers {
+        header = header.child(summary);
+    }
+    page = page.child(header);
+
+    if let Some(error) = &s.sync.error {
+        page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
+    }
+
+    let has_authors = open
+        .iter()
+        .chain(merged.iter())
+        .chain(history_only.iter())
+        .any(|pr| !pr.author_unique.is_empty());
+    if selected.is_none() && has_prs {
+        let width = if compact { 224.0 } else { 232.0 };
+        let gap = if compact { 10.0 } else { 12.0 };
+        let selected_project_label = s.pr_project.as_deref().map_or_else(String::new, |key| {
+            key.rsplit_once('|')
+                .map_or_else(|| key.to_string(), |(_, name)| name.to_string())
+        });
+        let selected_author_label = s.pr_author.clone().unwrap_or_default();
+        let selected_author_display = author_options
+            .iter()
+            .find(|option| Some(option.id.as_str()) == s.pr_author.as_deref())
+            .map_or_else(
+                || selected_author_label.clone(),
+                |option| option.label.clone(),
+            );
+        let mut filters = row()
+            .key("pr-filters")
+            .w_full()
+            .gap(gap)
+            .items_start()
+            .flex_wrap();
+        filters = filters.child(pr_filter_select(
+            k,
+            PrFilterSelectOptions {
+                key: "pr-project-filter",
+                label: "Project",
+                all_label: "All projects",
+                all_detail: pr_count_label(total),
+                search_placeholder: "Search projects…",
+                empty_message: "No matching projects",
+                options: project_options,
+                selected: s.pr_project.as_deref(),
+                selected_label: selected_project_label.clone(),
+                width,
+            },
+            &s.pr_project_filter,
+            pr_project_filter_state,
+            |s: &mut State, value| {
+                s.pr_project = value;
+                s.disarm_pr_inbox_auto_load();
+            },
+            layers,
+        ));
+        filters = filters.child(pr_filter_select(
+            k,
+            PrFilterSelectOptions {
+                key: "pr-repo-filter",
+                label: "Repository",
+                all_label: "All repositories",
+                all_detail: pr_count_label(total),
+                search_placeholder: "Search repositories…",
+                empty_message: "No matching repositories",
+                options: repo_options,
+                selected: s.pr_repo.as_deref(),
+                selected_label: s.pr_repo.clone().unwrap_or_default(),
+                width,
+            },
+            &s.pr_repo_filter,
+            pr_repo_filter_state,
+            |s: &mut State, value| {
+                s.pr_repo = value;
+                s.disarm_pr_inbox_auto_load();
+            },
+            layers,
+        ));
+        if has_authors || s.pr_author.is_some() || s.pr_author_filter.is_open() {
+            filters = filters.child(pr_filter_select(
+                k,
+                PrFilterSelectOptions {
+                    key: "pr-author-filter",
+                    label: "Author",
+                    all_label: "Anyone",
+                    all_detail: pr_count_label(total),
+                    search_placeholder: "Search authors…",
+                    empty_message: "No matching authors",
+                    options: author_options,
+                    selected: s.pr_author.as_deref(),
+                    selected_label: selected_author_label,
+                    width,
+                },
+                &s.pr_author_filter,
+                pr_author_filter_state,
+                |s: &mut State, value| {
+                    s.pr_author = value;
+                    s.disarm_pr_inbox_auto_load();
+                },
+                layers,
+            ));
+        }
+
+        let sort_options = PrSort::ALL
+            .into_iter()
+            .map(|sort| ComboboxOption {
+                id: sort.id().into(),
+                label: sort.label().into(),
+                detail: sort.detail().into(),
+                disabled: false,
+            })
+            .collect();
+        filters = filters.child(pr_choice_select(
+            k,
+            "pr-sort-select",
+            "Sort",
+            if compact { 118.0 } else { 126.0 },
+            sort_options,
+            s.pr_sort.id(),
+            &s.pr_sort_filter,
+            pr_sort_filter_state,
+            |s: &mut State, id| {
+                if let Some(sort) = PrSort::from_id(id) {
+                    s.pr_sort = sort;
+                }
+            },
+            layers,
+        ));
+        let group_options = PrGroup::ALL
+            .into_iter()
+            .map(|group| ComboboxOption {
+                id: group.id().into(),
+                label: group.label().into(),
+                detail: group.detail().into(),
+                disabled: false,
+            })
+            .collect();
+        filters = filters.child(pr_choice_select(
+            k,
+            "pr-group-select",
+            "Group by",
+            if compact { 126.0 } else { 134.0 },
+            group_options,
+            s.pr_group.id(),
+            &s.pr_group_filter,
+            pr_group_filter_state,
+            |s: &mut State, id| {
+                if let Some(group) = PrGroup::from_id(id) {
+                    s.pr_group = group;
+                }
+            },
+            layers,
+        ));
+        page = page.child(filters);
+
+        let mut chip_row = row()
+            .key("pr-filter-summary")
+            .w_full()
+            .gap(if compact { 10.0 } else { 12.0 })
+            .center_y()
+            .flex_wrap();
+        let mut active = false;
+        if s.pr_project.is_some() {
+            active = true;
+            chip_row = chip_row.child(pr_filter_chip(
+                k,
+                "pr-filter-chip-project".into(),
+                format!("Project · {selected_project_label}"),
+                "Remove the project filter".into(),
+                |s: &mut State| {
+                    s.pr_project = None;
+                    s.pr_project_filter.close();
+                },
+            ));
+        }
+        if let Some(repo) = &s.pr_repo {
+            active = true;
+            chip_row = chip_row.child(pr_filter_chip(
+                k,
+                "pr-filter-chip-repo".into(),
+                format!("Repository · {repo}"),
+                "Remove the repository filter".into(),
+                |s: &mut State| {
+                    s.pr_repo = None;
+                    s.pr_repo_filter.close();
+                },
+            ));
+        }
+        if s.pr_author.is_some() {
+            active = true;
+            chip_row = chip_row.child(pr_filter_chip(
+                k,
+                "pr-filter-chip-author".into(),
+                format!("Author · {selected_author_display}"),
+                "Remove the author filter".into(),
+                |s: &mut State| {
+                    s.pr_author = None;
+                    s.pr_author_filter.close();
+                },
+            ));
+        }
+        if active {
+            chip_row = chip_row.child(
+                text_action(k, "Clear all", k.c.text_accent, |s: &mut State| {
+                    s.clear_pr_inbox_filters();
+                })
+                .key("pr-filter-clear-all")
+                .help("Clear the project, repository and author filters"),
+            );
+            page = page.child(chip_row);
+        }
+    }
+
+    if prs.is_empty()
+        && s.sync.in_flight > 0
+        && query.is_empty()
+        && s.pr_author.is_none()
+        && s.pr_repo.is_none()
+        && s.pr_project.is_none()
+    {
+        page = page.child(loading_state(k, "Loading pull requests from Azure DevOps…"));
+        return page;
+    }
+
+    if prs.is_empty() {
+        let title = if !query.is_empty() {
+            "No pull requests match your search"
+        } else {
+            match s.pr_view {
+                PrView::Open => "No open pull requests",
+                PrView::Merged => "No recently merged pull requests",
+                PrView::Mine => "You haven't created any pull requests here",
+                PrView::Review => "Nothing is waiting for your review",
+                PrView::Updated => "No recent pull-request activity",
+            }
+        };
+        page = page.child(padded_card(k).child(empty_state(
+            k,
+            &icons::PULL_REQUEST,
+            title,
+            "Try another view, project, repository or author.",
+            None,
+        )));
+        if s.pr_view == PrView::Merged {
+            page = page.child(pr_inbox_history_footer(s, k));
+        }
+        return page;
+    }
+
+    let mut list = focus_list(card(k), "Pull requests").key("pr-inbox-list");
+    let mut header = row()
+        .key("pr-table-header")
+        .w_full()
+        .h(PR_TABLE_HEADER_H)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .sticky_top(0.0)
+        .fill(k.c.bg_base)
+        .child(
+            text("PULL REQUEST")
+                .font(section(k))
+                .color(k.c.text_faint)
+                .grow(1.0),
+        );
+    if !compact {
+        header = header
+            .child(
+                text("REVIEW")
+                    .font(section(k))
+                    .color(k.c.text_faint)
+                    .w(PR_REVIEW_COLUMN_W),
+            )
+            .child(
+                text("READINESS")
+                    .font(section(k))
+                    .color(k.c.text_faint)
+                    .w(PR_READINESS_COLUMN_W),
+            )
+            .child(el().w(PR_ROW_ACTIONS_W))
+            .child(
+                text("UPDATED")
+                    .font(section(k))
+                    .color(k.c.text_faint)
+                    .w(PR_UPDATED_COLUMN_W),
+            );
+    }
+    list = list.child(header);
+
+    let group_key = |pr: &PullRequest| match s.pr_group {
+        PrGroup::Project => format!("{}|{}", pr.org_url, pr.project),
+        PrGroup::Repository => format!("{}|{}|{}", pr.org_url, pr.project, pr.repo),
+        PrGroup::None => String::new(),
+    };
+    let mut group_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for pr in &prs {
+        if s.pr_group != PrGroup::None {
+            *group_counts.entry(group_key(pr)).or_default() += 1;
+        }
+    }
+    let mut current_group: Option<String> = None;
+    for pr in &prs {
+        let key = group_key(pr);
+        if s.pr_group != PrGroup::None && current_group.as_deref() != Some(key.as_str()) {
+            list = list.child(pr_group_header(
+                k,
+                pr,
+                s.pr_group,
+                group_counts.get(&key).copied().unwrap_or(0),
+                &key,
+                compact,
+            ));
+            current_group = Some(key);
+        }
+        list = list.child(pr_row(
+            s,
+            k,
+            pr,
+            selected.is_some_and(|sel| sel.key() == pr.key()),
+            compact,
+        ));
+    }
+    if selected.is_none() && s.pr_view == PrView::Merged {
+        list = list.child(pr_inbox_history_footer(s, k));
+    }
+    let list = highlight_filter_matches(list, k, &[s.search.text.as_str()], "filter-hit-pr-inbox");
+
+    // An opened PR owns the full page at every width. That keeps the shared header the same
+    // width (and therefore the same height) on every tab, and gives Overview, Commits, Updates
+    // and Comments the same room Azure DevOps gives them.
+    if let Some(pr) = selected {
+        let detail = if compact {
+            detail(s, k, pr, layers)
+        } else {
+            detail_wide(s, k, pr, layers)
+        };
+        page.child(
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            Button::new("All pull requests")
+                                .variant(ButtonVariant::GhostMuted)
+                                .icon(&icons::CHEVRON_LEFT)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut State| s.close_pr())
+                                .build(k)
+                                .key("pr-back-to-list")
+                                .help("Return to the pull-request list"),
+                        )
+                        .child(el().grow(1.0)),
+                )
+                .child(detail),
+        )
+    } else {
+        page.child(list).child(
+            row()
+                .key("pr-keyboard-hint")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::KEYBOARD, 12.0).color(k.c.text_faint))
+                .child(
+                    text("J/K move · Enter open · A approve")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        )
+    }
+}
+
+pub(crate) fn activity_tone(kind: PrActivityKind) -> Tone {
+    match kind {
+        PrActivityKind::New => Tone::Info,
+        PrActivityKind::Updated => Tone::Warning,
+    }
+}
+
+fn pr_group_header(
+    k: &Kit,
+    pr: &PullRequest,
+    mode: PrGroup,
+    count: usize,
+    group_key: &str,
+    compact: bool,
+) -> El {
+    let (title, subtitle, title_key) = match mode {
+        PrGroup::Repository => (
+            pr.repo.as_str(),
+            format!("{} · {}", pr.project, pr.org_name),
+            format!("pr-repo-group-{group_key}"),
+        ),
+        PrGroup::Project | PrGroup::None => (
+            pr.project.as_str(),
+            pr.org_name.clone(),
+            format!("pr-project-{group_key}"),
+        ),
+    };
+    let mut header = row()
+        .key(format!("pr-group-{group_key}"))
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .sticky_top(PR_TABLE_HEADER_H)
+        .child(icon(&icons::REPO, 13.0).color(k.c.icon_muted))
+        .child(
+            text(title.to_string())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .help(subtitle.clone())
+                .key(title_key),
+        );
+    if !compact {
+        header = header.child(
+            text(subtitle)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .max_w(260.0)
+                .truncate(),
+        );
+    }
+    header
+        .child(badge(k, count.to_string(), Tone::Accent).key(format!("pr-group-count-{group_key}")))
+}
+
+struct ReviewProgress {
+    label: String,
+    tone: Tone,
+    help: String,
+}
+
+fn review_progress(pr: &PullRequest) -> ReviewProgress {
+    let approved = pr.approvals();
+    let total = pr.reviewers.len();
+    let required_pending: Vec<&str> = pr
+        .reviewers
+        .iter()
+        .filter(|reviewer| reviewer.required && !reviewer.approved() && !reviewer.rejected())
+        .map(|reviewer| reviewer.name.as_str())
+        .collect();
+    let rejected: Vec<&str> = pr
+        .reviewers
+        .iter()
+        .filter(|reviewer| reviewer.rejected())
+        .map(|reviewer| reviewer.name.as_str())
+        .collect();
+    let tone = if !rejected.is_empty() {
+        Tone::Danger
+    } else if !required_pending.is_empty() {
+        Tone::Warning
+    } else if total > 0 && approved == total {
+        Tone::Success
+    } else {
+        Tone::Muted
+    };
+    let label = if total == 0 {
+        "No reviewers".to_string()
+    } else {
+        format!("{approved}/{total} approved")
+    };
+    let mut help = if total == 0 {
+        "No reviewers requested".to_string()
+    } else {
+        format!("{approved} of {total} reviewers approved")
+    };
+    if !required_pending.is_empty() {
+        help.push_str(&format!(
+            " · waiting on required {}",
+            human_names(&required_pending)
+        ));
+    }
+    if !rejected.is_empty() {
+        help.push_str(&format!(" · rejected by {}", human_names(&rejected)));
+    }
+    ReviewProgress { label, tone, help }
+}
+
+pub(super) struct Readiness {
+    pub(super) label: String,
+    pub(super) tone: Tone,
+    pub(super) help: String,
+}
+
+fn policy_name_list<'a>(policies: impl Iterator<Item = &'a Policy>, limit: usize) -> String {
+    let names: Vec<&str> = policies
+        .take(limit)
+        .map(|policy| policy.name.as_str())
+        .collect();
+    let mut text = names.join(", ");
+    if text.is_empty() {
+        text = "unnamed policy".into();
+    }
+    text
+}
+
+/// Consolidated merge readiness from cached PR fields plus any policy list already loaded for
+/// this row. It never fetches: an uncached policy list simply falls back to the PR merge status.
+pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
+    if pr.is_merged() {
+        return Readiness {
+            label: "Merged".into(),
+            tone: Tone::Success,
+            help: "This pull request is merged.".into(),
+        };
+    }
+    if !pr.is_active() {
+        return Readiness {
+            label: "Closed".into(),
+            tone: Tone::Muted,
+            help: "This pull request is not active.".into(),
+        };
+    }
+    if pr.draft {
+        return Readiness {
+            label: "Draft".into(),
+            tone: Tone::Info,
+            help: "Draft: publish it before it can merge.".into(),
+        };
+    }
+    if pr.has_conflicts() {
+        return Readiness {
+            label: "Conflicts".into(),
+            tone: Tone::Warning,
+            help: "Resolve the merge conflicts before completing this pull request.".into(),
+        };
+    }
+
+    let policies: Option<&[Policy]> = s
+        .pr_detail
+        .as_ref()
+        .filter(|detail| detail.key == pr.key())
+        .map(|detail| detail.policies.as_slice())
+        .or_else(|| s.pr_checks.get(&pr.key()).map(Vec::as_slice));
+    if let Some(policies) = policies.filter(|policies| !policies.is_empty()) {
+        let total = policies.len();
+        let passed = policies.iter().filter(|policy| policy.passed()).count();
+        let failed: Vec<&Policy> = policies
+            .iter()
+            .filter(|policy| policy.blocking && policy.failed())
+            .collect();
+        let running: Vec<&Policy> = policies
+            .iter()
+            .filter(|policy| policy.blocking && policy.running())
+            .collect();
+        let blocking: Vec<&Policy> = policies.iter().filter(|policy| policy.blocking).collect();
+        if !failed.is_empty() {
+            return Readiness {
+                label: "Checks failed".into(),
+                tone: Tone::Danger,
+                help: format!(
+                    "{} blocking {} failed: {}",
+                    failed.len(),
+                    if failed.len() == 1 { "check" } else { "checks" },
+                    policy_name_list(failed.iter().copied(), 3)
+                ),
+            };
+        }
+        if !running.is_empty() {
+            return Readiness {
+                label: "Policies pending".into(),
+                tone: Tone::Warning,
+                help: format!(
+                    "Waiting on {} {}: {}",
+                    running.len(),
+                    if running.len() == 1 {
+                        "policy"
+                    } else {
+                        "policies"
+                    },
+                    policy_name_list(running.iter().copied(), 3)
+                ),
+            };
+        }
+        if blocking.iter().all(|policy| policy.passed()) {
+            if pr.is_mergeable() {
+                return Readiness {
+                    label: format!("Mergeable · {passed}/{total} checks"),
+                    tone: Tone::Success,
+                    help: format!(
+                        "Mergeable: {passed} of {total} cached checks passed, and no blocking policy is waiting."
+                    ),
+                };
+            }
+            return Readiness {
+                label: format!("{passed}/{total} checks passed"),
+                tone: Tone::Info,
+                help: format!(
+                    "Checks passed, but Azure DevOps still reports \"{}\".",
+                    pr.merge_label()
+                ),
+            };
+        }
+        return Readiness {
+            label: "Policies pending".into(),
+            tone: Tone::Warning,
+            help: "Some blocking policies have not finished evaluating.".into(),
+        };
+    }
+
+    match pr.merge_label() {
+        "Mergeable" => Readiness {
+            label: "Mergeable".into(),
+            tone: Tone::Success,
+            help: "Azure DevOps reports this pull request is ready to merge.".into(),
+        },
+        "Conflicts" => Readiness {
+            label: "Conflicts".into(),
+            tone: Tone::Warning,
+            help: "Resolve the merge conflicts before completing this pull request.".into(),
+        },
+        "Blocked by policy" => Readiness {
+            label: "Policies blocked".into(),
+            tone: Tone::Danger,
+            help: "Azure DevOps reports blocking policies for this pull request.".into(),
+        },
+        "Merge blocked" => Readiness {
+            label: "Merge blocked".into(),
+            tone: Tone::Danger,
+            help: "Azure DevOps reports the merge is blocked.".into(),
+        },
+        "Merge status pending" => Readiness {
+            label: "Policies pending".into(),
+            tone: Tone::Warning,
+            help: "Azure DevOps has not finished evaluating merge readiness.".into(),
+        },
+        _ => Readiness {
+            label: "Unknown".into(),
+            tone: Tone::Muted,
+            help: format!("Azure DevOps reports \"{}\".", pr.merge_label()),
+        },
+    }
+}
+
+fn reviewer_chip(k: &Kit, pr: &PullRequest, reviewer: &Reviewer, index: usize, size: f32) -> El {
+    let tone = if reviewer.approved() {
+        Tone::Success
+    } else if reviewer.rejected() {
+        Tone::Danger
+    } else if reviewer.vote == -5 || reviewer.required {
+        Tone::Warning
+    } else {
+        Tone::Muted
+    };
+    let (marker, state) = if reviewer.approved() {
+        (&icons::CHECK, "approved")
+    } else if reviewer.rejected() {
+        (&icons::CLOSE, "rejected")
+    } else if reviewer.required {
+        (&icons::WARNING, "required, pending")
+    } else if reviewer.vote == -5 {
+        (&icons::CLOCK, "waiting for author")
+    } else {
+        (&icons::CLOCK, "pending")
+    };
+    let help = format!(
+        "{} · {}{}",
+        reviewer.name,
+        reviewer.vote_label(),
+        if reviewer.required {
+            " · Required reviewer"
+        } else {
+            ""
+        }
+    );
+    row()
+        .gap(1.0)
+        .center_y()
+        .key(format!("pr-reviewer-{}-{index}", pr.id))
+        .label(help.clone())
+        .help(help)
+        .child(avatar(
+            k,
+            crate::model::initials(&reviewer.name),
+            size,
+            tone,
+        ))
+        .child(
+            icon(marker, (size * 0.44).max(7.0))
+                .color(tone_fg(k, tone))
+                .key(format!("pr-reviewer-state-{}-{index}", pr.id))
+                .label(state),
+        )
+}
+
+fn review_avatars<'a>(
+    k: &Kit,
+    pr: &PullRequest,
+    reviewers: impl Iterator<Item = &'a Reviewer>,
+    size: f32,
+) -> El {
+    let mut chips = row().gap(5.0).center_y();
+    for (index, reviewer) in reviewers.enumerate() {
+        chips = chips.child(reviewer_chip(k, pr, reviewer, index, size));
+    }
+    chips
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowActions {
+    pub(crate) approve: bool,
+    pub(crate) publish: bool,
+    pub(crate) reject: bool,
+    pub(crate) complete: bool,
+    pub(crate) auto_complete: bool,
+    pub(crate) cancel_auto_complete: bool,
+}
+
+impl RowActions {
+    fn any(self) -> bool {
+        self.approve
+            || self.publish
+            || self.reject
+            || self.complete
+            || self.auto_complete
+            || self.cancel_auto_complete
+    }
+
+    fn menu_any(self) -> bool {
+        self.publish
+            || self.reject
+            || self.complete
+            || self.auto_complete
+            || self.cancel_auto_complete
+    }
+}
+
+/// The same state-driven rules as the PR detail header: drafts only publish, conflicts never
+/// complete or auto-complete, and a vote that is already cast hides its duplicate action.
+pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
+    if !pr.is_active() {
+        return RowActions::default();
+    }
+    if pr.draft {
+        return RowActions {
+            publish: true,
+            ..RowActions::default()
+        };
+    }
+    let vote = s.current_user_vote(pr);
+    let mut actions = RowActions {
+        approve: !matches!(vote, Some(10 | 5)),
+        reject: vote != Some(-10),
+        ..RowActions::default()
+    };
+    if pr.auto_complete.is_some() {
+        actions.cancel_auto_complete = true;
+    } else if completion_available(s, pr) {
+        actions.complete = true;
+    } else if auto_complete_can_be_set(pr) {
+        actions.auto_complete = true;
+    }
+    actions
+}
+
+fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -> El {
+    let history_only = s.pr_is_history_only(pr);
+    let activity = (!history_only).then(|| s.pr_activity_kind(pr)).flatten();
+    let readiness = pr_readiness(s, pr);
+    let review = review_progress(pr);
+    let actions = row_actions(s, pr);
+    let cursor = s.pr_cursor_matches(pr);
+
+    let mut title_row = row()
+        .key(format!("pr-row-title-row-{}", pr.id))
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .child(
+            text(format!("#{}", pr.id))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_accent)
+                .key(format!("pr-row-number-{}", pr.id)),
+        )
+        .child(text("·").font(k.ty.ui_medium).color(k.c.text_faint))
+        .child({
+            let title = text(pr.title.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .key(format!("pr-row-title-{}", pr.id))
+                .help_when_truncated(pr.title.clone());
+            if compact {
+                title.max_lines(2)
+            } else {
+                title.truncate()
+            }
+        });
+    if let Some(kind) = activity {
+        let label = if kind == PrActivityKind::New && pr.is_merged() {
+            "Unread"
+        } else {
+            kind.label()
+        };
+        title_row = title_row.child(badge(k, label, activity_tone(kind)).key(kind.badge_key(pr)));
+    }
+    if history_only {
+        title_row = title_row.child(
+            badge(k, "Older", Tone::Info)
+                .key(format!("pr-history-badge-{}", pr.id))
+                .help("Loaded from older completed pull requests"),
+        );
+    }
+
+    let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row);
+
+    if compact {
+        let mut meta = row()
+            .key(format!("pr-row-meta-{}", pr.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(format!(
+                    "{} · {}",
+                    pr.repo,
+                    relative_time(pr.activity_time())
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .help(format!(
+                    "{} · {} · updated {}",
+                    pr.project,
+                    pr.repo,
+                    relative_time(pr.activity_time())
+                ))
+                .key(format!("pr-row-meta-text-{}", pr.id)),
+            )
+            .child(text("·").font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(review.label.clone())
+                    .font(k.ty.small_medium)
+                    .color(tone_fg(k, review.tone))
+                    .key(format!("pr-row-review-{}", pr.id))
+                    .label(review.help.clone())
+                    .help(review.help.clone()),
+            )
+            .child(text("·").font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(readiness.label.clone())
+                    .font(k.ty.small)
+                    .color(tone_fg(k, readiness.tone))
+                    .key(format!("pr-row-readiness-{}", pr.id))
+                    .label(readiness.help.clone())
+                    .help(readiness.help.clone()),
+            );
+        if !pr.reviewers.is_empty() {
+            meta = meta.child(review_avatars(k, pr, pr.reviewers.iter().take(2), 16.0));
+        }
+        info = info.child(meta);
+    } else {
+        info = info
+            .child(
+                text(format!("{} · by {}", pr.repo, pr.author))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .key(format!("pr-row-meta-text-{}", pr.id))
+                    .help(format!("{} · by {}", pr.repo, pr.author)),
+            )
+            .child(
+                row()
+                    .key(format!("pr-row-branches-{}", pr.id))
+                    .gap(5.0)
+                    .center_y()
+                    .child(icon(&icons::BRANCH, 11.0).color(k.c.icon_faint))
+                    .child(
+                        text(format!("{} → {}", pr.source, pr.target))
+                            .font(k.ty.mono)
+                            .color(k.c.text_faint)
+                            .help_when_truncated(format!("{} → {}", pr.source, pr.target))
+                            .truncate(),
+                    ),
+            );
+        if let Some(jira) = jira_pr_details(s, k, pr) {
+            info = info.child(jira);
+        }
+    }
+
+    let state_marker = if compact {
+        el().size(8.0, 8.0)
+            .radius(4.0)
+            .fill(tone_fg(k, readiness.tone))
+            .key(format!("pr-row-state-{}", pr.id))
+            .label(readiness.label.clone())
+            .help(readiness.help.clone())
+    } else {
+        icon_tile(
+            24.0,
+            &icons::PULL_REQUEST,
+            12.0,
+            tone_fg(k, pr_tone(pr)),
+            tone_fg(k, pr_tone(pr)).alpha(0.12),
+        )
+        .key(format!("pr-row-state-{}", pr.id))
+        .help(readiness.help.clone())
+    };
+
+    let mut reviews = col()
+        .key(format!("pr-row-review-cell-{}", pr.id))
+        .w(PR_REVIEW_COLUMN_W)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(review.label.clone())
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, review.tone))
+                .truncate()
+                .key(format!("pr-row-review-{}", pr.id))
+                .label(review.help.clone())
+                .help(review.help.clone()),
+        );
+    if pr.reviewers.is_empty() {
+        reviews = reviews.child(text("—").font(k.ty.small).color(k.c.text_faint));
+    } else {
+        reviews = reviews.child(review_avatars(k, pr, pr.reviewers.iter().take(3), 18.0));
+    }
+
+    let readiness_cell = text(readiness.label.clone())
+        .font(k.ty.small_medium)
+        .color(tone_fg(k, readiness.tone))
+        .w_full()
+        .min_w(0.0)
+        .truncate()
+        .key(format!("pr-row-readiness-{}", pr.id))
+        .label(readiness.help.clone())
+        .help(readiness.help.clone());
+
+    let mut row_actions = row()
+        .w(if compact {
+            PR_ROW_ACTIONS_COMPACT_W
+        } else {
+            PR_ROW_ACTIONS_W
+        })
+        .gap(4.0)
+        .center_y()
+        .justify_end()
+        .key(format!("pr-row-actions-{}", pr.id))
+        .group_opacity(0.0, 1.0);
+    if actions.approve {
+        let key = format!("pr-row-approve-{}", pr.id);
+        if s.vote_busy(pr) {
+            row_actions = row_actions.child(
+                k.interactive(
+                    el().size(24.0, 24.0)
+                        .center()
+                        .radius(k.radius.sm)
+                        .child(Spinner::new().size(12.0).build(k)),
+                )
+                .preserve_focus_on_press(true)
+                .key(key)
+                .help("Approving pull request…")
+                .on_press(|_: &mut State| {}),
+            );
+        } else if compact {
+            let pr_for_vote = pr.clone();
+            row_actions = row_actions.child(
+                IconButton::new(&icons::CHECK)
+                    .variant(IconButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .help("Approve this pull request (+10)")
+                    .on_press(move |s: &mut State| s.vote_pr(&pr_for_vote, 10))
+                    .build(k)
+                    .focusable(false)
+                    .preserve_focus_on_press(true)
+                    .key(key),
+            );
+        } else {
+            let pr_for_vote = pr.clone();
+            row_actions = row_actions.child(
+                Button::new("Approve")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::CHECK)
+                    .control_size(ControlSize::Small)
+                    .help("Approve this pull request (+10)")
+                    .on_press(move |s: &mut State| s.vote_pr(&pr_for_vote, 10))
+                    .build(k)
+                    .focusable(false)
+                    .preserve_focus_on_press(true)
+                    .key(key),
+            );
+        }
+    }
+    if actions.menu_any() {
+        let pr_for_menu = pr.clone();
+        row_actions = row_actions.child(
+            IconButton::new(&icons::MORE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("More pull request actions")
+                .help("Reject, publish, complete or set auto-complete for this pull request")
+                .on_press(move |s: &mut State| s.open_pr_row_menu(&pr_for_menu))
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(format!("pr-row-more-{}", pr.id)),
+        );
+    }
+
+    let mut row = row()
+        .w_full()
+        .min_h(if compact { 72.0 } else { 64.0 })
+        .py(8.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .hover_group()
+        .hover_fill(k.c.layer_02)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .fill(if selected || cursor {
+            selection_fill(k)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(state_marker)
+        .child(info);
+    if !compact {
+        row = row.child(reviews).child(
+            col()
+                .w(PR_READINESS_COLUMN_W)
+                .min_w(0.0)
+                .child(readiness_cell),
+        );
+    }
+    if actions.any() {
+        row = row.child(row_actions);
+    } else {
+        row = row.child(el().w(if compact {
+            PR_ROW_ACTIONS_COMPACT_W
+        } else {
+            PR_ROW_ACTIONS_W
+        }));
+    }
+    if !compact {
+        row = row.child(
+            col()
+                .w(PR_UPDATED_COLUMN_W)
+                .gap(1.0)
+                .items_end()
+                .child(
+                    text(relative_time(pr.activity_time()))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                )
+                .child(badge(k, pr_state_label(pr), pr_tone(pr))),
+        );
+    } else if actions.any() {
+        // The compact row keeps one meta line; the hidden action group still reserves its
+        // width so hover and keyboard focus reveal it without shifting the title.
+    }
+
+    let key = pr_row_key(pr);
+    let pr_for_press = pr.clone();
+    let pr_for_focus = pr.clone();
+    k.interactive(row)
+        .on_press(move |s: &mut State| s.activate_pr(&pr_for_press))
+        .key(key)
+        .label(format!("#{} · {}", pr.id, pr.title))
+        .focusable(true)
+        .focus_selected(cursor || selected)
+        .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
+            if focused && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
+                s.set_pr_cursor(pr_for_focus.key());
+            }
+        })
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+}
+
+pub(crate) fn detail(s: &State, k: &Kit, pr: &PullRequest, layers: &mut Vec<El>) -> El {
+    detail_layout(s, k, pr, false, layers)
+}
+
+/// Wide repository review layout: main PR content on the left, consolidated Jira evidence on
+/// the right. Falls back to the single-column layout when there is no Jira context.
+pub(crate) fn detail_wide(s: &State, k: &Kit, pr: &PullRequest, layers: &mut Vec<El>) -> El {
+    detail_layout(s, k, pr, true, layers)
+}
+
+/// Full-content PR shell for the Diff tab. The shared header and tab strip stay above the
+/// workspace, so review actions and PR identity do not disappear while reviewing code.
+pub(crate) fn diff_shell(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
+    let Some(view) = &s.diff_view else {
+        return el();
+    };
+    let pr = &view.pr;
+    let mut shell = col()
+        .key("pr-shell-diff")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0);
+    if s.screen == Screen::PullRequests {
+        shell = shell.child(pr_back_row(
+            k,
+            "pr-back-to-list",
+            "Return to the pull-request list",
+        ));
+    }
+    shell
+        .child(pr_shell_header(s, k, pr, compact))
+        .child(pr_tabs(s, k, pr))
+        .child(super::diff::page(s, k, compact, layers))
+}
+
+fn pr_back_row(k: &Kit, key: &str, help: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .child(
+            Button::new("All pull requests")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CHEVRON_LEFT)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.close_pr())
+                .build(k)
+                .key(key)
+                .help(help),
+        )
+        .child(el().grow(1.0))
+}
+
+/// The one shared pull-request header. Every tab renders the same four rows so switching tabs
+/// never changes its height: identity and utilities, title, metadata, then status and review
+/// actions. Navigation, collapse, viewed progress and the folder shortcut are intentionally not
+/// repeated here.
+fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    let busy = s.vote_busy(pr);
+    // The diff workspace already owns text selection for source and code. A second selection
+    // group there would make Cmd+A without a prior click ambiguous, so keep the shared header's
+    // labels plain on the Diff tab and copyable everywhere else.
+    let copyable = s.pr_tab.normalized() != PrTab::Diff;
+    let copy_text = |el: El| if copyable { selectable_text(k, el) } else { el };
+    let chip = |label: &str, tone: Tone| {
+        if copyable {
+            selectable_badge(k, label, tone)
+        } else {
+            badge(k, label, tone)
+        }
+    };
+    let mut card = padded_card(k).w_full().gap(5.0).key("pr-shell-header");
+    if copyable {
+        card = card.selection_group(true);
+    }
+
+    let mut identity = row()
+        .key("pr-shell-identity")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .min_h(24.0)
+        .flex_wrap();
+    identity = identity
+        .child(chip(detail_state_label(pr), detail_state_tone(pr)))
+        .child(pr_number(k, pr, copyable));
+    if let Some(merge) = merge_badge(k, pr, copyable) {
+        identity = identity.child(merge);
+    }
+    identity = identity
+        .child(el().grow(1.0))
+        .child(copy_link_action(k, pr, true))
+        .child(open_ado_action(k, pr, true))
+        .child(refresh_action(s, k, pr, true))
+        .child(
+            IconButton::new(&icons::CHEVRON_DOWN)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("More pull request actions")
+                .help(
+                    "Vote suggestions, auto-complete, force complete, edit, reviewers, draft or abandon",
+                )
+                .disabled(busy)
+                .on_press({
+                    let pr = pr.clone();
+                    move |s: &mut State| s.open_pr_action_menu(&pr)
+                })
+                .build(k)
+                .key("pr-action-menu"),
+        );
+
+    let title = row().key("pr-shell-title-row").w_full().child(copy_text(
+        text(pr.title.clone())
+            .w_full()
+            .min_w(0.0)
+            .truncate()
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .key("pr-shell-title")
+            .help(pr.title.clone()),
+    ));
+
+    let branch_label = format!("{} → {}", pr.source, pr.target);
+    let mut meta = row()
+        .key("pr-shell-meta")
+        .w_full()
+        .gap(7.0)
+        .center_y()
+        .min_h(20.0);
+    meta = meta
+        .child(avatar(
+            k,
+            crate::model::initials(&pr.author),
+            18.0,
+            Tone::Accent,
+        ))
+        .child(copy_text(
+            text(pr.author.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_w(if compact { 110.0 } else { 220.0 })
+                .truncate()
+                .key("pr-shell-author"),
+        ))
+        .child(copy_text(
+            text(format!("{} · {}", pr.project, pr.repo))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .max_w(if compact { 150.0 } else { 260.0 })
+                .truncate()
+                .key("pr-shell-repo"),
+        ))
+        .child(copy_text(
+            text(branch_label.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .max_w(if compact { 190.0 } else { 420.0 })
+                .truncate()
+                .help(branch_label)
+                .key("pr-shell-branches"),
+        ))
+        .child(copy_branch_action(k, pr))
+        .child(el().grow(1.0))
+        .child(copy_text(
+            text(format!("updated {}", relative_time(&pr.updated)))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("pr-shell-updated")
+                .help(pr.updated.clone()),
+        ));
+
+    let mut status = row()
+        .key("pr-status-actions")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .min_h(28.0)
+        .flex_wrap();
+    status = status
+        .child(pr_header_status(s, k, pr, copyable))
+        .child(el().grow(1.0))
+        .child(pr_header_review_actions(s, k, pr, compact));
+
+    card.child(identity).child(title).child(meta).child(status)
+}
+
+/// The status side of the header's final row: checks, reviewed files, auto-complete state and a
+/// non-neutral vote. It only reads cached detail and never starts work.
+fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El {
+    let mut summary = row()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .key("pr-status-summary");
+    if let Some(detail) = s.pr_detail.as_ref().filter(|detail| detail.key == pr.key())
+        && !detail.policies.is_empty()
+    {
+        let total = detail.policies.len();
+        let passed = detail
+            .policies
+            .iter()
+            .filter(|policy| policy.passed())
+            .count();
+        let failed = detail
+            .policies
+            .iter()
+            .filter(|policy| policy.failed())
+            .count();
+        let running = detail
+            .policies
+            .iter()
+            .filter(|policy| policy.running())
+            .count();
+        let tone = if detail
+            .policies
+            .iter()
+            .any(|policy| policy.blocking && policy.failed())
+        {
+            Tone::Danger
+        } else if detail
+            .policies
+            .iter()
+            .any(|policy| policy.blocking && policy.running())
+        {
+            Tone::Warning
+        } else if detail
+            .policies
+            .iter()
+            .filter(|policy| policy.blocking)
+            .all(|policy| policy.passed())
+        {
+            Tone::Success
+        } else {
+            Tone::Muted
+        };
+        let label = if failed > 0 {
+            format!("{passed}/{total} checks · {failed} failed")
+        } else if running > 0 {
+            format!("{passed}/{total} checks · {running} pending")
+        } else {
+            format!("{passed}/{total} checks")
+        };
+        let checks_summary = if copyable {
+            selectable_badge(k, &label, tone)
+        } else {
+            badge(k, &label, tone)
+        };
+        summary = summary.child(
+            checks_summary
+                .key("pr-checks-summary")
+                .help("Build and policy checks cached for this pull request"),
+        );
+    }
+    if let Some(stats) = s.diff_stats_for(pr).filter(|stats| stats.files > 0) {
+        let viewed = text(format!("{}/{} viewed", stats.viewed, stats.files))
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted)
+            .key("pr-viewed-summary");
+        summary = summary.child(if copyable {
+            selectable_text(k, viewed)
+        } else {
+            viewed
+        });
+    }
+    if pr.auto_complete.is_some() {
+        summary = summary.child(auto_complete_state(k, pr, copyable));
+    }
+    if let Some(vote) = s.current_user_vote(pr).filter(|vote| *vote != 0) {
+        let (label, tone) = vote_summary(vote);
+        let vote = if copyable {
+            selectable_badge(k, label, tone)
+        } else {
+            badge(k, label, tone)
+        };
+        summary = summary.child(vote.key("pr-vote-state"));
+    }
+    summary
+}
+
+/// The review and completion actions Azure DevOps offers for the current pull-request state.
+/// Merged and abandoned PRs have no actions. Drafts only offer Publish: Azure disables voting
+/// and completion until a draft is published. On an active PR the vote buttons track the signed-in
+/// user's existing vote, and the completion slot is exactly one of Complete (when merge readiness
+/// and blocking policies allow it), Set auto-complete (while it can still be set), or
+/// Cancel auto-complete (when auto-complete is active). Merge conflicts block both completion and
+/// auto-complete, so that state intentionally shows no completion slot.
+fn pr_header_review_actions(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    let mut actions = row()
+        .key("pr-review-actions")
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .justify_end();
+    if compact {
+        actions = actions.max_w(420.0);
+    }
+    if !pr.is_active() {
+        return actions;
+    }
+    if pr.draft {
+        return actions.child(publish_review_action(s, k, pr));
+    }
+    let vote = s.current_user_vote(pr);
+    if !matches!(vote, Some(10 | 5)) {
+        actions = actions.child(approve_review_action(s, k, pr));
+    }
+    if vote != Some(-10) {
+        actions = actions.child(reject_review_action(s, k, pr));
+    }
+    if pr.auto_complete.is_some() {
+        actions.child(cancel_auto_complete_action(s, k, pr))
+    } else if completion_available(s, pr) {
+        actions.child(complete_review_action(s, k, pr))
+    } else if auto_complete_can_be_set(pr) {
+        actions.child(set_auto_complete_action(s, k, pr))
+    } else {
+        actions
+    }
+}
+
+/// Azure offers Complete only once the merge preview has succeeded and every blocking policy is
+/// green. Missing policy detail is not treated as a pass.
+fn completion_available(s: &State, pr: &PullRequest) -> bool {
+    pr.is_mergeable() && s.pr_can_complete_now(pr)
+}
+
+/// A conflicting PR cannot be completed or set to auto-complete until the conflicts are resolved.
+/// Drafts are excluded because they only offer Publish; auto-complete is handled separately when
+/// it is already set so it can always be cancelled.
+fn auto_complete_can_be_set(pr: &PullRequest) -> bool {
+    pr.is_active() && !pr.draft && !pr.has_conflicts()
+}
+
+fn approve_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let busy = s.vote_busy(pr);
+    Button::new(if busy { "Voting…" } else { "Approve" })
+        .variant(ButtonVariant::Outline)
+        .icon(&icons::CHECK)
+        .control_size(ControlSize::Small)
+        .help("Casts an Approve vote in Azure DevOps (+10)")
+        .disabled(busy)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.vote_pr(&pr, 10)
+        })
+        .build(k)
+        .key("pr-approve")
+}
+
+fn publish_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let busy = s.vote_busy(pr);
+    Button::new("Publish")
+        .variant(ButtonVariant::Submit)
+        .icon(&icons::CHECK)
+        .control_size(ControlSize::Small)
+        .help("Publish this draft as ready for review")
+        .disabled(busy)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.open_pr_action(&pr, PrActionKind::SetDraft { draft: false })
+        })
+        .build(k)
+        .key("pr-publish")
+}
+
+fn complete_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let busy = s.vote_busy(pr);
+    let merge_busy = s.merge_busy(pr);
+    Button::new(if merge_busy {
+        "Completing…"
+    } else {
+        "Complete"
+    })
+    .variant(ButtonVariant::Submit)
+    .icon(&icons::CHECK)
+    .control_size(ControlSize::Small)
+    .help("Complete this pull request in Azure DevOps with a merge strategy")
+    .disabled(busy || merge_busy)
+    .on_press({
+        let pr = pr.clone();
+        move |s: &mut State| s.request_merge(&pr)
+    })
+    .build(k)
+    .key("pr-complete")
+}
+
+fn set_auto_complete_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let busy = s.vote_busy(pr);
+    Button::new("Set auto-complete")
+        .variant(ButtonVariant::Submit)
+        .icon(&icons::CLOCK)
+        .control_size(ControlSize::Small)
+        .help(
+            "This pull request is not ready to complete yet. Set auto-complete so Azure DevOps completes it when it is ready.",
+        )
+        .disabled(busy)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.open_pr_auto_complete(&pr)
+        })
+        .build(k)
+        .key("pr-auto-complete")
+}
+
+fn cancel_auto_complete_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let busy = s.vote_busy(pr);
+    Button::new("Cancel auto-complete")
+        .variant(ButtonVariant::Outline)
+        .icon(&icons::CLOSE)
+        .control_size(ControlSize::Small)
+        .help("Auto-complete is set. Cancel the pending Azure DevOps auto-complete after confirmation.")
+        .disabled(busy)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.open_pr_action(&pr, PrActionKind::CancelAutoComplete)
+        })
+        .build(k)
+        .key("pr-cancel-auto-complete")
+}
+
+fn reject_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let busy = s.vote_busy(pr);
+    let danger = k.c.danger.fg;
+    Button::new("Reject")
+        .variant(ButtonVariant::Outline)
+        .label_with(move |style, _| text("Reject").font(style).color(danger))
+        .control_size(ControlSize::Small)
+        .help("Reject this pull request in Azure DevOps (−10), with confirmation")
+        .disabled(busy)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.request_reject(&pr)
+        })
+        .build(k)
+        .key("pr-reject")
+}
+
+fn copy_link_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    if !compact {
+        return copy_link_button(k, pr);
+    }
+    IconButton::new(&icons::LINK)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Copy the Azure DevOps pull-request link")
+        .disabled(pr.web_url.is_empty())
+        .on_press_tx({
+            let url = external_web_url(&pr.web_url);
+            move |s: &mut State, tx: &mut rune::Tx| {
+                tx.copy(url.clone());
+                s.toast("Azure DevOps link copied", false);
+            }
+        })
+        .build(k)
+        .key("pr-copy-link")
+}
+
+fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    if !compact {
+        return open_in_ado_button(k, pr);
+    }
+    IconButton::new(&icons::EXTERNAL)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Open this pull request in Azure DevOps in the default browser")
+        .disabled(pr.web_url.is_empty())
+        .on_press_tx({
+            let url = pr.web_url.clone();
+            move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &url);
+            }
+        })
+        .build(k)
+        .key("pr-open-ado")
+}
+
+fn refresh_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    if compact {
+        return IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Reload this pull request (⌘R)")
+            .disabled(s.backend.is_none())
+            .on_press({
+                let pr = pr.clone();
+                move |s: &mut State| s.reload_pr(&pr)
+            })
+            .build(k)
+            .key("pr-refresh");
+    }
+    Button::new("Refresh")
+        .variant(ButtonVariant::GhostMuted)
+        .icon(&icons::REFRESH)
+        .control_size(ControlSize::Small)
+        .help("Reload this pull request (⌘R)")
+        .disabled(s.backend.is_none())
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.reload_pr(&pr)
+        })
+        .build(k)
+        .key("pr-refresh")
+}
+
+fn copy_branch_action(k: &Kit, pr: &PullRequest) -> El {
+    text_action_tx(k, "Copy", k.c.text_faint, {
+        let branch = pr.source.clone();
+        move |s: &mut State, tx: &mut rune::Tx| {
+            tx.copy(branch.clone());
+            s.toast("Source branch copied", false);
+        }
+    })
+    .key("pr-copy-branch")
+    .help("Copy the source branch")
+    .focusable(true)
+    .press_on_return()
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
+}
+
+/// A compact, explicit indicator that Azure DevOps already has a pending auto-complete request.
+fn auto_complete_state(k: &Kit, pr: &PullRequest, copyable: bool) -> El {
+    let help = pr.auto_complete.as_ref().map_or_else(
+        || "Auto-complete is set".to_string(),
+        |auto| {
+            let strategy = MergeStrategy::from_api_value(&auto.merge_strategy)
+                .map(MergeStrategy::label)
+                .unwrap_or(auto.merge_strategy.as_str());
+            format!(
+                "Auto-complete set by {}{}{}",
+                auto.set_by,
+                if strategy.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {strategy}")
+                },
+                if auto.delete_source_branch {
+                    " · deletes the source branch"
+                } else {
+                    ""
+                }
+            )
+        },
+    );
+    let state = if copyable {
+        selectable_badge(k, "Auto-complete", Tone::Info)
+    } else {
+        badge(k, "Auto-complete", Tone::Info)
+    };
+    state.key("pr-auto-complete-state").help(help)
+}
+
+fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let diff_count = s
+        .diff_view
+        .as_ref()
+        .filter(|view| view.key == pr.key())
+        .map(|view| view.total_files())
+        .or_else(|| s.diff_stats_for(pr).map(|stats| stats.files))
+        .unwrap_or(0);
+    let commits_count = s
+        .pr_commits
+        .as_ref()
+        .filter(|state| state.key == pr.key() && state.loaded)
+        .map(|state| state.commits.len());
+    let updates_count = s
+        .pr_updates
+        .as_ref()
+        .filter(|state| state.key == pr.key() && state.loaded)
+        .map(|state| state.iterations.len());
+    let active_tab = s.pr_tab.normalized();
+    let mut tabs = page_tab_strip(k)
+        .key("pr-tabs")
+        .role("tablist")
+        .label("Pull request sections");
+    for tab in [PrTab::Overview, PrTab::Diff, PrTab::Commits, PrTab::Updates] {
+        let (label, count, key, help) = match tab {
+            PrTab::Overview => (
+                "Overview".to_string(),
+                None,
+                "pr-tab-overview",
+                "Open the pull-request overview",
+            ),
+            PrTab::Diff => (
+                "Diff viewer".to_string(),
+                (diff_count > 0).then_some(diff_count),
+                "pr-tab-diff",
+                "View changed files, diffs and line comments",
+            ),
+            PrTab::Commits => (
+                "Commits".to_string(),
+                commits_count,
+                "pr-tab-commits",
+                "Pull-request commit history",
+            ),
+            PrTab::Updates => (
+                "Updates".to_string(),
+                updates_count,
+                "pr-tab-updates",
+                "Pull-request update history",
+            ),
+            PrTab::Comments => continue,
+        };
+        let active = active_tab == tab;
+        let pr = pr.clone();
+        tabs = tabs.child(
+            page_tab(
+                k,
+                label,
+                count,
+                active,
+                key,
+                move |s: &mut State| match tab {
+                    PrTab::Overview => s.show_pr_overview_tab(),
+                    PrTab::Diff => s.open_diff_view(&pr),
+                    PrTab::Commits => s.show_pr_commits_tab(),
+                    PrTab::Updates => s.show_pr_updates_tab(),
+                    PrTab::Comments => {}
+                },
+            )
+            .help(help),
+        );
+    }
+    tabs
+}
+
+fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let state = s.pr_commits.as_ref().filter(|state| state.key == pr.key());
+    let count = state.map_or(0, |state| state.commits.len());
+    let mut card = padded_card(k)
+        .w_full()
+        .gap(10.0)
+        .key("pr-commits")
+        .focusable(true)
+        .no_focus_ring()
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(7.0)
+                .child(section_label(k, "Commits"))
+                .child(
+                    text(count.to_string())
+                        .font(k.ty.small_medium)
+                        .color(if count > 0 {
+                            k.c.icon_accent
+                        } else {
+                            k.c.text_faint
+                        }),
+                )
+                .child(if state.is_some_and(|state| state.loading) {
+                    Spinner::new().size(11.0).build(k)
+                } else {
+                    el()
+                })
+                .child(el().grow(1.0))
+                .child(
+                    IconButton::new(&icons::REFRESH)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Reload pull-request commits")
+                        .on_press(|s: &mut State| s.reload_pr_commits())
+                        .build(k)
+                        .key("pr-commits-reload"),
+                ),
+        );
+    let Some(state) = state else {
+        return card.child(
+            row()
+                .key("pr-commits-loading")
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(13.0).build(k))
+                .child(text("Loading commits…").font(k.ty.ui).color(k.c.text_muted)),
+        );
+    };
+    if let Some(error) = &state.error {
+        card = card.child(
+            banner(
+                k,
+                Tone::Warning,
+                "Commits could not be loaded",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_pr_commits())
+                        .build(k)
+                        .key("pr-commits-retry"),
+                ),
+            )
+            .key("pr-commits-error"),
+        );
+    }
+    if state.commits.is_empty() {
+        if state.loading {
+            return card;
+        }
+        return card.child(
+            text("No commits reported for this pull request.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .key("pr-commits-empty"),
+        );
+    }
+    let mut list = col().w_full().gap(1.0);
+    for commit in &state.commits {
+        let title = commit
+            .message
+            .lines()
+            .next()
+            .filter(|line| !line.trim().is_empty())
+            .unwrap_or("—");
+        list = list.child(
+            row()
+                .w_full()
+                .key(format!("pr-commit-{}", commit.id))
+                .gap(8.0)
+                .py(6.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .child(
+                    text(short_hash(&commit.id))
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint)
+                        .w(64.0),
+                )
+                .child(
+                    text(title.to_string())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate()
+                        .help(commit.message.clone()),
+                )
+                .child(
+                    text(commit.author_name.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .max_w(150.0)
+                        .truncate(),
+                )
+                .child(
+                    text(relative_time(&commit.authored))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    card.child(list)
+}
+
+fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let state = s.pr_updates.as_ref().filter(|state| state.key == pr.key());
+    let count = state.map_or(0, |state| state.iterations.len());
+    let mut card = padded_card(k)
+        .w_full()
+        .gap(10.0)
+        .key("pr-updates")
+        .focusable(true)
+        .no_focus_ring()
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(7.0)
+                .child(section_label(k, "Updates"))
+                .child(
+                    text(count.to_string())
+                        .font(k.ty.small_medium)
+                        .color(if count > 0 {
+                            k.c.icon_accent
+                        } else {
+                            k.c.text_faint
+                        }),
+                )
+                .child(if state.is_some_and(|state| state.loading) {
+                    Spinner::new().size(11.0).build(k)
+                } else {
+                    el()
+                })
+                .child(el().grow(1.0))
+                .child(
+                    IconButton::new(&icons::REFRESH)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Reload pull-request update history")
+                        .on_press(|s: &mut State| s.reload_pr_updates())
+                        .build(k)
+                        .key("pr-updates-reload"),
+                ),
+        );
+    let Some(state) = state else {
+        return card.child(
+            row()
+                .key("pr-updates-loading")
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(13.0).build(k))
+                .child(text("Loading updates…").font(k.ty.ui).color(k.c.text_muted)),
+        );
+    };
+    if let Some(error) = &state.error {
+        card = card.child(
+            banner(
+                k,
+                Tone::Warning,
+                "Updates could not be loaded",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_pr_updates())
+                        .build(k)
+                        .key("pr-updates-retry"),
+                ),
+            )
+            .key("pr-updates-error"),
+        );
+    }
+    if state.iterations.is_empty() {
+        if state.loading {
+            return card;
+        }
+        return card.child(
+            text("No updates reported for this pull request.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .key("pr-updates-empty"),
+        );
+    }
+    let latest = state.iterations.iter().map(|iteration| iteration.id).max();
+    let mut list = col().w_full().gap(1.0);
+    for iteration in state.iterations.iter().rev() {
+        let mut title = row()
+            .w_full()
+            .key(format!("pr-update-{}", iteration.id))
+            .gap(8.0)
+            .py(7.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .child(
+                text(format!("Update {}", iteration.id))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(relative_time(&iteration.created))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text(format!("source {}", short_hash(&iteration.source_commit)))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                text(format!("base {}", short_hash(&iteration.target_commit)))
+                    .font(k.ty.mono)
+                    .color(k.c.text_faint),
+            );
+        if Some(iteration.id) == latest {
+            title = title.child(badge(k, "Latest", Tone::Accent));
+        }
+        list = list.child(title);
+    }
+    card.child(list)
+}
+
+fn short_hash(value: &str) -> String {
+    let value = value.trim();
+    value[..value.len().min(8)].to_string()
+}
+
+fn detail_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool, layers: &mut Vec<El>) -> El {
+    let header = pr_shell_header(s, k, pr, !wide);
+    let tabs = pr_tabs(s, k, pr);
+    let content = match s.pr_tab.normalized() {
+        PrTab::Overview | PrTab::Comments => overview_layout(s, k, pr, wide),
+        PrTab::Commits => pr_commits_view(s, k, pr),
+        PrTab::Updates => pr_updates_view(s, k, pr),
+        PrTab::Diff => super::diff::page(s, k, !wide, layers),
+    };
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(header)
+        .child(tabs)
+        .child(content)
+}
+
+fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool) -> El {
+    if wide {
+        let mut rail = col().w(330.0).min_w(300.0).gap(12.0);
+        rail = rail.child(review_rail(s, k, pr));
+        if s.jira.enabled {
+            rail = rail.child(jira_detail_card(s, k, pr, true));
+        }
+        row()
+            .w_full()
+            .gap(16.0)
+            .items_start()
+            .child(pr_detail_card(s, k, pr, false).grow(1.0).min_w(0.0))
+            .child(rail)
+    } else {
+        let mut panel = col().w_full().gap(12.0);
+        panel = panel.child(pr_detail_card(s, k, pr, true));
+        if s.jira.enabled {
+            panel = panel.child(jira_detail_card(s, k, pr, false));
+        }
+        panel
+    }
+}
+
+/// Render one pull-request comment body as Markdown. Comments are user-authored text, so
+/// links open externally and the rendered body remains selectable; empty system comments keep
+/// the compact dash placeholder.
+pub(crate) fn comment_markdown(k: &Kit, body: &str, key: String) -> El {
+    if body.trim().is_empty() {
+        return text("—").font(k.ty.small).color(k.c.text_faint).key(key);
+    }
+    let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
+    Markdown::new(body.to_string())
+        .style(style)
+        .selectable(true)
+        .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
+            open_external(tx, url);
+        })
+        .build(k)
+        .w_full()
+        .key(key)
+}
+
+/// Pull-request discussion for the Overview: PR-level threads live directly below the
+/// description, while file-level threads stay reachable in a compact File comments section.
+/// Line threads stay inline in the diff viewer. New comments and status changes are explicit
+/// actions here; rendering never starts a request or a write.
+fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let comments = s
+        .pr_comments
+        .as_ref()
+        .filter(|comments| comments.key == pr.key());
+    let total = comments.map_or(0, |comments| comments.threads.total());
+    let show_system = s.pr_comments_show_system;
+    let system_count = comments.map_or(0, |comments| {
+        comments
+            .threads
+            .general()
+            .iter()
+            .chain(
+                comments
+                    .threads
+                    .file_groups()
+                    .flat_map(|(_, threads)| threads),
+            )
+            .filter(|thread| thread.is_system())
+            .count()
+    });
+    let general_threads: Vec<&PrThread> = comments.map_or_else(Vec::new, |comments| {
+        comments
+            .threads
+            .general()
+            .iter()
+            .filter(|thread| show_system || !thread.is_system())
+            .collect()
+    });
+    let file_groups: Vec<(&str, Vec<&PrThread>)> = comments.map_or_else(Vec::new, |comments| {
+        comments
+            .threads
+            .file_groups()
+            .filter_map(|(path, threads)| {
+                let visible: Vec<&PrThread> = threads
+                    .iter()
+                    .filter(|thread| show_system || !thread.is_system())
+                    .collect();
+                (!visible.is_empty()).then_some((path, visible))
+            })
+            .collect()
+    });
+    let file_count = file_groups
+        .iter()
+        .map(|(_, threads)| threads.len())
+        .sum::<usize>();
+    let line_count = file_groups
+        .iter()
+        .flat_map(|(_, threads)| threads)
+        .filter(|thread| !thread.is_file_level())
+        .count();
+    let visible_count = general_threads.len() + file_count;
+    let loading = comments.is_some_and(|comments| comments.loading);
+    let error = comments.and_then(|comments| comments.error.as_deref());
+    let mut section = col().w_full().min_w(0.0).gap(8.0).key("pr-comments");
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(7.0)
+        .selection_group(true)
+        .child(selectable_section_label(k, "Comments"))
+        .child(selectable_text(
+            k,
+            text(visible_count.to_string())
+                .font(k.ty.small_medium)
+                .color(if visible_count > 0 {
+                    k.c.icon_accent
+                } else {
+                    k.c.text_faint
+                }),
+        ));
+    if loading {
+        header = header.child(Spinner::new().size(11.0).build(k));
+    }
+    header = header.child(el().grow(1.0));
+    if system_count > 0 {
+        let toggle_label = if show_system {
+            "Hide system".to_string()
+        } else {
+            format!("Show system ({system_count})")
+        };
+        header = header.child(
+            text_action(k, &toggle_label, k.c.text_muted, |s: &mut State| {
+                s.toggle_pr_comments_system()
+            })
+            .key("pr-comments-toggle-system")
+            .help(if show_system {
+                "Hide automatic Azure DevOps activity comments"
+            } else {
+                "Show automatic Azure DevOps activity comments"
+            }),
+        );
+    }
+    if comments.is_some_and(|comments| comments.composer.is_none()) {
+        header = header.child(
+            Button::new("Comment")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::COMMENT)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.start_pr_comment();
+                })
+                .build(k)
+                .key("pr-comments-new"),
+        );
+    }
+    header = header.child(
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Reload pull-request comments")
+            .on_press(|s: &mut State| s.reload_pr_comments())
+            .build(k)
+            .key("pr-comments-reload"),
+    );
+    section = section.child(header);
+
+    let Some(comments) = comments else {
+        return section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .key("pr-comments-loading")
+                .child(Spinner::new().size(13.0).build(k))
+                .child(selectable_text(
+                    k,
+                    text("Loading comments…")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                )),
+        );
+    };
+
+    if let Some(composer) = &comments.composer {
+        section = section.child(pr_comment_composer(k, composer));
+    }
+    if let Some(error) = error {
+        section = section.child(
+            selectable_banner(
+                k,
+                Tone::Warning,
+                "Comments could not be loaded",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_pr_comments())
+                        .build(k)
+                        .key("pr-comments-retry"),
+                ),
+            )
+            .key("pr-comments-error"),
+        );
+    }
+
+    if general_threads.is_empty() {
+        if comments.loading && total == 0 {
+            section = section.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .key("pr-comments-loading")
+                    .child(Spinner::new().size(13.0).build(k))
+                    .child(selectable_text(
+                        k,
+                        text("Loading comments…")
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted),
+                    )),
+            );
+        } else if !comments.loading && file_count == 0 {
+            section = section.child(selectable_text(
+                k,
+                text(if system_count > 0 && !show_system {
+                    "No comments to show. Automatic activity is hidden."
+                } else {
+                    "No pull-request comments yet."
+                })
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .key("pr-comments-empty"),
+            ));
+        }
+    } else {
+        section = section.child(
+            pr_comment_group_header(k, "Pull request", general_threads.len())
+                .key("pr-comments-group-general"),
+        );
+        for thread in &general_threads {
+            section = section.child(pr_thread_card(k, pr, comments, thread));
+        }
+    }
+
+    if !file_groups.is_empty() {
+        section = section.child(divider(k)).child(
+            pr_comment_group_header(k, "File comments", file_count).key("pr-comments-group-files"),
+        );
+        for (path, threads) in file_groups {
+            section = section.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .selection_group(true)
+                    .key(format!("pr-comments-file-{path}"))
+                    .child(file_badge(k, path))
+                    .child(selectable_text(
+                        k,
+                        text(crate::comments::file_label(path))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .help(path.to_string()),
+                    ))
+                    .child(selectable_text(
+                        k,
+                        text(threads.len().to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                    )),
+            );
+            for thread in threads {
+                section = section.child(pr_thread_card(k, pr, comments, thread));
+            }
+        }
+    }
+
+    if line_count > 0 {
+        let label = format!(
+            "{line_count} line {} also inline in the diff viewer.",
+            if line_count == 1 {
+                "comment stays"
+            } else {
+                "comments stay"
+            }
+        );
+        let mut hint = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .key("pr-comments-line-hint")
+            .child(
+                text(label)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        let pr = pr.clone();
+        hint = hint.child(
+            text_action(k, "Open diff", k.c.text_muted, move |s: &mut State| {
+                s.open_diff_view(&pr);
+            })
+            .key("pr-comments-open-diff"),
+        );
+        section = section.child(hint);
+    }
+
+    section
+}
+
+fn pr_comment_group_header(k: &Kit, label: &str, count: usize) -> El {
+    row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .pt(2.0)
+        .selection_group(true)
+        .child(selectable_section_label(k, label))
+        .child(selectable_text(
+            k,
+            text(count.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        ))
+}
+
+fn pr_thread_card(
+    k: &Kit,
+    pr: &PullRequest,
+    comments: &crate::state::PrComments,
+    thread: &PrThread,
+) -> El {
+    let tone = super::diff::thread_status_tone(thread);
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(9.0)
+        .gap(5.0)
+        .radius(k.radius.sm)
+        .fill(if thread.is_active() {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, k.c.border_muted)
+        .key(format!("pr-comment-thread-{}", thread.id))
+        .selection_group(true);
+    let mut header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(selectable_badge(k, thread.status_label(), tone))
+        .child(pr_thread_scope_badge(k, thread));
+    if thread.is_system() {
+        header = header.child(
+            selectable_badge(k, "System", Tone::Muted)
+                .key(format!("pr-comment-system-{}", thread.id)),
+        );
+    }
+    header = header.child(el().grow(1.0)).child(selectable_text(
+        k,
+        text(
+            thread
+                .activity_date()
+                .map(relative_time)
+                .unwrap_or_else(|| "—".into()),
+        )
+        .font(k.ty.small)
+        .color(k.c.text_faint),
+    ));
+    card = card.child(header);
+    for comment in &thread.comments {
+        let body = comment.body();
+        card = card.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(5.0)
+                        .center_y()
+                        .selection_group(true)
+                        .child(avatar(k, comment.author_initials(), 18.0, tone))
+                        .child(selectable_text(
+                            k,
+                            text(comment.author_name())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        ))
+                        .child(el().grow(1.0))
+                        .child(selectable_text(
+                            k,
+                            text(
+                                comment
+                                    .published_date()
+                                    .map(relative_time)
+                                    .unwrap_or_else(|| "—".into()),
+                            )
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                        )),
+                )
+                .child(comment_markdown(
+                    k,
+                    body,
+                    format!("pr-comment-body-{}-{}", thread.id, comment.id),
+                )),
+        );
+    }
+    if !thread.is_system() {
+        let mut actions = row().w_full().gap(2.0).center_y().pt(1.0);
+        if comments.thread_busy == Some(thread.id) {
+            actions = actions
+                .key(format!("pr-comment-thread-busy-{}", thread.id))
+                .child(Spinner::new().size(11.0).build(k))
+                .child(selectable_text(
+                    k,
+                    text("Updating thread…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ));
+        } else {
+            if thread.reply_parent().is_some() {
+                let thread_id = thread.id;
+                actions = actions.child(
+                    text_action(k, "Reply", k.c.icon_accent, move |s: &mut State| {
+                        s.start_pr_reply(thread_id);
+                    })
+                    .key(format!("pr-comment-reply-{}", thread.id))
+                    .help("Reply to this comment thread"),
+                );
+            }
+            if thread.is_active() {
+                actions = actions
+                    .child(pr_thread_status_action(k, thread.id, ThreadStatus::Fixed))
+                    .child(pr_thread_status_action(k, thread.id, ThreadStatus::Closed));
+            } else if thread.status_is("closed") {
+                actions =
+                    actions.child(pr_thread_status_action(k, thread.id, ThreadStatus::Active));
+            } else {
+                actions = actions
+                    .child(pr_thread_status_action(k, thread.id, ThreadStatus::Active))
+                    .child(pr_thread_status_action(k, thread.id, ThreadStatus::Closed));
+            }
+            if thread.path().is_some() {
+                let pr = pr.clone();
+                let thread_id = thread.id;
+                actions = actions.child(
+                    text_action(k, "Open in diff", k.c.text_muted, move |s: &mut State| {
+                        s.open_thread_in_diff(&pr, thread_id);
+                    })
+                    .key(format!("pr-comment-jump-{}", thread.id))
+                    .help("Open the referenced file in the pull-request diff"),
+                );
+            }
+            actions = actions.child(el().grow(1.0));
+        }
+        card = card.child(actions);
+        if let Some((thread_id, error)) = &comments.thread_error
+            && *thread_id == thread.id
+        {
+            card = card.child(selectable_text(
+                k,
+                text(error.clone())
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .w_full()
+                    .wrap_anywhere()
+                    .key(format!("pr-comment-thread-error-{}", thread.id)),
+            ));
+        }
+    }
+    card
+}
+
+fn pr_thread_scope_badge(k: &Kit, thread: &PrThread) -> El {
+    if let Some(anchor) = thread.anchor() {
+        let label = if anchor.end_line > anchor.line {
+            format!("Lines {}-{}", anchor.line, anchor.end_line)
+        } else if anchor.side == crate::comments::CommentSide::Left {
+            format!("Old line {}", anchor.line)
+        } else {
+            format!("Line {}", anchor.line)
+        };
+        selectable_badge(k, label, Tone::Info)
+    } else if thread.is_file_level() {
+        selectable_badge(k, "File", Tone::Muted)
+    } else {
+        selectable_badge(k, "PR", Tone::Accent)
+    }
+}
+
+fn pr_thread_status_action(k: &Kit, thread_id: i64, status: ThreadStatus) -> El {
+    let color = match status {
+        ThreadStatus::Fixed => k.c.success.fg,
+        ThreadStatus::Active => k.c.icon_accent,
+        ThreadStatus::Closed => k.c.text_muted,
+    };
+    text_action(k, status.action_label(), color, move |s: &mut State| {
+        s.set_pr_thread_status(thread_id, status);
+    })
+    .key(format!("pr-comment-{}-{thread_id}", status.action_key()))
+    .help(format!(
+        "{} this comment thread on Azure DevOps (status: {})",
+        status.action_label(),
+        status.as_str()
+    ))
+}
+
+fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
+    let scope_label = composer.scope_label();
+    let placeholder = composer.placeholder();
+    let mut body = col()
+        .key("pr-comment-composer")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(scope_label.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.icon_accent)
+                        .truncate()
+                        .help(scope_label),
+                )
+                .child(el().grow(1.0)),
+        );
+    if let Some(reply) = &composer.reply {
+        let mut context = col().w_full().min_w(0.0).gap(1.0);
+        if let Some(author) = &reply.parent_author {
+            context = context.child(
+                text(format!("Replying to {author}"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            );
+        }
+        if let Some(parent_body) = &reply.parent_body {
+            context = context.child(
+                text(format!("“{parent_body}”"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        body = body.child(context);
+    }
+    body = body.child(
+        TextArea::new(&composer.text)
+            .label(placeholder.clone())
+            .placeholder(placeholder)
+            .rows(3)
+            .max_height(160.0)
+            .width(None)
+            .reveal_caret_on_focus(true)
+            .disabled(composer.posting)
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .pr_comments
+                    .as_mut()
+                    .expect("pr comments")
+                    .composer
+                    .as_mut()
+                    .expect("composer")
+                    .text
+            })
+            .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit_pr_comment())
+            .build(k)
+            .key("pr-comment-input")
+            .on_mount(|_: &mut State, tx: &mut rune::Tx| tx.focus("pr-comment-input", false)),
+    );
+    if let Some(error) = &composer.error {
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if composer.posting {
+                "Posting…"
+            } else if composer.reply.is_some() {
+                "Reply"
+            } else {
+                "Comment"
+            })
+            .variant(ButtonVariant::Submit)
+            .icon(&icons::COMMENT)
+            .control_size(ControlSize::Small)
+            .disabled(composer.posting)
+            .on_press(|s: &mut State| s.submit_pr_comment())
+            .build(k)
+            .key("pr-comment-submit"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(composer.posting)
+                .on_press(|s: &mut State| {
+                    s.cancel_pr_comment();
+                })
+                .build(k)
+                .key("pr-comment-cancel"),
+        )
+        .child(el().grow(1.0));
+    if composer.posting {
+        actions = actions.child(Spinner::new().size(12.0).build(k)).child(
+            text("Posting to Azure DevOps…")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else {
+        actions = actions.child(text("⌘↵ to post").font(k.ty.small).color(k.c.text_faint));
+    }
+    body.child(actions)
+}
+
+fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El {
+    let mut card = focus_list(
+        padded_card(k).w_full().gap(12.0).key("pr-detail"),
+        "Pull request overview",
+    );
+    let mut description = col().w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .selection_group(true)
+            .child(selectable_section_label(k, "Description"))
+            .child(el().grow(1.0))
+            .child(selectable_text(
+                k,
+                text("Markdown")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .pr(2.0),
+            ))
+            .child(collapse_toggle(
+                k,
+                s.pr_description_open,
+                "pr-description-toggle",
+                "Collapse description",
+                "Expand description",
+                |s: &mut State| s.pr_description_open = !s.pr_description_open,
+            )),
+    );
+    if s.pr_description_open {
+        let description_text = plain_description(&pr.description);
+        if description_text.is_empty() {
+            description = description.child(selectable_text(
+                k,
+                text("No description.").font(k.ty.ui).color(k.c.text_muted),
+            ));
+        } else {
+            let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
+            description = description.child(
+                col()
+                    .w_full()
+                    .max_h(180.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        Markdown::new(description_text)
+                            .style(style)
+                            .selectable(true)
+                            .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
+                                open_external(tx, url);
+                            })
+                            .build(k)
+                            .w_full()
+                            .key(format!("pr-description-{}", pr.id)),
+                    )
+                    .scroll_bar(k),
+            );
+        }
+    }
+    card = card.child(description);
+
+    card = card.child(divider(k));
+    card = card.child(pr_comments_section(s, k, pr));
+
+    if show_checks {
+        card = card.child(divider(k));
+        card = card.child(checks_panel(s, k, pr));
+    }
+    card
+}
+
+/// Reviewer approvals belong to the same readiness story as policy checks, so they render inside
+/// the Checks & policies card instead of as a separate block in the description card.
+fn reviewers_section(k: &Kit, pr: &PullRequest) -> El {
+    let approved = pr.approvals();
+    let total_reviewers = pr.reviewers.len();
+    let mut section = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .key("pr-checks-reviewers");
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .child(selectable_section_label(k, "Reviewers"))
+        .child(el().grow(1.0));
+    if total_reviewers > 0 {
+        header = header.child(selectable_text(
+            k,
+            text(format!("{approved}/{total_reviewers} approved"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        ));
+    }
+    section = section.child(header);
+    let waiting: Vec<&str> = pr
+        .reviewers
+        .iter()
+        .filter(|reviewer| reviewer.required && !reviewer.approved() && !reviewer.rejected())
+        .map(|reviewer| reviewer.name.as_str())
+        .collect();
+    if !waiting.is_empty() {
+        let waiting_label = format!("Waiting on {}", human_names(&waiting));
+        section = section.child(selectable_text(
+            k,
+            text(waiting_label.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere()
+                .help(waiting_label)
+                .key("pr-reviewers-waiting"),
+        ));
+    }
+    let rejected: Vec<&str> = pr
+        .reviewers
+        .iter()
+        .filter(|reviewer| reviewer.required && reviewer.rejected())
+        .map(|reviewer| reviewer.name.as_str())
+        .collect();
+    if !rejected.is_empty() {
+        let rejected_label = format!("Required reviewer rejected: {}", human_names(&rejected));
+        section = section.child(selectable_text(
+            k,
+            text(rejected_label.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .wrap_anywhere()
+                .help(rejected_label)
+                .key("pr-reviewers-rejected"),
+        ));
+    }
+    if pr.reviewers.is_empty() {
+        return section.child(selectable_text(
+            k,
+            text("No reviewers assigned.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        ));
+    }
+    let mut reviewers = col().w_full().min_w(0.0).gap(2.0);
+    for (index, reviewer) in pr.reviewers.iter().enumerate() {
+        reviewers = reviewers.child(reviewer_row(k, reviewer, index));
+    }
+    section.child(reviewers)
+}
+
+fn copy_link_button(k: &Kit, pr: &PullRequest) -> El {
+    Button::new("Copy link")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Copy the Azure DevOps pull-request link")
+        .disabled(pr.web_url.is_empty())
+        .on_press_tx({
+            let url = external_web_url(&pr.web_url);
+            move |s: &mut State, tx: &mut rune::Tx| {
+                tx.copy(url.clone());
+                s.toast("Azure DevOps link copied", false);
+            }
+        })
+        .build(k)
+        .key("pr-copy-link")
+}
+
+fn open_in_ado_button(k: &Kit, pr: &PullRequest) -> El {
+    Button::new("Azure DevOps")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(&icons::EXTERNAL)
+        .help("Open this pull request in Azure DevOps in the default browser")
+        .disabled(pr.web_url.is_empty())
+        .on_press_tx({
+            let url = pr.web_url.clone();
+            move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &url);
+            }
+        })
+        .build(k)
+        .key("pr-open-ado")
+}
+
+fn policy_action_key(prefix: &str, policy: &Policy) -> String {
+    let id = if policy.evaluation_id.is_empty() {
+        policy.build_id.unwrap_or_default().to_string()
+    } else {
+        policy.evaluation_id.clone()
+    };
+    format!("{prefix}-{id}")
+}
+
+/// Stable keys for a policy row. Action keys only exist for policies with an evaluation or
+/// build id; rows also include policies that have neither, so the row index keeps their
+/// sibling keys unique.
+fn policy_row_key(policy: &Policy, index: usize) -> String {
+    if !policy.evaluation_id.trim().is_empty() {
+        format!("policy-{}", policy.evaluation_id)
+    } else if let Some(build_id) = policy.build_id.filter(|id| *id > 0) {
+        format!("policy-{build_id}")
+    } else {
+        format!("policy-row-{index}")
+    }
+}
+
+fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let mut panel = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .key("pr-checks-panel")
+        .selection_group(true);
+    let policies = s
+        .pr_detail
+        .as_ref()
+        .filter(|detail| detail.key == pr.key())
+        .map(|detail| detail.policies.as_slice())
+        .unwrap_or(&[]);
+    let total = policies.len();
+    let passed = policies.iter().filter(|policy| policy.passed()).count();
+    let failed = policies.iter().filter(|policy| policy.failed()).count();
+    let pending = total.saturating_sub(passed + failed);
+    let mut header_row = row().w_full().min_w(0.0).center_y().child(
+        selectable_section_label(k, "Checks & policies")
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if failed > 0 && pr.is_active() && policies.iter().any(|policy| policy.can_rerun()) {
+        let failed_busy = policies
+            .iter()
+            .filter(|policy| policy.can_rerun())
+            .any(|policy| s.policy_rerun_busy(policy));
+        if failed_busy {
+            header_row = header_row.child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(Spinner::new().size(11.0).build(k))
+                    .child(selectable_text(
+                        k,
+                        text("Re-running").font(k.ty.small).color(k.c.text_muted),
+                    )),
+            );
+        } else {
+            let pr_for_rerun = pr.clone();
+            header_row = header_row.child(
+                text_action(k, "Re-run failed", k.c.text_muted, move |s: &mut State| {
+                    s.rerun_failed_policies(&pr_for_rerun);
+                })
+                .key("pr-rerun-failed"),
+            );
+        }
+    }
+    header_row = header_row.child(
+        match s.pr_detail.as_ref().filter(|detail| detail.key == pr.key()) {
+            Some(detail) if detail.loading => Spinner::new().size(12.0).build(k),
+            _ => el(),
+        },
+    );
+    let mut header = col().w_full().min_w(0.0).gap(2.0).child(header_row);
+    if total > 0 {
+        let mut parts = vec![
+            format!("{total} {}", if total == 1 { "check" } else { "checks" }),
+            format!("{passed} passed"),
+        ];
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        parts.push(format!("{pending} pending"));
+        header = header.child(selectable_text(
+            k,
+            text(parts.join(" · "))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
+                .key("pr-checks-summary-detail"),
+        ));
+    }
+    panel = panel.child(header);
+    match s.pr_detail.as_ref().filter(|detail| detail.key == pr.key()) {
+        Some(detail) if detail.loading && detail.policies.is_empty() => {
+            panel = panel.child(selectable_text(
+                k,
+                text("Loading policy evaluations…")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            ));
+        }
+        Some(detail) => {
+            if let Some(error) = &detail.error {
+                panel = panel.child(selectable_banner(
+                    k,
+                    Tone::Warning,
+                    "Policies unavailable",
+                    error,
+                    None,
+                ));
+            }
+            if detail.policies.is_empty() && detail.error.is_none() {
+                panel = panel.child(selectable_text(
+                    k,
+                    text("No policies reported for this pull request.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ));
+            }
+            for (policy_index, policy) in detail.policies.iter().enumerate() {
+                let tone = if policy.failed() {
+                    Tone::Danger
+                } else if policy.passed() {
+                    Tone::Success
+                } else if policy.running() {
+                    Tone::Info
+                } else {
+                    Tone::Muted
+                };
+                let mut actions = row().gap(2.0).center_y();
+                if policy.is_build()
+                    && let Some(build_id) = policy.build_id.filter(|id| *id > 0)
+                {
+                    let pr_for_run = pr.clone();
+                    let policy_for_run = policy.clone();
+                    actions = actions.child(
+                        IconButton::new(&icons::PIPELINE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help(format!("Open build run #{build_id} in DevBridge"))
+                            .on_press(move |s: &mut State| {
+                                s.open_policy_run(&pr_for_run, &policy_for_run)
+                            })
+                            .build(k)
+                            .focusable(false)
+                            .preserve_focus_on_press(true)
+                            .key(policy_action_key("policy-open-run", policy)),
+                    );
+                }
+                if policy.can_rerun() && pr.is_active() {
+                    let key = policy_action_key("policy-rerun", policy);
+                    if s.policy_rerun_busy(policy) {
+                        actions = actions.child(
+                            k.interactive(
+                                el().size(24.0, 24.0)
+                                    .center()
+                                    .radius(k.radius.sm)
+                                    .child(Spinner::new().size(12.0).build(k)),
+                            )
+                            .preserve_focus_on_press(true)
+                            .key(key)
+                            .help("Re-running this policy evaluation…")
+                            .on_press(|_: &mut State| {}),
+                        );
+                    } else {
+                        let pr_for_rerun = pr.clone();
+                        let policy_for_rerun = policy.clone();
+                        actions = actions.child(
+                            IconButton::new(&icons::REFRESH)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .help("Re-run this failed policy evaluation")
+                                .on_press(move |s: &mut State| {
+                                    s.requeue_policy(&pr_for_rerun, &policy_for_rerun)
+                                })
+                                .build(k)
+                                .focusable(false)
+                                .preserve_focus_on_press(true)
+                                .key(key),
+                        );
+                    }
+                }
+                let policy_row_key = policy_row_key(policy, policy_index);
+                let mut row_el = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .key(format!("pr-{policy_row_key}"))
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(7.0)
+                            .center_y()
+                            .child(dot(k, tone, 6.0))
+                            .child(selectable_text(
+                                k,
+                                text(policy.name.clone())
+                                    .font(k.ty.ui)
+                                    .color(k.c.text_base)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help(policy.name.clone())
+                                    .key(format!("pr-{policy_row_key}-name")),
+                            ))
+                            .child(actions.key(format!("pr-{policy_row_key}-actions")))
+                            .child(
+                                selectable_badge(
+                                    k,
+                                    if policy.failed() {
+                                        "Rejected"
+                                    } else if policy.passed() {
+                                        "Approved"
+                                    } else if policy.running() {
+                                        "Pending"
+                                    } else {
+                                        "Not run"
+                                    },
+                                    tone,
+                                )
+                                .key(format!("pr-{policy_row_key}-status")),
+                            ),
+                    );
+                if let Some(error) = s.policy_rerun_error(policy) {
+                    row_el = row_el.child(selectable_text(
+                        k,
+                        text(error.to_string())
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .key(policy_action_key("policy-rerun-error", policy)),
+                    ));
+                }
+                panel = panel.child(row_el);
+            }
+        }
+        None => {}
+    }
+    panel = panel.child(divider(k));
+    panel = panel.child(reviewers_section(k, pr));
+    if !pr.web_url.is_empty() {
+        panel = panel.child(
+            row().w_full().child(el().grow(1.0)).child(
+                text_action_tx(k, "View checks in Azure DevOps", k.c.text_muted, {
+                    let url = pr.web_url.clone();
+                    move |_: &mut State, tx: &mut rune::Tx| {
+                        open_external(tx, &url);
+                    }
+                })
+                .key("pr-view-checks"),
+            ),
+        );
+    }
+    panel
+}
+
+fn review_rail(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    padded_card(k)
+        .w_full()
+        .gap(10.0)
+        .key("pr-review-rail")
+        .child(checks_panel(s, k, pr))
+}
+
+/// The lifecycle badge in the detail header. Draft is carried by the separate merge badge, so
+/// a draft PR still reads as Open rather than showing the same label twice.
+fn detail_state_label(pr: &PullRequest) -> &'static str {
+    if pr.is_merged() {
+        "Merged"
+    } else if pr.is_active() {
+        "Open"
+    } else {
+        "Closed"
+    }
+}
+
+fn detail_state_tone(pr: &PullRequest) -> Tone {
+    if pr.is_merged() {
+        Tone::Success
+    } else if pr.is_active() {
+        Tone::Accent
+    } else {
+        Tone::Muted
+    }
+}
+
+fn pr_number(k: &Kit, pr: &PullRequest, copyable: bool) -> El {
+    let number = text(format!("#{}", pr.id))
+        .font(k.ty.mono)
+        .color(k.c.text_faint)
+        .key("pr-shell-number");
+    if copyable {
+        selectable_text(k, number)
+    } else {
+        number
+    }
+}
+
+fn merge_badge(k: &Kit, pr: &PullRequest, copyable: bool) -> Option<El> {
+    pr.is_active().then(|| {
+        let label = pr.merge_label();
+        let tone = match label {
+            "Mergeable" => Tone::Success,
+            "Conflicts" => Tone::Warning,
+            "Blocked by policy" | "Merge blocked" => Tone::Danger,
+            "Merge status pending" => Tone::Info,
+            _ => Tone::Muted,
+        };
+        if copyable {
+            selectable_badge(k, label, tone)
+        } else {
+            badge(k, label, tone)
+        }
+    })
+}
+
+pub(crate) fn vote_summary(vote: i32) -> (&'static str, Tone) {
+    match vote {
+        10 => ("Approved", Tone::Success),
+        5 => ("Approved with suggestions", Tone::Success),
+        -5 => ("Waiting for author", Tone::Warning),
+        -10 => ("Rejected", Tone::Danger),
+        _ => ("No vote", Tone::Muted),
+    }
+}
+
+fn plain_description(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
+}
+
+fn human_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        _ => {
+            let (last, rest) = names.split_last().expect("non-empty names");
+            format!("{} and {last}", rest.join(", "))
+        }
+    }
+}
+
+fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    let keys = s.linked_jira_keys(pr);
+    let open = s.jira_detail_open;
+    let loading = keys.iter().any(|key| s.jira_loading.contains(key));
+    let mut card = padded_card(k)
+        .w_full()
+        .gap(8.0)
+        .key("jira-detail")
+        .selection_group(true);
+    let mut header = row()
+        .w_full()
+        .gap(7.0)
+        .center_y()
+        .child(icon_el(&icons::LINK, 13.0, k.c.icon_muted))
+        .child(selectable_text(k, card_title(k, "Linked Jira issues")))
+        .child(selectable_badge(
+            k,
+            keys.len().to_string(),
+            if keys.is_empty() {
+                Tone::Muted
+            } else {
+                Tone::Info
+            },
+        ));
+    if loading {
+        header = header.child(Spinner::new().size(11.0).build(k));
+    }
+    header = header.child(el().grow(1.0));
+    header = header.child(if s.jira_link.open {
+        k.interactive(
+            el().size(20.0, 20.0)
+                .center()
+                .radius(k.radius.sm)
+                .child(icon_el(&icons::CLOSE, 14.0, k.c.icon_muted)),
+        )
+        .help("Hide the Jira issue search")
+        .on_press(|s: &mut State| s.close_jira_link_search())
+        .key("jira-link-close")
+    } else {
+        k.interactive(
+            el().size(20.0, 20.0)
+                .center()
+                .radius(k.radius.sm)
+                .child(icon_el(&icons::SEARCH, 14.0, k.c.icon_muted)),
+        )
+        .help("Link an existing Jira issue")
+        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+            s.open_jira_link_search();
+            tx.focus_when_shown("jira-link-search", false);
+        })
+        .key("jira-link-open")
+    });
+    if s.jira_create.is_none() {
+        header = header.child(
+            icon_action(
+                k,
+                &icons::PLUS,
+                14.0,
+                k.c.icon_muted,
+                "Create a new Jira issue and link it to this pull request",
+                |s: &mut State| s.open_jira_create_form(),
+            )
+            .key("jira-create-open"),
+        );
+    }
+    header = header.child(collapse_toggle(
+        k,
+        open,
+        "jira-detail-toggle",
+        "Collapse linked Jira issues",
+        "Expand linked Jira issues",
+        |s: &mut State| {
+            s.jira_detail_open = !s.jira_detail_open;
+            s.close_jira_issue_menu();
+        },
+    ));
+    card = card.child(header);
+
+    if !open {
+        let mut summary = row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .key("jira-detail-summary");
+        if keys.is_empty() {
+            summary = summary.child(selectable_text(
+                k,
+                text("No linked Jira issues")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ));
+        } else {
+            for key in keys.iter().take(3) {
+                summary = summary.child(jira_badge(s, k, key));
+            }
+            if keys.len() > 3 {
+                summary = summary.child(selectable_text(
+                    k,
+                    text(format!("+{}", keys.len() - 3))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ));
+            }
+        }
+        return card.child(summary);
+    }
+
+    if let Some(error) = &s.jira_error {
+        card = card.child(
+            selectable_banner(
+                k,
+                Tone::Warning,
+                "Jira issues could not be loaded",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_jira_pr())
+                        .build(k)
+                        .key("jira-issues-retry"),
+                ),
+            )
+            .key("jira-issues-error"),
+        );
+    }
+
+    if s.jira_link.open {
+        card = card.child(jira_link_search(s, k, pr, &keys));
+    }
+
+    if let Some(error) = &s.jira_unlink_error {
+        card = card.child(
+            selectable_banner(
+                k,
+                Tone::Danger,
+                "Could not update the pull-request title",
+                error,
+                None,
+            )
+            .key("jira-link-error"),
+        );
+    }
+    if let Some(notice) = &s.jira_link_notice {
+        card = card.child(
+            selectable_banner(k, Tone::Success, "Jira", notice, None).key("jira-link-success"),
+        );
+    }
+
+    if keys.is_empty() {
+        return card.child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .key("jira-issues-empty")
+                .child(selectable_text(
+                    k,
+                    text("No linked Jira issues.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ))
+                .child(selectable_text(
+                    k,
+                    text("Link an existing issue above, create one, or add an issue key to the pull-request title or source branch.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .wrap_anywhere(),
+                )),
+        );
+    }
+
+    let mut list = col().w_full().gap(6.0).key("jira-issues-list");
+    for key in &keys {
+        list = list.child(jira_issue_row(s, k, pr, key, compact));
+    }
+    card.child(list)
+}
+
+fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> El {
+    let link = &s.jira_link;
+    let busy = link.busy;
+    let mut block = col().w_full().gap(6.0).key("jira-link-inline");
+    block = block.child(
+        TextInput::new(&link.query)
+            .label("Search Jira issues")
+            .placeholder("Search by key or summary")
+            .description("Searches as you type. Press Enter to search now.")
+            .width(None)
+            .disabled(busy)
+            .on_edit(|s: &mut State| {
+                s.jira_link_query_changed();
+                &mut s.jira_link.query
+            })
+            .on_submit(|s: &mut State, _| s.search_jira_link_now())
+            .build(k)
+            .w_full()
+            .key("jira-link-search"),
+    );
+    if let Some(error) = &link.error {
+        block = block.child(
+            banner(k, Tone::Warning, "Jira link failed", error, None).key("jira-link-search-error"),
+        );
+    }
+    if link.loading {
+        block = block.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .key("jira-link-loading")
+                .child(Spinner::new().size(12.0).build(k))
+                .child(selectable_text(
+                    k,
+                    text("Searching Jira…").font(k.ty.ui).color(k.c.text_muted),
+                )),
+        );
+    } else if !link.results.is_empty() {
+        let mut results = col().w_full().gap(4.0).key("jira-link-results");
+        for issue in link
+            .results
+            .iter()
+            .take(crate::state::JIRA_LINK_RESULT_LIMIT)
+        {
+            let already = linked.iter().any(|key| key == &issue.key);
+            let tone = jira_tone(issue);
+            let summary = if issue.summary.trim().is_empty() {
+                "No summary".to_string()
+            } else {
+                issue.summary.clone()
+            };
+            let issue_key = issue.key.clone();
+            let title_preview = (!already).then(|| s.jira_title_with_issue(pr, issue));
+            let mut item = col()
+                .w_full()
+                .gap(4.0)
+                .padding(8.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .key(format!("jira-link-result-{}", issue_key))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(badge(k, issue_key.clone(), tone))
+                        .child(
+                            text(summary.clone())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .help(summary),
+                        )
+                        .child(
+                            if busy && link.busy_key.as_deref() == Some(issue_key.as_str()) {
+                                Spinner::new().size(12.0).build(k)
+                            } else if already {
+                                badge(k, "Linked", Tone::Muted)
+                                    .key(format!("jira-link-linked-{}", issue_key))
+                            } else {
+                                let link_badge = badge(k, "Link", Tone::Accent);
+                                match &title_preview {
+                                    Some(title) => link_badge.help(format!("PR title: {title}")),
+                                    None => link_badge,
+                                }
+                            },
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(issue.issue_type.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(text("·").font(k.ty.small).color(k.c.text_faint))
+                        .child(
+                            badge(k, jira_status_label(issue), jira_tone(issue))
+                                .key(format!("jira-link-status-{}", issue.key)),
+                        ),
+                );
+            if !already && !busy {
+                let issue = issue.clone();
+                item = k
+                    .interactive(item)
+                    .on_press(move |s: &mut State| s.select_jira_link_result(&issue));
+                if let Some(title) = title_preview {
+                    item = item.help(format!(
+                        "Link {issue_key} and update the PR title to: {title}"
+                    ));
+                }
+            } else if already {
+                item = item.help(format!(
+                    "{issue_key} is already linked to this pull request"
+                ));
+            } else {
+                item = item.opacity(0.6);
+            }
+            results = results.child(item);
+        }
+        block = block.child(results);
+        if link
+            .results
+            .iter()
+            .any(|issue| !linked.iter().any(|key| key == &issue.key))
+        {
+            block = block.child(selectable_text(
+                k,
+                text("Click a result to link it. Linking updates the pull request title.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap_anywhere()
+                    .key("jira-link-results-hint"),
+            ));
+        }
+    } else if !link.query.text.trim().is_empty() {
+        block = block.child(selectable_text(
+            k,
+            text("No matching Jira issues.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .key("jira-link-empty"),
+        ));
+    } else {
+        block = block.child(selectable_text(
+            k,
+            text("Searches as you type · Enter searches now.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+                .key("jira-link-hint"),
+        ));
+    }
+    block
+}
+
+/// The Jira create form is a modal so the linked-issues card can keep its inline search and
+/// issue list visible while the user composes a new ticket.
+pub(super) fn jira_create_modal(s: &State, k: &Kit, layers: &mut Vec<El>) -> El {
+    let Some(form) = &s.jira_create else {
+        return el();
+    };
+    let busy = form.busy;
+    let mut content =
+        col()
+            .w_full()
+            .gap(12.0)
+            .key("jira-create-form")
+            .child(super::overlays::modal_header(
+                k,
+                "New Jira issue",
+                "Creates the issue in Jira and links it to this pull request.",
+                |s: &mut State| s.close_jira_create_form(),
+            ));
+    if let Some(error) = &form.error {
+        content = content.child(
+            banner(k, Tone::Danger, "Issue not created", error, None).key("jira-create-error"),
+        );
+    }
+
+    let mut fields = col().w_full().gap(10.0);
+    fields = fields.child(section_label(k, "Project"));
+    if form.projects.len() > 1 {
+        let mut projects = row().w_full().gap(5.0).flex_wrap();
+        for project in &form.projects {
+            let project_key = project.clone();
+            projects = projects.child(
+                chip(
+                    k,
+                    project.clone(),
+                    form.project.eq_ignore_ascii_case(project),
+                    move |s: &mut State| s.set_jira_create_project(&project_key),
+                )
+                .key(format!("jira-create-project-{project}")),
+            );
+        }
+        fields = fields.child(projects);
+    } else if form.project.is_empty() {
+        fields = fields.child(
+            text("No configured project")
+                .font(k.ty.ui)
+                .color(k.c.warning.fg)
+                .key("jira-create-project"),
+        );
+    } else {
+        fields = fields.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .key("jira-create-project")
+                .child(badge(k, form.project.clone(), Tone::Info)),
+        );
+    }
+    fields = fields.child(
+        text(form.project_hint())
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .wrap_anywhere()
+            .key("jira-create-project-hint"),
+    );
+
+    fields = fields.child(section_label(k, "Issue type"));
+    let mut issue_types = row().w_full().gap(5.0).flex_wrap();
+    for issue_type in JiraIssueType::ALL {
+        issue_types = issue_types.child(
+            chip(
+                k,
+                issue_type.name(),
+                form.issue_type == issue_type,
+                move |s: &mut State| s.set_jira_create_type(issue_type),
+            )
+            .key(format!("jira-create-type-{}", issue_type.key())),
+        );
+    }
+    fields = fields.child(issue_types);
+
+    fields = fields.child(
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(section_label(k, "Summary"))
+            .child(
+                TextInput::new(&form.summary)
+                    .label("Summary")
+                    .placeholder("What is the issue?")
+                    .width(None)
+                    .disabled(busy)
+                    .on_edit(|s: &mut State| {
+                        &mut s.jira_create.as_mut().expect("Jira create form").summary
+                    })
+                    .build(k)
+                    .key("jira-create-summary"),
+            ),
+    );
+    fields = fields.child(
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(section_label(k, "Description"))
+            .child(
+                TextArea::new(&form.description)
+                    .label("Description")
+                    .placeholder("Context, steps or acceptance criteria")
+                    .rows(3)
+                    .max_height(120.0)
+                    .width(None)
+                    .disabled(busy)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .jira_create
+                            .as_mut()
+                            .expect("Jira create form")
+                            .description
+                    })
+                    .build(k)
+                    .key("jira-create-description"),
+            ),
+    );
+
+    if let Some(error) = &form.metadata_error {
+        fields = fields.child(
+            banner(
+                k,
+                Tone::Warning,
+                "Project metadata could not be loaded",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_jira_create_metadata())
+                        .build(k)
+                        .key("jira-create-metadata-retry"),
+                ),
+            )
+            .key("jira-create-metadata-error"),
+        );
+    }
+    fields = fields.child(jira_create_epic_select(k, form, busy, layers));
+    fields = fields.child(jira_create_metadata_select(
+        k,
+        JiraCreateSelectOptions {
+            kind: JiraCreateSelectKind::Component,
+            options: &form.components,
+            selected: form.selected_component.as_deref(),
+            loading: form.metadata_loading,
+            busy,
+            width: 480.0,
+        },
+        &form.component_combo,
+        |s: &mut State| {
+            &mut s
+                .jira_create
+                .as_mut()
+                .expect("Jira create form")
+                .component_combo
+        },
+        |s: &mut State, name: &str| s.set_jira_create_component(name),
+        |s: &mut State| s.clear_jira_create_component(),
+        layers,
+    ));
+    fields = fields.child(jira_create_metadata_select(
+        k,
+        JiraCreateSelectOptions {
+            kind: JiraCreateSelectKind::FixVersion,
+            options: &form.fix_versions,
+            selected: form.selected_fix_version.as_deref(),
+            loading: form.metadata_loading,
+            busy,
+            width: 480.0,
+        },
+        &form.fix_version_combo,
+        |s: &mut State| {
+            &mut s
+                .jira_create
+                .as_mut()
+                .expect("Jira create form")
+                .fix_version_combo
+        },
+        |s: &mut State, name: &str| s.set_jira_create_fix_version(name),
+        |s: &mut State| s.clear_jira_create_fix_version(),
+        layers,
+    ));
+    fields = fields
+        .max_h(470.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0);
+    content = content.child(fields);
+
+    let mut actions = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new(if busy { "Creating…" } else { "Create & link" })
+                .variant(ButtonVariant::Submit)
+                .icon(&icons::CHECK)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.submit_jira_create())
+                .build(k)
+                .key("jira-create-submit"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.close_jira_create_form())
+                .build(k)
+                .key("jira-create-cancel"),
+        );
+    if busy {
+        actions = actions.child(Spinner::new().size(13.0).build(k).key("jira-create-busy"));
+    }
+    let assignee = s
+        .jira_user
+        .as_ref()
+        .map(|user| user.display_name.trim())
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("Assigned to you · {name}"))
+        .unwrap_or_else(|| "Assigned to you".into());
+    actions = actions.child(el().grow(1.0)).child(
+        text(assignee)
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .wrap_anywhere()
+            .key("jira-create-assignee"),
+    );
+    content = content.child(actions);
+    super::overlays::modal_frame(k, "jira-create-modal", 620.0, content, |s: &mut State| {
+        s.close_jira_create_form()
+    })
+}
+
+#[derive(Clone, Copy)]
+enum JiraCreateSelectKind {
+    Component,
+    FixVersion,
+}
+
+impl JiraCreateSelectKind {
+    fn key(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "jira-create-component",
+            JiraCreateSelectKind::FixVersion => "jira-create-fix-version",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "Components",
+            JiraCreateSelectKind::FixVersion => "Fix versions",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "Select a component",
+            JiraCreateSelectKind::FixVersion => "Select a fix version",
+        }
+    }
+
+    fn search_placeholder(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "Search components…",
+            JiraCreateSelectKind::FixVersion => "Search fix versions…",
+        }
+    }
+
+    fn empty_message(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "No components in this project.",
+            JiraCreateSelectKind::FixVersion => "No fix versions in this project.",
+        }
+    }
+
+    fn loading_key(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "jira-create-components-loading",
+            JiraCreateSelectKind::FixVersion => "jira-create-fix-versions-loading",
+        }
+    }
+
+    fn empty_key(self) -> &'static str {
+        match self {
+            JiraCreateSelectKind::Component => "jira-create-components-empty",
+            JiraCreateSelectKind::FixVersion => "jira-create-fix-versions-empty",
+        }
+    }
+}
+
+struct JiraCreateSelectOptions<'a> {
+    kind: JiraCreateSelectKind,
+    options: &'a [String],
+    selected: Option<&'a str>,
+    loading: bool,
+    busy: bool,
+    width: f32,
+}
+
+fn jira_create_epic_select(
+    k: &Kit,
+    form: &crate::state::JiraCreateForm,
+    busy: bool,
+    layers: &mut Vec<El>,
+) -> El {
+    let mut section = col()
+        .w_full()
+        .gap(4.0)
+        .key("jira-create-epic-field")
+        .child(section_label(k, "Epic"));
+    if form.epics.is_empty() {
+        if form.metadata_loading {
+            section = section.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .key("jira-create-epics-loading")
+                    .child(Spinner::new().size(12.0).build(k))
+                    .child(
+                        text("Loading epics…")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        } else {
+            section = section.child(
+                text("No epics available for this project.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key("jira-create-epics-empty"),
+            );
+        }
+        return section;
+    }
+    let choices: Vec<ComboboxOption> = form
+        .epics
+        .iter()
+        .map(|epic| ComboboxOption {
+            id: epic.key.clone(),
+            label: if epic.summary.trim().is_empty() {
+                epic.key.clone()
+            } else {
+                epic.summary.clone()
+            },
+            detail: format!("{} · {}", epic.key, epic.status),
+            disabled: false,
+        })
+        .collect();
+    let combo = Combobox::new(
+        "jira-create-epic",
+        &form.epic_combo,
+        &choices,
+        |s: &mut State| &mut s.jira_create.as_mut().expect("Jira create form").epic_combo,
+    )
+    .label("Epic")
+    .current(form.selected_epic.as_deref())
+    .placeholder("No epic")
+    .search_placeholder("Search epics…")
+    .empty_message("No matching epics")
+    .width(480.0)
+    .disabled(busy)
+    .on_choose(|s: &mut State, key: &str, _| s.set_jira_create_epic(key))
+    .build(k, layers);
+    let mut row_el = row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .key("jira-create-epic-row")
+        .child(combo);
+    if form.selected_epic.is_some() {
+        row_el = row_el.child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .help("Clear epic")
+                .on_press(|s: &mut State| s.clear_jira_create_epic())
+                .build(k)
+                .key("jira-create-epic-clear"),
+        );
+    }
+    section.child(row_el)
+}
+
+fn jira_create_metadata_select(
+    k: &Kit,
+    select: JiraCreateSelectOptions<'_>,
+    state: &ComboboxState,
+    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, &str) + 'static,
+    on_clear: impl Fn(&mut State) + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let kind = select.kind;
+    let key = kind.key();
+    let label = kind.label();
+    let mut section = col()
+        .w_full()
+        .gap(4.0)
+        .key(format!("{key}-field"))
+        .child(section_label(k, label));
+    if select.options.is_empty() {
+        if select.loading {
+            section = section.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .key(kind.loading_key())
+                    .child(Spinner::new().size(12.0).build(k))
+                    .child(
+                        text(format!("Loading {label}…"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        } else {
+            section = section.child(
+                text(kind.empty_message())
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key(kind.empty_key()),
+            );
+        }
+        return section;
+    }
+
+    let choices: Vec<ComboboxOption> = select
+        .options
+        .iter()
+        .map(|name| ComboboxOption::new(name.clone(), name.clone()))
+        .collect();
+    let combo = Combobox::new(key, state, &choices, access)
+        .label(label)
+        .current(select.selected)
+        .placeholder(kind.placeholder())
+        .search_placeholder(kind.search_placeholder())
+        .empty_message("No matching options")
+        .width(select.width)
+        .disabled(select.busy)
+        .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
+        .build(k, layers);
+    let mut field_row = row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .key(format!("{key}-row"))
+        .child(combo);
+    if select.selected.is_some() {
+        field_row = field_row.child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(select.busy)
+                .help(format!("Clear {label}"))
+                .on_press(on_clear)
+                .build(k)
+                .key(format!("{key}-clear")),
+        );
+    }
+    section = section.child(field_row);
+    if select.loading {
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .key(kind.loading_key())
+                .child(Spinner::new().size(11.0).build(k))
+                .child(
+                    text("Refreshing project metadata…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    section
+}
+
+fn collapse_toggle(
+    k: &Kit,
+    open: bool,
+    key: &'static str,
+    collapse_help: &'static str,
+    expand_help: &'static str,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    k.interactive(
+        el().size(INLINE_TARGET, INLINE_TARGET)
+            .center()
+            .radius(k.radius.sm)
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    14.0,
+                )
+                .color(k.c.icon_muted),
+            ),
+    )
+    .help(if open { collapse_help } else { expand_help })
+    .on_press(on_press)
+    .key(key)
+}
+
+fn jira_fix_version_url(issue: &JiraIssue, version: &str) -> String {
+    jira_fix_version_url_for(&issue.web_url, &issue.key, version)
+}
+
+fn jira_fix_version_url_for(base_url: &str, issue_key: &str, version: &str) -> String {
+    let base = base_url
+        .rsplit_once("/browse/")
+        .map(|(base, _)| base)
+        .unwrap_or(base_url);
+    let project = issue_key
+        .split_once('-')
+        .map(|(project, _)| project)
+        .unwrap_or_default();
+    let version = version.replace('"', "\\\"");
+    let jql = if project.is_empty() {
+        format!("fixVersion = \"{version}\"")
+    } else {
+        format!("project = {project} AND fixVersion = \"{version}\"")
+    };
+    format!("{base}/issues/?jql={}", encode_component(&jql))
+}
+
+fn jira_issue_url(s: &State, key: &str) -> Option<String> {
+    if let Some(issue) = s.jira_issues.get(key) {
+        return Some(issue.web_url.clone());
+    }
+    let base = s.jira.base_url.text.trim().trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}/browse/{key}"))
+}
+
+/// One compact Jira line for a PR overview row: linked issue keys and fix versions. Returns
+/// `None` when Jira is disabled or the PR has no recognizable issue key.
+pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El> {
+    if !s.jira.enabled {
+        return None;
+    }
+    let keys = s.jira_keys(&pr.title, &pr.source);
+    if keys.is_empty() {
+        return None;
+    }
+
+    let mut line = row()
+        .gap(4.0)
+        .center_y()
+        .child(text("Jira").font(k.ty.small).color(k.c.text_faint));
+    for key in keys.iter().take(2) {
+        if let Some(url) = jira_issue_url(s, key) {
+            line = line.child(
+                text_action_tx(k, key, k.c.text_accent, move |_: &mut State, tx| {
+                    open_external(tx, &url);
+                })
+                .key(format!("pr-jira-link-{}-{key}", pr.id))
+                .help(format!("Open {key} in Jira")),
+            );
+        } else {
+            line = line.child(badge(k, key, Tone::Info));
+        }
+    }
+
+    if let Some((key, issue)) = keys.iter().find_map(|key| {
+        s.jira_issues
+            .get(key)
+            .filter(|issue| !issue.fix_versions.is_empty())
+            .map(|issue| (key, issue))
+    }) {
+        for version in issue.fix_versions.iter().take(2) {
+            let url = jira_fix_version_url_for(&issue.web_url, key, version);
+            let label = format!("Fix {version}");
+            line = line.child(
+                text_action_tx(k, &label, k.c.text_muted, move |_: &mut State, tx| {
+                    open_external(tx, &url);
+                })
+                .key(format!("pr-jira-fix-{}-{key}-{version}", pr.id))
+                .help(format!("Open Jira issues with fix version {version}")),
+            );
+        }
+    } else if keys.iter().any(|key| s.jira_loading.contains(key)) {
+        line = line.child(Spinner::new().size(10.0).build(k));
+    }
+
+    Some(el().w_full().scroll_x().child(line))
+}
+
+fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
+    let tone = if reviewer.approved() {
+        Tone::Success
+    } else if reviewer.rejected() {
+        Tone::Danger
+    } else if reviewer.vote == -5 {
+        Tone::Warning
+    } else {
+        Tone::Muted
+    };
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .py(3.0)
+        .key(format!("pr-reviewer-row-{index}"))
+        .child(avatar(
+            k,
+            crate::model::initials(&reviewer.name),
+            22.0,
+            tone,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(0.0)
+                .child(selectable_text(
+                    k,
+                    text(reviewer.name.clone())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .help(reviewer.name.clone())
+                        .key(format!("pr-reviewer-name-{index}")),
+                ))
+                .child(selectable_text(
+                    k,
+                    text(if reviewer.required {
+                        "Required reviewer"
+                    } else {
+                        "Reviewer"
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .key(format!("pr-reviewer-role-{index}")),
+                )),
+        )
+        .child(
+            selectable_badge(k, reviewer.vote_label(), tone)
+                .key(format!("pr-reviewer-vote-{index}")),
+        )
+}
+
+fn jira_badge(s: &State, k: &Kit, key: &str) -> El {
+    match s.jira_issues.get(key) {
+        Some(issue) => selectable_badge(
+            k,
+            format!("{key} · {}", jira_status_label(issue)),
+            jira_tone(issue),
+        ),
+        None => selectable_badge(k, key, Tone::Info),
+    }
+}
+
+/// A just-created issue may not have a status in the POST response yet.
+fn jira_status_label(issue: &JiraIssue) -> String {
+    let status = issue.status.trim();
+    if status.is_empty() {
+        "New".to_string()
+    } else {
+        status.to_string()
+    }
+}
+
+pub(crate) fn jira_tone(issue: &JiraIssue) -> Tone {
+    match issue.status_category_key.to_ascii_lowercase().as_str() {
+        "done" => Tone::Success,
+        "indeterminate" => Tone::Info,
+        "new" | "" => Tone::Muted,
+        _ => Tone::Warning,
+    }
+}
+
+fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool) -> El {
+    let menu_open = s.jira_issue_menu.as_deref() == Some(key);
+    let unlinking = s.jira_unlink_busy.as_deref() == Some(key);
+    let url = jira_issue_url(s, key);
+    let Some(issue) = s.jira_issues.get(key) else {
+        if s.jira_loading.contains(key) {
+            let mut card = col()
+                .w_full()
+                .padding(9.0)
+                .gap(4.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .key(format!("jira-issue-loading-{key}"))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(Spinner::new().size(12.0).build(k))
+                        .child(selectable_badge(k, key, Tone::Info))
+                        .child(selectable_text(
+                            k,
+                            text("Loading Jira issue…")
+                                .font(k.ty.ui)
+                                .color(k.c.text_muted)
+                                .grow(1.0),
+                        ))
+                        .child(if unlinking {
+                            Spinner::new().size(12.0).build(k)
+                        } else {
+                            jira_issue_more(k, key, menu_open)
+                        }),
+                );
+            if menu_open {
+                card = card.child(jira_issue_actions(k, pr, key, url.as_deref()));
+            }
+            return card;
+        }
+        let mut card = col()
+            .w_full()
+            .padding(9.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .key(format!("jira-issue-{key}"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(selectable_badge(k, key, Tone::Info))
+                    .child(selectable_text(
+                        k,
+                        text(if s.jira_token.is_some() {
+                            "Not found in Jira."
+                        } else {
+                            "Add a Jira token in Settings."
+                        })
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                    ))
+                    .child(match url.as_deref() {
+                        Some(url) => jira_external_link(k, url, key),
+                        None => el(),
+                    })
+                    .child(if unlinking {
+                        Spinner::new().size(12.0).build(k)
+                    } else {
+                        jira_issue_more(k, key, menu_open)
+                    }),
+            );
+        if menu_open {
+            card = card.child(jira_issue_actions(k, pr, key, url.as_deref()));
+        }
+        return card;
+    };
+
+    let tone = jira_tone(issue);
+    let url = if issue.web_url.trim().is_empty() {
+        jira_issue_url(s, key).unwrap_or_default()
+    } else {
+        issue.web_url.clone()
+    };
+    let summary = if issue.summary.trim().is_empty() {
+        "No summary".to_string()
+    } else {
+        issue.summary.clone()
+    };
+    let mut summary_el = text(summary.clone())
+        .font(k.ty.ui)
+        .color(k.c.text_base)
+        .grow(1.0)
+        .min_w(0.0)
+        .truncate()
+        .key(format!("jira-issue-summary-{key}"))
+        .help(if url.is_empty() {
+            summary.clone()
+        } else {
+            format!("Open {key} in Jira · {summary}")
+        });
+    if !url.is_empty() {
+        let open_url = url.clone();
+        summary_el =
+            k.interactive(summary_el)
+                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &open_url);
+                });
+    }
+    let mut top = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(selectable_badge(k, key, tone))
+        .child(summary_el);
+    if !url.is_empty() {
+        top = top.child(jira_external_link(k, &url, key));
+    }
+    top = top.child(if unlinking {
+        Spinner::new().size(12.0).build(k)
+    } else {
+        jira_issue_more(k, key, menu_open)
+    });
+
+    let meta = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(selectable_text(
+            k,
+            text(issue.issue_type.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key(format!("jira-issue-type-{key}")),
+        ))
+        .child(selectable_text(
+            k,
+            text("·").font(k.ty.small).color(k.c.text_faint),
+        ))
+        .child(selectable_text(
+            k,
+            text(issue.assignee.as_deref().unwrap_or("Unassigned"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_w(if compact { 150.0 } else { 180.0 })
+                .truncate()
+                .key(format!("jira-issue-assignee-{key}")),
+        ))
+        .child(el().grow(1.0))
+        .child(
+            selectable_badge(k, jira_status_label(issue), tone)
+                .key(format!("jira-issue-status-{key}")),
+        );
+
+    let mut card = col()
+        .key(format!("jira-issue-{key}"))
+        .w_full()
+        .padding(9.0)
+        .gap(4.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(top)
+        .child(meta);
+    if let Some(version) = issue.fix_versions.first() {
+        let label = if issue.fix_versions.len() > 1 {
+            format!("Fix {version} +{}", issue.fix_versions.len() - 1)
+        } else {
+            format!("Fix {version}")
+        };
+        let fix_url = jira_fix_version_url(issue, version);
+        card = card.child(
+            text_action_tx(k, &label, k.c.text_accent, move |_: &mut State, tx| {
+                open_external(tx, &fix_url);
+            })
+            .key(format!("jira-fix-version-{key}"))
+            .help(format!("Fix versions: {}", issue.fix_versions.join(", "))),
+        );
+    }
+    if menu_open {
+        card = card.child(jira_issue_actions(
+            k,
+            pr,
+            key,
+            (!url.is_empty()).then_some(url.as_str()),
+        ));
+    }
+    card
+}
+
+/// The linked issue's compact overflow trigger. The action row is rendered inline beneath the
+/// issue so it stays reachable in the 330-point rail without an anchored popover.
+fn jira_issue_more(k: &Kit, key: &str, open: bool) -> El {
+    let action_key = key.to_string();
+    IconButton::new(&icons::MORE)
+        .variant(if open {
+            IconButtonVariant::Ghost
+        } else {
+            IconButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .help(if open {
+            "Hide issue actions"
+        } else {
+            "Issue actions"
+        })
+        .on_press(move |s: &mut State| s.toggle_jira_issue_menu(&action_key))
+        .build(k)
+        .key(format!("jira-issue-more-{key}"))
+}
+
+/// Explicit actions for one linked issue: open, copy the key, or unlink. Unlinking is separated
+/// from the row so a stray click cannot rewrite the pull-request title.
+fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -> El {
+    let mut actions = row()
+        .w_full()
+        .pt(6.0)
+        .gap(2.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .key(format!("jira-issue-actions-{key}"));
+    if let Some(url) = url.filter(|url| !url.is_empty()) {
+        let url = url.to_string();
+        actions = actions.child(
+            text_action_tx(
+                k,
+                "Open in Jira",
+                k.c.text_accent,
+                move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &url);
+                },
+            )
+            .key(format!("jira-issue-menu-open-{key}"))
+            .help("Open this issue in Jira"),
+        );
+    }
+    let copy_key = key.to_string();
+    actions = actions.child(
+        text_action_tx(
+            k,
+            "Copy key",
+            k.c.text_muted,
+            move |s: &mut State, tx: &mut rune::Tx| {
+                tx.copy(copy_key.clone());
+                s.toast(format!("Copied {copy_key}"), false);
+            },
+        )
+        .key(format!("jira-issue-menu-copy-{key}"))
+        .help("Copy the Jira issue key"),
+    );
+    let unlink_pr = pr.clone();
+    let unlink_key = key.to_string();
+    actions.child(el().grow(1.0)).child(
+        text_action(k, "Unlink", k.c.danger.fg, move |s: &mut State| {
+            s.close_jira_issue_menu();
+            s.unlink_jira_issue(&unlink_pr, &unlink_key);
+        })
+        .key(format!("jira-issue-menu-unlink-{key}"))
+        .help("Unlink this issue and update the pull-request title"),
+    )
+}
+
+fn jira_external_link(k: &Kit, url: &str, key: &str) -> El {
+    k.interactive(
+        el().size(20.0, 20.0)
+            .center()
+            .radius(k.radius.sm)
+            .child(icon(&icons::EXTERNAL, 12.0).color(k.c.text_faint)),
+    )
+    .key(format!("jira-issue-open-{key}"))
+    .help("Open issue in Jira")
+    .on_press_tx({
+        let url = url.to_string();
+        move |_: &mut State, tx: &mut rune::Tx| {
+            open_external(tx, &url);
+        }
+    })
+}

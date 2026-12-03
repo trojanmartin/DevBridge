@@ -1,0 +1,4533 @@
+//! Pull-request diff workspace.
+//!
+//! The file list is prefetched with the PR detail and cached per PR; selecting a row lazily loads
+//! just that file's two sides and renders a unified diff. Whole file + Split renders Base and
+//! Source side by side in one shared scroll; Unified keeps one selected side. Line-range threads
+//! render inline under the rows they cover in both Diff and Whole file modes; general and
+//! file-level comments live on the PR detail. The inline
+//! reply composer is the only path that posts from the diff, and the thread actions are the only
+//! path that changes a thread's status. Both wait for an explicit user action. Viewed marks are
+//! app-local review state. The code scroll bar carries a bounded change map built from the loaded
+//! rows, placed inside the track beside the thumb so the bar stays draggable.
+//!
+//! The workspace is a normal app location: the shell sidebar and the single topbar header stay.
+//! Wide windows show the tree and the code side by side; compact windows are master-detail, with
+//! the full-width file browser taking over until a file is chosen and the code taking it back.
+
+use std::collections::BTreeMap;
+
+use rune::{Color, El, ScrollSpec, col, el, icon, rich, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Select,
+    SelectAppearance, Spinner, TextArea, TextInput,
+};
+
+use super::components::*;
+use super::find as find_ui;
+use super::repos::compact_notice;
+use crate::comments::{CommentSide, PrThread, ThreadStatus};
+use crate::diff::{
+    DiffChangeMarker, DiffLine, DiffLineKind, FileContent, FileDiff, FileSide, PrChange,
+    change_map_markers, ignore_whitespace_lines,
+};
+use crate::explorer::{
+    ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES, MAX_TREE_ENTRIES_PER_DIR, MAX_VISIBLE_ROWS,
+    RepoExplorerState,
+};
+use crate::find::{FindAnchor, FindHit, FindHits};
+use crate::icons;
+use crate::model::relative_time;
+use crate::state::{DiffContentMode, DiffLayout, DiffLineSelection, DiffListMode, DiffView, State};
+
+/// Inline thread cards are capped per file; a heavily reviewed file offers "Show all" instead of
+/// turning the diff into an unbounded wall of comments.
+const INLINE_THREAD_CAP: usize = 24;
+/// Padding under the code column so inline cards line up with the code, not the line-number gutter.
+const INLINE_INDENT: f32 = 116.0;
+/// The persistent changed-file pane's width in wide windows.
+const FILE_PANE_WIDTH: f32 = 390.0;
+
+/// The change map sits inside rune-kit's 14-point scroll-bar strip, beside the thumb rather than
+/// over it. The 2-point edge inset and 7-point hover thumb leave the strip's inner 5 points free
+/// (right offsets 9..14); the thumb keeps its colours, hover widening and drag target.
+const CHANGE_MAP_RIGHT: f32 = 9.0;
+const CHANGE_MAP_INSET: f32 = 2.0;
+const CHANGE_MAP_WIDTH: f32 = 5.0;
+const CHANGE_MAP_COLUMN_WIDTH: f32 = 2.0;
+const CHANGE_MAP_GAP: f32 = 1.0;
+/// A one-line change would otherwise round away on a long file. Cap the marker count separately
+/// in [`crate::diff::MAX_CHANGE_MAP_MARKERS`] so these minima stay bounded.
+const CHANGE_MAP_MIN_MARKER: f32 = 2.0;
+
+/// The diff workspace fills the remaining height of the PR shell. Its tree, code viewport and
+/// file browser scroll independently; the parent bounds the card.
+pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
+    let Some(view) = &s.diff_view else {
+        return el();
+    };
+    let source_preview = source_preview_selected(view);
+    let has_file = view.selected_change().is_some() || source_preview;
+    // Compact layouts use two full-width panes: the file browser or the code, never two cramped
+    // side-by-side columns. A chosen file brings the code back; Files brings the tree back.
+    let list_primary = compact && (view.files_open || !has_file);
+    let mut body = row().w_full().grow(1.0).min_h(0.0);
+    if !compact {
+        body = body.child(file_list(k, view, Some(FILE_PANE_WIDTH), false, false));
+    }
+    if list_primary {
+        body = body.child(file_list(k, view, None, has_file, true));
+    } else {
+        body = body.child(file_panel(k, view, compact));
+    }
+
+    let mut workspace = card(k)
+        .key("diff-workspace")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(0.0);
+    if !view.iterations.is_empty() {
+        workspace = workspace.child(update_scope_controls(k, view, layers));
+    }
+    col()
+        .key("diff-view")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .focusable(true)
+        .no_focus_ring()
+        .child(workspace.child(body))
+}
+
+/// The right-side file view controls. Content and layout share one compact cluster, with
+/// whitespace filtering separated by a subtle divider. The file header repeats this cluster in a
+/// second row so it stays legible and right-aligned at the 1040x680 minimum. `change` is `None`
+/// for source previews, which have no diff sides.
+fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
+    row()
+        .key("diff-view-controls")
+        .gap(8.0)
+        .center_y()
+        .child(content_mode_controls(k, view))
+        .child(layout_controls(k, view, change))
+        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
+        .child(
+            segmented_compact(k).child(
+                segment_button(
+                    k,
+                    "W",
+                    view.ignore_whitespace,
+                    "diff-ignore-whitespace",
+                    |s: &mut State| s.toggle_ignore_whitespace(),
+                )
+                .help(if view.ignore_whitespace {
+                    "Stop ignoring whitespace-only changes"
+                } else {
+                    "Ignore whitespace-only changes"
+                }),
+            ),
+        )
+}
+
+/// The compact changed-file shortcut shown in the code header on small windows.
+fn files_toggle(k: &Kit) -> El {
+    IconButton::new(&icons::FOLDER)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Browse changed files")
+        .help("Browse changed files")
+        .on_press(|s: &mut State| s.toggle_diff_files())
+        .build(k)
+        .key("diff-files-toggle")
+}
+
+/// A read-only file at the source commit is previewed instead of a changed-file diff. Compact
+/// layouts must show that preview, not fall back to the tree as the primary pane.
+fn source_preview_selected(view: &DiffView) -> bool {
+    view.list_mode == DiffListMode::Source
+        && view
+            .source
+            .as_ref()
+            .and_then(|source| source.selected.as_deref())
+            .is_some_and(|path| view.change_for_source_path(path).is_none())
+}
+
+/// The push/update scope chooser. Chips keep the control inline and scrollable without another
+/// popover layer; `All changes` restores the full PR diff and each `Update N` compares that
+/// iteration with the previous push.
+fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
+    let mut options = vec!["All changes".to_string()];
+    let mut details = vec![Some("Every change in the pull request".to_string())];
+    for iteration in view.iterations.iter().rev() {
+        options.push(format!("Update {}", iteration.id));
+        details.push(Some(format!(
+            "{} · source {}",
+            relative_time(&iteration.created),
+            short_commit(&iteration.source_commit)
+        )));
+    }
+    let current = view
+        .selected_update
+        .map(|update| format!("Update {update}"))
+        .unwrap_or_else(|| "All changes".to_string());
+    let mut row_el = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text("Diff for")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .pr(2.0),
+        )
+        .child(
+            Select::new("diff-update-scope", &options)
+                .appearance(SelectAppearance::Field)
+                .width(220.0)
+                .label("Diff scope")
+                .details(&details)
+                .current(Some(&current))
+                .open(view.update_select_open)
+                .on_toggle(|s: &mut State| s.toggle_diff_update_select_open())
+                .on_close(|s: &mut State| s.set_diff_update_select_open(false))
+                .on_choose(|s: &mut State, label: &str, _: &mut rune::Tx| {
+                    let update = label
+                        .strip_prefix("Update ")
+                        .and_then(|id| id.trim().parse::<i32>().ok());
+                    s.select_diff_update(update);
+                })
+                .build(k, layers),
+        )
+        .child(el().grow(1.0));
+    if view.update_loading {
+        row_el = row_el.child(Spinner::new().size(11.0).build(k).key("diff-scope-loading"));
+    }
+    let mut bar = col()
+        .key("diff-scope-bar")
+        .w_full()
+        .gap(4.0)
+        .px(12.0)
+        .py(5.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(row_el);
+    if let Some(error) = &view.update_error {
+        bar = bar.child(
+            banner(k, Tone::Danger, "Could not load this update", error, None)
+                .key("diff-scope-error"),
+        );
+    }
+    bar
+}
+
+fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, primary: bool) -> El {
+    let changed_mode = view.list_mode == DiffListMode::Changed;
+    let visible = view.visible_files();
+    let filtered = !view.filter.text.trim().is_empty();
+    let mark_all = text_action(k, "Mark all viewed", k.c.icon_accent, |s: &mut State| {
+        s.mark_all_diff_viewed()
+    })
+    .key("diff-mark-all-viewed")
+    .help("Mark every changed file in this pull request as viewed");
+    let reset = text_action(k, "Reset", k.c.text_muted, |s: &mut State| {
+        s.reset_diff_viewed()
+    })
+    .key("diff-reset-viewed")
+    .help("Clear every viewed mark for this pull request");
+
+    let mut title = row().w_full().center_y().gap(4.0);
+    if changed_mode {
+        title = title
+            .child(section_label(k, "Changed files"))
+            .child(
+                text(view.total_files().to_string())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint),
+            )
+            .child(list_mode_controls(k, view))
+            .child(el().grow(1.0))
+            .child(
+                text(format!(
+                    "{}/{} viewed",
+                    view.viewed_count(),
+                    view.total_files()
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .key("diff-files-viewed"),
+            );
+    } else {
+        let commit = view.short_source_commit().unwrap_or("source");
+        title = title
+            .child(section_label(k, "Source files"))
+            .child(
+                text(format!("@ {commit}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            )
+            .child(list_mode_controls(k, view))
+            .child(el().grow(1.0))
+            .child(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Reload the source tree at this commit")
+                    .on_press(|s: &mut State| s.refresh_diff_source())
+                    .build(k)
+                    .key("diff-source-refresh"),
+            );
+    }
+    if show_back {
+        title = title.child(
+            Button::new("Back to file")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CHEVRON_LEFT)
+                .control_size(ControlSize::Small)
+                .help("Return to the selected file (Escape)")
+                .on_press(|s: &mut State| s.close_diff_files())
+                .build(k)
+                .key("diff-files-close"),
+        );
+    }
+    let mut header = col()
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(title);
+    if changed_mode {
+        // This is the only editable binding for `DiffView.filter`. The topbar hides its
+        // changed-file field while the diff is open so two inputs never edit the same TextEdit.
+        header = header
+            .child(
+                TextInput::new(&view.filter)
+                    .label("Search changed files")
+                    .placeholder("Search files…")
+                    .leading_icon(&icons::SEARCH)
+                    .clear_button()
+                    .width(None)
+                    .height(30.0)
+                    .on_edit(|s: &mut State| {
+                        &mut s.diff_view.as_mut().expect("diff view open").filter
+                    })
+                    .on_action(|s: &mut State, _: &mut rune::Tx| {
+                        if let Some(view) = s.diff_view.as_mut() {
+                            view.filter = rune::TextEdit::default();
+                        }
+                    })
+                    .build(k)
+                    .key("diff-file-search"),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(4.0)
+                    .child(
+                        text(format!("{} shown", visible.len()))
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                    )
+                    .child(el().grow(1.0))
+                    .child(mark_all)
+                    .child(reset),
+            );
+    }
+
+    let mut panel = col().key("diff-file-list").h_full().min_h(0.0);
+    panel = match width {
+        Some(width) => panel.w(width),
+        None => panel.w_full(),
+    };
+    if !primary {
+        panel = panel.border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base);
+    }
+    panel = panel.child(header);
+    if changed_mode && let Some(error) = &view.error {
+        panel = panel.child(
+            banner(k, Tone::Danger, "Could not load changed files", error, None)
+                .mx(12.0)
+                .mt(8.0),
+        );
+    }
+    let body = if changed_mode {
+        highlight_filter_matches(
+            changed_tree_body(k, view, &visible, filtered),
+            k,
+            &[view.filter.text.as_str()],
+            "filter-hit-diff-files",
+        )
+    } else {
+        highlight_filter_matches(
+            source_tree_body(k, view),
+            k,
+            &[view
+                .source
+                .as_ref()
+                .map(|source| source.search.text.as_str())
+                .unwrap_or("")],
+            "filter-hit-diff-source",
+        )
+    };
+    panel.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(body)
+            .scroll_bar_styled(
+                rune_kit::ScrollBarStyle::from_kit(k)
+                    .always_visible()
+                    .width(4.0)
+                    .hover_width(6.0)
+                    .thumb(k.c.border_strong)
+                    .thumb_hover(k.c.text_muted),
+            ),
+    )
+}
+
+fn changed_tree_body(k: &Kit, view: &DiffView, visible: &[&PrChange], filtered: bool) -> El {
+    let tree = view.changed_tree();
+    let mut list = col().w_full().gap(1.0).py(4.0);
+    if tree.rows.is_empty() {
+        list = list.child(
+            text(if view.loading_files {
+                "Loading changed files…"
+            } else if filtered {
+                "No changed files match this filter."
+            } else {
+                "This pull request has no changed files."
+            })
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .padding(16.0)
+            .key(if filtered {
+                "diff-files-no-match"
+            } else {
+                "diff-files-tree-empty"
+            }),
+        );
+    } else {
+        for row in &tree.rows {
+            if row.is_folder {
+                list = list.child(changed_folder_row(k, view, row));
+            } else if let Some(index) = row.file_index
+                && let Some(change) = view.files.get(index)
+            {
+                list = list.child(changed_file_row(k, view, change, row.depth));
+            }
+        }
+        if tree.truncated {
+            list = list.child(
+                text(format!(
+                    "Showing the first {} rows. Collapse folders or filter to narrow the tree.",
+                    crate::diff::MAX_CHANGED_TREE_ROWS
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .padding(12.0),
+            );
+        } else if visible.len() > tree.rows.iter().filter(|row| !row.is_folder).count() {
+            list = list.child(
+                text("Files inside collapsed folders are hidden.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .padding(12.0),
+            );
+        }
+    }
+    list
+}
+
+fn changed_folder_row(k: &Kit, view: &DiffView, item: &crate::diff::ChangedTreeRow) -> El {
+    let path = item.path.clone();
+    let files: Vec<&PrChange> = view
+        .files
+        .iter()
+        .filter(|change| {
+            !change.is_folder && crate::diff::folder_contains_path(&item.path, &change.path)
+        })
+        .collect();
+    let total = files.len();
+    let viewed = total > 0 && files.iter().all(|change| view.is_viewed(&change.path));
+    let help = if item.expanded {
+        format!("Collapse {} ({} changed files)", item.path, item.file_count)
+    } else {
+        format!("Expand {} ({} changed files)", item.path, item.file_count)
+    };
+    let toggle_path = item.path.clone();
+    let viewed_toggle = k
+        .interactive(checkbox(k, viewed))
+        .key(format!("diff-folder-viewed-{}", item.path))
+        .help(if viewed {
+            format!(
+                "Mark all {} changed files under this folder unviewed",
+                total
+            )
+        } else {
+            format!("Mark all {} changed files under this folder viewed", total)
+        })
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .on_press(move |s: &mut State| s.toggle_diff_folder_viewed(&toggle_path));
+    let line = row()
+        .w_full()
+        .min_h(28.0)
+        .pl(6.0 + item.depth as f32 * 12.0)
+        .pr(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(if item.expanded {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(viewed_toggle)
+        .child(
+            icon(
+                if item.expanded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                9.0,
+            )
+            .color(k.c.icon_faint),
+        )
+        .child(icon(&icons::FOLDER, 13.0).color(k.c.icon_faint))
+        .child(
+            text(item.name.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .truncate()
+                .help(item.path.clone()),
+        )
+        .child(
+            text(item.file_count.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    k.interactive(line)
+        .key(format!("diff-folder-{}", item.path))
+        .help(help)
+        .on_press(move |s: &mut State| s.toggle_diff_folder(&path))
+}
+
+fn changed_file_row(k: &Kit, view: &DiffView, change: &PrChange, depth: usize) -> El {
+    let selected = view.selected.as_deref() == Some(change.path.as_str());
+    let viewed = view.is_viewed(&change.path);
+    let tone = change_tone(change);
+    let path = change.display_path();
+    let mut stats_row = row().gap(5.0).center_y();
+    let comment_count = view.file_comment_count(path);
+    if comment_count > 0 {
+        stats_row = stats_row.child(
+            row()
+                .gap(3.0)
+                .center_y()
+                .child(icon_el(&icons::COMMENT, 11.0, k.c.icon_accent))
+                .child(
+                    text(comment_count.to_string())
+                        .font(k.ty.small_medium)
+                        .color(k.c.icon_accent),
+                ),
+        );
+    }
+    if let Some(diff) = view
+        .file_cache
+        .get(&change.path)
+        .filter(|diff| !diff.binary && !diff.too_large && diff.has_changes())
+    {
+        stats_row = stats_row
+            .child(
+                text(format!("+{}", diff.additions))
+                    .font(k.ty.small)
+                    .color(k.c.success.fg),
+            )
+            .child(
+                text(format!("−{}", diff.deletions))
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg),
+            );
+    } else {
+        stats_row = stats_row.child(
+            text(change.change_label())
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    let toggle_path = change.path.clone();
+    let viewed_toggle = k
+        .interactive(checkbox(k, viewed))
+        .key(format!("diff-viewed-{}", change.path))
+        .help(if viewed {
+            "Mark this file unviewed"
+        } else {
+            "Mark this file viewed"
+        })
+        .on_press(move |s: &mut State| s.toggle_diff_viewed(&toggle_path));
+    let fill = if selected {
+        k.c.bg_accent.alpha(0.1)
+    } else if viewed {
+        k.c.layer_02
+    } else {
+        Color::TRANSPARENT
+    };
+    let line = row()
+        .w_full()
+        .min_h(30.0)
+        .pl(6.0 + depth as f32 * 12.0)
+        .pr(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(fill)
+        .child(viewed_toggle)
+        .child(
+            el().size(18.0, 18.0)
+                .radius(k.radius.sm)
+                .center()
+                .fill(tone_fg(k, tone).alpha(if viewed { 0.07 } else { 0.13 }))
+                .child(
+                    text(change.label())
+                        .font(ts(10.0, 700.0, 12.0))
+                        .color(tone_fg(k, tone).alpha(if viewed { 0.55 } else { 1.0 })),
+                ),
+        )
+        .child(
+            text(
+                path.rsplit_once('/')
+                    .map_or(path, |(_, name)| name)
+                    .to_string(),
+            )
+            .font(k.ty.ui)
+            .color(if selected {
+                k.c.text_base
+            } else if viewed {
+                k.c.text_muted.alpha(0.82)
+            } else {
+                k.c.text_muted
+            })
+            .grow(1.0)
+            .truncate(),
+        )
+        .child(stats_row);
+    let help = change.old_path().map_or_else(
+        || format!("{path} · {}", change.change_label()),
+        |old| format!("{path} · {} from {old}", change.change_label()),
+    );
+    let path = change.path.clone();
+    k.interactive(line)
+        .key(format!("diff-file-{}", change.path))
+        .help(help)
+        .on_press(move |s: &mut State| s.select_diff_file(path.clone()))
+}
+
+fn source_tree_body(k: &Kit, view: &DiffView) -> El {
+    let Some(source) = &view.source else {
+        return compact_notice(
+            k,
+            "Source browser unavailable",
+            "Switch to Source again once the pull-request iteration is loaded.",
+        )
+        .key("diff-source-unavailable");
+    };
+    let query = source.search.text.trim().to_ascii_lowercase();
+    let tree = source.visible_rows_matching(&query);
+    let root = source.root();
+    if source.reference.is_none() {
+        return compact_notice(
+            k,
+            "No source commit",
+            "This pull request has no source commit to browse.",
+        )
+        .key("diff-source-no-commit");
+    }
+    if root.is_none() || root.is_some_and(|root| root.loading && root.entries.is_empty()) {
+        return row()
+            .w_full()
+            .padding(14.0)
+            .gap(9.0)
+            .center_y()
+            .key("diff-source-loading")
+            .child(Spinner::new().size(13.0).build(k))
+            .child(
+                text("Loading source files…")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+    }
+    if let Some(error) = root.and_then(|root| root.error.as_deref())
+        && root.is_some_and(|root| root.entries.is_empty())
+    {
+        return col()
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .key("diff-source-error")
+            .child(banner(
+                k,
+                Tone::Danger,
+                "Could not load source files",
+                error,
+                None,
+            ))
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.refresh_diff_source())
+                    .build(k)
+                    .key("diff-source-retry"),
+            );
+    }
+    if root.is_some_and(|root| root.loaded && root.entries.is_empty()) {
+        return compact_notice(
+            k,
+            "This commit is empty",
+            "There are no files at the pull-request source commit.",
+        )
+        .key("diff-source-empty");
+    }
+    if !query.is_empty() && tree.rows.is_empty() {
+        return compact_notice(
+            k,
+            "No matching files",
+            "Load more folders or try a different search.",
+        )
+        .key("diff-source-search-empty");
+    }
+
+    let mut rows = col().w_full().gap(0.0).py(4.0);
+    for row in &tree.rows {
+        rows = rows.child(source_tree_row(k, view, source, row));
+    }
+    if tree.truncated {
+        rows = rows.child(
+            text(format!(
+                "Showing the first {MAX_VISIBLE_ROWS} rows. Collapse a folder to narrow the tree."
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .padding(10.0),
+        );
+    }
+    if let Some(root) = root
+        && root.truncated
+    {
+        rows = rows.child(
+            text(format!(
+                "This folder has more than {MAX_TREE_ENTRIES_PER_DIR} entries."
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .padding(10.0),
+        );
+    }
+    if view.source_auto_stopped && query.is_empty() {
+        rows = rows.child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .padding(10.0)
+                .key("diff-source-auto-expand-limit")
+                .child(
+                    text(format!(
+                        "Auto-expanded {} folders. Deeper folders stay collapsed to keep the tree responsive.",
+                        view.source_auto_expanded
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap(),
+                )
+                .child(
+                    text(format!(
+                        "Budget: {} folders, {} entries, {} levels.",
+                        crate::state::SOURCE_AUTO_EXPAND_DIRS,
+                        crate::state::SOURCE_AUTO_EXPAND_ENTRIES,
+                        crate::state::SOURCE_AUTO_EXPAND_DEPTH
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint.alpha(0.8))
+                    .w_full()
+                    .wrap(),
+                ),
+        );
+    }
+    rows
+}
+
+fn source_tree_row(k: &Kit, view: &DiffView, source: &RepoExplorerState, item: &ExplorerRow) -> El {
+    let selected = source.selected.as_deref() == Some(item.path.as_str());
+    let change = view.change_for_source_path(&item.path);
+    let change_color = change.map(|change| tone_fg(k, change_tone(change)));
+    let mut line = row()
+        .w_full()
+        .min_h(27.0)
+        .pl(6.0 + item.depth as f32 * 14.0)
+        .pr(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(if selected {
+            selection_fill(k)
+        } else if let Some(color) = change_color {
+            color.alpha(0.06)
+        } else {
+            Color::TRANSPARENT
+        });
+    if let Some(color) = change_color {
+        line = line.border_sides([2.0, 0.0, 0.0, 0.0], color.alpha(0.8));
+    }
+    match &item.status {
+        ExplorerRowStatus::Loading => {
+            return line
+                .key(format!("diff-source-loading-{}", item.path))
+                .child(Spinner::new().size(11.0).build(k))
+                .child(text("Loading…").font(k.ty.small).color(k.c.text_faint));
+        }
+        ExplorerRowStatus::Error(error) => {
+            return line
+                .key(format!("diff-source-error-{}", item.path))
+                .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+                .child(
+                    text("Could not load this folder")
+                        .font(k.ty.small)
+                        .color(k.c.warning.fg)
+                        .grow(1.0)
+                        .truncate()
+                        .help(error.clone()),
+                );
+        }
+        ExplorerRowStatus::Empty => {
+            return line
+                .key(format!("diff-source-empty-{}", item.path))
+                .child(icon(&icons::FOLDER, 12.0).color(k.c.icon_faint))
+                .child(text("Empty folder").font(k.ty.small).color(k.c.text_faint));
+        }
+        ExplorerRowStatus::Entry => {}
+    }
+
+    line = line
+        .child(
+            icon(
+                if item.is_folder {
+                    if item.expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    }
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                9.0,
+            )
+            .color(if item.is_folder {
+                k.c.icon_faint
+            } else {
+                Color::TRANSPARENT
+            }),
+        )
+        .child(if item.is_folder {
+            icon(&icons::FOLDER, 13.0).color(if selected {
+                k.c.icon_accent
+            } else {
+                k.c.icon_faint
+            })
+        } else {
+            file_badge(k, &item.path)
+        })
+        .child(
+            text(item.name.clone())
+                .font(k.ty.ui)
+                .color(if selected {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .grow(1.0)
+                .truncate()
+                .help(item.path.clone()),
+        );
+    if let Some(change) = change {
+        line = line.child(
+            badge(k, change.label(), change_tone(change))
+                .key(format!("diff-source-changed-{}", item.path))
+                .help(format!(
+                    "Changed in this pull request: {}",
+                    change.change_label()
+                )),
+        );
+    }
+
+    let path = item.path.clone();
+    let is_folder = item.is_folder;
+    let key = format!(
+        "diff-source-{}-{}",
+        if is_folder { "folder" } else { "file" },
+        item.path
+    );
+    let help = if is_folder {
+        if item.expanded {
+            format!("Collapse {}", item.path)
+        } else {
+            format!("Expand and load {}", item.path)
+        }
+    } else {
+        format!("Preview {} at the source commit", item.path)
+    };
+    k.interactive(line)
+        .key(key)
+        .help(help)
+        .on_press(move |s: &mut State| {
+            if is_folder {
+                s.toggle_diff_source_folder(&path);
+            } else {
+                s.select_diff_source_file(&path);
+            }
+        })
+}
+
+fn list_mode_controls(k: &Kit, view: &DiffView) -> El {
+    segmented_compact(k)
+        .key("diff-browser-mode")
+        .child(
+            segment_icon_button(
+                k,
+                &icons::FILE,
+                "Changes",
+                false,
+                view.list_mode == DiffListMode::Changed,
+                "diff-list-changes",
+                |s: &mut State| s.set_diff_list_mode(DiffListMode::Changed),
+            )
+            .help("Browse changed files grouped by folder"),
+        )
+        .child(
+            segment_icon_button(
+                k,
+                &icons::REPO,
+                "Source",
+                false,
+                view.list_mode == DiffListMode::Source,
+                "diff-list-source",
+                |s: &mut State| s.set_diff_list_mode(DiffListMode::Source),
+            )
+            .help("Browse the repository at the pull-request source commit"),
+        )
+}
+
+fn content_mode_controls(k: &Kit, view: &DiffView) -> El {
+    segmented_compact(k)
+        .child(
+            segment_button(
+                k,
+                "Diff",
+                view.content_mode == DiffContentMode::Diff,
+                "diff-content-diff",
+                |s: &mut State| s.set_diff_content_mode(DiffContentMode::Diff),
+            )
+            .help("Show the unified diff for this file"),
+        )
+        .child(
+            segment_button(
+                k,
+                "Whole file",
+                view.content_mode == DiffContentMode::File,
+                "diff-content-file",
+                |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
+            )
+            .help("Show the whole file at the pull-request iteration"),
+        )
+}
+
+fn layout_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
+    let split_available = change.is_none_or(PrChange::split_available);
+    // One-sided files always render unified, so Unified reads as selected even when the view's
+    // remembered layout is Split. The remembered value stays untouched for two-sided files.
+    let layout = if split_available {
+        view.diff_layout
+    } else {
+        DiffLayout::Unified
+    };
+    let mut group = segmented_compact(k).child(
+        segment_button(
+            k,
+            "Unified",
+            layout == DiffLayout::Unified,
+            "diff-layout-unified",
+            |s: &mut State| s.set_diff_layout(DiffLayout::Unified),
+        )
+        .help("Show one old/new column"),
+    );
+    if split_available {
+        group = group.child(
+            segment_button(
+                k,
+                "Split",
+                layout == DiffLayout::SideBySide,
+                "diff-layout-split",
+                |s: &mut State| s.set_diff_layout(DiffLayout::SideBySide),
+            )
+            .help("Show old and new code side by side"),
+        );
+    } else {
+        group = group.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(10.0)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text("Split")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint.alpha(0.55)),
+                )
+                .key("diff-layout-split-unavailable")
+                .help("Split view is not available for added or deleted files"),
+        );
+    }
+    group
+}
+
+fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
+    let mut group = segmented_compact(k);
+    for side in [FileSide::Source, FileSide::Base] {
+        let key = format!("diff-side-{}", side.action_key());
+        if change.side_available(side) {
+            group = group.child(
+                chip_compact(
+                    k,
+                    side.label(),
+                    view.file_side == side,
+                    move |s: &mut State| s.set_diff_file_side(side),
+                )
+                .key(key)
+                .help(format!(
+                    "Show the whole {} side",
+                    side.label().to_ascii_lowercase()
+                )),
+            );
+        } else {
+            group = group.child(
+                row()
+                    .h(24.0)
+                    .px(8.0)
+                    .center()
+                    .radius(10.0)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        text(side.label())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_faint.alpha(0.55)),
+                    )
+                    .key(format!("{key}-unavailable"))
+                    .help(format!(
+                        "This file has no {} side at the pull-request iteration",
+                        side.label().to_ascii_lowercase()
+                    )),
+            );
+        }
+    }
+    group
+}
+
+fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
+    let mut panel = col().w_full().grow(1.0).min_w(0.0).h_full().min_h(0.0);
+    if view.loading_files {
+        return panel.child(
+            loading_state(k, "Loading the pull-request changes…")
+                .padding(18.0)
+                .key("diff-loading"),
+        );
+    }
+    if view.list_mode == DiffListMode::Source
+        && let Some(source) = &view.source
+        && let Some(selected) = source.selected.as_deref()
+        && view.change_for_source_path(selected).is_none()
+    {
+        return source_panel(k, view, source, selected, compact);
+    }
+    if view.update_loading {
+        return panel
+            .child(
+                loading_state(k, "Loading files for this update…")
+                    .padding(18.0)
+                    .key("diff-update-loading"),
+            )
+            .child(el().grow(1.0));
+    }
+    if view.files.is_empty() {
+        let (title, description) = match &view.error {
+            Some(error) => ("Changed files unavailable", error.as_str()),
+            None if view.selected_update.is_some() => (
+                "No files in this update",
+                "This push did not change any files in the pull request.",
+            ),
+            None => (
+                "No changed files",
+                "This pull request has no files to review in its latest iteration.",
+            ),
+        };
+        return panel
+            .child(
+                empty_state(k, &icons::PULL_REQUEST, title, description, None)
+                    .key("diff-files-empty"),
+            )
+            .child(el().grow(1.0));
+    }
+    let Some(change) = view.selected_change() else {
+        return panel
+            .child(empty_state(
+                k,
+                &icons::PULL_REQUEST,
+                "Select a file",
+                if compact {
+                    "Open Files to browse the changed files, or use Alt+↑/↓ to step through them."
+                } else {
+                    "Changed files are listed on the left. Pick one to load its diff; file contents are fetched only when you ask for them."
+                },
+                compact.then(|| {
+                    Button::new("Browse files")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::FOLDER)
+                        .control_size(ControlSize::Small)
+                        .help("Browse changed files")
+                        .on_press(|s: &mut State| s.toggle_diff_files())
+                        .build(k)
+                        .key("diff-empty-files")
+                }),
+            ))
+            .key("diff-select-file")
+            .child(el().grow(1.0));
+    };
+    let path = change.display_path().to_string();
+    let find_hits = view.find_hits();
+
+    panel = panel.child(file_header(k, view, change, compact, &find_hits));
+
+    if view.content_mode == DiffContentMode::File {
+        return panel.child(whole_file_body(k, view, change, &path, compact, &find_hits));
+    }
+
+    if view.file_loading {
+        return panel
+            .child(loading_state(k, "Loading file diff…").padding(18.0))
+            .child(el().grow(1.0));
+    }
+    if let Some(error) = &view.file_error {
+        return panel
+            .child(banner(k, Tone::Danger, "Could not load this file", error, None).padding(18.0))
+            .child(el().grow(1.0));
+    }
+    let Some(diff) = &view.file else {
+        return panel
+            .child(empty_state(
+                k,
+                &icons::PULL_REQUEST,
+                "Select a file",
+                "The selected file has not been loaded yet.",
+                None,
+            ))
+            .child(el().grow(1.0));
+    };
+    if diff.binary {
+        return panel.child(el().w_full().grow(1.0).min_h(0.0).child(empty_state(
+            k,
+            &icons::WARNING,
+            "Binary file",
+            diff.note.as_deref().unwrap_or("Preview is not available."),
+            None,
+        )));
+    }
+    if diff.too_large {
+        return panel.child(el().w_full().grow(1.0).min_h(0.0).child(empty_state(
+            k,
+            &icons::WARNING,
+            "File too large",
+            diff.note.as_deref().unwrap_or("Preview is not available."),
+            None,
+        )));
+    }
+
+    let ignored = view
+        .ignore_whitespace
+        .then(|| ignore_whitespace_lines(&diff.lines));
+    let display_lines: &[DiffLine] = ignored.as_deref().unwrap_or(diff.lines.as_slice());
+    let threads: &[PrThread] = if view.comments_hidden {
+        &[]
+    } else {
+        view.file_threads(&path)
+    };
+    let inline = inline_layout(threads, display_lines);
+    let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
+    if let Some(note) = &diff.note {
+        body = body.child(
+            banner(k, Tone::Info, "Partial preview", note, None)
+                .mx(12.0)
+                .my(8.0),
+        );
+    }
+    if view.ignore_whitespace
+        && !display_lines
+            .iter()
+            .any(|line| matches!(line.kind, DiffLineKind::Added | DiffLineKind::Removed))
+    {
+        body = body.child(
+            banner(
+                k,
+                Tone::Info,
+                "No non-whitespace changes",
+                "This file differs only in whitespace.",
+                None,
+            )
+            .mx(12.0)
+            .my(8.0)
+            .key("diff-no-whitespace-changes"),
+        );
+    }
+    if display_lines.is_empty() {
+        body = body.child(
+            text(if diff.has_changes() {
+                "This file has changes but no text lines to show."
+            } else {
+                "No lines to display."
+            })
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .padding(18.0),
+        );
+    } else {
+        let layout = view.effective_layout();
+        if layout == DiffLayout::Unified {
+            body = body.child(diff_columns(k));
+        } else {
+            body = body.child(split_columns(k));
+        }
+        if view.show_all_inline_threads && inline.total > INLINE_THREAD_CAP {
+            body = body.child(
+                row()
+                    .key("diff-inline-expanded")
+                    .w_full()
+                    .px(12.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(k.c.layer_02)
+                    .child(icon_el(&icons::COMMENT, 12.0, k.c.icon_accent))
+                    .child(
+                        text(format!(
+                            "Showing all {} line comments on this file",
+                            inline.total
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .grow(1.0),
+                    )
+                    .child(
+                        text_action(k, "Collapse", k.c.icon_accent, |s: &mut State| {
+                            if let Some(view) = &mut s.diff_view {
+                                view.show_all_inline_threads = false;
+                            }
+                        })
+                        .key("diff-inline-collapse")
+                        .help("Return to the capped inline comment list"),
+                    ),
+            );
+        }
+        let find_lines = find_ui::line_map(&find_hits.hits, 0);
+        let lines = if layout == DiffLayout::Unified {
+            unified_lines(k, view, &path, compact, display_lines, &inline, &find_lines)
+        } else {
+            split_lines(k, view, &path, compact, display_lines, &inline, &find_lines)
+        };
+        let mut scroll = col()
+            .key(format!("diff-scroll-{path}"))
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(16.0)
+            .scroll_margin(16.0)
+            .scroll_anchor()
+            .on_scroll_offset(view.find.watch_scroll())
+            .child(lines)
+            .scroll_bar_styled(
+                rune_kit::ScrollBarStyle::from_kit(k)
+                    .always_visible()
+                    .width(5.0)
+                    .hover_width(7.0)
+                    .thumb(k.c.border_strong)
+                    .thumb_hover(k.c.text_muted)
+                    .track(k.c.layer_02),
+            );
+        if let Some(map) = change_map(k, diff, display_lines) {
+            scroll = scroll.child(map);
+        }
+        body = body.child(el().w_full().grow(1.0).min_h(0.0).child(scroll));
+    }
+    panel.child(body)
+}
+
+/// The slim added/removed map drawn inside the code scroll bar's strip. Positions come from the
+/// already loaded diff rows and the file's full line range, so this adds no fetch and no work
+/// outside render. The rail is not a pointer target: presses and wheels fall through to the
+/// scroll bar and viewport underneath, keeping the thumb draggable.
+fn change_map(k: &Kit, diff: &FileDiff, lines: &[DiffLine]) -> Option<El> {
+    let markers = change_map_markers(lines, diff.old_line_count, diff.new_line_count);
+    if markers.is_empty() {
+        return None;
+    }
+    let added: Vec<&DiffChangeMarker> = markers
+        .iter()
+        .filter(|marker| marker.kind == DiffLineKind::Added)
+        .collect();
+    let removed: Vec<&DiffChangeMarker> = markers
+        .iter()
+        .filter(|marker| marker.kind == DiffLineKind::Removed)
+        .collect();
+    Some(
+        row()
+            .key("diff-change-map")
+            .pin(
+                None,
+                Some(CHANGE_MAP_INSET),
+                Some(CHANGE_MAP_RIGHT),
+                Some(CHANGE_MAP_INSET),
+            )
+            .w(CHANGE_MAP_WIDTH)
+            .gap(CHANGE_MAP_GAP)
+            .child(change_map_column(&added, "added", k.c.success.fg))
+            .child(change_map_column(&removed, "removed", k.c.danger.fg)),
+    )
+}
+
+fn change_map_column(markers: &[&DiffChangeMarker], tone: &str, color: Color) -> El {
+    let mut column = col()
+        .key(format!("diff-change-map-{tone}"))
+        .w(CHANGE_MAP_COLUMN_WIDTH)
+        .h_full();
+    let mut cursor = 0.0f32;
+    for (index, marker) in markers.iter().enumerate() {
+        let start = marker.start.clamp(0.0, 1.0).max(cursor);
+        if start > cursor {
+            column = column.child(el().w_full().h_frac(start - cursor));
+        }
+        let end = marker.end.clamp(start, 1.0);
+        let height = (end - start).max(f32::EPSILON);
+        column = column.child(
+            el().key(format!("diff-change-map-{tone}-{index}"))
+                .w_full()
+                .h_frac(height)
+                .min_h(CHANGE_MAP_MIN_MARKER)
+                .radius(CHANGE_MAP_COLUMN_WIDTH / 2.0)
+                .fill(color)
+                .description(format!(
+                    "{} lines {}–{}",
+                    if marker.kind == DiffLineKind::Added {
+                        "Added"
+                    } else {
+                        "Removed"
+                    },
+                    marker.first_line,
+                    marker.last_line
+                )),
+        );
+        cursor = end;
+    }
+    if cursor < 1.0 {
+        column = column.child(el().grow(1.0));
+    }
+    column
+}
+
+/// The selected file's two-row header: identity plus previous/next/reload, then the compact
+/// Files shortcut and the right-aligned view-control cluster. Stacking keeps the cluster legible
+/// at the minimum window instead of squeezing mode, content, layout and whitespace into one line.
+fn file_header(
+    k: &Kit,
+    view: &DiffView,
+    change: &PrChange,
+    compact: bool,
+    find_hits: &FindHits,
+) -> El {
+    let can_prev = view.diff_file_step_enabled(-1);
+    let can_next = view.diff_file_step_enabled(1);
+    let mut header = row()
+        .key("diff-file-header")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+    if compact {
+        header = header.child(files_toggle(k));
+    }
+    let header = header
+        .child(
+            text(change.display_path())
+                .font(k.ty.mono)
+                .color(if view.is_viewed(&change.path) {
+                    k.c.text_muted
+                } else {
+                    k.c.text_base
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(change.display_path()),
+        )
+        .child(badge(k, change.change_label(), change_tone(change)))
+        .child(match view.selected_update {
+            Some(update) => badge(k, format!("Update {update}"), Tone::Info),
+            None => el(),
+        })
+        .child(match view.file.as_ref() {
+            Some(diff) if !diff.binary && !diff.too_large && diff.has_changes() => row()
+                .gap(5.0)
+                .child(
+                    text(format!("+{}", diff.additions))
+                        .font(k.ty.small_medium)
+                        .color(k.c.success.fg),
+                )
+                .child(
+                    text(format!("−{}", diff.deletions))
+                        .font(k.ty.small_medium)
+                        .color(k.c.danger.fg),
+                ),
+            _ => el(),
+        })
+        .child(
+            IconButton::new(&icons::ARROW_UP)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Previous changed file (Alt+↑)")
+                .disabled(!can_prev)
+                .on_press(|s: &mut State| s.select_adjacent_diff_file(-1))
+                .build(k)
+                .key("diff-file-prev"),
+        )
+        .child(
+            IconButton::new(&icons::ARROW_DOWN)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Next changed file (Alt+↓)")
+                .disabled(!can_next)
+                .on_press(|s: &mut State| s.select_adjacent_diff_file(1))
+                .build(k)
+                .key("diff-file-next"),
+        )
+        .child(
+            IconButton::new(&icons::COMMENT)
+                .variant(if view.comments_hidden {
+                    IconButtonVariant::Ghost
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .help(if view.comments_hidden {
+                    "Show inline comments"
+                } else {
+                    "Hide inline comments"
+                })
+                .on_press(|s: &mut State| s.toggle_diff_comments())
+                .build(k)
+                .key("diff-comments-toggle"),
+        )
+        .child(
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Reload this file")
+                .on_press(|s: &mut State| s.reload_diff_file())
+                .build(k)
+                .key("diff-file-reload"),
+        )
+        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
+        .child(view_controls(k, view, Some(change)));
+    if !view.find.open {
+        return header;
+    }
+    col()
+        .w_full()
+        .child(header)
+        .child(find_ui::diff_bar(k, view, find_hits))
+}
+
+/// The loaded diff's changed lines for one whole-file side. The cursor walks the diff in file
+/// order as the source rows ask for line numbers, so marking costs no per-frame lookup table and
+/// never allocates a filtered line list. A truncated, missing, binary, oversized or mismatched
+/// diff is not trusted for marks at all.
+struct WholeFileMarks<'a> {
+    lines: &'a [DiffLine],
+    side: FileSide,
+    total: usize,
+}
+
+struct WholeFileCursor<'a> {
+    lines: &'a [DiffLine],
+    side: FileSide,
+    index: usize,
+}
+
+impl WholeFileMarks<'_> {
+    fn cursor(&self) -> WholeFileCursor<'_> {
+        WholeFileCursor {
+            lines: self.lines,
+            side: self.side,
+            index: 0,
+        }
+    }
+}
+
+impl WholeFileCursor<'_> {
+    fn marker(&mut self, line_no: u32) -> Option<SourceLineMark> {
+        while let Some(line) = self.lines.get(self.index) {
+            let (number, mark) = match (self.side, line.kind) {
+                (FileSide::Source, DiffLineKind::Added) => (line.new_no, SourceLineMark::Added),
+                (FileSide::Base, DiffLineKind::Removed) => (line.old_no, SourceLineMark::Removed),
+                _ => {
+                    self.index += 1;
+                    continue;
+                }
+            };
+            let Some(number) = number else {
+                self.index += 1;
+                continue;
+            };
+            match number.cmp(&line_no) {
+                std::cmp::Ordering::Less => self.index += 1,
+                std::cmp::Ordering::Equal => {
+                    self.index += 1;
+                    return Some(mark);
+                }
+                std::cmp::Ordering::Greater => return None,
+            }
+        }
+        None
+    }
+}
+
+/// Marks are only valid when the loaded diff describes this exact selected file and was not cut
+/// off for rendering. Line numbers inside a complete diff are absolute, so the hunks do not need
+/// to cover unchanged regions.
+fn trusted_whole_file_diff<'a>(view: &'a DiffView, change: &PrChange) -> Option<&'a FileDiff> {
+    let diff = view.file.as_deref()?;
+    if diff.binary
+        || diff.too_large
+        || diff.truncated
+        || diff.lines.is_empty()
+        || diff.path != change.display_path()
+    {
+        return None;
+    }
+    Some(diff)
+}
+
+fn whole_file_marks_for<'a>(
+    view: &'a DiffView,
+    change: &PrChange,
+    side: FileSide,
+) -> Option<WholeFileMarks<'a>> {
+    let diff = trusted_whole_file_diff(view, change)?;
+    let total = diff
+        .lines
+        .iter()
+        .filter(|line| match (side, line.kind) {
+            (FileSide::Source, DiffLineKind::Added) => line.new_no.is_some(),
+            (FileSide::Base, DiffLineKind::Removed) => line.old_no.is_some(),
+            _ => false,
+        })
+        .count();
+    Some(WholeFileMarks {
+        lines: &diff.lines,
+        side,
+        total,
+    })
+}
+
+fn whole_file_marks<'a>(view: &'a DiffView, change: &PrChange) -> Option<WholeFileMarks<'a>> {
+    whole_file_marks_for(view, change, view.file_side)
+}
+
+/// The whole-file pane. Split shows Base and Source together; Unified keeps one selected side.
+fn whole_file_body(
+    k: &Kit,
+    view: &DiffView,
+    change: &PrChange,
+    path: &str,
+    compact: bool,
+    find_hits: &FindHits,
+) -> El {
+    if view.whole_file_split() {
+        whole_file_split_body(k, view, change, path, compact, find_hits)
+    } else {
+        whole_file_unified_body(k, view, change, path, compact, find_hits)
+    }
+}
+
+/// The whole-file view for a changed file. It renders the selected side at the PR commit using
+/// the same bounded, syntax-highlighted rows as the repository source browser. Existing line
+/// threads for the selected side render under their rows, and the loaded diff supplies the same
+/// scrollbar change map as the unified view.
+fn whole_file_unified_body(
+    k: &Kit,
+    view: &DiffView,
+    change: &PrChange,
+    path: &str,
+    compact: bool,
+    find_hits: &FindHits,
+) -> El {
+    let side = view.file_side;
+    let find_lines = find_ui::line_map(&find_hits.hits, 0);
+    let marks = whole_file_marks(view, change);
+    let comment_side = match side {
+        FileSide::Source => CommentSide::Right,
+        FileSide::Base => CommentSide::Left,
+    };
+    let mut threads_by_line: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
+    let mut inline_total = 0usize;
+    if !view.comments_hidden {
+        for thread in view.file_threads(path) {
+            if let Some((thread_side, start, end)) = thread.anchor_range()
+                && thread_side == comment_side
+            {
+                threads_by_line
+                    .entry(end.max(start))
+                    .or_default()
+                    .push(thread);
+                inline_total += 1;
+            }
+        }
+    }
+    let change_markers = view
+        .file
+        .as_deref()
+        .filter(|diff| !diff.binary && !diff.too_large && !diff.truncated)
+        .and_then(|diff| change_map(k, diff, &diff.lines));
+    let commit = view
+        .iteration
+        .as_ref()
+        .map(|iteration| short_commit(iteration.commit_for(side)))
+        .unwrap_or_default();
+    let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
+
+    let mut meta = row()
+        .w_full()
+        .px(12.0)
+        .py(5.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .key("diff-whole-file-meta")
+        .child(
+            text(format!("Whole file · {} @ {commit}", side.label()))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(el().grow(1.0));
+    meta = meta.child(file_side_controls(k, view, change));
+    if let Some(content) = view.content()
+        && let Some(file_text) = &content.text
+    {
+        let lines = file_text.lines().count();
+        meta = meta.child(
+            text(format!("{lines} line{}", if lines == 1 { "" } else { "s" }))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+        if let Some(marks) = &marks
+            && marks.total > 0
+        {
+            meta = meta.child(
+                text(format!(
+                    "{} changed line{}",
+                    marks.total,
+                    if marks.total == 1 { "" } else { "s" }
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .help("Changed lines highlighted from the loaded pull-request diff")
+                .key("diff-whole-file-changes"),
+            );
+        }
+    }
+    body = body.child(meta);
+
+    if !change.side_available(side) {
+        body = body.child(empty_state(
+            k,
+            &icons::WARNING,
+            "Side not available",
+            &format!(
+                "This {} file has no {} side at the pull-request iteration.",
+                change.change_label().to_ascii_lowercase(),
+                side.label().to_ascii_lowercase()
+            ),
+            None,
+        ));
+    } else if view.is_file_content_loading(side) {
+        body = body.child(
+            loading_state(
+                k,
+                &format!("Loading the {} side…", side.label().to_ascii_lowercase()),
+            )
+            .padding(18.0)
+            .key("diff-whole-file-loading"),
+        );
+    } else if let Some(error) = view.file_content_error(side) {
+        body = body.child(
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(8.0)
+                .child(banner(
+                    k,
+                    Tone::Danger,
+                    "Could not load this file",
+                    error,
+                    None,
+                ))
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_diff_file())
+                        .build(k)
+                        .key("diff-whole-file-retry"),
+                ),
+        );
+    } else if let Some(content) = view.content() {
+        if content.binary {
+            body = body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "Binary file",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file is not text and has no preview."),
+                    None,
+                )
+                .key("diff-whole-file-binary"),
+            );
+        } else if content.too_large {
+            body = body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "File too large",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file is too large to preview."),
+                    None,
+                )
+                .key("diff-whole-file-too-large"),
+            );
+        } else if content.missing {
+            body = body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "File unavailable",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file could not be read at the pull-request commit."),
+                    None,
+                )
+                .key("diff-whole-file-missing"),
+            );
+        } else if let Some(file_text) = content.text.as_deref() {
+            if file_text.is_empty() {
+                body = body.child(
+                    text("This file is empty.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .padding(18.0)
+                        .key("diff-whole-file-empty"),
+                );
+            } else {
+                let mut cursor = marks.as_ref().map(WholeFileMarks::cursor);
+                let cap = if view.show_all_inline_threads {
+                    usize::MAX
+                } else {
+                    INLINE_THREAD_CAP
+                };
+                let mut shown_threads = 0usize;
+                let mut show_all_added = false;
+                let mut annotation = |line_no: u32| -> Option<El> {
+                    let threads = threads_by_line.get(&line_no)?;
+                    let mut block = col()
+                        .w_full()
+                        .gap(4.0)
+                        .py(2.0)
+                        .key(format!("diff-whole-file-inline-row-{line_no}"));
+                    for thread in threads {
+                        if shown_threads < cap {
+                            block = block.child(inline_thread_card(k, view, thread, compact));
+                            shown_threads += 1;
+                        } else if !show_all_added {
+                            block = block.child(inline_show_all(k, inline_total - shown_threads));
+                            show_all_added = true;
+                        }
+                    }
+                    Some(block)
+                };
+                let find = SourceFind {
+                    hits: &find_lines,
+                    active: view.find.active,
+                    key_prefix: "diff-find-hit",
+                };
+                let (lines, truncated) = source_text_lines_with_annotations(
+                    k,
+                    path,
+                    file_text,
+                    marks.is_some(),
+                    "diff-whole-file-changed-",
+                    |line| cursor.as_mut().and_then(|cursor| cursor.marker(line)),
+                    &mut annotation,
+                    Some(&find),
+                );
+                if truncated {
+                    body = body.child(
+                        banner(
+                            k,
+                            Tone::Info,
+                            "Preview truncated",
+                            &format!(
+                                "Showing the first {} lines. The rest is not rendered.",
+                                MAX_PREVIEW_LINES
+                            ),
+                            None,
+                        )
+                        .mx(12.0)
+                        .my(8.0),
+                    );
+                }
+                let mut scroll = col()
+                    .key(format!("diff-whole-file-scroll-{path}"))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .scroll_edge_fade(16.0)
+                    .scroll_margin(16.0)
+                    .on_scroll_offset(view.find.watch_scroll())
+                    .child(lines.key("diff-whole-file-text"))
+                    .scroll_bar_styled(
+                        rune_kit::ScrollBarStyle::from_kit(k)
+                            .always_visible()
+                            .width(5.0)
+                            .hover_width(7.0)
+                            .thumb(k.c.border_strong)
+                            .thumb_hover(k.c.text_muted)
+                            .track(k.c.layer_02),
+                    );
+                if let Some(map) = change_markers {
+                    scroll = scroll.child(map);
+                }
+                body = body.child(scroll);
+            }
+        } else {
+            body = body.child(
+                text("This file has no text to display.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .padding(18.0),
+            );
+        }
+    } else {
+        body = body.child(
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(8.0)
+                .child(
+                    text("The whole file has not been loaded yet.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Load file")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_diff_file())
+                        .build(k)
+                        .key("diff-whole-file-load"),
+                ),
+        );
+    }
+
+    body
+}
+
+/// What the viewer knows about one whole-file side. Constructing this never starts a read.
+enum WholeFileSideState<'a> {
+    Unavailable,
+    Loading,
+    Error(&'a str),
+    Binary(&'a FileContent),
+    TooLarge(&'a FileContent),
+    Missing(&'a FileContent),
+    Empty,
+    NoText,
+    NotLoaded,
+    Text(&'a str),
+}
+
+impl<'a> WholeFileSideState<'a> {
+    fn text(&self) -> Option<&'a str> {
+        match self {
+            WholeFileSideState::Text(text) => Some(*text),
+            _ => None,
+        }
+    }
+}
+
+/// One column of the split whole file: cached state, changed-line cursor and its own line threads.
+struct WholeFileSplitSide<'a> {
+    side: FileSide,
+    marks: Option<WholeFileMarks<'a>>,
+    threads: BTreeMap<u32, Vec<&'a PrThread>>,
+    threads_total: usize,
+    state: WholeFileSideState<'a>,
+}
+
+fn whole_file_comment_side(side: FileSide) -> CommentSide {
+    match side {
+        FileSide::Source => CommentSide::Right,
+        FileSide::Base => CommentSide::Left,
+    }
+}
+
+fn whole_file_side_state<'a>(
+    view: &'a DiffView,
+    change: &PrChange,
+    side: FileSide,
+) -> WholeFileSideState<'a> {
+    if !change.side_available(side) {
+        return WholeFileSideState::Unavailable;
+    }
+    if view.is_file_content_loading(side) {
+        return WholeFileSideState::Loading;
+    }
+    if let Some(error) = view.file_content_error(side) {
+        return WholeFileSideState::Error(error);
+    }
+    let Some(content) = view.content_for(side) else {
+        return WholeFileSideState::NotLoaded;
+    };
+    if content.binary {
+        return WholeFileSideState::Binary(content);
+    }
+    if content.too_large {
+        return WholeFileSideState::TooLarge(content);
+    }
+    if content.missing {
+        return WholeFileSideState::Missing(content);
+    }
+    match content.text.as_deref() {
+        Some("") => WholeFileSideState::Empty,
+        Some(text) => WholeFileSideState::Text(text),
+        None => WholeFileSideState::NoText,
+    }
+}
+
+fn whole_file_split_side<'a>(
+    view: &'a DiffView,
+    change: &PrChange,
+    path: &str,
+    side: FileSide,
+) -> WholeFileSplitSide<'a> {
+    let comment_side = whole_file_comment_side(side);
+    let mut threads: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
+    let mut threads_total = 0usize;
+    if !view.comments_hidden {
+        for thread in view.file_threads(path) {
+            if let Some((thread_side, start, end)) = thread.anchor_range()
+                && thread_side == comment_side
+            {
+                threads.entry(end.max(start)).or_default().push(thread);
+                threads_total += 1;
+            }
+        }
+    }
+    WholeFileSplitSide {
+        side,
+        marks: whole_file_marks_for(view, change, side),
+        threads,
+        threads_total,
+        state: whole_file_side_state(view, change, side),
+    }
+}
+
+/// Two whole-file columns sharing one scroll area. Both sides load through the normal cached /
+/// worker path before this runs; rendering only reads them. Lines are paired by the loaded diff
+/// when it is complete, so removed Base rows sit beside their Source replacements and unchanged
+/// rows keep their real line numbers. Without a trusted diff the columns pair equal line numbers.
+/// The minimum window keeps two columns, matching the side-by-side diff: the compact layout shows
+/// the code pane full width, so each side still has a readable half.
+fn whole_file_split_body(
+    k: &Kit,
+    view: &DiffView,
+    change: &PrChange,
+    path: &str,
+    compact: bool,
+    find_hits: &FindHits,
+) -> El {
+    let base = whole_file_split_side(view, change, path, FileSide::Base);
+    let source = whole_file_split_side(view, change, path, FileSide::Source);
+    let base_find = find_ui::line_map(&find_hits.hits, 0);
+    let source_find = find_ui::line_map(&find_hits.hits, 1);
+    let change_markers = view
+        .file
+        .as_deref()
+        .filter(|diff| !diff.binary && !diff.too_large && !diff.truncated)
+        .and_then(|diff| change_map(k, diff, &diff.lines));
+    let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
+    body = body.child(whole_file_split_header(k, view, &base, &source));
+
+    let (content, truncated) = match (base.state.text(), source.state.text()) {
+        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
+            let rows = whole_file_split_rows(trusted_whole_file_diff(view, change), left, right);
+            whole_file_split_lines(
+                k,
+                view,
+                path,
+                compact,
+                left,
+                right,
+                &rows,
+                &base,
+                &source,
+                &base_find,
+                &source_find,
+            )
+        }
+        _ => {
+            let (base_body, base_truncated) =
+                whole_file_split_column(k, view, change, path, compact, &base, &base_find);
+            let (source_body, source_truncated) =
+                whole_file_split_column(k, view, change, path, compact, &source, &source_find);
+            (
+                row()
+                    .w_full()
+                    .items_start()
+                    .child(base_body)
+                    .child(el().w(1.0).h_full().fill(k.c.border_muted))
+                    .child(source_body),
+                base_truncated || source_truncated,
+            )
+        }
+    };
+    if truncated {
+        body = body.child(
+            banner(
+                k,
+                Tone::Info,
+                "Preview truncated",
+                &format!(
+                    "Showing up to the first {} lines of each side. The rest is not rendered.",
+                    MAX_PREVIEW_LINES
+                ),
+                None,
+            )
+            .mx(12.0)
+            .my(8.0),
+        );
+    }
+
+    let mut scroll = col()
+        .key(format!("diff-whole-file-scroll-{path}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(16.0)
+        .scroll_margin(16.0)
+        .on_scroll_offset(view.find.watch_scroll())
+        .child(content)
+        .scroll_bar_styled(
+            rune_kit::ScrollBarStyle::from_kit(k)
+                .always_visible()
+                .width(5.0)
+                .hover_width(7.0)
+                .thumb(k.c.border_strong)
+                .thumb_hover(k.c.text_muted)
+                .track(k.c.layer_02),
+        );
+    if let Some(map) = change_markers {
+        scroll = scroll.child(map);
+    }
+    body.child(el().w_full().grow(1.0).min_h(0.0).child(scroll))
+}
+
+/// The fixed Base/Source row above the shared scroll. Split has no single-side selector because
+/// both sides are visible; each label carries its own commit, line count and changed-line count.
+fn whole_file_split_header(
+    k: &Kit,
+    view: &DiffView,
+    base: &WholeFileSplitSide<'_>,
+    source: &WholeFileSplitSide<'_>,
+) -> El {
+    row()
+        .key("diff-whole-file-split-header")
+        .w_full()
+        .py(5.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(whole_file_split_label(k, view, base))
+        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
+        .child(whole_file_split_label(k, view, source))
+}
+
+fn whole_file_split_label(k: &Kit, view: &DiffView, column: &WholeFileSplitSide<'_>) -> El {
+    let side = column.side;
+    let commit = view
+        .iteration
+        .as_ref()
+        .map(|iteration| short_commit(iteration.commit_for(side)))
+        .unwrap_or_default();
+    let tone = match side {
+        FileSide::Base => Tone::Muted,
+        FileSide::Source => Tone::Info,
+    };
+    let mut label = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .key(format!("diff-whole-file-split-{}-label", side.action_key()))
+        .child(badge(k, side.label(), tone));
+    if !commit.is_empty() {
+        label = label.child(
+            text(format!("@ {commit}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    label.child(el().grow(1.0)).child(
+        text(whole_file_side_summary(column))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .key(format!(
+                "diff-whole-file-split-{}-summary",
+                side.action_key()
+            )),
+    )
+}
+
+fn whole_file_side_summary(column: &WholeFileSplitSide<'_>) -> String {
+    match &column.state {
+        WholeFileSideState::Text(text) => {
+            let lines = text.lines().count();
+            let mut summary = format!("{lines} line{}", if lines == 1 { "" } else { "s" });
+            if let Some(marks) = &column.marks
+                && marks.total > 0
+            {
+                summary.push_str(&format!(
+                    " · {} {}",
+                    marks.total,
+                    if column.side == FileSide::Base {
+                        "removed"
+                    } else {
+                        "added"
+                    }
+                ));
+            }
+            summary
+        }
+        WholeFileSideState::Unavailable => "Not available".into(),
+        WholeFileSideState::Loading => "Loading…".into(),
+        WholeFileSideState::Error(_) => "Unavailable".into(),
+        WholeFileSideState::Binary(_) => "Binary".into(),
+        WholeFileSideState::TooLarge(_) => "Too large".into(),
+        WholeFileSideState::Missing(_) => "Missing".into(),
+        WholeFileSideState::Empty => "Empty".into(),
+        WholeFileSideState::NoText => "No text".into(),
+        WholeFileSideState::NotLoaded => "Not loaded".into(),
+    }
+}
+
+/// One column's non-paired state or, when the other side is still loading, its own source rows.
+/// The shared scroll owns the viewport so both columns move together.
+fn whole_file_split_column(
+    k: &Kit,
+    view: &DiffView,
+    change: &PrChange,
+    path: &str,
+    compact: bool,
+    column: &WholeFileSplitSide<'_>,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+) -> (El, bool) {
+    let side = column.side;
+    let key_prefix = format!("diff-whole-file-split-{}-", side.action_key());
+    let mut body = col().w_full().grow(1.0).min_w(0.0);
+    match &column.state {
+        WholeFileSideState::Text(text) if !text.is_empty() => {
+            let (lines, truncated) = whole_file_text_lines(
+                k,
+                view,
+                path,
+                compact,
+                text,
+                column.marks.as_ref(),
+                &column.threads,
+                column.threads_total,
+                &format!("{key_prefix}changed-"),
+                &format!("{key_prefix}inline-row-"),
+                find_lines,
+            );
+            body =
+                body.child(lines.key(format!("diff-whole-file-split-{}-text", side.action_key())));
+            (body, truncated)
+        }
+        WholeFileSideState::Text(_) | WholeFileSideState::Empty => (
+            body.child(
+                text("This file is empty.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .padding(18.0)
+                    .key(format!("{key_prefix}empty")),
+            ),
+            false,
+        ),
+        WholeFileSideState::Unavailable => (
+            body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "Side not available",
+                    &format!(
+                        "This {} file has no {} side at the pull-request iteration.",
+                        change.change_label().to_ascii_lowercase(),
+                        side.label().to_ascii_lowercase()
+                    ),
+                    None,
+                )
+                .key(format!("{key_prefix}unavailable")),
+            ),
+            false,
+        ),
+        WholeFileSideState::Loading => (
+            body.child(
+                loading_state(
+                    k,
+                    &format!("Loading the {} side…", side.label().to_ascii_lowercase()),
+                )
+                .padding(18.0)
+                .key(format!("{key_prefix}loading")),
+            ),
+            false,
+        ),
+        WholeFileSideState::Error(error) => (
+            body.child(
+                col()
+                    .w_full()
+                    .padding(18.0)
+                    .gap(8.0)
+                    .child(banner(
+                        k,
+                        Tone::Danger,
+                        "Could not load this file",
+                        error,
+                        None,
+                    ))
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.reload_diff_file_side(side))
+                            .build(k)
+                            .key(format!("{key_prefix}retry")),
+                    ),
+            ),
+            false,
+        ),
+        WholeFileSideState::Binary(content) => (
+            body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "Binary file",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file is not text and has no preview."),
+                    None,
+                )
+                .key(format!("{key_prefix}binary")),
+            ),
+            false,
+        ),
+        WholeFileSideState::TooLarge(content) => (
+            body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "File too large",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file is too large to preview."),
+                    None,
+                )
+                .key(format!("{key_prefix}too-large")),
+            ),
+            false,
+        ),
+        WholeFileSideState::Missing(content) => (
+            body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "File unavailable",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file could not be read at the pull-request commit."),
+                    None,
+                )
+                .key(format!("{key_prefix}missing")),
+            ),
+            false,
+        ),
+        WholeFileSideState::NoText => (
+            body.child(
+                text("This file has no text to display.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .padding(18.0)
+                    .key(format!("{key_prefix}no-text")),
+            ),
+            false,
+        ),
+        WholeFileSideState::NotLoaded => (
+            body.child(
+                col()
+                    .w_full()
+                    .padding(18.0)
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "The {} whole file has not been loaded yet.",
+                            side.label().to_ascii_lowercase()
+                        ))
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                    )
+                    .child(
+                        Button::new("Load file")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.reload_diff_file_side(side))
+                            .build(k)
+                            .key(format!("{key_prefix}load")),
+                    ),
+            ),
+            false,
+        ),
+    }
+}
+
+/// Pair every rendered Base/Source line into one row. A complete diff gives real diff alignment;
+/// an incomplete or missing diff falls back to equal line numbers. Pure and bounded by the source
+/// preview cap, so it adds no fetch, no worker and no per-frame lookup table.
+fn whole_file_split_rows(
+    diff: Option<&FileDiff>,
+    left: &str,
+    right: &str,
+) -> Vec<(Option<u32>, Option<u32>)> {
+    let left_total = whole_file_preview_lines(left);
+    let right_total = whole_file_preview_lines(right);
+    if let Some(rows) =
+        diff.and_then(|diff| diff_aligned_whole_file_rows(diff, left_total, right_total))
+    {
+        return rows;
+    }
+    (1..=left_total.max(right_total))
+        .map(|line| {
+            (
+                (line <= left_total).then_some(line),
+                (line <= right_total).then_some(line),
+            )
+        })
+        .collect()
+}
+
+fn whole_file_preview_lines(text: &str) -> u32 {
+    u32::try_from(text.lines().count().min(MAX_PREVIEW_LINES)).unwrap_or(u32::MAX)
+}
+
+/// Turn a trusted diff's absolute line numbers into paired whole-file rows. Context rows advance
+/// both counters; unchanged regions between hunks are filled from the counters; a removed run is
+/// paired by index with the added run that follows, matching the existing split diff. Returns
+/// `None` when the diff does not describe the loaded text, so callers use line-number pairing.
+fn diff_aligned_whole_file_rows(
+    diff: &FileDiff,
+    left_total: u32,
+    right_total: u32,
+) -> Option<Vec<(Option<u32>, Option<u32>)>> {
+    if left_total == 0 || right_total == 0 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let (mut old, mut new) = (1u32, 1u32);
+    let mut index = 0usize;
+    while index < diff.lines.len() {
+        if old > left_total && new > right_total {
+            break;
+        }
+        match diff.lines[index].kind {
+            DiffLineKind::Hunk => index += 1,
+            DiffLineKind::Context => {
+                let line = &diff.lines[index];
+                let (o, n) = (line.old_no?, line.new_no?);
+                if o < old || n < new {
+                    return None;
+                }
+                while old < o || new < n {
+                    if old > left_total && new > right_total {
+                        return Some(rows);
+                    }
+                    let left = (old < o && old <= left_total).then_some(old);
+                    let right = (new < n && new <= right_total).then_some(new);
+                    if left.is_some() || right.is_some() {
+                        rows.push((left, right));
+                    }
+                    if old < o {
+                        old += 1;
+                    }
+                    if new < n {
+                        new += 1;
+                    }
+                }
+                if old > left_total && new > right_total {
+                    break;
+                }
+                let left = (o <= left_total).then_some(o);
+                let right = (n <= right_total).then_some(n);
+                if left.is_some() || right.is_some() {
+                    rows.push((left, right));
+                }
+                old = o + 1;
+                new = n + 1;
+                index += 1;
+            }
+            DiffLineKind::Removed | DiffLineKind::Added => {
+                let mut removed = Vec::new();
+                while index < diff.lines.len() && diff.lines[index].kind == DiffLineKind::Removed {
+                    let number = diff.lines[index].old_no?;
+                    removed.push(number);
+                    index += 1;
+                }
+                let mut added = Vec::new();
+                while index < diff.lines.len() && diff.lines[index].kind == DiffLineKind::Added {
+                    let number = diff.lines[index].new_no?;
+                    added.push(number);
+                    index += 1;
+                }
+                if removed.is_empty() && added.is_empty() {
+                    return None;
+                }
+                let first_old = removed.first().copied().unwrap_or(old);
+                let first_new = added.first().copied().unwrap_or(new);
+                if first_old < old || first_new < new {
+                    return None;
+                }
+                for (offset, number) in removed.iter().enumerate() {
+                    if *number != first_old.wrapping_add(offset as u32) {
+                        return None;
+                    }
+                }
+                for (offset, number) in added.iter().enumerate() {
+                    if *number != first_new.wrapping_add(offset as u32) {
+                        return None;
+                    }
+                }
+                while old < first_old || new < first_new {
+                    if old > left_total && new > right_total {
+                        return Some(rows);
+                    }
+                    let left = (old < first_old && old <= left_total).then_some(old);
+                    let right = (new < first_new && new <= right_total).then_some(new);
+                    if left.is_some() || right.is_some() {
+                        rows.push((left, right));
+                    }
+                    if old < first_old {
+                        old += 1;
+                    }
+                    if new < first_new {
+                        new += 1;
+                    }
+                }
+                let pairs = removed.len().max(added.len());
+                for pair in 0..pairs {
+                    let left = removed
+                        .get(pair)
+                        .copied()
+                        .filter(|number| *number <= left_total);
+                    let right = added
+                        .get(pair)
+                        .copied()
+                        .filter(|number| *number <= right_total);
+                    if left.is_some() || right.is_some() {
+                        rows.push((left, right));
+                    }
+                }
+                old = removed.last().map_or(old, |number| number + 1);
+                new = added.last().map_or(new, |number| number + 1);
+            }
+        }
+    }
+    while old <= left_total || new <= right_total {
+        rows.push((
+            (old <= left_total).then_some(old),
+            (new <= right_total).then_some(new),
+        ));
+        old += 1;
+        new += 1;
+    }
+    if rows.is_empty() { None } else { Some(rows) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whole_file_split_lines(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    left_text: &str,
+    right_text: &str,
+    rows: &[(Option<u32>, Option<u32>)],
+    base: &WholeFileSplitSide<'_>,
+    source: &WholeFileSplitSide<'_>,
+    base_find: &std::collections::HashMap<usize, Vec<FindHit>>,
+    source_find: &std::collections::HashMap<usize, Vec<FindHit>>,
+) -> (El, bool) {
+    let mut left_preview = SourcePreview::new(k, path, left_text);
+    let mut right_preview = SourcePreview::new(k, path, right_text);
+    let truncated = left_preview.truncated() || right_preview.truncated();
+    let mut left_cursor = base.marks.as_ref().map(WholeFileMarks::cursor);
+    let mut right_cursor = source.marks.as_ref().map(WholeFileMarks::cursor);
+    let cap = if view.show_all_inline_threads {
+        usize::MAX
+    } else {
+        INLINE_THREAD_CAP
+    };
+    let mut shown_threads = 0usize;
+    let mut show_all_added = false;
+    let preferred_side = view.split_copy_side;
+    let mut rendered = col()
+        .w_full()
+        .gap(0.0)
+        .py(6.0)
+        .selection_group(true)
+        .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
+        .on_selection_change(note_split_selection_side)
+        .key("diff-whole-file-split-lines");
+    for (index, (left, right)) in rows.iter().copied().enumerate() {
+        let left_mark =
+            left.and_then(|line| left_cursor.as_mut().and_then(|cursor| cursor.marker(line)));
+        let right_mark =
+            right.and_then(|line| right_cursor.as_mut().and_then(|cursor| cursor.marker(line)));
+        let left_annotation = left.and_then(|line| {
+            whole_file_split_annotation(
+                k,
+                view,
+                compact,
+                &base.threads,
+                base.threads_total,
+                FileSide::Base,
+                line,
+                cap,
+                &mut shown_threads,
+                &mut show_all_added,
+            )
+        });
+        let right_annotation = right.and_then(|line| {
+            whole_file_split_annotation(
+                k,
+                view,
+                compact,
+                &source.threads,
+                source.threads_total,
+                FileSide::Source,
+                line,
+                cap,
+                &mut shown_threads,
+                &mut show_all_added,
+            )
+        });
+        let left_hits = left
+            .and_then(|line| base_find.get(&(line as usize - 1)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let right_hits = right
+            .and_then(|line| source_find.get(&(line as usize - 1)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        rendered = rendered.child(
+            row()
+                .key(format!("diff-whole-file-split-row-{index}"))
+                .w_full()
+                .items_start()
+                .child(whole_file_split_cell(
+                    k,
+                    FileSide::Base,
+                    &mut left_preview,
+                    left,
+                    left_mark,
+                    left_annotation,
+                    left_hits,
+                    view.find.active,
+                ))
+                .child(el().w(1.0).h_full().fill(k.c.border_muted))
+                .child(whole_file_split_cell(
+                    k,
+                    FileSide::Source,
+                    &mut right_preview,
+                    right,
+                    right_mark,
+                    right_annotation,
+                    right_hits,
+                    view.find.active,
+                )),
+        );
+    }
+    (rendered, truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whole_file_split_annotation(
+    k: &Kit,
+    view: &DiffView,
+    compact: bool,
+    threads: &BTreeMap<u32, Vec<&PrThread>>,
+    threads_total: usize,
+    side: FileSide,
+    line_no: u32,
+    cap: usize,
+    shown_threads: &mut usize,
+    show_all_added: &mut bool,
+) -> Option<El> {
+    let threads = threads.get(&line_no)?;
+    let mut block = col().w_full().gap(4.0).py(2.0).key(format!(
+        "diff-whole-file-split-inline-{}-{line_no}",
+        side.action_key()
+    ));
+    for thread in threads {
+        if *shown_threads < cap {
+            block = block.child(inline_thread_card(k, view, thread, compact));
+            *shown_threads += 1;
+        } else if !*show_all_added {
+            block = block.child(inline_show_all(k, threads_total - *shown_threads));
+            *show_all_added = true;
+        }
+    }
+    Some(block)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn whole_file_split_cell(
+    k: &Kit,
+    side: FileSide,
+    preview: &mut SourcePreview,
+    line_no: Option<u32>,
+    mark: Option<SourceLineMark>,
+    annotation: Option<El>,
+    find_hits: &[FindHit],
+    active: Option<FindAnchor>,
+) -> El {
+    let mut cell = col().grow(1.0).min_w(0.0);
+    let Some(line_no) = line_no else {
+        return cell.child(row().w_full().min_h(18.0));
+    };
+    let Some(line) = preview.line(line_no) else {
+        return cell.child(row().w_full().min_h(18.0));
+    };
+    let display = line.display.clone();
+    let spans = preview.spans_for(line_no);
+    let (glyph, color) = match mark {
+        Some(SourceLineMark::Added) => ("+", k.c.success.fg),
+        Some(SourceLineMark::Removed) => ("−", k.c.danger.fg),
+        None => ("", k.c.text_faint),
+    };
+    let mut line_row = row()
+        .w_full()
+        .min_h(18.0)
+        .items_start()
+        .px(4.0)
+        .child(
+            text(line_no.to_string())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .w(34.0)
+                .pr(6.0),
+        )
+        .child(text(glyph).font(k.ty.mono).color(color).w(12.0));
+    if mark.is_some() {
+        line_row = line_row.fill(color.alpha(0.09)).key(format!(
+            "diff-whole-file-split-{}-changed-{line_no}",
+            side.action_key()
+        ));
+    }
+    let comment_side = whole_file_comment_side(side);
+    let copy_side = match side {
+        FileSide::Base => "left",
+        FileSide::Source => "right",
+    };
+    let mut code = rich(display, spans)
+        .font(k.ty.mono)
+        .color(k.c.text_base)
+        .wrap_anywhere()
+        .grow(1.0)
+        .selectable(true)
+        .selection_color(k.selection());
+    if !find_hits.is_empty() {
+        code = code.text_highlights(find_highlights(k, find_hits, active, "diff-find-hit"));
+    }
+    let code = code
+        .key(format!("diff-whole-file-code-{copy_side}-{line_no}"))
+        .on_press_tx(move |s: &mut State, _: &mut rune::Tx| {
+            if let Some(view) = s.diff_view.as_mut()
+                && view.split_copy_side != Some(comment_side)
+            {
+                view.split_copy_side = Some(comment_side);
+            }
+        });
+    cell = cell.child(line_row.child(code));
+    if let Some(extra) = annotation {
+        cell = cell.child(extra);
+    }
+    cell
+}
+
+/// Rows for one whole-file side while the other side is still loading or unavailable. The shared
+/// split scroll owns the viewport; this only builds the bounded, syntax-highlighted text.
+#[allow(clippy::too_many_arguments)]
+fn whole_file_text_lines(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    file_text: &str,
+    marks: Option<&WholeFileMarks<'_>>,
+    threads: &BTreeMap<u32, Vec<&PrThread>>,
+    threads_total: usize,
+    key_prefix: &str,
+    inline_key_prefix: &str,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+) -> (El, bool) {
+    let mut cursor = marks.map(WholeFileMarks::cursor);
+    let cap = if view.show_all_inline_threads {
+        usize::MAX
+    } else {
+        INLINE_THREAD_CAP
+    };
+    let mut shown_threads = 0usize;
+    let mut show_all_added = false;
+    let mut annotation = |line_no: u32| -> Option<El> {
+        let threads = threads.get(&line_no)?;
+        let mut block = col()
+            .w_full()
+            .gap(4.0)
+            .py(2.0)
+            .key(format!("{inline_key_prefix}{line_no}"));
+        for thread in threads {
+            if shown_threads < cap {
+                block = block.child(inline_thread_card(k, view, thread, compact));
+                shown_threads += 1;
+            } else if !show_all_added {
+                block = block.child(inline_show_all(k, threads_total - shown_threads));
+                show_all_added = true;
+            }
+        }
+        Some(block)
+    };
+    let find = SourceFind {
+        hits: find_lines,
+        active: view.find.active,
+        key_prefix: "diff-find-hit",
+    };
+    source_text_lines_with_annotations(
+        k,
+        path,
+        file_text,
+        marks.is_some(),
+        key_prefix,
+        |line| cursor.as_mut().and_then(|cursor| cursor.marker(line)),
+        &mut annotation,
+        Some(&find),
+    )
+}
+
+/// A read-only file at the PR source commit selected in the source browser but unchanged by the
+/// pull request. Changed files keep the normal diff pane instead of this preview.
+fn source_panel(
+    k: &Kit,
+    view: &DiffView,
+    source: &RepoExplorerState,
+    selected: &str,
+    compact: bool,
+) -> El {
+    let entry = source.entry(selected);
+    let is_folder = entry.is_some_and(|entry| entry.is_folder);
+    let commit = view.short_source_commit().unwrap_or("source");
+
+    let mut header = row()
+        .key("diff-source-preview-header")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+    if compact {
+        header = header.child(files_toggle(k));
+    }
+    header = header
+        .child(
+            text(selected.to_string())
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(selected.to_string()),
+        )
+        .child(badge(k, "Source", Tone::Info))
+        .child(
+            text(format!("@ {commit}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    if !is_folder {
+        header = header.child(
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Reload this source file")
+                .on_press(|s: &mut State| s.reload_diff_source_file())
+                .build(k)
+                .key("diff-source-file-reload"),
+        );
+    }
+    let header = header
+        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
+        .child(view_controls(k, view, None));
+
+    let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
+    if is_folder {
+        body = body.child(
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(4.0)
+                .key("diff-source-folder")
+                .child(
+                    text("Folder selected")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Choose a file below this folder to preview its source at the pull-request commit.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else if source.is_loading_file(selected) {
+        body = body.child(
+            loading_state(k, "Loading source file…")
+                .padding(18.0)
+                .key("diff-source-preview-loading"),
+        );
+    } else if let Some(error) = source.file_error(selected) {
+        body = body.child(
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(8.0)
+                .child(
+                    banner(k, Tone::Danger, "Could not load this file", error, None)
+                        .key("diff-source-preview-error"),
+                )
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_diff_source_file())
+                        .build(k)
+                        .key("diff-source-preview-retry"),
+                ),
+        );
+    } else if let Some(content) = source.content(selected) {
+        if content.binary {
+            body = body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "Binary file",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file is not text and has no preview."),
+                    None,
+                )
+                .key("diff-source-preview-binary"),
+            );
+        } else if content.too_large {
+            body = body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "File too large",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file is too large to preview."),
+                    None,
+                )
+                .key("diff-source-preview-too-large"),
+            );
+        } else if content.missing {
+            body = body.child(
+                empty_state(
+                    k,
+                    &icons::WARNING,
+                    "File unavailable",
+                    content
+                        .note
+                        .as_deref()
+                        .unwrap_or("This file could not be read at the pull-request commit."),
+                    None,
+                )
+                .key("diff-source-preview-missing"),
+            );
+        } else if let Some(source_text) = content.text.as_deref() {
+            let (lines, truncated) = source_text_lines(k, selected, source_text);
+            if truncated {
+                body = body.child(
+                    banner(
+                        k,
+                        Tone::Info,
+                        "Preview truncated",
+                        &format!(
+                            "Showing the first {} lines. The rest is not rendered.",
+                            MAX_PREVIEW_LINES
+                        ),
+                        None,
+                    )
+                    .mx(12.0)
+                    .my(8.0),
+                );
+            }
+            body = body.child(
+                col()
+                    .key("diff-source-preview-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .scroll_edge_fade(16.0)
+                    .scroll_margin(16.0)
+                    .child(lines.key("diff-source-preview-text"))
+                    .scroll_bar_styled(
+                        rune_kit::ScrollBarStyle::from_kit(k)
+                            .always_visible()
+                            .width(5.0)
+                            .hover_width(7.0)
+                            .thumb(k.c.border_strong)
+                            .thumb_hover(k.c.text_muted)
+                            .track(k.c.layer_02),
+                    ),
+            );
+        } else {
+            body = body.child(
+                text("This file has no text to display.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .padding(18.0),
+            );
+        }
+    } else {
+        body = body.child(
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(8.0)
+                .key("diff-source-preview")
+                .child(
+                    text("The source file has not been loaded yet.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Load file")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_diff_source_file())
+                        .build(k)
+                        .key("diff-source-preview-load"),
+                ),
+        );
+    }
+
+    col()
+        .key("diff-source-preview-panel")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(body)
+}
+
+fn short_commit(commit: &str) -> &str {
+    let commit = commit.trim();
+    &commit[..commit.len().min(8)]
+}
+
+/// A small fixed column legend above the scroll viewport, so old/new line numbers stay
+/// identifiable while the file header and code scroll independently.
+fn diff_columns(k: &Kit) -> El {
+    row()
+        .w_full()
+        .px(4.0)
+        .py(3.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            text("OLD")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w(38.0)
+                .pr(6.0),
+        )
+        .child(
+            text("NEW")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w(38.0)
+                .pr(6.0),
+        )
+        .child(el().w(14.0))
+        .child(el().w(26.0))
+        .child(
+            text("Unified diff")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .grow(1.0),
+        )
+}
+
+fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El {
+    let tone = thread_status_tone(thread);
+    let thread_id = thread.id;
+    let collapsed = view.collapsed_threads.contains(&thread_id);
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(5.0)
+        .radius(k.radius.sm)
+        .fill(if thread.is_active() {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, k.c.border_muted)
+        .key(format!("diff-thread-{}", thread.id))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(badge(k, thread.status_label(), tone))
+                .child(el().grow(1.0))
+                .child(
+                    text(
+                        thread
+                            .activity_date()
+                            .map(relative_time)
+                            .unwrap_or_else(|| "—".into()),
+                    )
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+                )
+                .child(
+                    IconButton::new(if collapsed {
+                        &icons::CHEVRON_RIGHT
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    })
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help(if collapsed {
+                        "Expand this comment"
+                    } else {
+                        "Collapse this comment"
+                    })
+                    .on_press(move |s: &mut State| s.toggle_diff_thread_collapsed(thread_id))
+                    .build(k)
+                    .key(format!("diff-thread-collapse-{}", thread.id)),
+                ),
+        );
+    if collapsed {
+        let count = thread.comments.len();
+        let author = thread
+            .comments
+            .last()
+            .map(|comment| comment.author_name())
+            .unwrap_or_else(|| "—".into());
+        return card.child(
+            text(format!(
+                "{count} comment{} · {author}",
+                if count == 1 { "" } else { "s" }
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+            .key(format!("diff-thread-collapsed-{}", thread.id)),
+        );
+    }
+    for comment in &thread.comments {
+        let body = comment.body();
+        card = card.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(5.0)
+                        .center_y()
+                        .child(avatar(k, comment.author_initials(), 18.0, tone))
+                        .child(
+                            text(comment.author_name())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
+                            text(
+                                comment
+                                    .published_date()
+                                    .map(relative_time)
+                                    .unwrap_or_else(|| "—".into()),
+                            )
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                        ),
+                )
+                .child(super::prs::comment_markdown(
+                    k,
+                    body,
+                    format!("diff-comment-body-{}-{}", thread.id, comment.id),
+                )),
+        );
+    }
+    if !thread.is_system() {
+        let composing = view.composer.as_ref().is_some_and(|composer| {
+            composer
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.thread_id == thread.id)
+        });
+        if composing {
+            if let Some(composer) = &view.composer {
+                card = card.child(comment_composer(k, composer, compact));
+            }
+        } else {
+            card = card.child(thread_actions(k, view, thread));
+        }
+        if let Some((thread_id, error)) = &view.thread_error
+            && *thread_id == thread.id
+        {
+            card = card.child(
+                text(error.clone())
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .w_full()
+                    .wrap_anywhere()
+                    .key(format!("diff-thread-error-{}", thread.id)),
+            );
+        }
+    }
+    card
+}
+
+/// Explicit actions under an existing thread: reply, plus the status change that makes sense for
+/// its current state. They only prepare a draft or start one user-initiated `PATCH`.
+fn thread_actions(k: &Kit, view: &DiffView, thread: &PrThread) -> El {
+    let mut actions = row().w_full().gap(2.0).center_y().pt(1.0);
+    if view.thread_busy == Some(thread.id) {
+        return actions
+            .key(format!("diff-thread-busy-{}", thread.id))
+            .child(Spinner::new().size(11.0).build(k))
+            .child(
+                text("Updating thread…")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            );
+    }
+    if thread.reply_parent().is_some() {
+        let thread_id = thread.id;
+        actions = actions.child(
+            text_action(k, "Reply", k.c.icon_accent, move |s: &mut State| {
+                s.start_diff_reply(thread_id);
+            })
+            .key(format!("diff-thread-reply-{}", thread.id))
+            .help("Reply to this comment thread"),
+        );
+    }
+    if thread.is_active() {
+        actions = actions
+            .child(thread_status_action(k, thread.id, ThreadStatus::Fixed))
+            .child(thread_status_action(k, thread.id, ThreadStatus::Closed));
+    } else if thread.status_is("closed") {
+        actions = actions.child(thread_status_action(k, thread.id, ThreadStatus::Active));
+    } else {
+        actions = actions
+            .child(thread_status_action(k, thread.id, ThreadStatus::Active))
+            .child(thread_status_action(k, thread.id, ThreadStatus::Closed));
+    }
+    actions
+}
+
+fn thread_status_action(k: &Kit, thread_id: i64, status: ThreadStatus) -> El {
+    let color = match status {
+        ThreadStatus::Fixed => k.c.success.fg,
+        ThreadStatus::Active => k.c.icon_accent,
+        ThreadStatus::Closed => k.c.text_muted,
+    };
+    text_action(k, status.action_label(), color, move |s: &mut State| {
+        s.set_diff_thread_status(thread_id, status);
+    })
+    .key(format!("diff-thread-{}-{thread_id}", status.action_key()))
+    .help(format!(
+        "{} this comment thread on Azure DevOps (status: {})",
+        status.action_label(),
+        status.as_str()
+    ))
+}
+
+pub(super) fn thread_status_tone(thread: &PrThread) -> Tone {
+    match thread.status_label().to_ascii_lowercase().as_str() {
+        "active" => Tone::Accent,
+        "resolved" => Tone::Success,
+        "fixed" | "bydesign" => Tone::Info,
+        "pending" => Tone::Warning,
+        _ => Tone::Muted,
+    }
+}
+
+fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: bool) -> El {
+    let scope_label = composer.scope_label();
+    let placeholder = composer.placeholder();
+    let mut body = col()
+        .key("diff-comment-composer")
+        .w_full()
+        .min_h(0.0)
+        .padding(if compact { 6.0 } else { 10.0 })
+        .gap(if compact { 4.0 } else { 6.0 });
+    if !compact {
+        body = body.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(scope_label.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.icon_accent)
+                        .truncate()
+                        .help(scope_label),
+                )
+                .child(el().grow(1.0)),
+        );
+        if let Some(reply) = &composer.reply {
+            let mut context = col().w_full().min_w(0.0).gap(1.0);
+            if let Some(author) = &reply.parent_author {
+                context = context.child(
+                    text(format!("Replying to {author}"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                );
+            }
+            if let Some(parent_body) = &reply.parent_body {
+                context = context.child(
+                    text(format!("“{parent_body}”"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            body = body.child(context);
+        }
+    }
+    body = body.child(
+        TextArea::new(&composer.text)
+            .label(placeholder.clone())
+            .placeholder(placeholder)
+            .rows(2)
+            .max_height(if compact { 56.0 } else { 92.0 })
+            .width(None)
+            .reveal_caret_on_focus(true)
+            .disabled(composer.posting)
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .diff_view
+                    .as_mut()
+                    .expect("diff open")
+                    .composer
+                    .as_mut()
+                    .expect("composer open")
+                    .text
+            })
+            .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit_diff_comment())
+            .build(k)
+            .key("diff-comment-input")
+            .on_mount(|_: &mut State, tx: &mut rune::Tx| {
+                tx.focus("diff-comment-input", false);
+                tx.scroll_center("diff-comment-input");
+            }),
+    );
+    if let Some(error) = &composer.error {
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if composer.posting {
+                "Posting…"
+            } else if composer.reply.is_some() {
+                "Reply"
+            } else {
+                "Comment"
+            })
+            .variant(ButtonVariant::Submit)
+            .icon(&icons::COMMENT)
+            .control_size(ControlSize::Small)
+            .disabled(composer.posting)
+            .on_press(|s: &mut State| s.submit_diff_comment())
+            .build(k)
+            .key("diff-comment-submit"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(composer.posting)
+                .on_press(|s: &mut State| {
+                    s.cancel_diff_comment();
+                })
+                .build(k)
+                .key("diff-comment-cancel"),
+        )
+        .child(el().grow(1.0));
+    if composer.posting {
+        actions = actions.child(Spinner::new().size(12.0).build(k)).child(
+            text("Posting to Azure DevOps…")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else {
+        actions = actions.child(text("⌘↵ to post").font(k.ty.small).color(k.c.text_faint));
+    }
+    body.child(actions)
+}
+
+fn new_line_composer<'a>(
+    view: &'a DiffView,
+    path: &str,
+    side: CommentSide,
+    line: u32,
+) -> Option<&'a crate::state::CommentComposer> {
+    let composer = view.composer.as_ref()?;
+    if composer.reply.is_some() {
+        return None;
+    }
+    match &composer.target {
+        crate::comments::ThreadTarget::Line {
+            path: target_path,
+            side: target_side,
+            line: target_line,
+        } if *target_side == side
+            && *target_line == line
+            && target_path.trim_start_matches('/') == path.trim_start_matches('/') =>
+        {
+            Some(composer)
+        }
+        _ => None,
+    }
+}
+
+fn inline_composer_block(k: &Kit, composer: &crate::state::CommentComposer, compact: bool) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .child(el().w(INLINE_INDENT).shrink())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .pr(4.0)
+                .pb(4.0)
+                .child(comment_composer(k, composer, compact)),
+        )
+}
+
+fn unified_lines(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    lines: &[DiffLine],
+    inline: &InlineLayout<'_>,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+) -> El {
+    let mut rendered = col()
+        .w_full()
+        .gap(0.0)
+        .py(6.0)
+        .selection_group(true)
+        .selection_copy(|selection| copy_with_blank_lines(selection.text()))
+        .key("diff-lines");
+    let cap = if view.show_all_inline_threads {
+        usize::MAX
+    } else {
+        INLINE_THREAD_CAP
+    };
+    let mut shown_threads = 0usize;
+    let mut show_all_added = false;
+    let sticky_hunks = inline.total == 0;
+    for (index, line) in lines.iter().enumerate() {
+        rendered = rendered.child(diff_line(
+            k,
+            line,
+            view.selected_line,
+            inline.counts[index],
+            sticky_hunks,
+            !view.comments_hidden,
+            find_lines.get(&index).map(Vec::as_slice).unwrap_or(&[]),
+            view.find.active,
+        ));
+        if !view.comments_hidden
+            && let Some((side, line_no)) = line_anchor(line)
+            && let Some(composer) = new_line_composer(view, path, side, line_no)
+        {
+            rendered = rendered.child(inline_composer_block(k, composer, compact));
+        }
+        let Some(threads) = inline.rows.get(index).filter(|threads| !threads.is_empty()) else {
+            continue;
+        };
+        let mut block = col()
+            .w_full()
+            .gap(4.0)
+            .py(2.0)
+            .key(format!("diff-inline-row-{index}"));
+        for thread in threads {
+            if shown_threads < cap {
+                block = block.child(inline_thread_card(k, view, thread, compact));
+                shown_threads += 1;
+            } else if !show_all_added {
+                block = block.child(inline_show_all(k, inline.total - shown_threads));
+                show_all_added = true;
+            }
+        }
+        rendered = rendered.child(block);
+    }
+    rendered
+}
+
+struct SplitRow<'a> {
+    left: Option<&'a DiffLine>,
+    right: Option<&'a DiffLine>,
+    hunk: Option<&'a DiffLine>,
+    left_index: Option<usize>,
+    right_index: Option<usize>,
+    indices: Vec<usize>,
+}
+
+fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
+    let mut rows = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        match lines[index].kind {
+            DiffLineKind::Hunk => {
+                rows.push(SplitRow {
+                    left: None,
+                    right: None,
+                    hunk: Some(&lines[index]),
+                    left_index: None,
+                    right_index: None,
+                    indices: vec![index],
+                });
+                index += 1;
+            }
+            DiffLineKind::Context => {
+                rows.push(SplitRow {
+                    left: Some(&lines[index]),
+                    right: Some(&lines[index]),
+                    hunk: None,
+                    left_index: Some(index),
+                    right_index: Some(index),
+                    indices: vec![index],
+                });
+                index += 1;
+            }
+            DiffLineKind::Removed | DiffLineKind::Added => {
+                let mut removed = Vec::new();
+                while index < lines.len() && lines[index].kind == DiffLineKind::Removed {
+                    removed.push((index, &lines[index]));
+                    index += 1;
+                }
+                let mut added = Vec::new();
+                while index < lines.len() && lines[index].kind == DiffLineKind::Added {
+                    added.push((index, &lines[index]));
+                    index += 1;
+                }
+                let pairs = removed.len().max(added.len());
+                for pair in 0..pairs {
+                    let left = removed.get(pair).copied();
+                    let right = added.get(pair).copied();
+                    let mut indices = Vec::with_capacity(2);
+                    if let Some((row_index, _)) = left {
+                        indices.push(row_index);
+                    }
+                    if let Some((row_index, _)) = right {
+                        indices.push(row_index);
+                    }
+                    rows.push(SplitRow {
+                        left: left.map(|(_, line)| line),
+                        right: right.map(|(_, line)| line),
+                        hunk: None,
+                        left_index: left.map(|(row_index, _)| row_index),
+                        right_index: right.map(|(row_index, _)| row_index),
+                        indices,
+                    });
+                }
+                if removed.is_empty() && added.is_empty() {
+                    index += 1;
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn split_columns(k: &Kit) -> El {
+    row()
+        .w_full()
+        .px(4.0)
+        .py(3.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(el().w(38.0).pr(6.0))
+        .child(el().w(14.0))
+        .child(el().w(20.0))
+        .child(text("OLD").font(k.ty.small).color(k.c.text_faint).grow(1.0))
+        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
+        .child(el().w(38.0).pr(6.0))
+        .child(el().w(14.0))
+        .child(el().w(20.0))
+        .child(text("NEW").font(k.ty.small).color(k.c.text_faint).grow(1.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_side_row(
+    k: &Kit,
+    path: &str,
+    line: Option<&DiffLine>,
+    selected_line: Option<DiffLineSelection>,
+    thread_count: usize,
+    new_side: bool,
+    comments_visible: bool,
+    find_hits: &[FindHit],
+    find_active: Option<FindAnchor>,
+) -> El {
+    let kind = line.map_or(DiffLineKind::Context, |line| line.kind);
+    let anchor = line.and_then(|line| split_line_anchor(line, new_side));
+    let selected = anchor.is_some_and(|(side, line_no)| {
+        selected_line
+            == Some(DiffLineSelection {
+                side,
+                line: line_no,
+            })
+    });
+    let (fill, fg, marker) = match kind {
+        DiffLineKind::Added => (k.c.success.fg.alpha(0.09), k.c.text_base, "+"),
+        DiffLineKind::Removed => (k.c.danger.fg.alpha(0.09), k.c.text_base, "−"),
+        _ => (Color::TRANSPARENT, k.c.text_muted, " "),
+    };
+    let indicator = if !comments_visible {
+        el().w(20.0)
+    } else if thread_count > 0 {
+        row()
+            .w(20.0)
+            .gap(2.0)
+            .center_y()
+            .child(icon_el(&icons::COMMENT, 11.0, k.c.icon_accent))
+            .child(if thread_count > 1 {
+                text(thread_count.to_string())
+                    .font(k.ty.small)
+                    .color(k.c.icon_accent)
+            } else {
+                el()
+            })
+    } else if let Some((side, line_no)) = anchor {
+        el().w(20.0)
+            .center()
+            .child(icon(&icons::COMMENT, 10.0).color(k.c.icon_faint.alpha(0.55)))
+            .key(format!(
+                "diff-line-comment-{}-{line_no}",
+                match side {
+                    CommentSide::Left => "left",
+                    CommentSide::Right => "right",
+                }
+            ))
+            .help(format!("Comment on line {line_no}"))
+    } else {
+        el().w(20.0)
+    };
+    // Mirror unified mode: the gutter owns line comments, and the code column selects text.
+    let mut gutter = row()
+        .items_start()
+        .child(
+            text(
+                split_line_number(line, new_side)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            )
+            .font(k.ty.mono)
+            .color(k.c.text_faint)
+            .w(38.0)
+            .pr(6.0),
+        )
+        .child(
+            text(marker)
+                .font(k.ty.mono)
+                .color(match kind {
+                    DiffLineKind::Added => k.c.success.fg,
+                    DiffLineKind::Removed => k.c.danger.fg,
+                    _ => k.c.text_faint,
+                })
+                .w(14.0),
+        )
+        .child(indicator);
+    if comments_visible && let Some((side, line_no)) = anchor {
+        gutter = k
+            .interactive(gutter)
+            .key(format!(
+                "diff-line-{}-{line_no}",
+                match side {
+                    CommentSide::Left => "left",
+                    CommentSide::Right => "right",
+                }
+            ))
+            .help(format!("Comment on line {line_no}"))
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                if let Some(view) = s.diff_view.as_mut()
+                    && view.split_copy_side != Some(side)
+                {
+                    view.split_copy_side = Some(side);
+                }
+                // Shift-click extends the text selection; it must not also open the line
+                // comment composer and move focus out of the code.
+                if tx.mods().shift {
+                    return;
+                }
+                s.start_diff_line_comment(side, line_no);
+            });
+    }
+    row()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .items_start()
+        .fill(if selected {
+            k.c.bg_accent.alpha(0.16)
+        } else {
+            fill
+        })
+        .child(gutter)
+        .child({
+            let mut code = text(
+                line.map(|line| selectable_line_text(&line.text))
+                    .unwrap_or_default(),
+            )
+            .font(k.ty.mono)
+            .color(fg)
+            .wrap_anywhere()
+            .grow(1.0)
+            .selectable(true)
+            .selection_color(k.selection());
+            if !find_hits.is_empty() {
+                code = code.text_highlights(find_highlights(
+                    k,
+                    find_hits,
+                    find_active,
+                    "diff-find-hit",
+                ));
+            }
+            if let Some((side, line_no)) = anchor {
+                code = code
+                    .key(format!(
+                        "diff-code-{}-{line_no}",
+                        match side {
+                            CommentSide::Left => "left",
+                            CommentSide::Right => "right",
+                        }
+                    ))
+                    // Track a caret-only click too, so Cmd/Ctrl+A after clicking a pane copies
+                    // that pane rather than the flow's last text (which is on the new side).
+                    .on_press_tx(move |s: &mut State, _: &mut rune::Tx| {
+                        if let Some(view) = s.diff_view.as_mut()
+                            && view.split_copy_side != Some(side)
+                        {
+                            view.split_copy_side = Some(side);
+                        }
+                    });
+            }
+            code
+        })
+        .key(format!(
+            "diff-split-{}-{}-{row_marker}",
+            line.and_then(|line| line.old_no).unwrap_or(0),
+            line.and_then(|line| line.new_no).unwrap_or(0),
+            row_marker = if new_side { "new" } else { "old" }
+        ))
+        .help(path.to_string())
+}
+
+/// The pane a selected line belongs to in the side-by-side layout. Code rows carry an explicit
+/// side in their key; an empty opposite-pane cell has no key, so its split-row wrapper says
+/// which pane it is in.
+fn split_text_side(text: &rune::SelectedText) -> Option<&'static str> {
+    if let Some(key) = text.key() {
+        if key.starts_with("diff-code-left-") || key.starts_with("diff-whole-file-code-left-") {
+            return Some("left");
+        }
+        if key.starts_with("diff-code-right-") || key.starts_with("diff-whole-file-code-right-") {
+            return Some("right");
+        }
+    }
+    let wrapper = text
+        .path()
+        .split('/')
+        .rev()
+        .find(|part| part.starts_with("diff-split-"))?;
+    if wrapper.ends_with("-old") {
+        Some("left")
+    } else if wrapper.ends_with("-new") {
+        Some("right")
+    } else {
+        None
+    }
+}
+
+fn split_side_name(side: CommentSide) -> &'static str {
+    match side {
+        CommentSide::Left => "left",
+        CommentSide::Right => "right",
+    }
+}
+
+fn split_comment_side(name: &str) -> Option<CommentSide> {
+    match name {
+        "left" => Some(CommentSide::Left),
+        "right" => Some(CommentSide::Right),
+        _ => None,
+    }
+}
+
+/// Remember the pane a drag, Shift-click or plain line click is working in. Cmd/Ctrl+A later
+/// selects the whole flow (both panes stay in tree order), but copying stays in this pane.
+fn note_split_selection_side(s: &mut State, change: &rune::SelectionChange, _: &mut rune::Tx) {
+    let Some(selection) = change.selection() else {
+        return;
+    };
+    let mut sides = selection
+        .texts()
+        .iter()
+        .filter(|text| text.is_selected())
+        .filter_map(split_text_side);
+    let Some(first) = sides.next() else {
+        return;
+    };
+    if !sides.all(|side| side == first) {
+        return;
+    }
+    let Some(side) = split_comment_side(first) else {
+        return;
+    };
+    if let Some(view) = s.diff_view.as_mut()
+        && view.split_copy_side != Some(side)
+    {
+        view.split_copy_side = Some(side);
+    }
+}
+
+/// Copy the selected pane of a side-by-side diff, not both panes. A one-pane selection names its
+/// side; Cmd/Ctrl+A spans both, so the pane last clicked or selected (`preferred`) wins. Blank
+/// lines keep their sentinel until the copy is flattened.
+fn split_selection_copy(
+    selection: &rune::TextSelection,
+    preferred: Option<CommentSide>,
+) -> Option<String> {
+    let selected: Vec<&rune::SelectedText> = selection
+        .texts()
+        .iter()
+        .filter(|text| text.is_selected())
+        .collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let sides: Vec<&'static str> = selected
+        .iter()
+        .filter_map(|text| split_text_side(text))
+        .collect();
+    let side = if sides
+        .first()
+        .is_some_and(|first| sides.iter().all(|side| side == first))
+    {
+        *sides.first()?
+    } else if let Some(preferred) = preferred {
+        split_side_name(preferred)
+    } else {
+        let focus = if selection.backward() {
+            selected.first()
+        } else {
+            selected.last()
+        };
+        focus.and_then(|text| split_text_side(text))?
+    };
+    let mut out = String::new();
+    let mut first = true;
+    for text in selected {
+        if split_text_side(text) != Some(side) {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let value = text.text();
+        out.push_str(if value == EMPTY_SOURCE_LINE {
+            ""
+        } else {
+            value
+        });
+    }
+    Some(out)
+}
+
+fn split_lines(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    lines: &[DiffLine],
+    inline: &InlineLayout<'_>,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+) -> El {
+    let preferred_side = view.split_copy_side;
+    let mut rendered = col()
+        .w_full()
+        .gap(0.0)
+        .py(6.0)
+        .selection_group(true)
+        .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
+        .on_selection_change(note_split_selection_side)
+        .key("diff-lines");
+    let cap = if view.show_all_inline_threads {
+        usize::MAX
+    } else {
+        INLINE_THREAD_CAP
+    };
+    let mut shown_threads = 0usize;
+    let mut show_all_added = false;
+    for (row_index, split_row) in split_rows(lines).iter().enumerate() {
+        if let Some(hunk) = split_row.hunk {
+            rendered = rendered.child(
+                row()
+                    .key(format!("diff-split-hunk-{row_index}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(3.0)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(hunk.text.clone())
+                            .font(k.ty.mono)
+                            .color(k.c.text_faint)
+                            .wrap_anywhere(),
+                    ),
+            );
+            continue;
+        }
+        let left_count = split_row
+            .left_index
+            .map_or(0, |index| inline.left_counts[index]);
+        let right_count = split_row
+            .right_index
+            .map_or(0, |index| inline.right_counts[index]);
+        let active = view.find.active.filter(|active| active.part == 0);
+        let left_hits = split_row
+            .left_index
+            .and_then(|index| find_lines.get(&index))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let right_hits = split_row
+            .right_index
+            .and_then(|index| find_lines.get(&index))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // A context row renders the same diff line in both panes. Key the active highlight on the
+        // left pane only, so `scroll_center_in` has exactly one target; the ring still marks it.
+        let left_active = active.filter(|active| split_row.left_index == Some(active.line));
+        let right_active = active.filter(|active| {
+            split_row.right_index == Some(active.line)
+                && split_row.left_index != split_row.right_index
+        });
+        let line_row = row()
+            .key(format!("diff-split-row-{row_index}"))
+            .w_full()
+            .items_start()
+            .child(split_side_row(
+                k,
+                path,
+                split_row.left,
+                view.selected_line,
+                left_count,
+                false,
+                !view.comments_hidden,
+                left_hits,
+                left_active,
+            ))
+            .child(el().w(1.0).h_full().fill(k.c.border_muted))
+            .child(split_side_row(
+                k,
+                path,
+                split_row.right,
+                view.selected_line,
+                right_count,
+                true,
+                !view.comments_hidden,
+                right_hits,
+                right_active,
+            ));
+        rendered = rendered.child(line_row);
+        if !view.comments_hidden
+            && let Some((side, line_no)) = split_row
+                .left
+                .and_then(|line| split_line_anchor(line, false))
+                .or_else(|| {
+                    split_row
+                        .right
+                        .and_then(|line| split_line_anchor(line, true))
+                })
+            && let Some(composer) = new_line_composer(view, path, side, line_no)
+        {
+            rendered = rendered.child(inline_composer_block(k, composer, compact));
+        }
+        let mut threads = Vec::new();
+        for index in &split_row.indices {
+            for thread in &inline.rows[*index] {
+                if !threads
+                    .iter()
+                    .any(|existing: &&PrThread| existing.id == thread.id)
+                {
+                    threads.push(*thread);
+                }
+            }
+        }
+        if threads.is_empty() {
+            continue;
+        }
+        let mut block = col()
+            .w_full()
+            .gap(4.0)
+            .py(2.0)
+            .key(format!("diff-inline-row-{row_index}"));
+        for thread in threads {
+            if shown_threads < cap {
+                block = block.child(inline_thread_card(k, view, thread, compact));
+                shown_threads += 1;
+            } else if !show_all_added {
+                block = block.child(inline_show_all(k, inline.total - shown_threads));
+                show_all_added = true;
+            }
+        }
+        rendered = rendered.child(block);
+    }
+    rendered
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_line(
+    k: &Kit,
+    line: &DiffLine,
+    selected_line: Option<DiffLineSelection>,
+    thread_count: usize,
+    sticky_hunks: bool,
+    comments_visible: bool,
+    find_hits: &[FindHit],
+    find_active: Option<FindAnchor>,
+) -> El {
+    if line.kind == DiffLineKind::Hunk {
+        let mut hunk = row().w_full().px(12.0).py(3.0).fill(k.c.layer_02);
+        if sticky_hunks {
+            hunk = hunk.sticky_top(0.0);
+        }
+        return hunk.child(
+            text(line.text.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .wrap_anywhere(),
+        );
+    }
+    let anchor = line_anchor(line);
+    let selected =
+        anchor.is_some_and(|(side, line)| selected_line == Some(DiffLineSelection { side, line }));
+    let (fill, fg, marker) = match line.kind {
+        DiffLineKind::Added => (k.c.success.fg.alpha(0.09), k.c.text_base, "+"),
+        DiffLineKind::Removed => (k.c.danger.fg.alpha(0.09), k.c.text_base, "−"),
+        _ => (Color::TRANSPARENT, k.c.text_muted, " "),
+    };
+    let indicator = if !comments_visible {
+        el().w(26.0)
+    } else if thread_count > 0 {
+        row()
+            .w(26.0)
+            .gap(2.0)
+            .center_y()
+            .child(icon_el(&icons::COMMENT, 11.0, k.c.icon_accent))
+            .child(if thread_count > 1 {
+                text(thread_count.to_string())
+                    .font(k.ty.small)
+                    .color(k.c.icon_accent)
+            } else {
+                el()
+            })
+    } else if let Some((side, line_no)) = anchor {
+        el().w(26.0)
+            .center_y()
+            .child(icon_el(
+                &icons::COMMENT,
+                11.0,
+                if selected {
+                    k.c.icon_accent.alpha(0.8)
+                } else {
+                    k.c.icon_faint.alpha(0.55)
+                },
+            ))
+            .key(format!(
+                "diff-line-comment-{}-{line_no}",
+                match side {
+                    CommentSide::Left => "left",
+                    CommentSide::Right => "right",
+                }
+            ))
+            .help(format!("Comment on line {line_no}"))
+    } else {
+        el().w(26.0)
+    };
+    // The gutter owns the line-comment action. The code column stays free of a press handler so
+    // a click places the text caret, Shift-click extends, and Cmd/Ctrl+A can take the document.
+    // The `diff-line-*` key stays on the gutter, so a line click still opens the composer.
+    let mut gutter = row()
+        .items_start()
+        .child(
+            text(line.old_no.map(|n| n.to_string()).unwrap_or_default())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .w(38.0)
+                .pr(6.0),
+        )
+        .child(
+            text(line.new_no.map(|n| n.to_string()).unwrap_or_default())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .w(38.0)
+                .pr(6.0),
+        )
+        .child(
+            text(marker)
+                .font(k.ty.mono)
+                .color(match line.kind {
+                    DiffLineKind::Added => k.c.success.fg,
+                    DiffLineKind::Removed => k.c.danger.fg,
+                    _ => k.c.text_faint,
+                })
+                .w(14.0),
+        )
+        .child(indicator);
+    if comments_visible && let Some((side, line_no)) = anchor {
+        gutter = k
+            .interactive(gutter)
+            .key(format!(
+                "diff-line-{}-{line_no}",
+                match side {
+                    CommentSide::Left => "left",
+                    CommentSide::Right => "right",
+                }
+            ))
+            .help(format!("Comment on line {line_no}"))
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                // Shift-click over the gutter still extends the code selection.
+                if tx.mods().shift {
+                    return;
+                }
+                s.start_diff_line_comment(side, line_no);
+            });
+    }
+    row()
+        .w_full()
+        .items_start()
+        .px(4.0)
+        .fill(if selected {
+            k.c.bg_accent.alpha(0.16)
+        } else {
+            fill
+        })
+        .child(gutter)
+        .child({
+            let mut code = text(selectable_line_text(&line.text))
+                .font(k.ty.mono)
+                .color(fg)
+                .wrap_anywhere()
+                .grow(1.0)
+                .selectable(true)
+                .selection_color(k.selection());
+            if !find_hits.is_empty() {
+                code = code.text_highlights(find_highlights(
+                    k,
+                    find_hits,
+                    find_active,
+                    "diff-find-hit",
+                ));
+            }
+            if let Some((side, line_no)) = anchor {
+                code = code.key(format!(
+                    "diff-code-{}-{line_no}",
+                    match side {
+                        CommentSide::Left => "left",
+                        CommentSide::Right => "right",
+                    }
+                ));
+            }
+            code
+        })
+}
+
+/// The row an added, removed or context line can receive a click on.
+fn line_anchor(line: &DiffLine) -> Option<(CommentSide, u32)> {
+    match line.kind {
+        DiffLineKind::Added => line.new_no.map(|line| (CommentSide::Right, line)),
+        DiffLineKind::Removed => line.old_no.map(|line| (CommentSide::Left, line)),
+        DiffLineKind::Context => line
+            .new_no
+            .map(|line| (CommentSide::Right, line))
+            .or_else(|| line.old_no.map(|line| (CommentSide::Left, line))),
+        DiffLineKind::Hunk => None,
+    }
+}
+
+/// The number shown in one pane: the old column uses old numbers, the new column new numbers.
+fn split_line_number(line: Option<&DiffLine>, new_side: bool) -> Option<u32> {
+    line.and_then(|line| if new_side { line.new_no } else { line.old_no })
+}
+
+/// The anchor for one pane of the side-by-side layout: the old column comments on left lines,
+/// the new column on right lines, so a context row never targets the wrong side.
+fn split_line_anchor(line: &DiffLine, new_side: bool) -> Option<(CommentSide, u32)> {
+    if new_side {
+        match line.kind {
+            DiffLineKind::Added | DiffLineKind::Context => {
+                line.new_no.map(|line| (CommentSide::Right, line))
+            }
+            DiffLineKind::Removed | DiffLineKind::Hunk => None,
+        }
+    } else {
+        match line.kind {
+            DiffLineKind::Removed | DiffLineKind::Context => {
+                line.old_no.map(|line| (CommentSide::Left, line))
+            }
+            DiffLineKind::Added | DiffLineKind::Hunk => None,
+        }
+    }
+}
+
+/// Line threads laid out once per render. `rows` holds only the card placement (under the last
+/// visible row of a range), while `counts` marks every row a thread covers so the gutter indicator
+/// stays faithful to multi-line ranges.
+pub(super) struct InlineLayout<'a> {
+    pub(super) rows: Vec<Vec<&'a PrThread>>,
+    counts: Vec<usize>,
+    left_counts: Vec<usize>,
+    right_counts: Vec<usize>,
+    orphans: Vec<&'a PrThread>,
+    total: usize,
+}
+
+/// Place a file's line threads against the rendered rows. The end of a multi-line range wins when
+/// it is on screen; otherwise the start, then the first visible covered row. Threads whose range
+/// is entirely outside the capped/truncated preview are returned as orphans for the panel.
+pub(super) fn inline_layout<'a>(threads: &'a [PrThread], lines: &[DiffLine]) -> InlineLayout<'a> {
+    let row_anchors: Vec<Vec<(CommentSide, u32)>> = lines
+        .iter()
+        .map(|line| {
+            let mut anchors = Vec::with_capacity(2);
+            match line.kind {
+                DiffLineKind::Added => {
+                    if let Some(number) = line.new_no {
+                        anchors.push((CommentSide::Right, number));
+                    }
+                }
+                DiffLineKind::Removed => {
+                    if let Some(number) = line.old_no {
+                        anchors.push((CommentSide::Left, number));
+                    }
+                }
+                DiffLineKind::Context => {
+                    if let Some(number) = line.new_no {
+                        anchors.push((CommentSide::Right, number));
+                    }
+                    if let Some(number) = line.old_no {
+                        anchors.push((CommentSide::Left, number));
+                    }
+                }
+                DiffLineKind::Hunk => {}
+            }
+            anchors
+        })
+        .collect();
+
+    let mut layout = InlineLayout {
+        rows: vec![Vec::new(); lines.len()],
+        counts: vec![0; lines.len()],
+        left_counts: vec![0; lines.len()],
+        right_counts: vec![0; lines.len()],
+        orphans: Vec::new(),
+        total: 0,
+    };
+
+    for thread in threads {
+        let Some((side, start, end)) = thread.anchor_range() else {
+            continue;
+        };
+        let mut first_covered = None;
+        let mut start_row = None;
+        let mut end_row = None;
+        for (index, anchors) in row_anchors.iter().enumerate() {
+            for (row_side, row_line) in anchors {
+                if *row_side == side && start <= *row_line && *row_line <= end {
+                    layout.counts[index] += 1;
+                    match side {
+                        CommentSide::Left => layout.left_counts[index] += 1,
+                        CommentSide::Right => layout.right_counts[index] += 1,
+                    }
+                    first_covered.get_or_insert(index);
+                    if *row_line == start {
+                        start_row = Some(index);
+                    }
+                    if *row_line == end {
+                        end_row = Some(index);
+                    }
+                }
+            }
+        }
+        let Some(first) = first_covered else {
+            layout.orphans.push(thread);
+            continue;
+        };
+        let target = end_row.or(start_row).unwrap_or(first);
+        layout.rows[target].push(thread);
+        layout.total += 1;
+    }
+
+    layout
+}
+
+/// A line thread under the code column. The spacer keeps the card clear of the old/new line
+/// numbers so the gutter stays aligned with the code above and below it.
+fn inline_thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El {
+    row()
+        .key(format!("diff-inline-{}", thread.id))
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .child(el().w(INLINE_INDENT).shrink())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .pr(4.0)
+                .pb(4.0)
+                .child(thread_card(k, view, thread, compact)),
+        )
+}
+
+fn inline_show_all(k: &Kit, remaining: usize) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .child(el().w(INLINE_INDENT).shrink())
+        .child(
+            text_action(
+                k,
+                &format!(
+                    "Show all {remaining} more line comment{}",
+                    if remaining == 1 { "" } else { "s" }
+                ),
+                k.c.icon_accent,
+                |s: &mut State| {
+                    if let Some(view) = &mut s.diff_view {
+                        view.show_all_inline_threads = true;
+                    }
+                },
+            )
+            .key("diff-inline-show-all")
+            .help("Expand every inline comment on this file"),
+        )
+}
+
+fn change_tone(change: &PrChange) -> Tone {
+    if change.added() {
+        Tone::Success
+    } else if change.deleted() {
+        Tone::Danger
+    } else if change.renamed() {
+        Tone::Warning
+    } else {
+        Tone::Accent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comments::{PrLinePosition, PrThreadContext};
+
+    fn line(kind: DiffLineKind, old: Option<u32>, new: Option<u32>) -> DiffLine {
+        DiffLine {
+            kind,
+            old_no: old,
+            new_no: new,
+            text: String::new(),
+        }
+    }
+
+    fn thread(id: i64, path: Option<&str>, side: CommentSide, start: u32, end: u32) -> PrThread {
+        let position = |line| {
+            Some(PrLinePosition {
+                line: Some(line),
+                offset: Some(1),
+            })
+        };
+        let context = path.map(|path| PrThreadContext {
+            file_path: Some(path.into()),
+            left_file_start: (side == CommentSide::Left)
+                .then(|| position(start))
+                .flatten(),
+            left_file_end: (side == CommentSide::Left).then(|| position(end)).flatten(),
+            right_file_start: (side == CommentSide::Right)
+                .then(|| position(start))
+                .flatten(),
+            right_file_end: (side == CommentSide::Right)
+                .then(|| position(end))
+                .flatten(),
+        });
+        PrThread {
+            id,
+            thread_context: context,
+            ..PrThread::default()
+        }
+    }
+
+    #[test]
+    fn inline_layout_places_ranges_under_their_last_visible_row() {
+        let lines = vec![
+            line(DiffLineKind::Hunk, None, None),
+            line(DiffLineKind::Context, Some(10), Some(20)),
+            line(DiffLineKind::Context, Some(11), Some(21)),
+            line(DiffLineKind::Added, None, Some(22)),
+            line(DiffLineKind::Removed, Some(12), None),
+            line(DiffLineKind::Context, Some(13), Some(23)),
+        ];
+        let threads = vec![
+            thread(1, Some("/src/Foo.cs"), CommentSide::Right, 20, 21),
+            thread(2, Some("/src/Foo.cs"), CommentSide::Left, 12, 12),
+            thread(3, Some("/src/Foo.cs"), CommentSide::Right, 23, 23),
+            thread(4, Some("/src/Foo.cs"), CommentSide::Right, 900, 901),
+            thread(5, Some("/src/Foo.cs"), CommentSide::Right, 0, 0),
+            PrThread {
+                id: 6,
+                ..PrThread::default()
+            },
+        ];
+        let layout = inline_layout(&threads, &lines);
+        assert_eq!(layout.total, 3);
+        assert_eq!(layout.orphans.len(), 1);
+        assert_eq!(layout.orphans[0].id, 4);
+        assert!(layout.rows[0].is_empty());
+        assert_eq!(
+            layout.rows[2]
+                .iter()
+                .map(|thread| thread.id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "a multi-line right thread lands under the end of its range"
+        );
+        assert_eq!(layout.counts[1], 1);
+        assert_eq!(layout.counts[2], 1);
+        assert_eq!(
+            layout.rows[4].len(),
+            1,
+            "left-side threads use removed rows"
+        );
+        assert_eq!(layout.rows[4][0].id, 2);
+        assert_eq!(layout.rows[5][0].id, 3);
+        assert_eq!(layout.counts[5], 1);
+        assert_eq!(layout.left_counts[4], 1);
+        assert_eq!(
+            layout.right_counts[4], 0,
+            "a left thread must not mark the new pane in split mode"
+        );
+        assert_eq!(layout.right_counts[5], 1);
+        assert_eq!(layout.left_counts[2], 0);
+        assert_eq!(
+            layout.counts[3], 0,
+            "right threads do not mark added rows above"
+        );
+    }
+
+    #[test]
+    fn inline_layout_falls_back_to_the_start_when_the_end_is_not_rendered() {
+        let lines = vec![
+            line(DiffLineKind::Context, Some(10), Some(20)),
+            line(DiffLineKind::Context, Some(11), Some(21)),
+        ];
+        let threads = vec![thread(1, Some("/src/Foo.cs"), CommentSide::Right, 20, 22)];
+        let layout = inline_layout(&threads, &lines);
+        assert_eq!(layout.total, 1);
+        assert_eq!(layout.rows[0][0].id, 1);
+        assert_eq!(layout.counts, vec![1, 1]);
+    }
+
+    #[test]
+    fn whole_file_split_rows_align_by_diff_and_fall_back_to_line_numbers() {
+        let diff = FileDiff {
+            lines: vec![
+                line(DiffLineKind::Hunk, None, None),
+                line(DiffLineKind::Context, Some(1), Some(1)),
+                line(DiffLineKind::Removed, Some(2), None),
+                line(DiffLineKind::Added, None, Some(2)),
+                line(DiffLineKind::Added, None, Some(3)),
+                line(DiffLineKind::Context, Some(3), Some(4)),
+                line(DiffLineKind::Context, Some(4), Some(5)),
+            ],
+            ..FileDiff::default()
+        };
+        let rows = whole_file_split_rows(Some(&diff), "a\nb\nc\nd\n", "a\nb\nc\nd\ne\n");
+        assert_eq!(
+            rows,
+            vec![
+                (Some(1), Some(1)),
+                (Some(2), Some(2)),
+                (None, Some(3)),
+                (Some(3), Some(4)),
+                (Some(4), Some(5)),
+            ],
+            "a removed line pairs with its added replacement and extra additions get blank Base cells"
+        );
+
+        assert_eq!(
+            whole_file_split_rows(None, "a\nb\n", "a\nb\nc\n"),
+            vec![(Some(1), Some(1)), (Some(2), Some(2)), (None, Some(3)),],
+            "without a trusted diff the columns pair equal line numbers"
+        );
+    }
+
+    #[test]
+    fn inline_layout_maps_left_threads_on_context_rows() {
+        let lines = vec![line(DiffLineKind::Context, Some(10), Some(20))];
+        let threads = vec![thread(1, Some("/src/Foo.cs"), CommentSide::Left, 10, 10)];
+        let layout = inline_layout(&threads, &lines);
+        assert_eq!(layout.total, 1);
+        assert_eq!(layout.counts[0], 1);
+        assert_eq!(layout.left_counts[0], 1);
+        assert_eq!(layout.right_counts[0], 0);
+        assert_eq!(layout.rows[0][0].id, 1);
+    }
+
+    #[test]
+    fn split_line_anchor_keeps_each_pane_on_its_own_side() {
+        let context = line(DiffLineKind::Context, Some(10), Some(20));
+        assert_eq!(
+            split_line_anchor(&context, false),
+            Some((CommentSide::Left, 10))
+        );
+        assert_eq!(
+            split_line_anchor(&context, true),
+            Some((CommentSide::Right, 20))
+        );
+
+        assert_eq!(split_line_number(Some(&context), false), Some(10));
+        assert_eq!(split_line_number(Some(&context), true), Some(20));
+
+        let added = line(DiffLineKind::Added, None, Some(21));
+        assert_eq!(split_line_anchor(&added, false), None);
+        assert_eq!(
+            split_line_anchor(&added, true),
+            Some((CommentSide::Right, 21))
+        );
+        assert_eq!(split_line_number(Some(&added), false), None);
+        assert_eq!(
+            split_line_number(Some(&added), true),
+            Some(21),
+            "the new pane shows the added line's new number"
+        );
+
+        let removed = line(DiffLineKind::Removed, Some(11), None);
+        assert_eq!(
+            split_line_anchor(&removed, false),
+            Some((CommentSide::Left, 11))
+        );
+        assert_eq!(split_line_anchor(&removed, true), None);
+        assert_eq!(
+            split_line_number(Some(&removed), false),
+            Some(11),
+            "the old pane shows the removed line's old number"
+        );
+        assert_eq!(split_line_number(Some(&removed), true), None);
+    }
+}

@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the v prefix (must match Cargo.toml)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ -z "$version" ]]; then
+            echo "::error::Could not read the package version from Cargo.toml."
+            exit 1
+          fi
+
+          lock_version="$(awk '
+            /^name = "devbridge"$/ { found = 1; next }
+            found && /^version = / {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.lock)"
+          if [[ "$lock_version" != "$version" ]]; then
+            echo "::error::Cargo.lock has devbridge ${lock_version:-<missing>} but Cargo.toml has $version. Run 'cargo check' and commit the updated Cargo.lock."
+            exit 1
+          fi
+
+          case "$EVENT_NAME" in
+            push)
+              if [[ "$REF_TYPE" != "tag" ]]; then
+                echo "::error::Release pushes must be tags, not $REF_TYPE '$REF_NAME'."
+                exit 1
+              fi
+              tag="$REF_NAME"
+              expected="v$version"
+              if [[ "$tag" != "$expected" ]]; then
+                echo "::error::Release tag '$tag' does not match Cargo.toml version '$version' (expected '$expected')."
+                exit 1
+              fi
+              ;;
+            workflow_dispatch)
+              requested="$(printf '%s' "${INPUT_VERSION:-}" | tr -d '[:space:]')"
+              if [[ -z "$requested" ]]; then
+                echo "::error::workflow_dispatch requires a version input."
+                exit 1
+              fi
+              if [[ "$requested" != "$version" ]]; then
+                echo "::error::Requested version '$requested' does not match Cargo.toml version '$version'."
+                exit 1
+              fi
+              tag="v$version"
+              ;;
+            *)
+              echo "::error::Unsupported release trigger '$EVENT_NAME'."
+              exit 1
+              ;;
+          esac
+
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release metadata"
+            echo "- Version: \`$version\`"
+            echo "- Tag: \`$tag\`"
+            echo "- Prerelease: \`$prerelease\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: Package macOS arm64
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Build release
+        shell: bash
+        run: cargo build --release --locked
+
+      - name: Package app bundle and zip
+        shell: bash
+        env:
+          DEBRIDGE_VERSION: ${{ needs.prepare.outputs.version }}
+          DEBRIDGE_BUILD: ${{ github.run_number }}
+          DEBRIDGE_SKIP_BUILD: "1"
+        run: ./scripts/package-macos.sh
+
+      - name: Upload macOS zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/DevBridge-${{ needs.prepare.outputs.version }}-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  windows:
+    name: Package Windows x64
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Build release
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Package portable zip
+        shell: pwsh
+        env:
+          DEBRIDGE_VERSION: ${{ needs.prepare.outputs.version }}
+          DEBRIDGE_SKIP_BUILD: "1"
+        run: ./scripts/package-windows.ps1
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          DEBRIDGE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/package-windows-installer.ps1
+
+      - name: Upload Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/DevBridge-${{ needs.prepare.outputs.version }}-windows-x64.zip
+            dist/DevBridge-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    name: Create GitHub release
+    needs: [prepare, macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "*"
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mac="DevBridge-${VERSION}-macos-arm64.zip"
+          win="DevBridge-${VERSION}-windows-x64.zip"
+          win_setup="DevBridge-${VERSION}-windows-x64-setup.exe"
+          for asset in "$mac" "$win" "$win_setup"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "::error::Missing release asset '$asset' in the downloaded artifacts."
+              exit 1
+            fi
+          done
+          sha256sum "$mac" "$win" "$win_setup" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update release
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          mac="DevBridge-${VERSION}-macos-arm64.zip"
+          win="DevBridge-${VERSION}-windows-x64.zip"
+          win_setup="DevBridge-${VERSION}-windows-x64-setup.exe"
+
+          notes="$(cat <<'EOF'
+          DevBridge __VERSION__ for Apple silicon and 64-bit Windows.
+
+          ## macOS
+
+          1. Download `DevBridge-__VERSION__-macos-arm64.zip` and unzip it.
+          2. Move `DevBridge.app` to Applications.
+          3. This build is unsigned and not notarized. On first launch, right-click the app and choose Open, or run `xattr -dr com.apple.quarantine /Applications/DevBridge.app`.
+          4. Requires macOS 13 or newer.
+
+          ## Windows
+
+          **Installer:** download `DevBridge-__VERSION__-windows-x64-setup.exe` and run it. It installs per user, creates Start Menu and optional desktop shortcuts, and registers the `devbridge://` link scheme.
+
+          **Portable:** download `DevBridge-__VERSION__-windows-x64.zip` and unzip it to a permanent folder, then run `DevBridge.exe`.
+
+          The Windows build is unsigned. If SmartScreen warns, choose **More info** → **Run anyway** only after verifying the checksum. Requires 64-bit Windows 10 or newer.
+
+          ## Sign in
+
+          Use the Azure CLI (`az login`) or save a personal access token in **Settings → Connections**.
+
+          Verify the downloads against `SHA256SUMS.txt`:
+
+          ```sh
+          shasum -a 256 -c SHA256SUMS.txt
+          ```
+
+          DevBridge reads Azure DevOps through its REST API. OAuth tokens stay in memory; a saved personal access token stays in the OS credential store.
+          EOF
+          )"
+          notes="${notes//__VERSION__/$VERSION}"
+
+          if [[ "$PRERELEASE" == "true" ]]; then
+            release_flags=(--prerelease=true --latest=false)
+          else
+            release_flags=(--prerelease=false --latest=true)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber and updating metadata."
+            gh release upload "$TAG" "$mac" "$win" "$win_setup" SHA256SUMS.txt --clobber
+            gh release edit "$TAG" \
+              --draft=false \
+              --title "DevBridge $VERSION" \
+              "${release_flags[@]}"
+          else
+            create_args=(
+              release create "$TAG" "$mac" "$win" "$win_setup" SHA256SUMS.txt
+              --title "DevBridge $VERSION"
+              --notes "$notes"
+              --generate-notes
+              "${release_flags[@]}"
+            )
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              create_args+=(--target "$GITHUB_SHA")
+            else
+              create_args+=(--verify-tag)
+            fi
+            gh "${create_args[@]}"
+          fi

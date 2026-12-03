@@ -1,0 +1,1306 @@
+//! Shared visual pieces: cards, badges, avatars, section titles and empty states.
+
+use rune::{Color, El, Icon, TextHighlight, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune_kit::syntax::{SyntaxTheme, highlight, lang_for_path};
+use rune_kit::{Button, ButtonVariant, Kit, Spinner};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::find::{FindAnchor, FindHit};
+use crate::icons;
+use crate::model::{PipelineRun, Project, PullRequest, external_web_url};
+use crate::state::{Screen, State};
+
+/// The hit target for an inline icon or text action inside a row or card header.
+pub const INLINE_TARGET: f32 = 20.0;
+
+/// Open a link outside DevBridge. Azure DevOps links carry the browser override so the macOS
+/// link router cannot hand them straight back to the app; other links pass through unchanged.
+pub fn open_external(tx: &mut Tx, url: &str) {
+    let _ = tx.open_url(&external_web_url(url));
+}
+
+/// The official Azure CLI installation guide, not the `aka.ms/installazurecli` install script.
+pub fn azure_cli_install_url() -> &'static str {
+    if cfg!(windows) {
+        "https://learn.microsoft.com/cli/azure/install-azure-cli-windows"
+    } else if cfg!(target_os = "macos") {
+        "https://learn.microsoft.com/cli/azure/install-azure-cli-macos"
+    } else {
+        "https://learn.microsoft.com/cli/azure/install-azure-cli-linux"
+    }
+}
+
+/// The Azure DevOps personal-access-token page for a known organization, or the official guide
+/// when the user has not entered one yet.
+pub fn azure_tokens_url(s: &State) -> String {
+    let org = s.orgs.first().map(|org| org.url.clone()).or_else(|| {
+        s.env
+            .default_org
+            .as_deref()
+            .and_then(|url| crate::az::normalize_org(url).ok())
+            .map(|org| org.url)
+    });
+    org.map(|url| format!("{}/_usersSettings/tokens", url.trim_end_matches('/')))
+        .unwrap_or_else(|| {
+            "https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate"
+                .into()
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Accent,
+    Success,
+    Danger,
+    Warning,
+    Info,
+    Muted,
+}
+
+pub fn tone_fg(k: &Kit, tone: Tone) -> Color {
+    match tone {
+        Tone::Accent => k.c.icon_accent,
+        Tone::Success => k.c.success.fg,
+        Tone::Danger => k.c.danger.fg,
+        Tone::Warning => k.c.warning.fg,
+        Tone::Info => k.c.info.fg,
+        Tone::Muted => k.c.text_muted,
+    }
+}
+
+pub fn ts(size: f32, weight: f32, line: f32) -> TextStyle {
+    TextStyle::new(size, weight).lh(line)
+}
+
+pub fn headline(k: &Kit) -> TextStyle {
+    let _ = k;
+    ts(28.0, 600.0, 34.0)
+}
+
+pub fn section(k: &Kit) -> TextStyle {
+    let _ = k;
+    ts(10.5, 600.0, 14.0)
+}
+
+/// The title over a sub-page's content (a repository's pull requests, a pipeline run), and modals.
+pub fn subpage(k: &Kit) -> TextStyle {
+    let _ = k;
+    ts(18.0, 600.0, 24.0)
+}
+
+pub fn small(k: &Kit) -> TextStyle {
+    k.ty.caption()
+}
+
+pub fn card_title(k: &Kit, label: &str) -> El {
+    text(label).font(ts(14.0, 600.0, 20.0)).color(k.c.text_base)
+}
+
+/// The shared container for a row of [`pill_tab`] controls.
+pub fn segmented(k: &Kit) -> El {
+    row()
+        .padding(3.0)
+        .gap(2.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_02)
+}
+
+/// A tighter segmented container for one-line browser and view headers. It uses the same
+/// surface tokens as [`segmented`] but leaves room for the compact control height.
+pub fn segmented_compact(k: &Kit) -> El {
+    row()
+        .padding(1.0)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+}
+
+pub fn card(k: &Kit) -> El {
+    col()
+        .fill(k.c.bg_base)
+        .radius(k.radius.lg)
+        .border(1.0, k.c.border_base)
+}
+
+pub fn padded_card(k: &Kit) -> El {
+    card(k).padding(16.0).gap(12.0)
+}
+
+pub fn section_label(k: &Kit, label: &str) -> El {
+    text(label.to_uppercase())
+        .font(section(k))
+        .color(k.c.text_faint)
+}
+
+/// Make a read-only text element selectable with the same highlight as the kit's fields. Apply
+/// it only to plain labels and values: interactive children keep their own press handling, and
+/// selection never changes layout or truncation.
+pub fn selectable_text(k: &Kit, el: El) -> El {
+    el.selectable(true).selection_color(k.selection())
+}
+
+/// A section label that can be selected and copied, for detail cards whose values are already
+/// selectable.
+pub fn selectable_section_label(k: &Kit, label: &str) -> El {
+    selectable_text(k, section_label(k, label))
+}
+
+pub fn icon_el(i: &'static Icon, size: f32, c: Color) -> El {
+    icon(i, size).color(c)
+}
+
+/// A rounded tile behind a row or empty-state icon. The radius follows the tile size so the
+/// 22–28 point row tiles and the 38–44 point feature tiles share one shape family.
+pub fn icon_tile(size: f32, i: &'static Icon, icon_size: f32, fg: Color, fill: Color) -> El {
+    el().size(size, size)
+        .radius((size * 0.28).round())
+        .center()
+        .fill(fill)
+        .child(icon_el(i, icon_size, fg))
+}
+
+pub fn dot(k: &Kit, tone: Tone, size: f32) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .fill(tone_fg(k, tone))
+}
+
+pub fn badge(k: &Kit, label: impl AsRef<str>, tone: Tone) -> El {
+    badge_label(k, label, tone, false)
+}
+
+/// A [`badge`] whose label is selectable and copyable. Use it for status, merge and vote badges
+/// in read-only detail text; the fixed badge height keeps selection from moving the row.
+pub fn selectable_badge(k: &Kit, label: impl AsRef<str>, tone: Tone) -> El {
+    badge_label(k, label, tone, true)
+}
+
+fn badge_label(k: &Kit, label: impl AsRef<str>, tone: Tone, selectable: bool) -> El {
+    let fg = tone_fg(k, tone);
+    let mut label_el = text(label.as_ref()).font(k.ty.small_medium).color(fg);
+    if selectable {
+        label_el = selectable_text(k, label_el);
+    }
+    row()
+        .h(20.0)
+        .px(7.0)
+        .gap(5.0)
+        .center()
+        .radius(k.radius.sm + 2.0)
+        .fill(fg.alpha(0.13))
+        .child(label_el)
+}
+
+pub fn avatar(k: &Kit, initials: impl AsRef<str>, size: f32, tone: Tone) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(tone_fg(k, tone).alpha(0.16))
+        .child(
+            text(initials.as_ref())
+                .font(ts(size * 0.38, 600.0, size * 0.38 + 2.0))
+                .color(tone_fg(k, tone)),
+        )
+}
+
+pub fn divider(k: &Kit) -> El {
+    el().w_full().h(1.0).fill(k.c.border_muted)
+}
+
+/// The fill of the selected row in a list: a single accent tint everywhere.
+pub fn selection_fill(k: &Kit) -> Color {
+    k.c.bg_accent.alpha(0.08)
+}
+
+/// A vertically navigable list of rows: Up/Down rove between its focusable descendants and
+/// Return presses the focused row, as in a native source list.
+pub fn focus_list(el: El, label: &str) -> El {
+    el.role("list").label(label).focus_group()
+}
+
+/// The stronger fill shown while a dragged sidebar item hovers another drop target.
+pub fn drop_target_fill(k: &Kit) -> Color {
+    k.c.bg_accent.alpha(0.16)
+}
+
+/// A 20 point hit target around an inline icon, with the same hover and tooltip as an
+/// [`IconButton`](rune_kit::IconButton).
+pub fn icon_action<S: 'static>(
+    k: &Kit,
+    i: &'static Icon,
+    size: f32,
+    color: Color,
+    help: &str,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    k.interactive(
+        el().size(INLINE_TARGET, INLINE_TARGET)
+            .center()
+            .radius(k.radius.sm)
+            .child(icon_el(i, size, color)),
+    )
+    .help(help)
+    .on_press(on_press)
+}
+
+/// A compact text action with a hover surface, for inline links such as "Select all".
+pub fn text_action<S: 'static>(
+    k: &Kit,
+    label: &str,
+    color: Color,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    k.interactive(
+        row()
+            .h(INLINE_TARGET)
+            .px(6.0)
+            .center()
+            .radius(k.radius.sm)
+            .child(text(label).font(k.ty.small_medium).color(color)),
+    )
+    .on_press(on_press)
+}
+
+/// [`text_action`] for an action that needs the transaction, such as opening a URL.
+pub fn text_action_tx<S: 'static>(
+    k: &Kit,
+    label: &str,
+    color: Color,
+    on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+) -> El {
+    k.interactive(
+        row()
+            .h(INLINE_TARGET)
+            .px(6.0)
+            .center()
+            .radius(k.radius.sm)
+            .child(text(label).font(k.ty.small_medium).color(color)),
+    )
+    .on_press_tx(on_press)
+}
+
+pub fn checkbox(k: &Kit, on: bool) -> El {
+    el().size(17.0, 17.0)
+        .radius(5.0)
+        .center()
+        .border(
+            1.0,
+            if on {
+                k.c.border_active
+            } else {
+                k.c.border_strong
+            },
+        )
+        .fill(if on {
+            k.c.bg_accent
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(if on {
+            icon(&icons::CHECK, 12.0).color(k.c.text_contrast)
+        } else {
+            el()
+        })
+}
+
+/// A project row shared by onboarding and the add-organization modal.
+pub fn project_option<S: 'static>(
+    k: &Kit,
+    project: &Project,
+    chosen: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let name = project.name.clone();
+    let visibility = if project.visibility.is_empty() {
+        String::new()
+    } else {
+        let mut chars = project.visibility.chars();
+        let first = chars.next().unwrap_or_default();
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    };
+    let description = if project.description.is_empty() {
+        visibility.clone()
+    } else {
+        project.description.clone()
+    };
+    k.interactive(
+        row()
+            .w_full()
+            .h(50.0)
+            .px(9.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.md)
+            .border(
+                1.0,
+                if chosen {
+                    k.c.border_active.alpha(0.45)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .fill(if chosen {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(checkbox(k, chosen))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(
+                        text(description)
+                            .font(small(k))
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .child(text(visibility).font(k.ty.small).color(k.c.text_faint)),
+    )
+    .key(format!("project-{name}"))
+    .on_press(on_press)
+}
+
+/// The height of a project list viewport: as tall as its rows, up to 300 points.
+pub fn project_list_height(rows: usize) -> f32 {
+    let gaps = 2.0 * rows.saturating_sub(1) as f32;
+    (rows as f32 * 50.0 + gaps).clamp(52.0, 300.0)
+}
+
+pub fn chip<S: 'static>(
+    k: &Kit,
+    label: impl Into<String>,
+    selected: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let base = row()
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(13.0)
+        .gap(6.0)
+        .border(
+            1.0,
+            if selected {
+                k.c.border_active
+            } else {
+                k.c.border_base
+            },
+        )
+        .fill(if selected {
+            k.c.bg_accent.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(text(label).font(k.ty.small_medium).color(if selected {
+            k.c.text_accent
+        } else {
+            k.c.text_muted
+        }))
+        .on_press(on_press);
+    k.interactive(base)
+}
+
+/// A compact mutually exclusive choice for a [`segmented_compact`] group. It uses the same
+/// selected surface tokens as [`pill_tab`] but takes an explicit stable key and carries no count,
+/// so compact view controls can keep their test keys without inventing another visual style.
+pub fn segment_button<S: 'static>(
+    k: &Kit,
+    label: impl Into<String>,
+    selected: bool,
+    key: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let base = row()
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(k.radius.sm + 2.0)
+        .fill(if selected {
+            k.c.bg_base
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(text(label).font(k.ty.small_medium).color(if selected {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        }))
+        .key(key);
+    let press = Rc::new(on_press);
+    let pointer = press.clone();
+    let key_press = press.clone();
+    k.interactive(base)
+        .focusable(true)
+        .role("tab")
+        .on_press(move |s: &mut S| pointer(s))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        })
+}
+
+/// A compact mutually exclusive choice with a leading icon. Wide headers keep the short label;
+/// compact headers drop it and rely on the tooltip while preserving the same key.
+pub fn segment_icon_button<S: 'static>(
+    k: &Kit,
+    glyph: &'static Icon,
+    label: impl Into<String>,
+    show_label: bool,
+    selected: bool,
+    key: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let fg = if selected {
+        k.c.text_base
+    } else {
+        k.c.text_muted
+    };
+    let mut base = row()
+        .h(24.0)
+        .px(if show_label { 8.0 } else { 6.0 })
+        .center()
+        .gap(4.0)
+        .radius(k.radius.sm + 2.0)
+        .fill(if selected {
+            k.c.bg_base
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(icon(glyph, 11.0).color(fg));
+    if show_label {
+        base = base.child(text(label).font(k.ty.small_medium).color(fg));
+    }
+    k.interactive(base.key(key)).on_press(on_press)
+}
+
+/// A standalone on/off chip sized to match [`segment_button`] in a compact header.
+pub fn chip_compact<S: 'static>(
+    k: &Kit,
+    label: impl Into<String>,
+    selected: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let base = row()
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(k.radius.sm + 2.0)
+        .border(
+            1.0,
+            if selected {
+                k.c.border_active
+            } else {
+                k.c.border_base
+            },
+        )
+        .fill(if selected {
+            k.c.bg_accent.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(text(label).font(k.ty.small_medium).color(if selected {
+            k.c.text_accent
+        } else {
+            k.c.text_muted
+        }))
+        .on_press(on_press);
+    k.interactive(base)
+}
+
+pub fn pill_tab<S: 'static>(
+    k: &Kit,
+    label: impl Into<String>,
+    count: Option<usize>,
+    selected: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let key = format!("tab-{label}");
+    let mut node = row()
+        .h(32.0)
+        .px(12.0)
+        .gap(7.0)
+        .center()
+        .radius(k.radius.md)
+        .fill(if selected {
+            k.c.bg_base
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(text(label).font(k.ty.ui_medium).color(if selected {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        }));
+    if let Some(count) = count {
+        node = node.child(
+            text(count.to_string())
+                .font(k.ty.small_medium)
+                .color(if selected {
+                    k.c.text_faint
+                } else {
+                    k.c.text_faint.alpha(0.8)
+                }),
+        );
+    }
+    k.interactive(node).on_press(on_press).key(key)
+}
+
+/// The page-aligned container for a row of [`page_tab`] controls. A single hairline under the
+/// whole strip ties the tabs to the table grid instead of making them a floating capsule.
+pub fn page_tab_strip(k: &Kit) -> El {
+    row()
+        .w_full()
+        .gap(2.0)
+        .items_end()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+}
+
+/// A page-level tab with a text label, an optional count and a bottom active indicator. It stays
+/// in the page flow at the full content width and is lighter than the filled [`pill_tab`] capsule.
+pub fn page_tab<S: 'static>(
+    k: &Kit,
+    label: impl Into<String>,
+    count: Option<usize>,
+    selected: bool,
+    key: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let key = key.into();
+    let accessible = count.map_or_else(|| label.clone(), |count| format!("{label}, {count}"));
+    let activate = Rc::new(on_press);
+    let key_press = Rc::clone(&activate);
+    let pointer = Rc::clone(&activate);
+    let mut node = row()
+        .h(30.0)
+        .px(10.0)
+        .gap(6.0)
+        .center()
+        .radius(k.radius.sm)
+        .border_sides(
+            [0.0, 0.0, 2.0, 0.0],
+            if selected {
+                k.c.bg_accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(
+            text(label.clone())
+                .font(k.ty.text_xsmall_medium)
+                .color(if selected {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                }),
+        );
+    if let Some(count) = count {
+        node = node.child(
+            text(count.to_string())
+                .font(k.ty.small_medium)
+                .color(if selected {
+                    k.c.text_faint
+                } else {
+                    k.c.text_faint.alpha(0.8)
+                })
+                .key(format!("{key}-count")),
+        );
+    }
+    let node = node
+        .key(key.clone())
+        .label(accessible)
+        .focusable(true)
+        .role("tab")
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut Tx| {
+            if matches!(ev.key, rune::Key::Enter) {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        });
+    k.interactive(node).on_press(move |s: &mut S| pointer(s))
+}
+
+pub fn nav_row<S: 'static>(
+    k: &Kit,
+    i: &'static Icon,
+    label: &str,
+    selected: bool,
+    shortcut: Option<&str>,
+    trailing: Option<El>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let fg = if selected {
+        k.c.text_base
+    } else {
+        k.c.text_muted
+    };
+    let mut row = row()
+        .h(34.0)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(if selected {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .key(format!("nav-{label}"))
+        .child(icon_el(
+            i,
+            16.0,
+            if selected {
+                k.c.icon_accent
+            } else {
+                k.c.icon_muted
+            },
+        ))
+        .child(text(label).font(k.ty.ui_medium).color(fg).grow(1.0));
+    if let Some(shortcut) = shortcut {
+        row = row.child(text(shortcut).font(k.ty.small).color(k.c.text_faint));
+    }
+    if let Some(trailing) = trailing {
+        row = row.child(trailing);
+    }
+    let press = Rc::new(on_press);
+    let pointer = press.clone();
+    let key_press = press.clone();
+    k.interactive(row)
+        .focusable(true)
+        .role("link")
+        .on_press(move |s: &mut S| pointer(s))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        })
+}
+
+pub fn empty_state(
+    k: &Kit,
+    i: &'static Icon,
+    title: &str,
+    description: &str,
+    action: Option<El>,
+) -> El {
+    let mut node = col()
+        .w_full()
+        .padding(40.0)
+        .gap(10.0)
+        .center()
+        .child(icon_tile(44.0, i, 22.0, k.c.icon_muted, k.c.layer_02))
+        .child(text(title).font(ts(15.0, 600.0, 20.0)).color(k.c.text_base))
+        .child(
+            text(description)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .max_w(380.0)
+                .center()
+                .wrap(),
+        );
+    if let Some(action) = action {
+        node = node.child(action.pt(6.0));
+    }
+    node
+}
+
+pub fn loading_state(k: &Kit, label: &str) -> El {
+    card(k).child(
+        row()
+            .w_full()
+            .padding(20.0)
+            .gap(12.0)
+            .center_y()
+            .child(Spinner::new().size(16.0).color(k.c.icon_accent).build(k))
+            .child(text(label).font(k.ty.ui).color(k.c.text_muted)),
+    )
+}
+
+/// A changed-line marker in a source preview. Added lines belong to the pull-request source
+/// side; removed lines belong to the base side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLineMark {
+    Added,
+    Removed,
+}
+
+/// A zero-width space stands in for an empty source line. Empty texts have no selectable range,
+/// so without it a copied block would silently lose its blank lines. Copy handlers turn the
+/// sentinel back into an empty line. Shared by the source previews and the diff code column.
+pub(crate) const EMPTY_SOURCE_LINE: &str = "\u{200B}";
+
+/// Restores blank lines in text copied from selectable source rows. Returns `None` when the
+/// selection has no sentinel, so callers can fall back to Rune's drawn-text copy.
+pub(crate) fn copy_with_blank_lines(text: &str) -> Option<String> {
+    text.contains(EMPTY_SOURCE_LINE).then(|| {
+        text.split('\n')
+            .map(|line| if line == EMPTY_SOURCE_LINE { "" } else { line })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+/// The drawn text for one selectable source/diff line. An empty line draws a zero-width sentinel
+/// so it stays in the selection; [`copy_with_blank_lines`] removes it from the copied text.
+pub(crate) fn selectable_line_text(text: &str) -> String {
+    if text.is_empty() {
+        EMPTY_SOURCE_LINE.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Find hits for a source preview, keyed by zero-based rendered line. The active match carries the
+/// only keyed highlight, so `Tx::scroll_center_in` has exactly one target even when a split view
+/// renders the same context line twice.
+pub(crate) struct SourceFind<'a> {
+    pub hits: &'a HashMap<usize, Vec<FindHit>>,
+    pub active: Option<FindAnchor>,
+    pub key_prefix: &'a str,
+}
+
+/// Paint-only highlights for one rendered line. Every match gets a normal tint; the active match
+/// gets a stronger fill and an inset ring. Only the active range is keyed.
+pub(crate) fn find_highlights(
+    k: &Kit,
+    hits: &[FindHit],
+    active: Option<FindAnchor>,
+    key_prefix: &str,
+) -> Vec<TextHighlight> {
+    let bg = if k.dark {
+        k.alpha(k.c.warning.icon, 0.30)
+    } else {
+        k.alpha(k.c.warning.icon, 0.38)
+    };
+    let active_bg = if k.dark {
+        k.alpha(k.c.warning.icon, 0.48)
+    } else {
+        k.alpha(k.c.warning.icon, 0.56)
+    };
+    hits.iter()
+        .map(|hit| {
+            let is_active = active.is_some_and(|active| {
+                active.part == hit.part && active.line == hit.line && active.start == hit.start
+            });
+            if is_active {
+                TextHighlight::new(hit.start..hit.end, active_bg)
+                    .ring(k.c.warning.icon, 1.2)
+                    .key(hit.key(key_prefix))
+            } else {
+                TextHighlight::new(hit.start..hit.end, bg)
+            }
+        })
+        .collect()
+}
+
+/// Paint the filter queries over every text in an already-built result subtree. Page filters and
+/// their local companions use this after filtering, so the same query drives both visibility and
+/// highlighting. Text fields are skipped by the runtime, so filter inputs keep their own caret.
+///
+/// The first match also carries a stable key. Runtime tests can then prove that a filtered surface
+/// actually painted a match, not merely removed non-matching rows. Only the first range of the
+/// first matching text is keyed, so one call paints at most one keyed highlight.
+pub(crate) fn highlight_filter_matches(el: El, k: &Kit, queries: &[&str], first_key: &str) -> El {
+    let mut queries: Vec<&str> = queries
+        .iter()
+        .map(|query| query.trim())
+        .filter(|query| !query.is_empty())
+        .collect();
+    if queries.is_empty() {
+        return el;
+    }
+    queries.sort_unstable();
+    queries.dedup();
+    let bg = if k.dark {
+        k.alpha(k.c.warning.icon, 0.28)
+    } else {
+        k.alpha(k.c.warning.icon, 0.34)
+    };
+    let key = first_key.to_string();
+    let mut keyed = false;
+    el.highlight_texts(move |text| {
+        crate::find::filter_ranges(text, &queries)
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| {
+                let mut highlight = TextHighlight::new(range, bg);
+                if !keyed && index == 0 {
+                    highlight = highlight.key(key.clone());
+                    keyed = true;
+                }
+                highlight
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+/// Numbered, syntax-highlighted source rows shared by the repository explorer and the diff
+/// viewer's whole-file view. The rows form one text-selection group: dragging or Shift-clicking
+/// across lines selects source in order, and Cmd/Ctrl+A then Cmd/Ctrl+C copies it with line
+/// breaks while the line-number gutter stays out of the copy. Callers own the surrounding banner
+/// and scroll viewport (and the stable `.key(...)` used by UI tests). The preview is capped at
+/// [`crate::explorer::MAX_PREVIEW_LINES`]; the returned flag says more lines were omitted.
+pub fn source_text_lines(k: &Kit, path: &str, source: &str) -> (El, bool) {
+    source_text_lines_with(k, path, source, false, "", |_| None)
+}
+
+/// [`source_text_lines`] with a reserved changed-line gutter. The marker closure is consulted in
+/// line order, so callers can keep a cursor instead of building a per-frame lookup table. Marked
+/// rows reuse the unified diff's success/danger tint and `+`/`−` gutter marker; only marked rows
+/// receive a stable `key_prefix + line` key. Syntax spans and the preview cap are unchanged.
+pub fn source_text_lines_with(
+    k: &Kit,
+    path: &str,
+    source: &str,
+    show_gutter: bool,
+    key_prefix: &str,
+    mark: impl FnMut(u32) -> Option<SourceLineMark>,
+) -> (El, bool) {
+    source_text_lines_with_annotations(
+        k,
+        path,
+        source,
+        show_gutter,
+        key_prefix,
+        mark,
+        |_| None,
+        None,
+    )
+}
+
+/// [`source_text_lines_with`] with optional elements rendered after a source line. The annotation
+/// closure is called in line order, which lets the diff's whole-file view place line threads under
+/// their exact rows without building a second copy of the file.
+#[allow(clippy::too_many_arguments)]
+pub fn source_text_lines_with_annotations(
+    k: &Kit,
+    path: &str,
+    source: &str,
+    show_gutter: bool,
+    key_prefix: &str,
+    mut mark: impl FnMut(u32) -> Option<SourceLineMark>,
+    mut annotation: impl FnMut(u32) -> Option<El>,
+    find: Option<&SourceFind<'_>>,
+) -> (El, bool) {
+    let (preview, truncated) = crate::explorer::preview_slice(source);
+    let highlighted = highlight(lang_for_path(path), preview);
+    let theme = SyntaxTheme::from_kit(k);
+    let spans = theme.spans(&highlighted, 0);
+    // Every rendered line is one selectable text in a single group, so a drag or Shift-click
+    // across rows selects source in order and Cmd/Ctrl+A copies the visible file. Line numbers
+    // and the changed-line gutter stay non-selectable and are skipped by the copy. A blank line
+    // draws a zero-width space so it still has a selectable range; the group's copy closure
+    // turns that sentinel back into an empty line.
+    let mut lines = col()
+        .w_full()
+        .gap(0.0)
+        .py(6.0)
+        .selection_group(true)
+        .selection_copy(|selection| copy_with_blank_lines(selection.text()));
+    let mut offset = 0usize;
+    let mut span_cursor = 0usize;
+    for (index, raw) in preview.split_inclusive('\n').enumerate() {
+        let line_start = offset;
+        offset += raw.len();
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let (mut display, clip_end) = crate::find::preview_line_text(line);
+        let line_spans =
+            spans_for_line(&spans, &mut span_cursor, line_start, line_start + clip_end);
+        if display.is_empty() {
+            // An empty text has no selectable range. The sentinel keeps this row in the
+            // selection and is removed when the group is copied.
+            display.push_str(EMPTY_SOURCE_LINE);
+        }
+        let line_no = index as u32 + 1;
+        let mut line_row = row().w_full().min_h(18.0).items_start().px(4.0).child(
+            text(line_no.to_string())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .w(42.0)
+                .pr(8.0),
+        );
+        if show_gutter {
+            let mark = mark(line_no);
+            let (glyph, color) = match mark {
+                Some(SourceLineMark::Added) => ("+", k.c.success.fg),
+                Some(SourceLineMark::Removed) => ("−", k.c.danger.fg),
+                None => ("", k.c.text_faint),
+            };
+            if mark.is_some() {
+                line_row = line_row
+                    .fill(color.alpha(0.09))
+                    .key(format!("{key_prefix}{line_no}"));
+            }
+            line_row = line_row.child(text(glyph).font(k.ty.mono).color(color).w(14.0));
+        }
+        let mut code = rich(display, line_spans)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .grow(1.0)
+            .selectable(true)
+            .selection_color(k.selection());
+        if let Some(find) = find
+            && let Some(hits) = find.hits.get(&index)
+        {
+            code = code.text_highlights(find_highlights(k, hits, find.active, find.key_prefix));
+        }
+        lines = lines.child(line_row.child(code));
+        if let Some(extra) = annotation(line_no) {
+            lines = lines.child(extra);
+        }
+    }
+    (lines, truncated)
+}
+
+/// One rendered line of a [`SourcePreview`]. `display` already carries the clipped-line ellipsis
+/// and the empty-line sentinel used by the shared selection-copy helpers.
+pub(crate) struct SourcePreviewLine {
+    pub(crate) display: String,
+    start: usize,
+    end: usize,
+}
+
+/// A bounded, syntax-highlighted source preview that can be asked for lines in paired-column
+/// order. The whole-file split renders Base and Source rows by line number, so it cannot reuse the
+/// one-file-at-a-time loop above without highlighting each side twice.
+pub(crate) struct SourcePreview {
+    lines: Vec<SourcePreviewLine>,
+    spans: Vec<rune::Span>,
+    span_cursor: usize,
+    truncated: bool,
+}
+
+impl SourcePreview {
+    pub(crate) fn new(k: &Kit, path: &str, source: &str) -> SourcePreview {
+        let (preview, truncated) = crate::explorer::preview_slice(source);
+        let highlighted = highlight(lang_for_path(path), preview);
+        let spans = SyntaxTheme::from_kit(k).spans(&highlighted, 0);
+        let mut lines = Vec::new();
+        let mut offset = 0usize;
+        for raw in preview.split_inclusive('\n') {
+            let line_start = offset;
+            offset += raw.len();
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let (mut display, clip_end) = crate::find::preview_line_text(line);
+            if display.is_empty() {
+                display.push_str(EMPTY_SOURCE_LINE);
+            }
+            lines.push(SourcePreviewLine {
+                display,
+                start: line_start,
+                end: line_start + clip_end,
+            });
+        }
+        SourcePreview {
+            lines,
+            spans,
+            span_cursor: 0,
+            truncated,
+        }
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn line(&self, line_no: u32) -> Option<&SourcePreviewLine> {
+        let index = usize::try_from(line_no).ok()?.checked_sub(1)?;
+        self.lines.get(index)
+    }
+
+    /// The syntax spans for one 1-based line. Callers request lines in increasing order, matching
+    /// the one-pass cursor in [`spans_for_line`].
+    pub(crate) fn spans_for(&mut self, line_no: u32) -> Vec<rune::Span> {
+        let Some(index) = usize::try_from(line_no).ok().and_then(|n| n.checked_sub(1)) else {
+            return Vec::new();
+        };
+        let Some(line) = self.lines.get(index) else {
+            return Vec::new();
+        };
+        let (start, end) = (line.start, line.end);
+        spans_for_line(&self.spans, &mut self.span_cursor, start, end)
+    }
+}
+
+/// Shift the whole-preview syntax spans onto one rendered line and clamp them to the line's
+/// visible text. `cursor` moves forward only, so long files cost one pass over their spans.
+fn spans_for_line(
+    spans: &[rune::Span],
+    cursor: &mut usize,
+    start: usize,
+    end: usize,
+) -> Vec<rune::Span> {
+    while *cursor < spans.len() && spans[*cursor].end as usize <= start {
+        *cursor += 1;
+    }
+    let mut out = Vec::new();
+    let mut index = *cursor;
+    while index < spans.len() && (spans[index].start as usize) < end {
+        let span_start = (spans[index].start as usize).max(start);
+        let span_end = (spans[index].end as usize).min(end);
+        if span_start < span_end {
+            out.push(rune::Span {
+                start: (span_start - start) as u32,
+                end: (span_end - start) as u32,
+                ..spans[index].clone()
+            });
+        }
+        index += 1;
+    }
+    out
+}
+
+/// A compact extension tile stands in for a file-type icon: three characters and a category
+/// colour survive at 20 points, while real file-type icons would need a new icon set.
+pub fn file_badge(k: &Kit, path: &str) -> El {
+    let (label, tone) = file_type_label(path);
+    el().w(22.0)
+        .h(18.0)
+        .radius(4.0)
+        .center()
+        .fill(tone_fg(k, tone).alpha(0.14))
+        .child(
+            text(label)
+                .font(ts(8.0, 700.0, 10.0))
+                .color(tone_fg(k, tone)),
+        )
+}
+
+pub fn file_type_label(path: &str) -> (String, Tone) {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (label, tone) = match extension.as_str() {
+        "rs" => ("RS", Tone::Warning),
+        "cs" => ("CS", Tone::Accent),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => ("JS", Tone::Info),
+        "py" => ("PY", Tone::Success),
+        "go" => ("GO", Tone::Info),
+        "java" | "kt" | "kts" => ("JVM", Tone::Danger),
+        "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" => ("C", Tone::Info),
+        "rb" => ("RB", Tone::Danger),
+        "php" => ("PHP", Tone::Accent),
+        "swift" => ("SW", Tone::Warning),
+        "sql" => ("SQL", Tone::Warning),
+        "md" | "mdx" => ("MD", Tone::Info),
+        "json" => ("JSON", Tone::Warning),
+        "yml" | "yaml" => ("YML", Tone::Warning),
+        "toml" | "ini" | "conf" | "config" | "dotsettings" => ("CFG", Tone::Muted),
+        "xml" | "html" | "htm" | "csproj" | "props" | "targets" => ("XML", Tone::Info),
+        "css" | "scss" | "sass" | "less" => ("CSS", Tone::Accent),
+        "sh" | "bash" | "zsh" | "ps1" | "cmd" | "bat" => ("SH", Tone::Success),
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("IMG", Tone::Accent),
+        "sln" => ("SLN", Tone::Info),
+        "" => ("TXT", Tone::Muted),
+        _ => {
+            let label: String = extension
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .take(3)
+                .map(|ch| ch.to_ascii_uppercase())
+                .collect();
+            return (
+                if label.is_empty() {
+                    "TXT".into()
+                } else {
+                    label
+                },
+                Tone::Muted,
+            );
+        }
+    };
+    (label.to_string(), tone)
+}
+
+pub fn banner(k: &Kit, tone: Tone, title: &str, body: &str, action: Option<El>) -> El {
+    banner_with(k, tone, title, body, action, false)
+}
+
+/// A [`banner`] whose title and body are selectable, for read-only detail cards such as policy
+/// errors. The optional action stays a normal pressable control.
+pub fn selectable_banner(k: &Kit, tone: Tone, title: &str, body: &str, action: Option<El>) -> El {
+    banner_with(k, tone, title, body, action, true)
+}
+
+fn banner_with(
+    k: &Kit,
+    tone: Tone,
+    title: &str,
+    body: &str,
+    action: Option<El>,
+    selectable: bool,
+) -> El {
+    let fg = tone_fg(k, tone);
+    let mut title_el = text(title)
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base)
+        .w_full()
+        .wrap();
+    let mut body_el = text(body)
+        .font(small(k))
+        .color(k.c.text_muted)
+        .w_full()
+        .wrap_anywhere();
+    if selectable {
+        title_el = selectable_text(k, title_el);
+        body_el = selectable_text(k, body_el);
+    }
+    let mut node = row()
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(fg.alpha(0.09))
+        .border(1.0, fg.alpha(0.22))
+        .child(icon_tile(
+            26.0,
+            match tone {
+                Tone::Success => &crate::icons::CHECK,
+                Tone::Danger => &crate::icons::ERROR,
+                Tone::Warning => &crate::icons::WARNING,
+                _ => &crate::icons::ERROR,
+            },
+            14.0,
+            fg,
+            fg.alpha(0.12),
+        ))
+        .child(col().grow(1.0).gap(2.0).child(title_el).child(body_el));
+    if let Some(action) = action {
+        node = node.child(action);
+    }
+    node
+}
+
+/// The banner shown above stale content when the last sync failed.
+pub fn offline_banner<S: 'static>(k: &Kit, error: &str, retry: impl Fn(&mut S) + 'static) -> El {
+    banner(
+        k,
+        Tone::Warning,
+        "Showing cached data",
+        error,
+        Some(
+            Button::new("Retry")
+                .variant(ButtonVariant::Outline)
+                .on_press(retry)
+                .build(k),
+        ),
+    )
+}
+
+pub fn run_tone(run: &PipelineRun) -> Tone {
+    if run.running() {
+        Tone::Info
+    } else if run.failed() {
+        Tone::Danger
+    } else if run.succeeded() {
+        Tone::Success
+    } else {
+        Tone::Muted
+    }
+}
+
+pub fn run_label(run: &PipelineRun) -> &'static str {
+    if run.status.eq_ignore_ascii_case("inprogress") {
+        "Running"
+    } else if run.status.eq_ignore_ascii_case("cancelling") {
+        "Cancelling"
+    } else if run.status.eq_ignore_ascii_case("notstarted") {
+        "Queued"
+    } else if run.failed() {
+        "Failed"
+    } else if run.succeeded() {
+        "Succeeded"
+    } else if run.result.eq_ignore_ascii_case("canceled") {
+        "Canceled"
+    } else {
+        "Completed"
+    }
+}
+
+pub fn pr_tone(pr: &PullRequest) -> Tone {
+    if pr.draft {
+        Tone::Muted
+    } else if pr.is_merged() {
+        Tone::Success
+    } else if pr.merge_status.eq_ignore_ascii_case("conflicts") {
+        Tone::Warning
+    } else {
+        Tone::Accent
+    }
+}
+
+pub fn pr_state_label(pr: &PullRequest) -> &'static str {
+    if pr.draft {
+        "Draft"
+    } else if pr.is_merged() {
+        "Merged"
+    } else if pr.is_active() {
+        "Open"
+    } else {
+        "Closed"
+    }
+}
+
+pub fn screen_crumb(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Dashboard => "Overview",
+        Screen::Repositories => "Code",
+        Screen::PullRequests => "Code review",
+        Screen::Pipelines => "Build & release",
+        Screen::Releases => "Release evidence",
+        Screen::Setup => "Connect",
+    }
+}

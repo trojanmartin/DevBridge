@@ -1,0 +1,2422 @@
+//! Settings modal: general behaviour, connections, release scope, links, storage and about.
+
+use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, Switch,
+    TextInput,
+};
+
+use super::components::*;
+use super::overlays::modal_frame;
+use super::setup::pat_guidance;
+use crate::az_rest::AuthMethod;
+use crate::deep_links::ConfigState;
+use crate::icons;
+use crate::model::relative_time;
+use crate::state::{
+    DiffContentMode, DiffLayout, SettingsCategory, StartupScreen, State, ThemeChoice, UpdatePhase,
+};
+
+pub fn modal(s: &State, k: &Kit) -> El {
+    let query = s.settings_search.text.trim().to_ascii_lowercase();
+    let matching: Vec<SettingsCategory> = SettingsCategory::ALL
+        .into_iter()
+        .filter(|category| *category != SettingsCategory::Links || crate::deep_links::supported())
+        .filter(|category| category.matches(&query))
+        .collect();
+    let search_miss = !query.is_empty() && !s.settings_category.matches(&query);
+
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Settings").font(subpage(k)).color(k.c.text_base))
+                .child(
+                    text("Appearance, connections, releases, links, storage and about.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            TextInput::new(&s.settings_search)
+                .label("Search settings")
+                .placeholder("Search settings…")
+                .width(Some(220.0))
+                .on_edit(|s: &mut State| &mut s.settings_search)
+                .build(k)
+                .key("settings-search"),
+        )
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Close")
+                .on_press(|s: &mut State| s.settings_open = false)
+                .build(k),
+        );
+
+    let body_content = if search_miss {
+        search_miss_body(s, k, &matching, &query)
+    } else {
+        category_body(s, k)
+    };
+
+    let body = row()
+        .w_full()
+        .h(520.0)
+        .gap(16.0)
+        .child(category_nav(s, k, &matching, &query))
+        .child(divider_vertical(k))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(16.0)
+                .child(
+                    col()
+                        .key("settings-content")
+                        .w_full()
+                        .child(body_content.pr(10.0)),
+                )
+                .scroll_bar_styled(
+                    rune_kit::ScrollBarStyle::from_kit(k)
+                        .always_visible()
+                        .width(4.0)
+                        .hover_width(6.0)
+                        .thumb(k.c.border_strong)
+                        .thumb_hover(k.c.text_muted),
+                ),
+        );
+
+    let panel = col().w_full().gap(14.0).child(header).child(body);
+    modal_frame(k, "settings-modal", 760.0, panel, |s: &mut State| {
+        s.settings_open = false;
+    })
+}
+
+fn category_nav(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) -> El {
+    let mut nav = col().w(176.0).gap(2.0).pt(2.0);
+    for category in SettingsCategory::ALL {
+        if category == SettingsCategory::Links && !crate::deep_links::supported() {
+            continue;
+        }
+        // Keep the selected category reachable even while the search filters it out, so the
+        // user can return to the settings they were editing.
+        if !query.is_empty() && category != s.settings_category && !matching.contains(&category) {
+            continue;
+        }
+        let selected = s.settings_category == category;
+        let category_icon = match category {
+            SettingsCategory::General => &icons::SETTINGS,
+            SettingsCategory::Connections => &icons::GLOBE,
+            SettingsCategory::Releases => &icons::TAG,
+            SettingsCategory::Links => &icons::LINK,
+            SettingsCategory::Storage => &icons::REPO,
+            SettingsCategory::About => &icons::INFO,
+        };
+        let row = k.interactive(
+            row()
+                .w_full()
+                .min_h(46.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(9.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(if selected {
+                    k.c.layer_02
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .child(icon(category_icon, 15.0).color(if selected {
+                    k.c.icon_accent
+                } else {
+                    k.c.icon_muted
+                }))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(category.label())
+                                .font(if selected { k.ty.ui_medium } else { k.ty.ui })
+                                .color(if selected {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_muted
+                                }),
+                        )
+                        .child(
+                            text(category.description())
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        ),
+                ),
+        );
+        let key = format!("settings-cat-{}", category.slug());
+        nav = nav.child(
+            row.on_press(move |s: &mut State| s.open_settings_category(category))
+                .key(key)
+                .help(format!("Show {}", category.label())),
+        );
+    }
+    if !query.is_empty() && matching.is_empty() {
+        nav = nav.child(
+            col()
+                .key("settings-search-none-nav")
+                .w_full()
+                .padding(10.0)
+                .gap(3.0)
+                .child(
+                    text("No matches")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text("Try another term.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+    // Category search matches each term independently across labels, descriptions and keywords,
+    // so paint every term rather than only the full phrase.
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    highlight_filter_matches(nav, k, &terms, "filter-hit-settings")
+}
+
+fn category_body(s: &State, k: &Kit) -> El {
+    match s.settings_category {
+        SettingsCategory::General => general_settings(s, k),
+        SettingsCategory::Connections => connection_settings(s, k),
+        SettingsCategory::Releases => release_settings(s, k),
+        SettingsCategory::Links => links_settings(s, k),
+        SettingsCategory::Storage => storage_settings(s, k),
+        SettingsCategory::About => about_settings(s, k),
+    }
+}
+
+fn general_settings(s: &State, k: &Kit) -> El {
+    let mut content = col().w_full().gap(14.0);
+    content = content.child(section_label(k, "Appearance"));
+    content = content.child(
+        padded_card(k).w_full()
+            .key("settings-appearance")
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(card_title(k, "Theme"))
+                            .child(
+                                text("System follows the macOS appearance. The sidebar button and ⌘⇧L cycle the same three choices.")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(auto_saved(k)),
+            )
+            .child(theme_choices(k, s.theme)),
+    );
+    content = content.child(diff_defaults_section(s, k));
+
+    content = content.child(section_label(k, "Startup"));
+    content = content.child(
+        padded_card(k).w_full()
+            .key("settings-startup")
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(card_title(k, "When DevBridge opens"))
+                            .child(
+                                text("Restore reopens the last screen, scope, repository and pull request. Open Dashboard always lands on the overview.")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(auto_saved(k)),
+            )
+            .child(startup_choices(s, k)),
+    );
+
+    content = content.child(section_label(k, "Unread activity"));
+    content = content.child(
+        padded_card(k).w_full()
+            .key("settings-unread")
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(card_title(k, "Show unread markers"))
+                            .child(
+                                text("Mark pull requests New, Updated or Unread until they are opened. Hiding markers never marks anything read.")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                Switch::new(s.show_unread_markers)
+                                    .label("Show unread markers")
+                                    .hide_label()
+                                    .on_toggle(|s: &mut State| {
+                                        s.set_show_unread_markers(!s.show_unread_markers)
+                                    })
+                                    .build(k)
+                                    .key("settings-unread-switch"),
+                            )
+                            .child(auto_saved(k)),
+                    ),
+            ),
+    );
+
+    content
+}
+
+/// The global defaults for newly opened pull-request diffs. The diff toolbar controls stay
+/// per-view; this is the only place that writes these preferences.
+fn diff_defaults_section(s: &State, k: &Kit) -> El {
+    let card = padded_card(k)
+        .w_full()
+        .key("settings-diff-defaults")
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Remembered defaults"))
+                        .child(
+                            text("Every new or reopened pull-request diff starts with these choices. The diff toolbar changes only the view you have open.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(auto_saved(k)),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Default view"))
+                        .child(
+                            text("Show the unified diff or the whole file at the pull-request iteration.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(diff_content_choices(s, k)),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Default layout"))
+                        .child(
+                            text("Show one code column or old and new side by side.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(diff_layout_choices(s, k)),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Ignore whitespace-only changes"))
+                        .child(
+                            text("Start diffs with whitespace-only removed and added pairs hidden.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.diff_defaults.ignore_whitespace)
+                        .label("Ignore whitespace-only changes")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_diff_default_ignore_whitespace(!s.diff_defaults.ignore_whitespace)
+                        })
+                        .build(k)
+                        .key("settings-diff-ignore-whitespace"),
+                ),
+        );
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(section_label(k, "Pull request diffs"))
+        .child(card)
+}
+
+fn diff_content_choices(s: &State, k: &Kit) -> El {
+    let mut group = segmented(k);
+    for (choice, label) in [
+        (DiffContentMode::Diff, "Diff"),
+        (DiffContentMode::File, "Whole file"),
+    ] {
+        group = group.child(segment_button(
+            k,
+            label,
+            s.diff_defaults.content_mode == choice,
+            format!("settings-diff-content-{}", choice.as_str()),
+            move |s: &mut State| s.set_diff_default_content_mode(choice),
+        ));
+    }
+    group
+}
+
+fn diff_layout_choices(s: &State, k: &Kit) -> El {
+    let mut group = segmented(k);
+    for (choice, label) in [
+        (DiffLayout::Unified, "Unified"),
+        (DiffLayout::SideBySide, "Split"),
+    ] {
+        group = group.child(segment_button(
+            k,
+            label,
+            s.diff_defaults.layout == choice,
+            format!("settings-diff-layout-{}", choice.as_str()),
+            move |s: &mut State| s.set_diff_default_layout(choice),
+        ));
+    }
+    group
+}
+
+fn theme_choices(k: &Kit, current: ThemeChoice) -> El {
+    let mut group = segmented(k);
+    for choice in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+        group = group.child(theme_segment(k, choice, current == choice));
+    }
+    group
+}
+
+fn theme_segment(k: &Kit, choice: ThemeChoice, selected: bool) -> El {
+    let base = row()
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(k.radius.md)
+        .fill(if selected {
+            k.c.bg_base
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .child(
+            text(choice.label())
+                .font(k.ty.ui_medium)
+                .color(if selected {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                }),
+        );
+    k.interactive(base)
+        .key(format!("settings-theme-{}", choice.as_str()))
+        .on_press_tx(move |s: &mut State, tx| s.set_theme(choice, tx))
+        .help(format!("Use the {} theme", choice.label()))
+}
+
+fn startup_choices(s: &State, k: &Kit) -> El {
+    let mut group = segmented(k);
+    for choice in [StartupScreen::Restore, StartupScreen::Dashboard] {
+        group = group.child(segment_button(
+            k,
+            choice.label(),
+            s.startup_screen == choice,
+            format!("settings-startup-{}", choice.as_str()),
+            move |s: &mut State| s.set_startup_screen(choice),
+        ));
+    }
+    group
+}
+
+fn auto_saved(k: &Kit) -> El {
+    row()
+        .gap(4.0)
+        .center_y()
+        .child(icon(&icons::CHECK, 11.0).color(k.c.success.fg))
+        .child(text("Auto-saved").font(k.ty.small).color(k.c.text_faint))
+}
+
+fn connection_settings(s: &State, k: &Kit) -> El {
+    let mut content = col().w_full().gap(14.0);
+    content = content.child(section_label(k, "Azure DevOps"));
+    content = content.child(rest_connection(s, k));
+    content = content.child(section_label(k, "Jira · linked issues"));
+    content = content.child(jira_settings(s, k));
+    content
+}
+
+fn jira_settings(s: &State, k: &Kit) -> El {
+    let (status, tone) = jira_status(s);
+    let mut card = padded_card(k).w_full().key("jira-connection").gap(10.0);
+    card = card.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(card_title(k, "Jira"))
+                            .child(badge(k, status, tone)),
+                    )
+                    .child(
+                        text("Show PROJ-1234 style issues found in PR titles and branches, and link or create issues from the PR overview.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .wrap_anywhere(),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Switch::new(s.jira.enabled)
+                            .label("Enable Jira integration")
+                            .hide_label()
+                            .on_toggle(|s: &mut State| s.set_jira_enabled(!s.jira.enabled))
+                            .build(k)
+                            .key("jira-enabled-switch"),
+                    )
+                    .child(auto_saved(k)),
+            ),
+    );
+
+    if s.jira.enabled {
+        card = card.child(
+            Field::new()
+                .label("Jira site URL")
+                .suffix("Stored in SQLite. HTTPS only, for example https://company.atlassian.net")
+                .control(
+                    TextInput::new(&s.jira.base_url)
+                        .label("Jira site URL")
+                        .placeholder("https://company.atlassian.net")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.jira.base_url)
+                        .build(k),
+                )
+                .build(k),
+        );
+        card = card.child(
+            Field::new()
+                .label("Jira account email")
+                .suffix("Stored in SQLite. Used as the Basic auth username and token key.")
+                .control(
+                    TextInput::new(&s.jira.email)
+                        .label("Jira account email")
+                        .placeholder("you@company.com")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.jira.email)
+                        .build(k),
+                )
+                .build(k),
+        );
+        card = card.child(
+            Field::new()
+                .label("Jira project keys")
+                .suffix("Stored in SQLite. Optional comma-separated keys such as PROJ, ABC. Limits issue detection to these projects.")
+                .control(
+                    TextInput::new(&s.jira.projects)
+                        .label("Jira project keys")
+                        .placeholder("PROJ, ABC")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.jira.projects)
+                        .build(k),
+                )
+                .build(k),
+        );
+        card = card.child(
+            Field::new()
+                .label("Jira API token")
+                .suffix("Stored only in the OS keychain (macOS Keychain, Windows Credential Manager or Secret Service), never in SQLite. Leave blank to keep the saved token.")
+                .control(
+                    TextInput::new(&s.jira.token)
+                        .label("Jira API token")
+                        .placeholder("Paste a token to replace the saved one")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.jira.token)
+                        .build(k),
+                )
+                .build(k),
+        );
+
+        let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
+        actions = actions.child(
+            Button::new(if s.jira.busy {
+                "Saving…"
+            } else {
+                "Save & test"
+            })
+            .variant(ButtonVariant::Submit)
+            .icon(&icons::CHECK)
+            .disabled(s.jira.busy)
+            .on_press(|s: &mut State| s.save_jira())
+            .build(k)
+            .key("jira-save"),
+        );
+        if s.jira.busy {
+            actions = actions.child(Spinner::new().size(14.0).build(k));
+        }
+        actions = actions.child(
+            Button::new("Clear stored token")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(s.jira.busy)
+                .on_press(|s: &mut State| s.clear_jira_token())
+                .build(k)
+                .key("jira-clear-token"),
+        );
+        actions = actions.child(
+            text("Explicit save only.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+        card = card.child(actions);
+
+        if let Some((ok, message)) = &s.jira.status {
+            card = card.child(if *ok {
+                banner(k, Tone::Success, "Jira", message, None)
+            } else {
+                banner(k, Tone::Danger, "Jira", message, None)
+            });
+        }
+        if let Some(error) = &s.jira_error {
+            card = card.child(banner(k, Tone::Warning, "Jira issue lookup", error, None));
+        }
+    } else {
+        card = card.child(
+            text("Jira is off and makes no network requests. Turn it on to configure a site, account and token.")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+
+    let mut content = col().w_full().gap(14.0).child(card);
+    content = content.child(
+        padded_card(k).w_full()
+            .key("jira-detection")
+            .gap(6.0)
+            .child(card_title(k, "How issue keys are found"))
+            .child(
+                text("DevBridge scans pull-request titles and source branch names for keys such as PROJ-1234. When project keys are configured, only those prefixes are matched. Issues are fetched once per PR and cached locally.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            )
+    );
+    content
+}
+
+fn jira_status(s: &State) -> (&'static str, Tone) {
+    if !s.jira.enabled {
+        return ("Off", Tone::Muted);
+    }
+    if let Some((ok, message)) = &s.jira.status {
+        if !*ok {
+            return ("Check failed", Tone::Danger);
+        }
+        if message.starts_with("Connected") {
+            return ("Connected", Tone::Success);
+        }
+    }
+    if s.jira_token.is_some() {
+        ("Token saved", Tone::Success)
+    } else if s.jira_token_checked {
+        ("Not configured", Tone::Warning)
+    } else {
+        ("Token not loaded", Tone::Muted)
+    }
+}
+
+fn release_settings(s: &State, k: &Kit) -> El {
+    let mut content = col().w_full().gap(14.0);
+    content = content.child(section_label(k, "ReleaseTracker"));
+    content = content.child(release_tracker(s, k));
+    content = content.child(section_label(k, "Release Jira scope"));
+    content = content.child(release_components(s, k));
+    content
+}
+
+fn release_components(s: &State, k: &Kit) -> El {
+    let mut card = padded_card(k)
+        .w_full()
+        .key("release-components")
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(card_title(k, "Jira Platform components").grow(1.0))
+                .child(badge(k, "Releases", Tone::Info)),
+        );
+    card = card.child(
+        text("Comma-separated Jira component names. The release Jira tab only shows fix-version issues with one of these components.")
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap_anywhere(),
+    );
+    card = card.child(
+        Field::new()
+            .label("Jira Platform components")
+            .suffix("Stored in SQLite. This setting belongs to Releases, not the Jira connection.")
+            .control(
+                TextInput::new(&s.jira.platform_components)
+                    .label("Jira Platform components")
+                    .placeholder("Platform")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.jira.platform_components)
+                    .build(k)
+                    .key("jira-platform-components"),
+            )
+            .build(k),
+    );
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new("Save components")
+                    .variant(ButtonVariant::Submit)
+                    .icon(&icons::CHECK)
+                    .on_press(|s: &mut State| s.save_release_components())
+                    .build(k)
+                    .key("jira-components-save"),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text("Used by the release Jira gap.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    if let Some((ok, message)) = &s.jira_components_status {
+        card = card.child(if *ok {
+            banner(k, Tone::Success, "Jira Platform components", message, None)
+        } else {
+            banner(k, Tone::Danger, "Jira Platform components", message, None)
+        });
+    }
+    card
+}
+
+fn storage_settings(s: &State, k: &Kit) -> El {
+    let mut content = col().w_full().gap(14.0);
+    content = content.child(section_label(k, "Local storage"));
+    content = content.child(local_cache(s, k));
+    content = content.child(
+        padded_card(k).w_full()
+            .key("storage-policy")
+            .gap(6.0)
+            .child(card_title(k, "What is stored"))
+            .child(
+                text("Snapshots, pull-request policies, repository tags and branches, pipeline logs and Jira issue lookups. Preferences, favourites and credentials are not part of this cache.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            )
+            .child(
+                text("Clearing the cache keeps organizations, projects, repository selections, settings, favourites and the OS keychain token.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap_anywhere(),
+            ),
+    );
+    content
+}
+
+fn about_settings(s: &State, k: &Kit) -> El {
+    let mut content = col().w_full().gap(14.0);
+    content = content.child(section_label(k, "DevBridge"));
+    content = content.child(version_card(s, k));
+    content = content.child(updates_card(s, k));
+    content = content.child(section_label(k, "Diagnostics"));
+    content = content.child(diagnostics_card(s, k));
+    content = content.child(section_label(k, "Help"));
+    content = content.child(
+        padded_card(k).w_full()
+            .key("about-help")
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(card_title(k, "Keyboard shortcuts"))
+                            .child(
+                                text("Every global chord, including ⌘, for Settings and ⌘⇧L for the theme.")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Open shortcut sheet")
+                            .variant(ButtonVariant::Outline)
+                            .icon(&icons::KEYBOARD)
+                            .on_press(|s: &mut State| {
+                                s.settings_open = false;
+                                s.shortcuts_open = true;
+                            })
+                            .build(k)
+                            .key("settings-open-shortcuts"),
+                    ),
+            )
+            .child(
+                text("The pull-request diff viewer is always available from the Diff viewer tab. Diff/Whole file, Unified/Split, whitespace and update-scope controls live in the diff toolbar, not in Settings.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap_anywhere(),
+            ),
+    );
+    content
+}
+
+fn version_card(s: &State, k: &Kit) -> El {
+    let platform = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        std::env::consts::OS
+    };
+    let build = if cfg!(debug_assertions) {
+        "Development"
+    } else {
+        "Release"
+    };
+    let mut card = padded_card(k).w_full().key("about-version").gap(8.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(card_title(k, "DevBridge").grow(1.0))
+            .child(badge(
+                k,
+                format!("v{}", env!("CARGO_PKG_VERSION")),
+                Tone::Accent,
+            )),
+    );
+    card = card.child(info_row(k, "Version", env!("CARGO_PKG_VERSION")));
+    card = card.child(info_row(k, "Build", build));
+    card = card.child(info_row(k, "Platform", platform));
+    card = card.child(info_row(k, "Database", &s.db.path_label()));
+    card = card.child(info_row(
+        k,
+        "Jira token",
+        &format!("OS keychain · {}", crate::jira::CREDENTIAL_SERVICE),
+    ));
+    card = card.child(info_row(k, "Azure token", "Memory only"));
+    card
+}
+
+fn updates_card(s: &State, k: &Kit) -> El {
+    let phase = s.update.phase;
+    let version = s
+        .update
+        .release
+        .as_ref()
+        .and_then(|release| release.version().ok())
+        .map(|version| version.to_string());
+    let status = match phase {
+        UpdatePhase::Idle => s
+            .update
+            .last_checked
+            .as_deref()
+            .map(|at| format!("Last checked {}.", relative_time(at)))
+            .unwrap_or_else(|| "Not checked yet.".to_string()),
+        UpdatePhase::Checking => "Checking GitHub Releases…".to_string(),
+        UpdatePhase::UpToDate => {
+            let checked = s
+                .update
+                .last_checked
+                .as_deref()
+                .map(|at| format!(" Last checked {}.", relative_time(at)))
+                .unwrap_or_default();
+            format!(
+                "DevBridge {} is up to date.{checked}",
+                env!("CARGO_PKG_VERSION")
+            )
+        }
+        UpdatePhase::Available => {
+            let skipped = s
+                .update
+                .release
+                .as_ref()
+                .and_then(|release| release.version().ok())
+                .zip(
+                    s.update
+                        .skipped_version
+                        .as_deref()
+                        .and_then(crate::updater::Version::parse),
+                )
+                .is_some_and(|(version, skipped)| version == skipped);
+            format!(
+                "Version {} is available.{}",
+                version.as_deref().unwrap_or("newer"),
+                if skipped {
+                    " Automatic prompts are skipped for this version."
+                } else {
+                    ""
+                }
+            )
+        }
+        UpdatePhase::Downloading => format!(
+            "Downloading and verifying version {}…",
+            version.as_deref().unwrap_or("newer")
+        ),
+        UpdatePhase::Ready => format!(
+            "Version {} is downloaded and verified. Restart DevBridge to install it.",
+            version.as_deref().unwrap_or("newer")
+        ),
+        UpdatePhase::Error => s
+            .update
+            .error
+            .clone()
+            .unwrap_or_else(|| "The update check failed.".to_string()),
+    };
+
+    let mut card = padded_card(k)
+        .w_full()
+        .key("about-updates")
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Updates"))
+                        .child(
+                            text("Portable builds from the public GitHub Releases page. No account or token is used.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(badge(
+                    k,
+                    format!("v{}", env!("CARGO_PKG_VERSION")),
+                    Tone::Muted,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text("Check automatically")
+                                .font(k.ty.ui)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("Once an hour after launch, on the public GitHub Releases API.")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.update.auto_check)
+                        .label("Check for updates automatically")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_update_auto_check(!s.update.auto_check)
+                        })
+                        .build(k)
+                        .key("about-update-toggle"),
+                ),
+        )
+        .child(
+            text(status)
+                .font(k.ty.small)
+                .color(if phase == UpdatePhase::Error {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .w_full()
+                .wrap_anywhere()
+                .key("about-update-status"),
+        );
+    if let Some(at) = s.update.last_checked.as_deref()
+        && !matches!(
+            phase,
+            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate
+        )
+    {
+        card = card.child(
+            text(format!("Last checked {}.", relative_time(at)))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+
+    let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
+    actions = actions.child(
+        Button::new(if phase == UpdatePhase::Checking {
+            "Checking…"
+        } else {
+            "Check for updates"
+        })
+        .variant(ButtonVariant::Outline)
+        .icon(&icons::REFRESH)
+        .disabled(phase.busy() || phase == UpdatePhase::Ready)
+        .on_press(|s: &mut State| s.check_for_updates())
+        .build(k)
+        .key("about-update-check"),
+    );
+    if matches!(phase, UpdatePhase::Available | UpdatePhase::Ready) && !s.update.modal_open {
+        actions = actions.child(
+            Button::new(if phase == UpdatePhase::Ready {
+                "Restart & install"
+            } else {
+                "Show update"
+            })
+            .variant(ButtonVariant::Submit)
+            .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                if s.update.phase == UpdatePhase::Ready {
+                    s.install_update(tx);
+                } else {
+                    s.open_update_prompt();
+                }
+            })
+            .build(k)
+            .key("about-update-show"),
+        );
+    }
+    if matches!(
+        phase,
+        UpdatePhase::Available | UpdatePhase::Ready | UpdatePhase::Error | UpdatePhase::UpToDate
+    ) {
+        let url = s
+            .update
+            .release
+            .as_ref()
+            .map(|release| release.html_url.trim())
+            .filter(|url| !url.is_empty())
+            .unwrap_or(crate::updater::RELEASES_PAGE_URL)
+            .to_string();
+        actions = actions.child(
+            Button::new("Open release page")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::EXTERNAL)
+                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
+                .build(k)
+                .key("about-update-release"),
+        );
+    }
+    card = card.child(actions);
+    card = card.child(
+        text("Downloads start only when you ask. Update checks never store a token.")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .w_full()
+            .wrap_anywhere(),
+    );
+    card
+}
+
+fn diagnostics_card(s: &State, k: &Kit) -> El {
+    let azure = if s.ready() {
+        "Connected".to_string()
+    } else if s.auth_method == AuthMethod::Pat {
+        "Personal access token needed".to_string()
+    } else if !s.env.installed {
+        "Azure CLI not found".to_string()
+    } else {
+        "Sign-in needed".to_string()
+    };
+    let verified = s
+        .env_checked_at
+        .as_deref()
+        .map(|at| format!("Last checked {}", relative_time(at)))
+        .unwrap_or_else(|| "Not checked yet".to_string());
+    let jira = if s.jira.enabled {
+        if s.jira_token.is_some() {
+            "On · token in OS keychain"
+        } else {
+            "On · token not loaded"
+        }
+    } else {
+        "Off"
+    };
+    let release_tracker = if s.release_tracker_base.is_empty() {
+        "Not configured"
+    } else {
+        "Configured"
+    };
+    padded_card(k)
+        .w_full()
+        .key("about-diagnostics")
+        .gap(6.0)
+        .child(info_row(k, "Azure DevOps", &azure))
+        .child(info_row(k, "Checked", &verified))
+        .child(info_row(k, "Jira", jira))
+        .child(info_row(k, "ReleaseTracker", release_tracker))
+        .child(info_row(
+            k,
+            "Cache",
+            &format!(
+                "{} response{} · {}",
+                s.cache_stats.entries,
+                if s.cache_stats.entries == 1 { "" } else { "s" },
+                cache_size(s.cache_stats.bytes)
+            ),
+        ))
+}
+
+fn info_row(k: &Kit, label: &str, value: &str) -> El {
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(text(label).font(k.ty.small).color(k.c.text_faint).w(110.0))
+        .child(selectable_text(
+            k,
+            text(value)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .wrap_anywhere(),
+        ))
+}
+
+fn search_miss_body(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) -> El {
+    let mut content = col().w_full().gap(14.0).child(
+        padded_card(k).w_full()
+            .key("settings-search-miss")
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(9.0)
+                    .child(
+                        icon(&icons::SEARCH, 18.0)
+                            .color(k.c.icon_muted),
+                    )
+                    .child(
+                        text(format!(
+                            "No settings in {} match “{}”",
+                            s.settings_category.label(),
+                            query
+                        ))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .key("settings-search-miss-title"),
+                    ),
+            )
+            .child(
+                text(if matching.is_empty() {
+                    "No other category matches either. Try a setting name such as theme, token, keychain, cache or ReleaseTracker."
+                        .to_string()
+                } else {
+                    format!(
+                        "{} other categor{} match. Choose one below, or clear the search to keep editing {}.",
+                        matching.len(),
+                        if matching.len() == 1 { "y" } else { "ies" },
+                        s.settings_category.label()
+                    )
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .children(matching.iter().map(|category| {
+                        let category = *category;
+                        Button::new(category.label())
+                            .variant(ButtonVariant::Outline)
+                            .on_press(move |s: &mut State| s.open_settings_category(category))
+                            .build(k)
+                            .key(format!("settings-search-hit-{}", category.slug()))
+                    })),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Clear search")
+                            .variant(ButtonVariant::GhostMuted)
+                            .icon(&icons::CLOSE)
+                            .on_press(|s: &mut State| {
+                                s.settings_search = TextEdit::default();
+                            })
+                            .build(k)
+                            .key("settings-search-clear"),
+                    )
+                    .child(el().grow(1.0)),
+            ),
+    );
+    content = content.child(
+        text("Search matches category names, setting labels, descriptions and keywords. Your selected category is kept.")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .w_full()
+            .wrap_anywhere(),
+    );
+    content
+}
+
+fn links_settings(s: &State, k: &Kit) -> El {
+    let windows = cfg!(windows);
+    let mut content = col().w_full().gap(14.0);
+    content = content.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(section_label(k, "Links from other apps").grow(1.0))
+            .child(badge(
+                k,
+                if windows { "Windows" } else { "macOS" },
+                Tone::Muted,
+            )),
+    );
+    content = content.child(
+        text(if windows {
+            "These controls register devbridge:// and configure Browser Tamer on Windows. The scheme is registered for your user only."
+        } else {
+            "These controls install and configure Finicky on macOS. On other platforms links stay with the system browser."
+        })
+        .font(k.ty.small)
+        .color(k.c.text_faint)
+        .w_full()
+        .wrap_anywhere(),
+    );
+    content = content.child(deep_links_card(s, k));
+    content = content.child(
+        padded_card(k)
+            .w_full()
+            .key("deep-links-policy")
+            .gap(6.0)
+            .child(card_title(k, "How it works"))
+            .child(
+                text(if windows {
+                    "DevBridge registers the devbridge:// scheme for your Windows user. Browser Tamer needs to be the default browser: add DevBridge as a custom browser with the command shown above, give it the rule dev.azure.com, and every other link still opens in your normal browser."
+                } else {
+                    "DevBridge registers the devbridge:// scheme. Finicky needs to be the default browser: it sends Azure DevOps pull requests, pipeline runs and repository links here, while every other link still opens in your normal browser."
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere(),
+            )
+            .child(
+                text(if windows {
+                    "Browser Tamer keeps its own configuration. DevBridge writes only the per-user devbridge:// registration and never stores Azure DevOps or Jira credentials there."
+                } else {
+                    "The managed Finicky config contains no Azure DevOps or Jira credentials. Only the browser bundle id and the DevBridge bundle id are written."
+                })
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap_anywhere(),
+            ),
+    );
+    content
+}
+
+fn deep_links_card(s: &State, k: &Kit) -> El {
+    if cfg!(windows) {
+        return windows_deep_links_card(s, k);
+    }
+    let mut card = padded_card(k).w_full().key("deep-links").gap(10.0);
+    card = card.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(card_title(k, "Open Azure DevOps links in DevBridge"))
+                    .child(
+                        text("Pull requests, pipeline runs and repositories clicked in Teams, Slack or Mail.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .child(
+                Switch::new(s.deep_links.enabled)
+                    .label("Open Azure DevOps links in DevBridge")
+                    .hide_label()
+                    .disabled(s.deep_links.busy)
+                    .on_toggle(|s: &mut State| {
+                        if s.deep_links.enabled {
+                            s.disable_deep_links();
+                        } else {
+                            s.begin_deep_link_setup();
+                        }
+                    })
+                    .build(k)
+                    .key("deep-links-switch"),
+            ),
+    );
+
+    if s.deep_links.confirm {
+        let finicky_installed = s
+            .deep_links
+            .status
+            .as_ref()
+            .is_some_and(|status| status.finicky_app.is_some());
+        let fallback_name = s
+            .deep_links
+            .status
+            .as_ref()
+            .filter(|status| !status.finicky_default)
+            .map(|status| status.default_browser_name.clone())
+            .unwrap_or_else(|| "your normal browser".into());
+        let (title, body, action) = if finicky_installed {
+            (
+                "Set up DevBridge link routing",
+                format!(
+                    "DevBridge will write the managed Finicky config, register devbridge:// and open Finicky. Make Finicky the default browser when macOS asks; every other link then keeps opening in {fallback_name}."
+                ),
+                "Enable routing",
+            )
+        } else {
+            (
+                "Finicky will be installed",
+                format!(
+                    "DevBridge will run `brew install --cask finicky`, write the DevBridge Finicky config, register devbridge:// and open Finicky. Make Finicky the default browser when macOS asks; every other link then keeps opening in {fallback_name}."
+                ),
+                "Install Finicky & enable",
+            )
+        };
+        card = card.child(divider(k));
+        card = card.child(banner(k, Tone::Warning, title, &body, None).key("deep-links-confirm"));
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(action)
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::CHECK)
+                        .on_press(|s: &mut State| s.confirm_deep_link_setup())
+                        .build(k)
+                        .key("deep-links-install"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.cancel_deep_link_setup())
+                        .build(k)
+                        .key("deep-links-cancel"),
+                )
+                .child(el().grow(1.0)),
+        );
+    }
+
+    if s.deep_links.busy {
+        card = card.child(
+            row()
+                .key("deep-links-busy")
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text(if s.deep_links.enabled {
+                        "Disabling link routing…"
+                    } else {
+                        "Installing Finicky and writing the config… This can take a few minutes."
+                    })
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    if let Some((ok, message)) = &s.deep_links.notice {
+        card = card.child(if *ok {
+            banner(k, Tone::Success, "Link routing", message, None)
+        } else {
+            banner(k, Tone::Danger, "Link routing", message, None)
+        });
+    }
+
+    if let Some(status) = &s.deep_links.status {
+        card = card.child(divider(k));
+        let finicky_value = status
+            .finicky_app
+            .as_deref()
+            .map(pretty_path)
+            .unwrap_or_else(|| "Not installed".into());
+        card = card.child(link_status_row(
+            k,
+            "Finicky",
+            &finicky_value,
+            status.finicky_app.is_some(),
+            "deep-links-status-finicky",
+        ));
+        card = card.child(link_status_row(
+            k,
+            "Default browser",
+            &status.default_browser_name,
+            status.finicky_default || (!s.deep_links.enabled && status.default_browser.is_some()),
+            "deep-links-status-default",
+        ));
+        card = card.child(link_status_row(
+            k,
+            "Finicky config",
+            &status
+                .config_path
+                .as_deref()
+                .map(pretty_path)
+                .map(|path| format!("{} · {}", status.config_state.label(), path))
+                .unwrap_or_else(|| status.config_state.label().into()),
+            matches!(
+                status.config_state,
+                ConfigState::Managed | ConfigState::UserConfigured
+            ),
+            "deep-links-status-config",
+        ));
+
+        if s.deep_links.enabled && !status.finicky_default {
+            card = card.child(
+                banner(
+                    k,
+                    Tone::Warning,
+                    "Finicky is not the default browser yet",
+                    "Open Finicky and approve its prompt, or choose Finicky in System Settings → Desktop & Dock → Default web browser. Then press Recheck.",
+                    None,
+                )
+                .key("deep-links-default-warning"),
+            );
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Open Finicky")
+                            .variant(ButtonVariant::Outline)
+                            .icon(&icons::EXTERNAL)
+                            .disabled(status.finicky_app.is_none())
+                            .on_press(|s: &mut State| s.open_finicky())
+                            .build(k)
+                            .key("deep-links-open-finicky"),
+                    )
+                    .child(
+                        Button::new("Recheck")
+                            .variant(ButtonVariant::GhostMuted)
+                            .icon(&icons::REFRESH)
+                            .disabled(s.deep_links.checking)
+                            .on_press(|s: &mut State| s.recheck_deep_links())
+                            .build(k)
+                            .key("deep-links-recheck"),
+                    )
+                    .child(el().grow(1.0)),
+            );
+        }
+
+        if status.config_state == ConfigState::UserOther {
+            card = card.child(
+                banner(
+                    k,
+                    Tone::Warning,
+                    "~/.finicky.js already exists",
+                    "DevBridge did not change it. Enable routing to generate the rules to copy, or move your config aside and enable routing again.",
+                    None,
+                )
+                .key("deep-links-user-config"),
+            );
+            if s.deep_links.snippet.is_some() {
+                card = card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("Copy DevBridge config")
+                                .variant(ButtonVariant::Outline)
+                                .on_press_tx(|s: &mut State, tx| {
+                                    if let Some(snippet) = &s.deep_links.snippet {
+                                        tx.copy(snippet.clone());
+                                        s.deep_links.notice = Some((
+                                            true,
+                                            "DevBridge config copied to the clipboard.".into(),
+                                        ));
+                                    }
+                                })
+                                .build(k)
+                                .key("deep-links-copy-config"),
+                        )
+                        .child(el().grow(1.0)),
+                );
+            }
+        }
+
+        if status.finicky_app.is_none() && status.brew.is_none() {
+            card = card.child(
+                banner(
+                    k,
+                    Tone::Warning,
+                    "Homebrew is required",
+                    "Finicky is installed with Homebrew. Install it from brew.sh, then press Recheck.",
+                    Some(
+                        Button::new("Open brew.sh")
+                            .variant(ButtonVariant::Outline)
+                            .icon(&icons::EXTERNAL)
+                            .on_press_tx(|_: &mut State, tx| {
+                                open_external(tx, "https://brew.sh");
+                            })
+                            .build(k)
+                            .key("deep-links-open-brew"),
+                    ),
+                )
+                .key("deep-links-homebrew"),
+            );
+        }
+
+        if s.deep_links.enabled
+            && (status.finicky_app.is_none()
+                || matches!(
+                    status.config_state,
+                    ConfigState::Missing | ConfigState::UserOther
+                ))
+        {
+            card = card.child(
+                banner(
+                    k,
+                    Tone::Danger,
+                    "Link routing needs attention",
+                    "Finicky or its DevBridge config is missing. Run the setup again to repair it.",
+                    Some(
+                        Button::new("Reconfigure")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(|s: &mut State| s.begin_deep_link_setup())
+                            .build(k)
+                            .key("deep-links-reconfigure"),
+                    ),
+                )
+                .key("deep-links-needs-attention"),
+            );
+        }
+
+        if s.deep_links.enabled {
+            let fallback = s
+                .deep_links
+                .fallback_browser
+                .as_deref()
+                .map(crate::deep_links::browser_name)
+                .unwrap_or_else(|| "your browser".into());
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("Everything else opens in {fallback}."))
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Disable")
+                            .variant(ButtonVariant::GhostMuted)
+                            .disabled(s.deep_links.busy)
+                            .on_press(|s: &mut State| s.disable_deep_links())
+                            .build(k)
+                            .key("deep-links-disable"),
+                    ),
+            );
+        }
+    } else if s.deep_links.checking {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).build(k))
+                .child(
+                    text("Checking Finicky and Launch Services…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    } else if !s.deep_links.enabled && !s.deep_links.confirm {
+        card = card.child(
+            text("Off. Links open in your default browser.")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+
+    card
+}
+
+fn windows_deep_links_card(s: &State, k: &Kit) -> El {
+    let mut card = padded_card(k).w_full().key("deep-links").gap(10.0);
+    card = card.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(card_title(k, "Open Azure DevOps links in DevBridge"))
+                    .child(
+                        text("Pull requests, pipeline runs and repositories clicked in Teams, Slack or Mail.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .child(
+                Switch::new(s.deep_links.enabled)
+                    .label("Open Azure DevOps links in DevBridge")
+                    .hide_label()
+                    .disabled(s.deep_links.busy || s.deep_links.installing)
+                    .on_toggle(|s: &mut State| {
+                        if s.deep_links.enabled {
+                            s.disable_deep_links();
+                        } else {
+                            s.begin_deep_link_setup();
+                        }
+                    })
+                    .build(k)
+                    .key("deep-links-switch"),
+            ),
+    );
+
+    if s.deep_links.confirm {
+        card = card.child(divider(k));
+        card = card.child(
+            banner(
+                k,
+                Tone::Warning,
+                "Set up DevBridge link routing",
+                "DevBridge will register the devbridge:// scheme for your Windows user, then open Browser Tamer. Add DevBridge as a custom browser with the command shown, add the dev.azure.com rule, and make Browser Tamer the default browser.",
+                None,
+            )
+            .key("deep-links-confirm"),
+        );
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new("Register links")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::CHECK)
+                        .on_press(|s: &mut State| s.confirm_deep_link_setup())
+                        .build(k)
+                        .key("deep-links-install"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.cancel_deep_link_setup())
+                        .build(k)
+                        .key("deep-links-cancel"),
+                )
+                .child(el().grow(1.0)),
+        );
+    }
+
+    if s.deep_links.installing {
+        card = card.child(
+            row()
+                .key("deep-links-busy")
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text("Installing Browser Tamer with winget… This can take a few minutes.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if s.deep_links.busy {
+        card = card.child(
+            row()
+                .key("deep-links-busy")
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text(if s.deep_links.enabled {
+                        "Removing the devbridge:// scheme…"
+                    } else {
+                        "Registering the devbridge:// scheme…"
+                    })
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    if let Some((ok, message)) = &s.deep_links.notice {
+        card = card.child(if *ok {
+            banner(k, Tone::Success, "Link routing", message, None)
+        } else {
+            banner(k, Tone::Danger, "Link routing", message, None)
+        });
+    }
+
+    if let Some(status) = &s.deep_links.status {
+        card = card.child(divider(k));
+        card = card.child(link_status_row(
+            k,
+            "devbridge://",
+            if status.scheme_registered {
+                "Registered for this user"
+            } else {
+                "Not registered"
+            },
+            status.scheme_registered,
+            "deep-links-status-scheme",
+        ));
+        let tamer_value = status
+            .browser_tamer
+            .as_deref()
+            .map(pretty_path)
+            .unwrap_or_else(|| "Not installed".into());
+        card = card.child(link_status_row(
+            k,
+            "Browser Tamer",
+            &tamer_value,
+            status.browser_tamer.is_some(),
+            "deep-links-status-browser-tamer",
+        ));
+        card = card.child(link_status_row(
+            k,
+            "Default browser",
+            &status.default_browser_name,
+            true,
+            "deep-links-status-default",
+        ));
+
+        if status.browser_tamer.is_none() {
+            card = card.child(
+                banner(
+                    k,
+                    Tone::Warning,
+                    "Browser Tamer is not installed",
+                    "Browser Tamer routes dev.azure.com links to DevBridge while every other link keeps opening in your normal browser.",
+                    None,
+                )
+                .key("deep-links-browser-tamer-missing"),
+            );
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Install with winget")
+                            .variant(ButtonVariant::Submit)
+                            .icon(&icons::PLUS)
+                            .disabled(s.deep_links.installing || s.deep_links.busy)
+                            .on_press(|s: &mut State| s.install_browser_tamer())
+                            .build(k)
+                            .key("deep-links-install-browser-tamer"),
+                    )
+                    .child(
+                        Button::new("Get Browser Tamer")
+                            .variant(ButtonVariant::Outline)
+                            .icon(&icons::EXTERNAL)
+                            .on_press_tx(|_: &mut State, tx| {
+                                open_external(tx, crate::deep_links::BROWSER_TAMER_URL);
+                            })
+                            .build(k)
+                            .key("deep-links-open-browser-tamer-page"),
+                    )
+                    .child(
+                        Button::new("Recheck")
+                            .variant(ButtonVariant::GhostMuted)
+                            .icon(&icons::REFRESH)
+                            .disabled(s.deep_links.checking)
+                            .on_press(|s: &mut State| s.recheck_deep_links())
+                            .build(k)
+                            .key("deep-links-recheck"),
+                    )
+                    .child(el().grow(1.0)),
+            );
+        } else {
+            if status.default_browser_name != "Browser Tamer" {
+                card = card.child(
+                    banner(
+                        k,
+                        Tone::Warning,
+                        "Make Browser Tamer the default browser",
+                        "Windows only lets you change the default in Settings. Choose Browser Tamer for http and https, then press Recheck.",
+                        Some(
+                            Button::new("Open default apps")
+                                .variant(ButtonVariant::Outline)
+                                .icon(&icons::EXTERNAL)
+                                .on_press(|s: &mut State| s.open_default_apps_settings())
+                                .build(k)
+                                .key("deep-links-open-default-apps"),
+                        ),
+                    )
+                    .key("deep-links-default-warning"),
+                );
+            }
+            card = card.child(
+                text("1. In Browser Tamer press Add custom browser and use the command below. 2. Add the rule dev.azure.com to that browser. 3. Make Browser Tamer your default browser.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
+            if let Some(command) = crate::deep_links::browser_tamer_command() {
+                card = card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(command)
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .grow(1.0)
+                                .wrap_anywhere(),
+                        )
+                        .child(
+                            Button::new("Copy command")
+                                .variant(ButtonVariant::Outline)
+                                .on_press_tx(|s: &mut State, tx| {
+                                    if let Some(command) =
+                                        crate::deep_links::browser_tamer_command()
+                                    {
+                                        tx.copy(command);
+                                        s.deep_links.notice = Some((
+                                            true,
+                                            "Browser Tamer command copied to the clipboard.".into(),
+                                        ));
+                                    }
+                                })
+                                .build(k)
+                                .key("deep-links-copy-command"),
+                        ),
+                );
+            }
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Open Browser Tamer")
+                            .variant(ButtonVariant::Outline)
+                            .icon(&icons::EXTERNAL)
+                            .disabled(status.browser_tamer.is_none())
+                            .on_press(|s: &mut State| s.open_browser_tamer())
+                            .build(k)
+                            .key("deep-links-open-browser-tamer"),
+                    )
+                    .child(
+                        Button::new("Recheck")
+                            .variant(ButtonVariant::GhostMuted)
+                            .icon(&icons::REFRESH)
+                            .disabled(s.deep_links.checking)
+                            .on_press(|s: &mut State| s.recheck_deep_links())
+                            .build(k)
+                            .key("deep-links-recheck"),
+                    )
+                    .child(el().grow(1.0)),
+            );
+        }
+
+        if s.deep_links.enabled && !status.scheme_registered {
+            card = card.child(
+                banner(
+                    k,
+                    Tone::Warning,
+                    "devbridge:// is not registered",
+                    "Links cannot open DevBridge yet. Run the setup again or press Recheck.",
+                    Some(
+                        Button::new("Reconfigure")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(|s: &mut State| s.begin_deep_link_setup())
+                            .build(k)
+                            .key("deep-links-reconfigure"),
+                    ),
+                )
+                .key("deep-links-scheme-warning"),
+            );
+        }
+
+        if s.deep_links.enabled {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!(
+                            "Everything else opens in {}.",
+                            status.default_browser_name
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Disable")
+                            .variant(ButtonVariant::GhostMuted)
+                            .disabled(s.deep_links.busy || s.deep_links.installing)
+                            .on_press(|s: &mut State| s.disable_deep_links())
+                            .build(k)
+                            .key("deep-links-disable"),
+                    ),
+            );
+        }
+    } else if s.deep_links.checking {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).build(k))
+                .child(
+                    text("Checking the devbridge:// scheme and Browser Tamer…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    } else if !s.deep_links.enabled && !s.deep_links.confirm {
+        card = card.child(
+            text("Off. Links open in your default browser.")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+
+    card
+}
+
+fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -> El {
+    let tone = if ok { Tone::Success } else { Tone::Warning };
+    row()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(text(label).font(k.ty.small).color(k.c.text_faint).w(104.0))
+        .child(
+            text(value)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .wrap_anywhere(),
+        )
+        .child(icon(if ok { &icons::CHECK } else { &icons::WARNING }, 14.0).color(tone_fg(k, tone)))
+}
+
+fn pretty_path(path: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
+fn divider_vertical(k: &Kit) -> El {
+    el().w(1.0).h_full().fill(k.c.border_muted)
+}
+
+fn release_tracker(s: &State, k: &Kit) -> El {
+    let configured = !s.release_tracker_base.trim().is_empty();
+    let mut card = padded_card(k)
+        .w_full()
+        .key("release-tracker-settings")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(card_title(k, "ReleaseTracker").grow(1.0))
+                .child(if configured {
+                    badge(k, "Configured", Tone::Success)
+                } else {
+                    badge(k, "Not configured", Tone::Warning)
+                }),
+        );
+    card = card.child(
+        text("Platform release evidence for the releases explorer.")
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap_anywhere(),
+    );
+    card = card.child(
+        Field::new()
+            .label("ReleaseTracker URL")
+            .suffix("Stored in SQLite. Base URL only; set your ReleaseTracker deployment.")
+            .control(
+                TextInput::new(&s.release_tracker_url)
+                    .label("ReleaseTracker URL")
+                    .placeholder(crate::release_tracker::DEFAULT_BASE_URL)
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.release_tracker_url)
+                    .build(k)
+                    .key("release-tracker-url"),
+            )
+            .build(k),
+    );
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new("Save URL")
+                    .variant(ButtonVariant::Submit)
+                    .icon(&icons::CHECK)
+                    .on_press(|s: &mut State| s.save_release_tracker())
+                    .build(k)
+                    .key("release-tracker-save"),
+            )
+            .child(
+                Button::new(if s.release_tracker_checking {
+                    "Testing…"
+                } else {
+                    "Test connection"
+                })
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .disabled(s.release_tracker_checking || !configured)
+                .on_press(|s: &mut State| s.test_release_tracker())
+                .build(k)
+                .key("release-tracker-test"),
+            )
+            .child(if s.release_tracker_checking {
+                Spinner::new().size(14.0).build(k)
+            } else {
+                el()
+            })
+            .child(el().grow(1.0))
+            .child(
+                text("Explicit save and test.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+    );
+    if let Some(verified) = &s.release_tracker_verified_at {
+        card = card.child(
+            text(format!("Last verified {}", relative_time(verified)))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("release-tracker-verified"),
+        );
+    }
+    if let Some((ok, message)) = &s.release_tracker_status {
+        card = card.child(if *ok {
+            banner(k, Tone::Success, "ReleaseTracker", message, None)
+        } else {
+            banner(k, Tone::Danger, "ReleaseTracker", message, None)
+        });
+    }
+    card
+}
+
+fn local_cache(s: &State, k: &Kit) -> El {
+    let stats = s.cache_stats;
+    let mut card = padded_card(k).w_full().key("local-cache").gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(card_title(k, "Local cache"))
+            .child(el().grow(1.0))
+            .child(
+                text(format!(
+                    "{} response{} · {}",
+                    stats.entries,
+                    if stats.entries == 1 { "" } else { "s" },
+                    cache_size(stats.bytes)
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+            ),
+    );
+    card = card.child(
+        text("Cached Azure DevOps responses. Clearing reloads the selected projects and keeps settings, favourites and credentials.")
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap_anywhere(),
+    );
+    card = card.child(
+        row()
+            .w_full()
+            .child(
+                Button::new("Clear cache")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::DELETE)
+                    .disabled(stats.entries == 0 && s.snapshots.is_empty())
+                    .on_press(|s: &mut State| s.clear_cached_data())
+                    .build(k),
+            )
+            .child(el().grow(1.0)),
+    );
+    card
+}
+
+fn cache_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.0} KB", bytes / KB)
+    } else {
+        format!("{} B", bytes as u64)
+    }
+}
+
+fn rest_connection(s: &State, k: &Kit) -> El {
+    let (status, tone) = if s.ready() {
+        ("Connected", Tone::Success)
+    } else if s.auth_method == AuthMethod::Pat {
+        ("Token needed", Tone::Warning)
+    } else if !s.env.installed {
+        ("Azure CLI not found", Tone::Warning)
+    } else {
+        ("Sign-in needed", Tone::Warning)
+    };
+    let mut card = padded_card(k)
+        .w_full()
+        .key("rest-connection")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Azure DevOps · REST API")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(el().grow(1.0))
+                .child(badge(k, status, tone)),
+        );
+
+    let mut methods = segmented(k);
+    for (method, key) in [
+        (AuthMethod::AzureCli, "settings-auth-azure-cli"),
+        (AuthMethod::Pat, "settings-auth-pat"),
+    ] {
+        methods = methods.child(segment_button(
+            k,
+            method.label(),
+            s.auth_method == method,
+            key,
+            move |s: &mut State| s.set_auth_method(method),
+        ));
+    }
+    card = card.child(methods);
+
+    card = card.child(
+        text(s.auth_method.token_source())
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap_anywhere(),
+    );
+
+    if s.auth_method == AuthMethod::AzureCli {
+        card = cli_connection_actions(s, k, card);
+    } else {
+        card = pat_connection_actions(s, k, card);
+    }
+
+    if let Some(checked) = &s.env_checked_at {
+        card = card.child(
+            text(format!("Last checked {}", relative_time(checked)))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    card
+}
+
+fn cli_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(badge(k, "Token: memory only", Tone::Info))
+            .child(
+                text("Memory only; never in SQLite or logs.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(el().grow(1.0))
+            .child(if s.env_loading {
+                Spinner::new().size(14.0).build(k)
+            } else {
+                Button::new("Recheck")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::REFRESH)
+                    .on_press(|s: &mut State| s.recheck_environment())
+                    .build(k)
+                    .key("settings-recheck-connection")
+            }),
+    );
+    if !s.ready() {
+        card = card.child(
+            text("Install the CLI and run `az login`, then Recheck.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    if !s.env.installed {
+        card = card.child(
+            Button::new("Install guide")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::EXTERNAL)
+                .on_press_tx(|_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, azure_cli_install_url());
+                })
+                .build(k)
+                .key("settings-cli-install-guide"),
+        );
+    }
+    card
+}
+
+fn pat_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
+    card = card.child(pat_guidance(s, k));
+    card = card.child(
+        Field::new()
+            .label("Personal access token")
+            .suffix("Stored in the OS keychain, never SQLite.")
+            .control(
+                TextInput::new(&s.pat)
+                    .label("Personal access token")
+                    .placeholder("Paste a token to replace the saved one")
+                    .secure()
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.pat)
+                    .build(k)
+                    .key("settings-pat-input"),
+            )
+            .build(k),
+    );
+
+    let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
+    actions = actions.child(
+        Button::new(if s.pat_busy {
+            "Saving…"
+        } else {
+            "Save & test"
+        })
+        .variant(ButtonVariant::Submit)
+        .icon(&icons::CHECK)
+        .disabled(s.pat_busy)
+        .on_press(|s: &mut State| s.save_pat())
+        .build(k)
+        .key("settings-pat-save"),
+    );
+    if s.pat_busy {
+        actions = actions.child(Spinner::new().size(14.0).build(k));
+    }
+    if s.pat_saved || s.env.logged_in {
+        actions = actions.child(
+            Button::new("Clear stored token")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(s.pat_busy)
+                .on_press(|s: &mut State| s.clear_pat())
+                .build(k)
+                .key("settings-pat-clear"),
+        );
+    }
+    actions = actions.child(
+        text("Explicit save only.")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    );
+    card = card.child(actions);
+
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(badge(k, "Token: OS keychain", Tone::Info))
+            .child(
+                text("No token in SQLite, logs or fixtures.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(el().grow(1.0))
+            .child(if s.env_loading {
+                Spinner::new().size(14.0).build(k)
+            } else {
+                Button::new("Recheck")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::REFRESH)
+                    .on_press(|s: &mut State| s.recheck_environment())
+                    .build(k)
+                    .key("settings-recheck-connection")
+            }),
+    );
+
+    if let Some((ok, message)) = &s.pat_status {
+        card = card.child(if *ok {
+            banner(k, Tone::Success, "Personal access token", message, None)
+        } else {
+            banner(k, Tone::Danger, "Personal access token", message, None)
+        });
+    }
+    card
+}

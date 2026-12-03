@@ -1,0 +1,1458 @@
+//! Pull-request iteration, changed-file and unified-diff models.
+//!
+//! The Azure DevOps REST API is the only source of pull-request data. File contents are fetched
+//! lazily, one side at a time, and diffed locally with [`similar`] so the viewer never depends on
+//! an undocumented server-side diff endpoint. A small set of readable files is prefetched when the
+//! PR detail opens; every other file stays lazy.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use similar::{ChangeTag, TextDiff};
+
+/// Refuse to download or parse files larger than this. Large generated files are common in the
+/// repositories DevBridge opens, and the diff viewer must stay responsive.
+pub const MAX_FILE_BYTES: usize = 1_500_000;
+/// Refuse files with more lines than this, even when their byte size is small.
+pub const MAX_FILE_LINES: usize = 8_000;
+/// Render at most this many unified-diff rows per file. Statistics still describe the full diff.
+pub const MAX_DIFF_LINES: usize = 1_800;
+/// Very long minified lines are clipped for display; the diff still compares the full line.
+pub const MAX_LINE_CHARS: usize = 2_000;
+/// Changed-file tree rows rendered at once. The tree can be collapsed, so this is a render cap
+/// rather than a limit on how many changed files the PR may have.
+pub const MAX_CHANGED_TREE_ROWS: usize = 800;
+/// Coloured marker segments on a diff's scrollbar change map. Very large diffs bucket nearby
+/// runs together so this stays a render cap, not another copy of the changed-line list.
+pub const MAX_CHANGE_MAP_MARKERS: usize = 48;
+
+/// Which commit a whole-file preview reads. The source side is the new file at the PR source
+/// commit; the base side is the old file at the target commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FileSide {
+    #[default]
+    Source,
+    Base,
+}
+
+impl FileSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            FileSide::Source => "Source",
+            FileSide::Base => "Base",
+        }
+    }
+
+    /// A stable key fragment for UI elements and tests.
+    pub fn action_key(self) -> &'static str {
+        match self {
+            FileSide::Source => "source",
+            FileSide::Base => "base",
+        }
+    }
+}
+
+/// One pull-request iteration, reduced to what the diff viewer needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrIteration {
+    pub id: i32,
+    pub source_commit: String,
+    pub target_commit: String,
+    pub common_commit: String,
+    pub created: String,
+}
+
+/// One commit on a pull request. The commits tab is read-only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCommit {
+    pub id: String,
+    pub message: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored: String,
+}
+
+/// A changed path in a pull-request iteration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrChange {
+    /// The path after the change. Deleted files keep their original path here so the list has a
+    /// stable, clickable key.
+    pub path: String,
+    /// The path before a rename or delete, when Azure DevOps reports one.
+    pub original_path: Option<String>,
+    /// The raw Azure DevOps change type, for example `edit`, `add`, `delete` or `rename`.
+    pub change_type: String,
+    pub object_id: Option<String>,
+    pub is_folder: bool,
+    pub is_binary: Option<bool>,
+}
+
+impl PrChange {
+    /// A path without the leading slash, suitable for display and keys.
+    pub fn display_path(&self) -> &str {
+        self.path.trim_start_matches('/')
+    }
+
+    pub fn old_path(&self) -> Option<&str> {
+        self.original_path
+            .as_deref()
+            .map(|path| path.trim_start_matches('/'))
+            .filter(|path| !path.is_empty() && Some(*path) != Some(self.display_path()))
+    }
+
+    /// Whether Azure DevOps reported one of the change kinds. The raw value is matched without
+    /// allocating so file rows stay cheap to render.
+    fn is_change(&self, kind: &str) -> bool {
+        self.change_type
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(kind))
+    }
+
+    pub fn added(&self) -> bool {
+        self.is_change("add")
+    }
+
+    pub fn deleted(&self) -> bool {
+        self.is_change("delete")
+    }
+
+    pub fn renamed(&self) -> bool {
+        self.is_change("rename") || self.old_path().is_some()
+    }
+
+    /// A one-letter badge: A, D, R or M.
+    pub fn label(&self) -> &'static str {
+        if self.added() {
+            "A"
+        } else if self.deleted() {
+            "D"
+        } else if self.renamed() {
+            "R"
+        } else {
+            "M"
+        }
+    }
+
+    pub fn change_label(&self) -> &'static str {
+        if self.added() {
+            "Added"
+        } else if self.deleted() {
+            "Deleted"
+        } else if self.renamed() {
+            "Renamed"
+        } else {
+            "Modified"
+        }
+    }
+
+    /// Whether a lowercased filter matches this change. The query is normalized once by the
+    /// caller so a 2,000-file list does not allocate for every row.
+    pub fn matches_filter(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.display_path().to_ascii_lowercase().contains(query)
+            || self
+                .old_path()
+                .is_some_and(|path| path.to_ascii_lowercase().contains(query))
+            || self.change_label().to_ascii_lowercase().contains(query)
+    }
+
+    /// The side a whole-file preview should open on. Deleted files have no source side, so they
+    /// open on the base. Added and modified files open on the new/source side.
+    pub fn default_file_side(&self) -> FileSide {
+        if self.deleted() {
+            FileSide::Base
+        } else {
+            FileSide::Source
+        }
+    }
+
+    /// The path to request for one side. Added files have no base path and deleted files have no
+    /// source path; renamed files use the old path for the base side.
+    pub fn side_path(&self, side: FileSide) -> Option<&str> {
+        if self.is_folder {
+            return None;
+        }
+        let path = match side {
+            FileSide::Source if self.deleted() => return None,
+            FileSide::Source => self.path.as_str(),
+            FileSide::Base if self.added() => return None,
+            FileSide::Base => self
+                .original_path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or(self.path.as_str()),
+        };
+        (!path.trim().is_empty()).then_some(path)
+    }
+
+    pub fn side_available(&self, side: FileSide) -> bool {
+        self.side_path(side).is_some()
+    }
+
+    /// Split needs an old and a new side. Added and deleted files (and folders) only have one
+    /// side, so their diff and whole-file views stay unified.
+    pub fn split_available(&self) -> bool {
+        !self.is_folder
+            && self.side_available(FileSide::Base)
+            && self.side_available(FileSide::Source)
+    }
+}
+
+impl PrIteration {
+    pub fn commit_for(&self, side: FileSide) -> &str {
+        match side {
+            FileSide::Source => &self.source_commit,
+            FileSide::Base => &self.target_commit,
+        }
+    }
+}
+
+/// The path and commit a whole-file read needs, or `None` when that side does not exist for the
+/// change (an added file has no base, a deleted file has no source).
+pub fn file_content_request<'a>(
+    change: &'a PrChange,
+    iteration: &'a PrIteration,
+    side: FileSide,
+) -> Option<(&'a str, &'a str)> {
+    Some((change.side_path(side)?, iteration.commit_for(side)))
+}
+
+/// One row in the changed-file tree. Folder rows carry how many changed files live below them;
+/// file rows index into the original changed-file list so the UI does not search by path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedTreeRow {
+    /// Normalized path with a leading slash. Folders and files share the same shape.
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_folder: bool,
+    pub expanded: bool,
+    pub file_count: usize,
+    pub file_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedTree {
+    pub rows: Vec<ChangedTreeRow>,
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+struct ChangedFolder {
+    name: String,
+    path: String,
+    folders: BTreeMap<String, ChangedFolder>,
+    files: Vec<(String, String, usize)>,
+    count: usize,
+}
+
+/// Group changed files into a bounded, collapsible tree. Folders sort before files, both
+/// case-insensitively, and a non-empty query auto-expands the folders that contain a match while
+/// showing only matching files. This is pure: the UI never fetches a directory to draw it.
+/// Whether a changed-file path belongs to a folder row, including nested descendants.
+pub fn folder_contains_path(folder: &str, path: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    if folder.is_empty() {
+        return true;
+    }
+    path == folder || path.starts_with(&format!("{folder}/"))
+}
+
+pub fn changed_file_tree(
+    files: &[PrChange],
+    expanded: &HashSet<String>,
+    query: &str,
+    max_rows: usize,
+) -> ChangedTree {
+    let query = query.trim().to_ascii_lowercase();
+    let auto_expand = !query.is_empty();
+    let mut root = ChangedFolder::default();
+    for (index, change) in files.iter().enumerate() {
+        if change.is_folder || !change.matches_filter(&query) {
+            continue;
+        }
+        let display = change.display_path();
+        let segments: Vec<&str> = display.split('/').filter(|part| !part.is_empty()).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let mut node = &mut root;
+        let mut path = String::new();
+        for (position, segment) in segments.iter().enumerate() {
+            path.push('/');
+            path.push_str(segment);
+            if position + 1 == segments.len() {
+                node.files
+                    .push(((*segment).to_string(), path.clone(), index));
+            } else {
+                node = node
+                    .folders
+                    .entry((*segment).to_string())
+                    .or_insert_with(|| ChangedFolder {
+                        name: (*segment).to_string(),
+                        path: path.clone(),
+                        ..ChangedFolder::default()
+                    });
+                node.count += 1;
+            }
+        }
+    }
+
+    let mut tree = ChangedTree::default();
+    push_changed_rows(
+        &root,
+        0,
+        expanded,
+        auto_expand,
+        max_rows,
+        &mut tree.rows,
+        &mut tree.truncated,
+    );
+    tree
+}
+
+fn push_changed_rows(
+    folder: &ChangedFolder,
+    depth: usize,
+    expanded: &HashSet<String>,
+    auto_expand: bool,
+    max_rows: usize,
+    rows: &mut Vec<ChangedTreeRow>,
+    truncated: &mut bool,
+) {
+    let mut folders: Vec<&ChangedFolder> = folder.folders.values().collect();
+    folders.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for child in folders {
+        if rows.len() >= max_rows {
+            *truncated = true;
+            return;
+        }
+        let is_expanded = auto_expand || expanded.contains(&child.path);
+        rows.push(ChangedTreeRow {
+            path: child.path.clone(),
+            name: child.name.clone(),
+            depth,
+            is_folder: true,
+            expanded: is_expanded,
+            file_count: child.count,
+            file_index: None,
+        });
+        if is_expanded {
+            push_changed_rows(
+                child,
+                depth + 1,
+                expanded,
+                auto_expand,
+                max_rows,
+                rows,
+                truncated,
+            );
+            if *truncated {
+                return;
+            }
+        }
+    }
+
+    let mut files: Vec<&(String, String, usize)> = folder.files.iter().collect();
+    files.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (name, path, index) in files {
+        if rows.len() >= max_rows {
+            *truncated = true;
+            return;
+        }
+        rows.push(ChangedTreeRow {
+            path: path.clone(),
+            name: name.clone(),
+            depth,
+            is_folder: false,
+            expanded: false,
+            file_count: 0,
+            file_index: Some(*index),
+        });
+    }
+}
+
+/// The latest iteration and its changed files. The list is prefetched when the PR detail opens
+/// and refreshed after a short window; file contents stay lazy except for a small readable set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDiffFiles {
+    pub iteration: PrIteration,
+    pub files: Vec<PrChange>,
+    /// Iterations available for the diff scope selector, oldest first.
+    #[serde(default)]
+    pub iterations: Vec<PrIteration>,
+}
+
+/// One side of a file at a commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileContent {
+    pub text: Option<String>,
+    pub binary: bool,
+    pub too_large: bool,
+    pub missing: bool,
+    pub note: Option<String>,
+}
+
+impl FileContent {
+    pub fn empty() -> FileContent {
+        FileContent::default()
+    }
+
+    pub fn text(text: impl Into<String>) -> FileContent {
+        FileContent {
+            text: Some(text.into()),
+            ..FileContent::default()
+        }
+    }
+
+    pub fn missing() -> FileContent {
+        FileContent {
+            missing: true,
+            ..FileContent::default()
+        }
+    }
+
+    pub fn too_large(note: impl Into<String>) -> FileContent {
+        FileContent {
+            too_large: true,
+            note: Some(note.into()),
+            ..FileContent::default()
+        }
+    }
+
+    pub fn binary() -> FileContent {
+        FileContent {
+            binary: true,
+            ..FileContent::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    #[default]
+    Context,
+    Added,
+    Removed,
+    Hunk,
+}
+
+/// One rendered unified-diff row. Hunk rows carry the `@@` header in `text` and no line numbers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_no: Option<u32>,
+    pub new_no: Option<u32>,
+    pub text: String,
+}
+
+impl DiffLine {
+    fn hunk(text: String) -> DiffLine {
+        DiffLine {
+            kind: DiffLineKind::Hunk,
+            text,
+            ..DiffLine::default()
+        }
+    }
+}
+
+/// The complete, capped result for one selected file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub change_type: String,
+    pub lines: Vec<DiffLine>,
+    pub additions: usize,
+    pub deletions: usize,
+    pub binary: bool,
+    pub too_large: bool,
+    pub truncated: bool,
+    /// Full line counts of the two sides. `lines` is capped, so the change map needs these to
+    /// place changes proportionally instead of spreading changed rows over the whole track.
+    #[serde(default)]
+    pub old_line_count: usize,
+    #[serde(default)]
+    pub new_line_count: usize,
+    pub note: Option<String>,
+}
+
+impl FileDiff {
+    pub fn has_changes(&self) -> bool {
+        self.additions > 0 || self.deletions > 0
+    }
+}
+
+fn whitespace_equivalent(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// Collapse removed/added pairs that differ only in whitespace into context rows. This is a
+/// presentation transform over the already loaded unified diff; it never fetches file contents.
+/// The view and its in-file find both use it so their row indexes stay identical.
+pub(crate) fn ignore_whitespace_lines(lines: &[DiffLine]) -> Vec<DiffLine> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut index = 0usize;
+    while index < lines.len() {
+        match lines[index].kind {
+            DiffLineKind::Hunk | DiffLineKind::Context => {
+                out.push(lines[index].clone());
+                index += 1;
+            }
+            DiffLineKind::Removed | DiffLineKind::Added => {
+                let mut removed = Vec::new();
+                while index < lines.len() && lines[index].kind == DiffLineKind::Removed {
+                    removed.push(&lines[index]);
+                    index += 1;
+                }
+                let mut added = Vec::new();
+                while index < lines.len() && lines[index].kind == DiffLineKind::Added {
+                    added.push(&lines[index]);
+                    index += 1;
+                }
+                let pairs = removed.len().max(added.len());
+                for pair in 0..pairs {
+                    match (removed.get(pair), added.get(pair)) {
+                        (Some(old), Some(new)) if whitespace_equivalent(&old.text, &new.text) => {
+                            out.push(DiffLine {
+                                kind: DiffLineKind::Context,
+                                old_no: old.old_no,
+                                new_no: new.new_no,
+                                text: new.text.clone(),
+                            });
+                        }
+                        _ => {
+                            if let Some(old) = removed.get(pair) {
+                                out.push((*old).clone());
+                            }
+                            if let Some(new) = added.get(pair) {
+                                out.push((*new).clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One coloured run on a diff's scrollbar change map. Added runs use new-file line numbers and
+/// removed runs use old-file line numbers; both are placed in `0.0..=1.0` of the file line range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffChangeMarker {
+    pub kind: DiffLineKind,
+    pub first_line: u32,
+    pub last_line: u32,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// Build bounded change-map segments from the already loaded diff rows. The positions are
+/// proportional to the file's line range, not to the number of changed rows, so a change near the
+/// top of a large file stays near the top of the scrollbar. Consecutive added (or removed) lines
+/// merge into one run; past [`MAX_CHANGE_MAP_MARKERS`] nearby runs collapse into file slices.
+pub fn change_map_markers(
+    lines: &[DiffLine],
+    old_line_count: usize,
+    new_line_count: usize,
+) -> Vec<DiffChangeMarker> {
+    let observed = lines
+        .iter()
+        .flat_map(|line| line.old_no.into_iter().chain(line.new_no))
+        .max()
+        .unwrap_or(0) as usize;
+    let range = old_line_count.max(new_line_count).max(observed).max(1);
+
+    let mut runs: Vec<(DiffLineKind, u32, u32)> = Vec::new();
+    let mut previous: Option<(DiffLineKind, u32)> = None;
+    for line in lines {
+        let (kind, number) = match line.kind {
+            DiffLineKind::Added => (DiffLineKind::Added, line.new_no),
+            DiffLineKind::Removed => (DiffLineKind::Removed, line.old_no),
+            _ => {
+                previous = None;
+                continue;
+            }
+        };
+        let Some(number) = number else {
+            previous = None;
+            continue;
+        };
+        if let Some((last_kind, last_line)) = previous
+            && last_kind == kind
+            && number == last_line.saturating_add(1)
+        {
+            if let Some(run) = runs.last_mut() {
+                run.2 = number;
+            }
+        } else {
+            runs.push((kind, number, number));
+        }
+        previous = Some((kind, number));
+    }
+
+    if runs.len() > MAX_CHANGE_MAP_MARKERS {
+        runs = bucket_change_runs(&runs, range);
+    }
+
+    let range = range as f32;
+    runs.into_iter()
+        .map(|(kind, first_line, last_line)| DiffChangeMarker {
+            kind,
+            first_line,
+            last_line,
+            start: (first_line.saturating_sub(1) as f32 / range).clamp(0.0, 1.0),
+            end: (last_line as f32 / range).clamp(0.0, 1.0),
+        })
+        .collect()
+}
+
+/// Collapse many runs into at most two segments per file slice: one removed, one added. Each
+/// tone stays in file order and is exact for the common case below the cap.
+fn bucket_change_runs(
+    runs: &[(DiffLineKind, u32, u32)],
+    range: usize,
+) -> Vec<(DiffLineKind, u32, u32)> {
+    let buckets = (MAX_CHANGE_MAP_MARKERS / 2).max(1);
+    let mut removed: Vec<Option<(u32, u32)>> = vec![None; buckets];
+    let mut added: Vec<Option<(u32, u32)>> = vec![None; buckets];
+    for &(kind, first, last) in runs {
+        let position = (first.saturating_sub(1) as f32 / range as f32).clamp(0.0, 1.0);
+        let bucket = ((position * buckets as f32).floor() as usize).min(buckets - 1);
+        let slot = match kind {
+            DiffLineKind::Added => &mut added[bucket],
+            _ => &mut removed[bucket],
+        };
+        *slot = Some(match *slot {
+            Some((start, end)) => (start.min(first), end.max(last)),
+            None => (first, last),
+        });
+    }
+
+    let mut out = Vec::with_capacity(MAX_CHANGE_MAP_MARKERS);
+    for bucket in 0..buckets {
+        if let Some((first, last)) = removed[bucket] {
+            out.push((DiffLineKind::Removed, first, last));
+        }
+        if let Some((first, last)) = added[bucket] {
+            out.push((DiffLineKind::Added, first, last));
+        }
+    }
+    out
+}
+
+/// Extensions that are always presented as binary, even when a small placeholder text exists.
+pub fn is_binary_path(path: &str) -> bool {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        extension.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "ico"
+            | "webp"
+            | "tif"
+            | "tiff"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "bz2"
+            | "xz"
+            | "dll"
+            | "exe"
+            | "pdb"
+            | "so"
+            | "dylib"
+            | "a"
+            | "lib"
+            | "class"
+            | "jar"
+            | "war"
+            | "nupkg"
+            | "snupkg"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "webm"
+            | "mkv"
+            | "wav"
+            | "flac"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "bin"
+            | "dat"
+            | "db"
+            | "sqlite"
+    )
+}
+
+/// Content that is not valid, printable text should not enter the diff engine.
+pub fn looks_binary(text: &str) -> bool {
+    if text.contains('\0') {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut control = 0usize;
+    for ch in text.chars().take(16_384) {
+        total += 1;
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            control += 1;
+        }
+    }
+    total > 0 && control * 50 > total
+}
+
+/// Fetchable content at a commit, capped before it becomes a diff.
+pub fn content_from_text(path: &str, text: String) -> FileContent {
+    if is_binary_path(path) || looks_binary(&text) {
+        return FileContent::binary();
+    }
+    if text.len() > MAX_FILE_BYTES {
+        return FileContent::too_large(format!(
+            "File is larger than {} and was not loaded.",
+            human_size(MAX_FILE_BYTES)
+        ));
+    }
+    if text.lines().count() > MAX_FILE_LINES {
+        return FileContent::too_large(format!(
+            "File has more than {} lines and was not loaded.",
+            thousands(MAX_FILE_LINES)
+        ));
+    }
+    FileContent::text(text)
+}
+
+/// Changed files worth prefetching when a PR detail opens. Folders, binary paths and files Azure
+/// DevOps already marked binary are skipped; callers fetch contents lazily for the rest and stop
+/// after a small, bounded number of readable diffs.
+pub fn prefetch_candidates(files: &[PrChange], limit: usize) -> Vec<&PrChange> {
+    files
+        .iter()
+        .filter(|change| {
+            !change.is_folder
+                && !change.path.trim().is_empty()
+                && change.is_binary != Some(true)
+                && !is_binary_path(&change.path)
+        })
+        .take(limit)
+        .collect()
+}
+
+pub fn human_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.0} KB", bytes / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn thousands(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Build a unified diff from the two sides. The caller decides which commits and paths to read.
+pub fn build_file_diff(change: &PrChange, old: FileContent, new: FileContent) -> FileDiff {
+    let mut diff = FileDiff {
+        path: change.display_path().to_string(),
+        old_path: change.old_path().map(str::to_string),
+        change_type: change.change_type.clone(),
+        ..FileDiff::default()
+    };
+
+    if change.is_folder
+        || change.is_binary == Some(true)
+        || old.binary
+        || new.binary
+        || is_binary_path(&change.path)
+    {
+        diff.binary = true;
+        diff.note = Some("Binary file. Preview is not available.".into());
+        return diff;
+    }
+    if old.too_large || new.too_large {
+        diff.too_large = true;
+        diff.note = Some(
+            old.note
+                .or(new.note)
+                .unwrap_or_else(|| "File is too large to preview.".into()),
+        );
+        return diff;
+    }
+    if old.missing || new.missing {
+        diff.note = Some(
+            old.note
+                .or(new.note)
+                .unwrap_or_else(|| "File content is unavailable at this commit.".into()),
+        );
+        return diff;
+    }
+    let old_missing = old.text.is_none();
+    let new_missing = new.text.is_none();
+    if old_missing && new_missing {
+        diff.note = Some("File content is unavailable at both commits.".into());
+        return diff;
+    }
+
+    let old_text = old.text.unwrap_or_default();
+    let new_text = new.text.unwrap_or_default();
+    diff.old_line_count = old_text.lines().count();
+    diff.new_line_count = new_text.lines().count();
+    if old_text == new_text {
+        diff.note = Some("No textual differences.".into());
+        return diff;
+    }
+
+    let text_diff = TextDiff::from_lines(&old_text, &new_text);
+    let mut visible = 0usize;
+    for group in text_diff.grouped_ops(3) {
+        if group.is_empty() {
+            continue;
+        }
+        let old_start = group
+            .iter()
+            .map(|op| op.old_range().start)
+            .min()
+            .unwrap_or(0);
+        let old_end = group
+            .iter()
+            .map(|op| op.old_range().end)
+            .max()
+            .unwrap_or(old_start);
+        let new_start = group
+            .iter()
+            .map(|op| op.new_range().start)
+            .min()
+            .unwrap_or(0);
+        let new_end = group
+            .iter()
+            .map(|op| op.new_range().end)
+            .max()
+            .unwrap_or(new_start);
+        let old_count = old_end.saturating_sub(old_start);
+        let new_count = new_end.saturating_sub(new_start);
+        let old_display = if old_count == 0 {
+            old_start
+        } else {
+            old_start + 1
+        };
+        let new_display = if new_count == 0 {
+            new_start
+        } else {
+            new_start + 1
+        };
+        if visible < MAX_DIFF_LINES {
+            diff.lines.push(DiffLine::hunk(format!(
+                "@@ -{old_display},{old_count} +{new_display},{new_count} @@"
+            )));
+            visible += 1;
+        }
+
+        for op in group {
+            for change in text_diff.iter_changes(&op) {
+                let kind = match change.tag() {
+                    ChangeTag::Equal => DiffLineKind::Context,
+                    ChangeTag::Insert => {
+                        diff.additions += 1;
+                        DiffLineKind::Added
+                    }
+                    ChangeTag::Delete => {
+                        diff.deletions += 1;
+                        DiffLineKind::Removed
+                    }
+                };
+                if visible >= MAX_DIFF_LINES {
+                    diff.truncated = true;
+                    continue;
+                }
+                let text = clip_line(change.value().trim_end_matches(['\r', '\n']));
+                diff.lines.push(DiffLine {
+                    kind,
+                    old_no: change.old_index().map(|index| index as u32 + 1),
+                    new_no: change.new_index().map(|index| index as u32 + 1),
+                    text,
+                });
+                visible += 1;
+            }
+        }
+    }
+
+    if diff.lines.is_empty() {
+        diff.note = Some("No textual differences.".into());
+    } else if diff.truncated {
+        diff.note = Some(format!(
+            "Showing the first {} diff lines. Open the file in Azure DevOps for the rest.",
+            thousands(MAX_DIFF_LINES)
+        ));
+    }
+    diff
+}
+
+fn clip_line(line: &str) -> String {
+    let expanded = line.replace('\t', "    ");
+    if expanded.chars().count() <= MAX_LINE_CHARS {
+        return expanded;
+    }
+    let mut out: String = expanded.chars().take(MAX_LINE_CHARS).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(path: &str, change_type: &str, original: Option<&str>) -> PrChange {
+        PrChange {
+            path: path.into(),
+            original_path: original.map(str::to_string),
+            change_type: change_type.into(),
+            ..PrChange::default()
+        }
+    }
+
+    #[test]
+    fn diff_numbers_added_removed_and_context_lines() {
+        let diff = build_file_diff(
+            &change("/src/app.rs", "edit", None),
+            FileContent::text("one\ntwo\nthree\n"),
+            FileContent::text("one\nTWO\nthree\nfour\n"),
+        );
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 1);
+        assert!(!diff.truncated);
+        let hunk = diff.lines.first().expect("hunk header should be present");
+        assert_eq!(hunk.kind, DiffLineKind::Hunk);
+        assert!(hunk.text.starts_with("@@ -1,3 +1,4 @@"));
+
+        let removed = diff
+            .lines
+            .iter()
+            .find(|line| line.text == "two")
+            .expect("removed line");
+        assert_eq!(removed.kind, DiffLineKind::Removed);
+        assert_eq!(removed.old_no, Some(2));
+        assert_eq!(removed.new_no, None);
+
+        let added = diff
+            .lines
+            .iter()
+            .find(|line| line.text == "TWO")
+            .expect("added line");
+        assert_eq!(added.kind, DiffLineKind::Added);
+        assert_eq!(added.old_no, None);
+        assert_eq!(added.new_no, Some(2));
+
+        let context = diff
+            .lines
+            .iter()
+            .find(|line| line.text == "three")
+            .expect("context line");
+        assert_eq!(context.kind, DiffLineKind::Context);
+        assert_eq!(context.old_no, Some(3));
+        assert_eq!(context.new_no, Some(3));
+        assert_eq!(diff.old_line_count, 3);
+        assert_eq!(diff.new_line_count, 4);
+    }
+
+    #[test]
+    fn change_map_merges_consecutive_runs_and_uses_file_line_range() {
+        let lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Hunk,
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_no: Some(10),
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_no: Some(11),
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(50),
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(51),
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(52),
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(90),
+                ..DiffLine::default()
+            },
+        ];
+        let markers = change_map_markers(&lines, 100, 120);
+        assert_eq!(markers.len(), 3);
+        assert_eq!(
+            (markers[0].kind, markers[0].first_line, markers[0].last_line),
+            (DiffLineKind::Removed, 10, 11)
+        );
+        assert!((markers[0].start - 9.0 / 120.0).abs() < 1e-5);
+        assert!((markers[0].end - 11.0 / 120.0).abs() < 1e-5);
+
+        let added = &markers[1];
+        assert_eq!(
+            (added.kind, added.first_line, added.last_line),
+            (DiffLineKind::Added, 50, 52)
+        );
+        assert!(added.start > markers[0].start);
+        assert!((added.start - 49.0 / 120.0).abs() < 1e-5);
+        assert!((added.end - 52.0 / 120.0).abs() < 1e-5);
+        assert!(
+            markers[2].start > added.start,
+            "positions increase with line number"
+        );
+    }
+
+    #[test]
+    fn change_map_falls_back_to_observed_line_numbers() {
+        let lines = vec![DiffLine {
+            kind: DiffLineKind::Added,
+            new_no: Some(40),
+            ..DiffLine::default()
+        }];
+        let markers = change_map_markers(&lines, 0, 0);
+        assert_eq!(markers.len(), 1);
+        assert!((markers[0].start - 39.0 / 40.0).abs() < 1e-5);
+        assert!((markers[0].end - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn change_map_is_bounded_for_large_diffs() {
+        let mut lines = Vec::new();
+        for index in 0..400u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_no: Some(index * 3 + 1),
+                ..DiffLine::default()
+            });
+            lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(index * 3 + 2),
+                ..DiffLine::default()
+            });
+        }
+        let markers = change_map_markers(&lines, 1_200, 1_200);
+        assert!(
+            markers.len() <= MAX_CHANGE_MAP_MARKERS,
+            "{} markers",
+            markers.len()
+        );
+        assert!(markers.iter().all(|marker| {
+            marker.start <= marker.end
+                && (0.0..=1.0).contains(&marker.start)
+                && (0.0..=1.0).contains(&marker.end)
+        }));
+        for kind in [DiffLineKind::Added, DiffLineKind::Removed] {
+            let starts: Vec<f32> = markers
+                .iter()
+                .filter(|marker| marker.kind == kind)
+                .map(|marker| marker.start)
+                .collect();
+            assert!(
+                starts.windows(2).all(|pair| pair[0] <= pair[1]),
+                "bucketed {kind:?} markers keep file order"
+            );
+        }
+    }
+
+    #[test]
+    fn added_files_have_no_old_side_and_deleted_files_have_no_new_side() {
+        let added = build_file_diff(
+            &change("/new.txt", "add", None),
+            FileContent::empty(),
+            FileContent::text("hello\n"),
+        );
+        assert_eq!(added.additions, 1);
+        assert_eq!(added.deletions, 0);
+        assert_eq!(added.lines[0].text, "@@ -0,0 +1,1 @@");
+
+        let deleted = build_file_diff(
+            &change("/old.txt", "delete", Some("/old.txt")),
+            FileContent::text("bye\n"),
+            FileContent::empty(),
+        );
+        assert_eq!(deleted.additions, 0);
+        assert_eq!(deleted.deletions, 1);
+        assert_eq!(deleted.old_path, None, "same-path delete is not a rename");
+    }
+
+    #[test]
+    fn rename_keeps_the_old_path_and_binary_files_are_not_diffed() {
+        let renamed = change("/src/new.rs", "rename", Some("/src/old.rs"));
+        assert!(renamed.renamed());
+        assert_eq!(renamed.label(), "R");
+        assert_eq!(renamed.old_path(), Some("src/old.rs"));
+        let diff = build_file_diff(
+            &renamed,
+            FileContent::text("same\n"),
+            FileContent::text("same\n"),
+        );
+        assert_eq!(diff.old_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(diff.additions, 0);
+
+        let binary = build_file_diff(
+            &change("/assets/logo.png", "edit", None),
+            FileContent::empty(),
+            FileContent::empty(),
+        );
+        assert!(binary.binary);
+        assert!(binary.note.is_some());
+    }
+
+    #[test]
+    fn missing_content_is_not_mistaken_for_an_added_file() {
+        let diff = build_file_diff(
+            &change("/src/app.rs", "edit", None),
+            FileContent::missing(),
+            FileContent::text("new\n"),
+        );
+        assert!(diff.lines.is_empty());
+        assert_eq!(diff.additions, 0);
+        assert!(diff.note.unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn oversized_content_is_reported_and_never_diffed() {
+        let too_long = "line\n".repeat(MAX_FILE_LINES + 10);
+        let content = content_from_text("/big.txt", too_long);
+        assert!(content.too_large);
+        assert!(content.text.is_none());
+        let diff = build_file_diff(
+            &change("/big.txt", "edit", None),
+            content,
+            FileContent::empty(),
+        );
+        assert!(diff.too_large);
+        assert!(diff.note.unwrap().contains("more than"));
+    }
+
+    #[test]
+    fn binary_detection_handles_nul_and_common_extensions() {
+        assert!(looks_binary("hello\0world"));
+        assert!(!looks_binary("hello\nworld\n"));
+        assert!(is_binary_path("image.PNG"));
+        assert!(is_binary_path("archive.tar.gz"));
+        assert!(!is_binary_path("src/main.rs"));
+    }
+
+    #[test]
+    fn prefetch_candidates_skip_folders_and_binary_paths_and_stay_bounded() {
+        let mut files = vec![
+            PrChange {
+                path: "/src/Foo.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/assets".into(),
+                change_type: "edit".into(),
+                is_folder: true,
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/assets/logo.png".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Bar.cs".into(),
+                change_type: "add".into(),
+                is_binary: Some(true),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Baz.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Qux.cs".into(),
+                change_type: "delete".into(),
+                ..PrChange::default()
+            },
+        ];
+        let candidates = prefetch_candidates(&files, 8);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|change| change.display_path())
+                .collect::<Vec<_>>(),
+            vec!["src/Foo.cs", "src/Baz.cs", "src/Qux.cs"]
+        );
+        assert_eq!(prefetch_candidates(&files, 2).len(), 2);
+
+        files[0].is_binary = Some(true);
+        assert!(
+            prefetch_candidates(&files, 8)
+                .iter()
+                .all(|change| change.display_path() != "src/Foo.cs")
+        );
+    }
+
+    #[test]
+    fn rendering_is_capped_but_statistics_stay_complete() {
+        let old = (0..MAX_DIFF_LINES + 400)
+            .map(|i| format!("old {i}\n"))
+            .collect::<String>();
+        let new = (0..MAX_DIFF_LINES + 400)
+            .map(|i| format!("new {i}\n"))
+            .collect::<String>();
+        let diff = build_file_diff(
+            &change("/large.txt", "edit", None),
+            FileContent::text(old),
+            FileContent::text(new),
+        );
+        assert_eq!(diff.additions, MAX_DIFF_LINES + 400);
+        assert_eq!(diff.deletions, MAX_DIFF_LINES + 400);
+        assert!(diff.truncated);
+        assert!(diff.lines.len() <= MAX_DIFF_LINES + 1);
+    }
+
+    #[test]
+    fn changed_tree_groups_folders_first_and_respects_collapse() {
+        let files = vec![
+            change("/README.md", "edit", None),
+            change("/src/b/Two.cs", "edit", None),
+            change("/src/a/One.cs", "edit", None),
+            change("/src/Catalog.Api/Program.cs", "edit", None),
+        ];
+        let expanded = HashSet::new();
+        let tree = changed_file_tree(&files, &expanded, "", MAX_CHANGED_TREE_ROWS);
+        let rows: Vec<(&str, usize, bool)> = tree
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.depth, row.is_folder))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![("/src", 0, true), ("/README.md", 0, false),],
+            "folders come before root files and stay collapsed by default"
+        );
+        let src = &tree.rows[0];
+        assert_eq!(src.file_count, 3);
+        assert!(!src.expanded);
+
+        let mut expanded = HashSet::new();
+        expanded.insert("/src".into());
+        expanded.insert("/src/a".into());
+        let tree = changed_file_tree(&files, &expanded, "", MAX_CHANGED_TREE_ROWS);
+        let rows: Vec<(&str, usize)> = tree
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.depth))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("/src", 0),
+                ("/src/a", 1),
+                ("/src/a/One.cs", 2),
+                ("/src/b", 1),
+                ("/src/Catalog.Api", 1),
+                ("/README.md", 0),
+            ],
+            "expanded folders interleave folders first and files last"
+        );
+        assert_eq!(tree.rows[2].file_index, Some(2));
+    }
+
+    #[test]
+    fn changed_tree_filter_expands_matches_and_drops_other_files() {
+        let files = vec![
+            change("/src/Catalog.Api/Program.cs", "edit", None),
+            change("/src/Catalog.Modules/Gastro/GastroModule.cs", "add", None),
+            change("/docs/readme.md", "edit", None),
+        ];
+        let tree = changed_file_tree(
+            &files,
+            &HashSet::new(),
+            "gastromodule",
+            MAX_CHANGED_TREE_ROWS,
+        );
+        let rows: Vec<(&str, bool)> = tree
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.is_folder))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("/src", true),
+                ("/src/Catalog.Modules", true),
+                ("/src/Catalog.Modules/Gastro", true),
+                ("/src/Catalog.Modules/Gastro/GastroModule.cs", false),
+            ],
+            "matched files keep their folder chain expanded"
+        );
+        assert!(
+            tree.rows
+                .iter()
+                .filter(|row| row.is_folder)
+                .all(|row| row.expanded)
+        );
+        assert_eq!(tree.rows[0].file_count, 1);
+
+        let tree = changed_file_tree(&files, &HashSet::new(), "deleted", MAX_CHANGED_TREE_ROWS);
+        assert!(tree.rows.is_empty(), "a filter can match no files");
+    }
+
+    #[test]
+    fn changed_tree_caps_rows_without_losing_the_file_count() {
+        let files: Vec<PrChange> = (0..20)
+            .map(|index| {
+                change(
+                    &format!("/src/group{}/file{index}.rs", index % 4),
+                    "edit",
+                    None,
+                )
+            })
+            .collect();
+        let mut expanded = HashSet::new();
+        expanded.insert("/src".into());
+        for group in 0..4 {
+            expanded.insert(format!("/src/group{group}"));
+        }
+        let tree = changed_file_tree(&files, &expanded, "", 9);
+        assert_eq!(tree.rows.len(), 9);
+        assert!(tree.truncated);
+    }
+
+    #[test]
+    fn whole_file_side_defaults_and_paths_handle_add_delete_and_rename() {
+        let modified = change("/src/app.rs", "edit", None);
+        assert_eq!(modified.default_file_side(), FileSide::Source);
+        assert_eq!(modified.side_path(FileSide::Source), Some("/src/app.rs"));
+        assert_eq!(modified.side_path(FileSide::Base), Some("/src/app.rs"));
+
+        let added = change("/src/new.rs", "add", None);
+        assert_eq!(added.default_file_side(), FileSide::Source);
+        assert_eq!(added.side_path(FileSide::Source), Some("/src/new.rs"));
+        assert_eq!(added.side_path(FileSide::Base), None);
+
+        let deleted = change("/src/gone.rs", "delete", Some("/src/gone.rs"));
+        assert_eq!(deleted.default_file_side(), FileSide::Base);
+        assert_eq!(deleted.side_path(FileSide::Source), None);
+        assert_eq!(deleted.side_path(FileSide::Base), Some("/src/gone.rs"));
+
+        let renamed = change("/src/new.rs", "rename", Some("/src/old.rs"));
+        assert_eq!(renamed.default_file_side(), FileSide::Source);
+        assert_eq!(renamed.side_path(FileSide::Source), Some("/src/new.rs"));
+        assert_eq!(renamed.side_path(FileSide::Base), Some("/src/old.rs"));
+
+        let folder = PrChange {
+            path: "/src".into(),
+            is_folder: true,
+            ..PrChange::default()
+        };
+        assert_eq!(folder.side_path(FileSide::Source), None);
+    }
+
+    #[test]
+    fn split_is_available_only_when_both_sides_exist() {
+        assert!(change("/src/app.rs", "edit", None).split_available());
+        assert!(change("/src/new.rs", "rename", Some("/src/old.rs")).split_available());
+        assert!(!change("/src/new.rs", "add", None).split_available());
+        assert!(!change("/src/gone.rs", "delete", Some("/src/gone.rs")).split_available());
+        assert!(
+            !change("", "edit", None).split_available(),
+            "an empty path has no readable side"
+        );
+
+        let folder = PrChange {
+            path: "/src".into(),
+            change_type: "edit".into(),
+            is_folder: true,
+            ..PrChange::default()
+        };
+        assert!(!folder.split_available());
+    }
+
+    #[test]
+    fn file_content_request_reads_the_selected_side_commit() {
+        let iteration = PrIteration {
+            id: 3,
+            source_commit: "source123".into(),
+            target_commit: "target456".into(),
+            ..PrIteration::default()
+        };
+        let renamed = change("/src/new.rs", "rename", Some("/src/old.rs"));
+        assert_eq!(
+            file_content_request(&renamed, &iteration, FileSide::Source),
+            Some(("/src/new.rs", "source123"))
+        );
+        assert_eq!(
+            file_content_request(&renamed, &iteration, FileSide::Base),
+            Some(("/src/old.rs", "target456"))
+        );
+
+        let added = change("/src/new.rs", "add", None);
+        assert_eq!(
+            file_content_request(&added, &iteration, FileSide::Base),
+            None
+        );
+        let deleted = change("/src/gone.rs", "delete", Some("/src/gone.rs"));
+        assert_eq!(
+            file_content_request(&deleted, &iteration, FileSide::Source),
+            None
+        );
+        assert_eq!(
+            file_content_request(&deleted, &iteration, FileSide::Base),
+            Some(("/src/gone.rs", "target456"))
+        );
+    }
+}

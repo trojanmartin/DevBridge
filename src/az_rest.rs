@@ -1,0 +1,4075 @@
+//! Azure DevOps REST API provider (7.1) behind OAuth bearer tokens or a personal access token.
+//!
+//! OAuth tokens are minted by the signed-in Azure CLI
+//! (`az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798`) and cached in
+//! memory for the life of the process. Alternatively, a personal access token is read from the OS
+//! credential store and sent as Basic auth. Neither credential is written to SQLite, logs or
+//! fixtures.
+//!
+//! See [`AuthMethod::token_source`] for the short version of that policy.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use reqwest::Method;
+use reqwest::StatusCode;
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use serde_json::{Map, Value, json};
+
+use crate::az::{find_on_path, org_name_from_url};
+use crate::comments::{self, PrThread};
+use crate::diff::{
+    self, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration,
+};
+use crate::explorer::{
+    MAX_TREE_ENTRIES_PER_DIR, RepoRefKind, RepoTreeEntry, RepoTreePage, item_name,
+    normalize_item_path,
+};
+use crate::model::{
+    IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun, Policy, PrAutoComplete,
+    Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord,
+    encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url, repo_web_url,
+    run_web_url, sort_tags_newest_first, strip_ref,
+};
+
+/// Azure DevOps' well-known resource id, used when asking the CLI for a token.
+const TOKEN_RESOURCE: &str = "499b84ac-1321-427f-aa17-267ca6975798";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
+const USER_AGENT: &str = "DevBridge/0.1";
+const MAX_LOG_LINES: usize = 2_000;
+/// Changed-file lists are capped so a pathologically large PR cannot exhaust memory.
+const MAX_DIFF_FILES: usize = 2_000;
+const DIFF_CHANGES_PAGE: usize = 2_000;
+/// README rendering is bounded independently of the 1.5 MB file read so a huge document cannot
+/// make the overview Markdown expensive to shape.
+const README_RENDER_CHARS: usize = 40_000;
+/// JSON responses escape newlines, so the transport cap is a few times the file cap.
+const MAX_ITEM_RESPONSE_BYTES: usize = diff::MAX_FILE_BYTES * 3 + 65_536;
+
+/// How DevBridge authenticates to Azure DevOps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthMethod {
+    /// Mint an OAuth token with the signed-in Azure CLI.
+    #[default]
+    AzureCli,
+    /// Read a personal access token from the OS credential store.
+    Pat,
+}
+
+impl AuthMethod {
+    pub fn parse(value: &str) -> AuthMethod {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pat" => AuthMethod::Pat,
+            _ => AuthMethod::AzureCli,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMethod::AzureCli => "azure_cli",
+            AuthMethod::Pat => "pat",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthMethod::AzureCli => "Azure CLI",
+            AuthMethod::Pat => "Personal access token",
+        }
+    }
+
+    pub fn token_source(self) -> &'static str {
+        match self {
+            AuthMethod::AzureCli => "OAuth tokens are minted by the Azure CLI and kept in memory.",
+            AuthMethod::Pat => "A PAT from the OS keychain is sent as Basic auth over HTTPS.",
+        }
+    }
+}
+
+/// The process-wide authentication mode and token cache.
+///
+/// Every REST client and refresh worker shares this value, so changing the auth method or saving
+/// a PAT does not require rebuilding the backend.
+#[derive(Clone)]
+pub struct AuthConfig {
+    inner: Arc<Mutex<AuthInner>>,
+    refresh: Arc<Mutex<()>>,
+}
+
+struct AuthInner {
+    method: AuthMethod,
+    program: Option<PathBuf>,
+    pat: Option<String>,
+    token: Option<Token>,
+}
+
+#[derive(Clone)]
+struct Token {
+    access_token: String,
+    expires_at: DateTime<Utc>,
+}
+
+/// One request's credential. `Debug` never exposes the secret.
+#[derive(Clone)]
+enum Auth {
+    Bearer(String),
+    Pat(String),
+}
+
+impl Auth {
+    fn header_value(&self) -> String {
+        match self {
+            Auth::Bearer(token) => format!("Bearer {token}"),
+            Auth::Pat(token) => format!("Basic {}", STANDARD.encode(format!(":{token}"))),
+        }
+    }
+
+    fn is_pat(&self) -> bool {
+        matches!(self, Auth::Pat(_))
+    }
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Auth::Bearer(_) => f.write_str("Auth::Bearer(<redacted>)"),
+            Auth::Pat(_) => f.write_str("Auth::Pat(<redacted>)"),
+        }
+    }
+}
+
+impl AuthConfig {
+    /// The shared configuration used by every backend and refresh worker.
+    pub fn shared() -> &'static AuthConfig {
+        static SHARED: OnceLock<AuthConfig> = OnceLock::new();
+        SHARED.get_or_init(|| AuthConfig {
+            inner: Arc::new(Mutex::new(AuthInner {
+                method: AuthMethod::AzureCli,
+                program: detect_program(),
+                pat: None,
+                token: None,
+            })),
+            refresh: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Switch auth methods and drop the cached OAuth token. A saved PAT is kept for when the
+    /// caller switches back.
+    pub fn configure(&self, method: AuthMethod) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.method != method {
+                inner.token = None;
+            }
+            inner.method = method;
+            if method == AuthMethod::AzureCli {
+                // The CLI may have been installed after launch. Recheck on every explicit switch
+                // or environment probe so Recheck can recover without a restart.
+                inner.program = detect_program();
+            }
+        }
+    }
+
+    /// Replace the saved PAT in memory. The caller is responsible for the credential store.
+    pub fn set_pat(&self, pat: Option<String>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.pat = pat
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty());
+            inner.token = None;
+        }
+    }
+
+    pub fn has_pat(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.pat.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn method(&self) -> AuthMethod {
+        self.inner
+            .lock()
+            .map(|inner| inner.method)
+            .unwrap_or(AuthMethod::AzureCli)
+    }
+
+    /// Return a credential, refreshing the CLI token when needed. `force_refresh` is used once
+    /// after an HTTP 401.
+    fn authorization(&self, force_refresh: bool) -> Result<Auth, AzRestError> {
+        // Fast path: no network and no refresh lock while the cached token is good or the method
+        // needs no cache at all.
+        {
+            let inner = self.inner.lock().map_err(|_| {
+                AzRestError::Command("The authentication cache is unavailable.".into())
+            })?;
+            match inner.method {
+                AuthMethod::Pat => {
+                    return inner
+                        .pat
+                        .clone()
+                        .map(Auth::Pat)
+                        .ok_or(AzRestError::PatMissing);
+                }
+                AuthMethod::AzureCli => {
+                    if !force_refresh
+                        && let Some(token) = inner.token.as_ref().filter(|token| fresh(token))
+                    {
+                        return Ok(Auth::Bearer(token.access_token.clone()));
+                    }
+                }
+            }
+        }
+
+        // Only one thread refreshes at a time. The inner lock is not held across the CLI call so
+        // saving a PAT or switching methods stays responsive.
+        let _refresh = self.refresh.lock().map_err(|_| {
+            AzRestError::Command("The authentication refresh lock is unavailable.".into())
+        })?;
+        let (method, program, pat, cached) = {
+            let inner = self.inner.lock().map_err(|_| {
+                AzRestError::Command("The authentication cache is unavailable.".into())
+            })?;
+            (
+                inner.method,
+                inner.program.clone(),
+                inner.pat.clone(),
+                inner
+                    .token
+                    .as_ref()
+                    .filter(|token| fresh(token))
+                    .map(|token| token.access_token.clone()),
+            )
+        };
+        match method {
+            AuthMethod::Pat => pat.map(Auth::Pat).ok_or(AzRestError::PatMissing),
+            AuthMethod::AzureCli => {
+                if !force_refresh && let Some(token) = cached {
+                    return Ok(Auth::Bearer(token));
+                }
+                let program = program.ok_or(AzRestError::NotInstalled)?;
+                let token = fetch_token(&program)?;
+                let access_token = token.access_token.clone();
+                if let Ok(mut inner) = self.inner.lock()
+                    && inner.method == AuthMethod::AzureCli
+                {
+                    inner.token = Some(token);
+                }
+                Ok(Auth::Bearer(access_token))
+            }
+        }
+    }
+}
+
+fn fresh(token: &Token) -> bool {
+    token.expires_at.timestamp() - Utc::now().timestamp() > TOKEN_REFRESH_MARGIN_SECS
+}
+
+#[derive(Clone)]
+pub struct AzRest {
+    // `None` only when the TLS client could not be initialized; reported as a readable error
+    // instead of panicking inside the UI thread.
+    client: Option<Client>,
+    /// Azure DevOps identity ids, cached per organization for the life of the process.
+    user_ids: Arc<Mutex<HashMap<String, String>>>,
+}
+
+struct RawResponse {
+    content_type: String,
+    body: Vec<u8>,
+    truncated: bool,
+}
+
+impl fmt::Debug for AzRest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never expose an access token or PAT through a derived Debug output.
+        f.debug_struct("AzRest")
+            .field("auth", &AuthConfig::shared().method())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum AzRestError {
+    NotInstalled,
+    NotLoggedIn(String),
+    PatMissing,
+    PatRejected(String),
+    Timeout(String),
+    Malformed(String),
+    Network(String),
+    Http {
+        status: u16,
+        url: String,
+        body: String,
+    },
+    RateLimited {
+        url: String,
+        retry_after: Option<u64>,
+    },
+    Command(String),
+    Io(String),
+}
+
+impl AzRestError {
+    pub fn message(&self) -> String {
+        match self {
+            AzRestError::NotInstalled => {
+                "Azure CLI (`az`) was not found. Install it and reopen DevBridge.".into()
+            }
+            AzRestError::NotLoggedIn(m) => {
+                format!("Azure CLI is not signed in. Run `az login` in a terminal. {m}")
+            }
+            AzRestError::PatMissing => {
+                "No Azure DevOps personal access token is saved. Add one in Settings → Connections."
+                    .into()
+            }
+            AzRestError::PatRejected(m) => {
+                format!("Azure DevOps rejected the personal access token. {m}")
+            }
+            AzRestError::Timeout(m) => format!("The Azure CLI timed out. {m}"),
+            AzRestError::Malformed(m) => format!("Azure DevOps returned unexpected output. {m}"),
+            AzRestError::Network(m) => format!("Could not reach Azure DevOps. {m}"),
+            AzRestError::Http { status, url, body } => {
+                if body.is_empty() {
+                    format!("Azure DevOps request failed (HTTP {status}) for {url}.")
+                } else {
+                    format!("Azure DevOps request failed (HTTP {status}) for {url}. {body}")
+                }
+            }
+            AzRestError::RateLimited { url, retry_after } => match retry_after {
+                Some(secs) => {
+                    format!(
+                        "Azure DevOps rate limit reached (HTTP 429). Retry after {secs}s. {url}"
+                    )
+                }
+                None => {
+                    format!("Azure DevOps rate limit reached (HTTP 429). Retry shortly. {url}")
+                }
+            },
+            AzRestError::Command(m) => m.clone(),
+            AzRestError::Io(m) => format!("Could not start the Azure CLI. {m}"),
+        }
+    }
+}
+
+impl std::fmt::Display for AzRestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for AzRestError {}
+
+impl AzRest {
+    /// Build the REST provider. The token source is selected by [`AuthConfig`].
+    pub fn new() -> AzRest {
+        let client = Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .gzip(true)
+            .user_agent(USER_AGENT)
+            .build()
+            .ok();
+        AzRest {
+            client,
+            user_ids: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Build the REST provider.
+    ///
+    /// Authentication is no longer a prerequisite for construction: a PAT may be saved later,
+    /// and the Azure CLI may be installed after launch. Requests report the missing credential
+    /// when they run.
+    pub fn detect() -> Option<AzRest> {
+        Some(AzRest::new())
+    }
+
+    pub fn projects(&self, org_url: &str) -> Result<Vec<Project>, AzRestError> {
+        let url = org_api(org_url, "projects?$top=500&api-version=7.1");
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_projects(&value, org_url))
+    }
+
+    /// Fetch one project's repositories, pull requests, pipelines and runs concurrently.
+    ///
+    /// Partial failures are collected in [`Snapshot::errors`].
+    pub fn snapshot(&self, org: &Org, project: &Project) -> Snapshot {
+        let mut snapshot = Snapshot {
+            org_url: org.url.clone(),
+            project: project.name.clone(),
+            fetched_at: now_iso(),
+            ..Snapshot::default()
+        };
+        let (repos, open, merged, pipelines, runs) = std::thread::scope(|scope| {
+            let repos = scope.spawn(|| self.repos(&org.url, &project.name));
+            let open = scope.spawn(|| self.pull_requests(&org.url, &project.name, "active", 200));
+            let merged =
+                scope.spawn(|| self.pull_requests(&org.url, &project.name, "completed", 100));
+            let pipelines = scope.spawn(|| self.pipelines(&org.url, &project.name));
+            let runs = scope.spawn(|| self.runs(&org.url, &project.name, 120));
+            (
+                join(repos, "repositories"),
+                join(open, "open pull requests"),
+                join(merged, "merged pull requests"),
+                join(pipelines, "pipelines"),
+                join(runs, "pipeline runs"),
+            )
+        });
+
+        snapshot.repos = collect(repos, &mut snapshot.errors);
+        snapshot.prs_open = collect(open, &mut snapshot.errors);
+        snapshot.prs_merged = collect(merged, &mut snapshot.errors);
+        snapshot.pipelines = collect(pipelines, &mut snapshot.errors);
+        snapshot.runs = collect(runs, &mut snapshot.errors);
+
+        snapshot.prs_open.sort_by(|a, b| b.created.cmp(&a.created));
+        snapshot
+            .prs_merged
+            .sort_by(|a, b| b.activity_time().cmp(a.activity_time()));
+        snapshot
+            .runs
+            .sort_by(|a, b| b.queue_time.cmp(&a.queue_time));
+        snapshot
+    }
+
+    pub fn repos(&self, org_url: &str, project: &str) -> Result<Vec<Repo>, AzRestError> {
+        let url = project_api(org_url, project, "git/repositories?api-version=7.1");
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_repos(&value, org_url, project))
+    }
+
+    pub fn tags(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<RepoTag>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/refs?filter=tags/&api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_tags(&value))
+    }
+
+    pub fn branches(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<String>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/refs?filter=heads/&api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_branches(&value))
+    }
+
+    /// Find a README variant at the repository's default branch and read a bounded preview.
+    /// The root listing is one bounded Git Items request; the file itself goes through the same
+    /// capped reader as the file browser. Missing READMEs return `Ok(None)`.
+    pub fn repo_readme(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        default_branch: &str,
+    ) -> Result<Option<RepoReadme>, AzRestError> {
+        let branch = strip_ref(default_branch.trim());
+        if branch.is_empty() {
+            return Ok(None);
+        }
+        let page = self.repo_tree(
+            org_url,
+            project,
+            repository,
+            "/",
+            &branch,
+            RepoRefKind::Branch,
+        )?;
+        let Some(path) = readme_path(&page.entries) else {
+            return Ok(None);
+        };
+        let content = self.file_content_at(
+            org_url,
+            project,
+            repository,
+            &path,
+            &branch,
+            RepoRefKind::Branch.version_type(),
+        )?;
+        if content.missing {
+            return Ok(None);
+        }
+        if content.binary {
+            return Err(AzRestError::Malformed(format!(
+                "{path} looks binary and cannot be rendered as Markdown."
+            )));
+        }
+        if content.too_large {
+            return Err(AzRestError::Malformed(
+                content
+                    .note
+                    .unwrap_or_else(|| "The README is too large to render.".into()),
+            ));
+        }
+        let Some(text) = content.text else {
+            return Ok(None);
+        };
+        let char_count = text.chars().count();
+        let content = if char_count > README_RENDER_CHARS {
+            text.chars().take(README_RENDER_CHARS).collect()
+        } else {
+            text
+        };
+        Ok(Some(RepoReadme {
+            path,
+            content,
+            truncated: char_count > README_RENDER_CHARS,
+        }))
+    }
+
+    /// One directory of a repository at a branch or tag. `recursionLevel=OneLevel` keeps every
+    /// request small; the caller fetches a child directory only when the user expands it.
+    pub fn repo_tree(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        scope_path: &str,
+        reference: &str,
+        kind: RepoRefKind,
+    ) -> Result<RepoTreePage, AzRestError> {
+        let scope = normalize_item_path(scope_path);
+        let url = repo_tree_url(org_url, project, repository, &scope, reference, kind);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_repo_tree(&value, &scope))
+    }
+
+    pub fn pull_requests(
+        &self,
+        org_url: &str,
+        project: &str,
+        status: &str,
+        top: u32,
+    ) -> Result<Vec<PullRequest>, AzRestError> {
+        self.pull_requests_page(org_url, project, status, top, 0)
+    }
+
+    /// One bounded page of the project's pull-request list. Lazy inbox history walks pages with
+    /// `$skip`; it never asks for more than the caller's cap.
+    pub fn pull_requests_page(
+        &self,
+        org_url: &str,
+        project: &str,
+        status: &str,
+        top: u32,
+        skip: u32,
+    ) -> Result<Vec<PullRequest>, AzRestError> {
+        let url = pull_requests_url(org_url, project, status, top, skip);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_pull_requests(&value, org_url, project))
+    }
+
+    /// Create a pull request on an explicit branch pair. Mutating; only called after the user
+    /// submits the repository's New pull request form.
+    pub fn create_pull_request(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        request: NewPullRequest<'_>,
+    ) -> Result<PullRequest, AzRestError> {
+        let (method, url, body) =
+            create_pull_request_request(org_url, project, repository, request)?;
+        let value = self.request(method, &url, Some(&body))?;
+        let mut pr = parse_pull_request(&value, org_url, project).ok_or_else(|| {
+            AzRestError::Malformed(
+                "Azure DevOps accepted the pull request but returned no pull request.".into(),
+            )
+        })?;
+        if pr.repo.is_empty() || pr.repo == "—" {
+            pr.repo = repository.to_string();
+        }
+        Ok(pr)
+    }
+
+    /// Fetch one pull request directly. Used by the in-app Azure DevOps link opener so a PR
+    /// that is not in the cached snapshot can still be shown without syncing a whole project.
+    pub fn pull_request(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<PullRequest, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}?api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        let mut pr = parse_pull_request(&value, org_url, project).ok_or_else(|| {
+            AzRestError::Malformed(format!(
+                "pull request #{pull_request_id} from {url} was missing its id"
+            ))
+        })?;
+        if pr.repo.is_empty() || pr.repo == "—" {
+            pr.repo = repository.to_string();
+        }
+        if pr.id <= 0 {
+            pr.id = pull_request_id;
+        }
+        Ok(pr)
+    }
+
+    pub fn pipelines(&self, org_url: &str, project: &str) -> Result<Vec<Pipeline>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            "build/definitions?$top=500&api-version=7.1",
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_pipelines(&value, org_url, project))
+    }
+
+    pub fn runs(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+    ) -> Result<Vec<PipelineRun>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/builds?$top={top}&queryOrder=queueTimeDescending&api-version=7.1"),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_runs(&value, org_url, project))
+    }
+
+    pub fn run(&self, org_url: &str, project: &str, id: i64) -> Result<PipelineRun, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/builds/{id}?api-version=7.1"),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_run_value(
+            &value,
+            org_url,
+            &org_name_from_url(org_url),
+            project,
+        ))
+    }
+
+    pub fn run_detail(
+        &self,
+        org_url: &str,
+        project: &str,
+        id: i64,
+    ) -> Result<RunDetail, AzRestError> {
+        let run = self.run(org_url, project, id)?;
+        let mut detail = RunDetail {
+            run,
+            fetched_at: now_iso(),
+            ..RunDetail::default()
+        };
+
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/builds/{id}/timeline?api-version=7.1"),
+        );
+        match self.request(Method::GET, &url, None) {
+            Ok(value) => detail.records = parse_timeline(&value),
+            Err(err) => detail.error = Some(format!("Timeline unavailable: {}", err.message())),
+        }
+        Ok(detail)
+    }
+
+    pub fn run_log(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+        log_id: i64,
+    ) -> Result<Vec<String>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/builds/{build_id}/logs/{log_id}?api-version=7.1"),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_log_lines(&value))
+    }
+
+    pub fn policies(
+        &self,
+        org_url: &str,
+        project: &str,
+        project_id: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<Policy>, AzRestError> {
+        let artifact = format!("vstfs:///CodeReview/CodeReviewId/{project_id}/{pull_request_id}");
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "policy/evaluations?artifactId={}&api-version=7.1-preview.1",
+                encode_component(&artifact)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_policies(&value))
+    }
+
+    /// Requeue one failed policy evaluation. Mutating and bodyless; only reachable from an
+    /// explicit Re-run action, never from refresh or render.
+    pub fn requeue_policy_evaluation(
+        &self,
+        org_url: &str,
+        project: &str,
+        evaluation_id: &str,
+    ) -> Result<(), AzRestError> {
+        let evaluation_id = evaluation_id.trim();
+        if evaluation_id.is_empty() {
+            return Err(AzRestError::Command(
+                "Choose a failed policy evaluation before re-running it.".into(),
+            ));
+        }
+        let (method, url, body) =
+            policy_evaluation_requeue_request(org_url, project, evaluation_id);
+        self.request(method, &url, body)?;
+        Ok(())
+    }
+
+    /// The signed-in user's Azure DevOps identity id, cached per organization.
+    ///
+    /// `connectionData` is still a preview resource on this organization (the plain `7.1` version
+    /// returns a preview-version error), so the request asks for `7.1-preview.1`.
+    pub fn current_user_id(&self, org_url: &str) -> Result<String, AzRestError> {
+        let cache_key = trim_org(org_url).to_ascii_lowercase();
+        if let Ok(cache) = self.user_ids.lock()
+            && let Some(id) = cache.get(&cache_key)
+        {
+            return Ok(id.clone());
+        }
+        let url = org_api(org_url, "connectionData?api-version=7.1-preview.1");
+        let value = self.request(Method::GET, &url, None)?;
+        let id = parse_current_user_id(&value).ok_or_else(|| {
+            AzRestError::Malformed(
+                "Azure DevOps connectionData did not include an authenticated user id.".into(),
+            )
+        })?;
+        if let Ok(mut cache) = self.user_ids.lock() {
+            cache.insert(cache_key, id.clone());
+        }
+        Ok(id)
+    }
+
+    /// Pull-request iterations, oldest first.
+    pub fn pr_iterations(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrIteration>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/iterations?api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_iterations(&value))
+    }
+
+    /// Read-only pull-request commit history. The API's order is preserved and the list is
+    /// bounded so a long-lived PR cannot grow the detail cache without limit.
+    pub fn pr_commits(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrCommit>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/commits?$top=200&api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        let mut commits = parse_commits(&value);
+        commits.truncate(200);
+        Ok(commits)
+    }
+
+    /// Changed files for one iteration, paginated and capped at [`MAX_DIFF_FILES`].
+    pub fn pr_changes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        iteration_id: i32,
+        compare_to: Option<i32>,
+    ) -> Result<Vec<PrChange>, AzRestError> {
+        let compare = compare_to
+            .map(|id| format!("&$compareTo={id}"))
+            .unwrap_or_default();
+        let mut files: Vec<PrChange> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut skip = 0usize;
+        loop {
+            let url = project_api(
+                org_url,
+                project,
+                &format!(
+                    "git/repositories/{}/pullRequests/{pull_request_id}/iterations/{iteration_id}/changes?$top={DIFF_CHANGES_PAGE}&$skip={skip}{compare}&api-version=7.1-preview.1",
+                    encode_component(repository)
+                ),
+            );
+            let value = self.request(Method::GET, &url, None)?;
+            let entries = value
+                .get("changeEntries")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| array_items(&value));
+            let page_len = entries.len();
+            let next_skip = value
+                .get("nextSkip")
+                .and_then(|value| as_i64(Some(value)))
+                .map(|value| value.max(0) as usize)
+                .filter(|next| *next > skip);
+            let before = files.len();
+            for change in parse_changes(&value) {
+                let key = format!("{}|{}", change.path, change.change_type);
+                if seen.insert(key) {
+                    files.push(change);
+                }
+            }
+            if files.len() >= MAX_DIFF_FILES {
+                files.truncate(MAX_DIFF_FILES);
+                break;
+            }
+            if page_len == 0 {
+                break;
+            }
+            if let Some(next) = next_skip {
+                skip = next;
+                continue;
+            }
+            if page_len < DIFF_CHANGES_PAGE {
+                break;
+            }
+            if files.len() == before {
+                // The endpoint ignored `$skip`; stop instead of looping over the same page.
+                break;
+            }
+            skip += page_len;
+        }
+        files.sort_by_key(|change| change.display_path().to_ascii_lowercase());
+        Ok(files)
+    }
+
+    /// The latest iteration and every changed file. The viewer fetches this once per PR.
+    pub fn pr_diff_files(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<PrDiffFiles, AzRestError> {
+        let iterations = self.pr_iterations(org_url, project, repository, pull_request_id)?;
+        let iteration = iterations
+            .iter()
+            .max_by_key(|iteration| iteration.id)
+            .cloned()
+            .ok_or_else(|| {
+                AzRestError::Malformed(format!(
+                    "Pull request {pull_request_id} has no iterations to compare."
+                ))
+            })?;
+        let files = self.pr_changes(
+            org_url,
+            project,
+            repository,
+            pull_request_id,
+            iteration.id,
+            None,
+        )?;
+        Ok(PrDiffFiles {
+            iteration,
+            files,
+            iterations,
+        })
+    }
+
+    /// Read one file at a commit, capped before download and again before diffing.
+    pub fn file_content(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        commit: &str,
+    ) -> Result<FileContent, AzRestError> {
+        self.file_content_at(org_url, project, repository, path, commit, "commit")
+    }
+
+    /// Read one file at a branch or tag for the read-only repository explorer.
+    pub fn repo_file_content(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        reference: &str,
+        kind: RepoRefKind,
+    ) -> Result<FileContent, AzRestError> {
+        self.file_content_at(
+            org_url,
+            project,
+            repository,
+            path,
+            reference,
+            kind.version_type(),
+        )
+    }
+
+    /// The shared bounded file read. `version_type` is `commit`, `branch` or `tag`.
+    fn file_content_at(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        version: &str,
+        version_type: &str,
+    ) -> Result<FileContent, AzRestError> {
+        if diff::is_binary_path(path) {
+            return Ok(FileContent::binary());
+        }
+        let url = repo_file_url(org_url, project, repository, path, version, version_type);
+        let response = match self.request_limited(&url, "application/json", MAX_ITEM_RESPONSE_BYTES)
+        {
+            Ok(response) => response,
+            Err(AzRestError::Http { status, .. }) if status == 404 || status == 400 => {
+                return Ok(FileContent::missing());
+            }
+            Err(err) => return Err(err),
+        };
+        if response.truncated {
+            return Ok(FileContent::too_large(format!(
+                "File is larger than {} and was not loaded.",
+                diff::human_size(diff::MAX_FILE_BYTES)
+            )));
+        }
+        let text = String::from_utf8_lossy(&response.body);
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) => Ok(parse_file_content(&value, path)),
+            Err(_)
+                if response.content_type.contains("application/json")
+                    || text.trim_start().starts_with('{') =>
+            {
+                Err(AzRestError::Malformed(format!(
+                    "invalid file content from {url}"
+                )))
+            }
+            // Some proxies or configured repositories serve the file bytes directly instead of
+            // wrapping them in a GitItem JSON object.
+            Err(_) => Ok(diff::content_from_text(path, text.into_owned())),
+        }
+    }
+
+    /// Build one file's unified diff from the source and target commits.
+    pub fn pr_file_diff(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        change: &PrChange,
+        iteration: &PrIteration,
+    ) -> Result<FileDiff, AzRestError> {
+        let new = if change.deleted() {
+            FileContent::empty()
+        } else {
+            self.file_content(
+                org_url,
+                project,
+                repository,
+                &change.path,
+                &iteration.source_commit,
+            )?
+        };
+        let old = if change.added() {
+            FileContent::empty()
+        } else {
+            let old_path = change.original_path.as_deref().unwrap_or(&change.path);
+            self.file_content(
+                org_url,
+                project,
+                repository,
+                old_path,
+                &iteration.target_commit,
+            )?
+        };
+        Ok(diff::build_file_diff(change, old, new))
+    }
+
+    /// Read the whole new or old side of a changed file at the PR iteration. This is the same
+    /// bounded Git Items read the diff uses; a missing side returns [`FileContent::missing`].
+    pub fn pr_file_content(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        change: &PrChange,
+        iteration: &PrIteration,
+        side: FileSide,
+    ) -> Result<FileContent, AzRestError> {
+        let Some((path, commit)) = diff::file_content_request(change, iteration, side) else {
+            return Ok(FileContent::missing());
+        };
+        self.file_content(org_url, project, repository, path, commit)
+    }
+
+    /// Every comment thread on a pull request. Deleted comments and empty threads are dropped
+    /// while parsing; the viewer keeps the author, date and status of each visible thread.
+    pub fn pr_threads(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrThread>, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/threads?api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(comments::parse_threads(&value))
+    }
+
+    /// Create one thread and its first comment.
+    ///
+    /// Mutating. Only reachable from the explicit comment composer; the caller builds the body
+    /// with [`comments::new_thread_body`] and never calls this during refresh or verification.
+    pub fn create_pr_thread(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        body: &Value,
+    ) -> Result<(), AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/threads?api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        self.request(Method::POST, &url, Some(body))?;
+        Ok(())
+    }
+
+    /// Add a reply to an existing comment thread.
+    ///
+    /// Mutating. Only reachable from an explicitly submitted reply composer; the caller builds the
+    /// body with [`comments::reply_body`] and never calls this during refresh or verification.
+    pub fn create_pr_thread_comment(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        thread_id: i64,
+        body: &Value,
+    ) -> Result<(), AzRestError> {
+        if thread_id <= 0 {
+            return Err(AzRestError::Command(
+                "Choose an existing comment thread before replying.".into(),
+            ));
+        }
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/threads/{thread_id}/comments?api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        self.request(Method::POST, &url, Some(body))?;
+        Ok(())
+    }
+
+    /// Update an existing thread's status, for example `fixed` or `closed`.
+    ///
+    /// Mutating. Only reachable from an explicit Resolve/Close/Reopen action; the caller builds
+    /// the body with [`comments::ThreadStatus::body`] and never calls this during refresh.
+    pub fn update_pr_thread(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        thread_id: i64,
+        body: &Value,
+    ) -> Result<(), AzRestError> {
+        if thread_id <= 0 {
+            return Err(AzRestError::Command(
+                "Choose an existing comment thread before changing its status.".into(),
+            ));
+        }
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/threads/{thread_id}?api-version=7.1",
+                encode_component(repository)
+            ),
+        );
+        self.request(Method::PATCH, &url, Some(body))?;
+        Ok(())
+    }
+
+    /// Cast a pull-request review vote for the signed-in user.
+    ///
+    /// Mutating. Only reachable from the explicit Approve/Reject buttons; the caller validates
+    /// the value and this method refuses anything other than +10 or -10 as a second line of
+    /// defence.
+    pub fn vote_pull_request(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        reviewer_id: &str,
+        vote: i32,
+    ) -> Result<(), AzRestError> {
+        let body = vote_body(vote)?;
+        if reviewer_id.trim().is_empty() {
+            return Err(AzRestError::Command(
+                "The signed-in user id is unavailable, so the vote was not sent.".into(),
+            ));
+        }
+        let url = project_api(
+            org_url,
+            project,
+            &format!(
+                "git/repositories/{}/pullRequests/{pull_request_id}/reviewers/{}?api-version=7.1",
+                encode_component(repository),
+                encode_component(reviewer_id)
+            ),
+        );
+        self.request(Method::PUT, &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Abandon an active pull request. Mutating; only called after the explicit confirmation.
+    pub fn abandon_pull_request(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
+        self.patch_pull_request(pr, abandon_body())
+    }
+
+    /// Set auto-complete with the signed-in user as `autoCompleteSetBy`. The identity lookup is
+    /// intentionally separate from the PATCH so the request body is easy to test.
+    pub fn set_auto_complete(
+        &self,
+        pr: &PullRequest,
+        identity_id: &str,
+        strategy: MergeStrategy,
+        delete_source_branch: bool,
+    ) -> Result<PullRequest, AzRestError> {
+        let body = auto_complete_body(identity_id, strategy, delete_source_branch)?;
+        self.patch_pull_request(pr, body)
+    }
+
+    /// Clear an existing auto-complete request.
+    pub fn cancel_auto_complete(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
+        self.patch_pull_request(pr, cancel_auto_complete_body())
+    }
+
+    /// Convert a pull request to draft or publish it as ready for review.
+    pub fn set_pull_request_draft(
+        &self,
+        pr: &PullRequest,
+        draft: bool,
+    ) -> Result<PullRequest, AzRestError> {
+        self.patch_pull_request(pr, draft_body(draft))
+    }
+
+    /// Edit the title and description after an explicit form submission.
+    pub fn edit_pull_request(
+        &self,
+        pr: &PullRequest,
+        title: &str,
+        description: &str,
+    ) -> Result<PullRequest, AzRestError> {
+        let body = edit_pull_request_body(title, description)?;
+        self.patch_pull_request(pr, body)
+    }
+
+    /// Resolve a reviewer by Azure DevOps identity search. Read-only and bounded.
+    pub fn search_identities(
+        &self,
+        org_url: &str,
+        query: &str,
+    ) -> Result<Vec<IdentityRef>, AzRestError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        if query.chars().count() > 200 {
+            return Err(AzRestError::Command(
+                "Reviewer search is limited to 200 characters.".into(),
+            ));
+        }
+        let url = identity_search_url(org_url, query);
+        let value = self.request(Method::GET, &url, None)?;
+        let mut identities = parse_identities(&value);
+        identities.truncate(20);
+        Ok(identities)
+    }
+
+    /// Add a reviewer by Azure DevOps identity id. Existing reviewers and their votes are
+    /// untouched; Azure DevOps keeps the vote at 0 until that reviewer votes.
+    pub fn add_pull_request_reviewer(
+        &self,
+        pr: &PullRequest,
+        identity_id: &str,
+    ) -> Result<(), AzRestError> {
+        let body = reviewer_body(identity_id)?;
+        let url = reviewer_url(pr, identity_id);
+        self.request(Method::PUT, &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Remove a reviewer by identity id.
+    pub fn remove_pull_request_reviewer(
+        &self,
+        pr: &PullRequest,
+        identity_id: &str,
+    ) -> Result<(), AzRestError> {
+        if identity_id.trim().is_empty() {
+            return Err(AzRestError::Command(
+                "Choose a reviewer with an Azure DevOps identity id.".into(),
+            ));
+        }
+        let url = reviewer_url(pr, identity_id);
+        self.request(Method::DELETE, &url, None)?;
+        Ok(())
+    }
+
+    fn patch_pull_request(
+        &self,
+        pr: &PullRequest,
+        body: Value,
+    ) -> Result<PullRequest, AzRestError> {
+        let url = pull_request_url(pr);
+        let value = self.request(Method::PATCH, &url, Some(&body))?;
+        parse_pull_request(&value, &pr.org_url, &pr.project).ok_or_else(|| {
+            AzRestError::Malformed(
+                "Azure DevOps accepted the pull-request update but returned no pull request."
+                    .into(),
+            )
+        })
+    }
+
+    /// Complete a pull request with an explicit merge strategy. Mutating; only used from the
+    /// confirmation dialog.
+    pub fn complete_pull_request(
+        &self,
+        pr: &PullRequest,
+        strategy: MergeStrategy,
+        delete_source_branch: bool,
+        bypass_policy: bool,
+        bypass_reason: Option<&str>,
+    ) -> Result<(), AzRestError> {
+        let body = completion_body(
+            &pr.last_merge_source_commit,
+            strategy,
+            delete_source_branch,
+            bypass_policy,
+            bypass_reason,
+        )?;
+        let url = project_api(
+            &pr.org_url,
+            &pr.project,
+            &format!(
+                "git/repositories/{}/pullRequests/{}?api-version=7.1",
+                encode_component(&pr.repo),
+                pr.id
+            ),
+        );
+        self.request(Method::PATCH, &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Queue a pipeline. Mutating; only used from explicit user actions.
+    pub fn trigger(
+        &self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+        branch: &str,
+        parameters: &str,
+    ) -> Result<PipelineRun, AzRestError> {
+        let body = trigger_body(pipeline_id, branch, parameters)?;
+        let url = project_api(org_url, project, "build/builds?api-version=7.1");
+        let value = self.request(Method::POST, &url, Some(&body))?;
+        Ok(parse_run_value(
+            &value,
+            org_url,
+            &org_name_from_url(org_url),
+            project,
+        ))
+    }
+
+    /// The YAML source for a YAML pipeline definition. Read-only; the run dialog parses its
+    /// runtime parameter declarations.
+    pub fn pipeline_yaml(
+        &self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+    ) -> Result<String, AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/definitions/{pipeline_id}/yaml?api-version=7.1"),
+        );
+        let response = self.request_limited(
+            &url,
+            "application/yaml, text/yaml, text/plain, */*",
+            MAX_ITEM_RESPONSE_BYTES,
+        )?;
+        if response.truncated {
+            return Err(AzRestError::Malformed(format!(
+                "the YAML definition at {url} is too large to parse"
+            )));
+        }
+        String::from_utf8(response.body).map_err(|_| {
+            AzRestError::Malformed(format!("the YAML definition at {url} is not UTF-8"))
+        })
+    }
+
+    /// Cancel a run through the Build API. Mutating; only used from explicit user actions.
+    pub fn cancel_run(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+    ) -> Result<(), AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/builds/{build_id}?api-version=7.1"),
+        );
+        self.request(Method::PATCH, &url, Some(&json!({"status": "cancelling"})))?;
+        Ok(())
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, AzRestError> {
+        let mut force_refresh = false;
+        loop {
+            let auth = AuthConfig::shared().authorization(force_refresh)?;
+            let client = self.client()?;
+            let mut request = client
+                .request(method.clone(), url)
+                .header(AUTHORIZATION, auth.header_value())
+                .header(ACCEPT, "application/json");
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let response = request.send().map_err(|err| network_error(err, url))?;
+            let status = response.status();
+
+            if status == StatusCode::UNAUTHORIZED && !force_refresh {
+                // The cached token may have been revoked or expired early. Refresh once and retry.
+                force_refresh = true;
+                continue;
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                return Err(AzRestError::RateLimited {
+                    url: url.to_string(),
+                    retry_after,
+                });
+            }
+
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let text = response.text().map_err(|err| network_error(err, url))?;
+
+            if status == StatusCode::UNAUTHORIZED {
+                let detail = short_error_body(&text);
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {detail}")
+                };
+                return Err(if auth.is_pat() {
+                    AzRestError::PatRejected(format!(
+                        "The token may have expired, been revoked, or be scoped to a different \
+                         organization. {url}.{suffix}"
+                    ))
+                } else {
+                    AzRestError::NotLoggedIn(format!(
+                        "Azure DevOps rejected the OAuth token for {url}.{suffix}"
+                    ))
+                });
+            }
+            if status == StatusCode::FORBIDDEN && auth.is_pat() {
+                let detail = short_error_body(&text);
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {detail}")
+                };
+                return Err(AzRestError::PatRejected(format!(
+                    "The token is valid but lacks permission for this organization or scope. \
+                     Check the PAT scopes. {url}.{suffix}"
+                )));
+            }
+            if !status.is_success() {
+                return Err(AzRestError::Http {
+                    status: status.as_u16(),
+                    url: url.to_string(),
+                    body: short_error_body(&text),
+                });
+            }
+            // Azure DevOps serves an HTML sign-in page (often with 203) when a credential is not
+            // accepted for the organization. Say so instead of failing JSON parsing.
+            if status.as_u16() == 203 || content_type.contains("text/html") {
+                return Err(AzRestError::Malformed(format!(
+                    "Azure DevOps returned a sign-in page for {url}. The saved credential may not \
+                     grant access to this organization."
+                )));
+            }
+            if text.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str(&text)
+                .map_err(|err| AzRestError::Malformed(format!("invalid JSON from {url}: {err}")));
+        }
+    }
+
+    fn client(&self) -> Result<&Client, AzRestError> {
+        self.client.as_ref().ok_or_else(|| {
+            AzRestError::Network("the HTTPS client could not be initialized.".into())
+        })
+    }
+
+    /// A GET that stops reading after `limit` bytes. Used for file contents, where a generated
+    /// file can be far larger than the diff viewer can safely render.
+    fn request_limited(
+        &self,
+        url: &str,
+        accept: &str,
+        limit: usize,
+    ) -> Result<RawResponse, AzRestError> {
+        let mut force_refresh = false;
+        loop {
+            let auth = AuthConfig::shared().authorization(force_refresh)?;
+            let client = self.client()?;
+            let response = client
+                .get(url)
+                .header(AUTHORIZATION, auth.header_value())
+                .header(ACCEPT, accept)
+                .send()
+                .map_err(|err| network_error(err, url))?;
+            let status = response.status();
+
+            if status == StatusCode::UNAUTHORIZED && !force_refresh {
+                force_refresh = true;
+                continue;
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                return Err(AzRestError::RateLimited {
+                    url: url.to_string(),
+                    retry_after,
+                });
+            }
+
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let mut response = response;
+            let mut body = Vec::new();
+            response
+                .by_ref()
+                .take(limit as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(|err| {
+                    AzRestError::Network(format!("the request to {url} failed: {err}"))
+                })?;
+            let truncated = body.len() > limit;
+            if truncated {
+                body.truncate(limit);
+            }
+            let text = String::from_utf8_lossy(&body);
+
+            if status == StatusCode::UNAUTHORIZED {
+                let detail = short_error_body(&text);
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {detail}")
+                };
+                return Err(if auth.is_pat() {
+                    AzRestError::PatRejected(format!(
+                        "The token may have expired, been revoked, or be scoped to a different \
+                         organization. {url}.{suffix}"
+                    ))
+                } else {
+                    AzRestError::NotLoggedIn(format!(
+                        "Azure DevOps rejected the OAuth token for {url}.{suffix}"
+                    ))
+                });
+            }
+            if status == StatusCode::FORBIDDEN && auth.is_pat() {
+                let detail = short_error_body(&text);
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {detail}")
+                };
+                return Err(AzRestError::PatRejected(format!(
+                    "The token is valid but lacks permission for this organization or scope. \
+                     Check the PAT scopes. {url}.{suffix}"
+                )));
+            }
+            if !status.is_success() {
+                return Err(AzRestError::Http {
+                    status: status.as_u16(),
+                    url: url.to_string(),
+                    body: short_error_body(&text),
+                });
+            }
+            if status.as_u16() == 203 || content_type.contains("text/html") {
+                return Err(AzRestError::Malformed(format!(
+                    "Azure DevOps returned a sign-in page for {url}. The saved credential may not \
+                     grant access to this organization."
+                )));
+            }
+            return Ok(RawResponse {
+                content_type,
+                body,
+                truncated,
+            });
+        }
+    }
+}
+
+fn fetch_token(program: &Path) -> Result<Token, AzRestError> {
+    let args = [
+        "account".to_string(),
+        "get-access-token".to_string(),
+        "--resource".to_string(),
+        TOKEN_RESOURCE.to_string(),
+        "--output".to_string(),
+        "json".to_string(),
+    ];
+    let text = run_az(program, &args, TOKEN_TIMEOUT)?;
+    let value: Value = serde_json::from_str(text.trim()).map_err(|err| {
+        // Never include the raw output here: it contains the access token.
+        AzRestError::Malformed(format!(
+            "the Azure CLI access-token command returned invalid JSON: {err}"
+        ))
+    })?;
+    parse_token_response(&value)
+}
+
+fn run_az(program: &Path, args: &[String], timeout: Duration) -> Result<String, AzRestError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("AZURE_CORE_ONLY_SHOW_ERRORS", "true")
+        .env("AZURE_CORE_NO_COLOR", "true")
+        .env("AZURE_EXTENSION_USE_DYNAMIC_INSTALL", "no")
+        .env("NO_COLOR", "1");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+
+    let mut child = command.spawn().map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => AzRestError::NotInstalled,
+        _ => AzRestError::Io(err.to_string()),
+    })?;
+    // Drain both pipes while the process runs so a large response cannot block the CLI.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(AzRestError::Timeout(format!(
+                    "`az account get-access-token` took longer than {}s.",
+                    timeout.as_secs()
+                )));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(err) => return Err(AzRestError::Io(err.to_string())),
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).to_string();
+    if status.success() {
+        return Ok(stdout);
+    }
+    Err(classify_az_error(&stderr, status.code()))
+}
+
+impl Default for AzRest {
+    fn default() -> Self {
+        AzRest::new()
+    }
+}
+
+fn configured_program() -> Option<PathBuf> {
+    std::env::var_os("DEBRIDGE_AZ")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn detect_program() -> Option<PathBuf> {
+    configured_program()
+        .or_else(|| find_on_path(if cfg!(windows) { "az.cmd" } else { "az" }))
+        .or_else(|| find_on_path("az.exe"))
+        .or_else(|| find_on_path("az"))
+}
+
+fn classify_az_error(stderr: &str, code: Option<i32>) -> AzRestError {
+    let lowered = stderr.to_ascii_lowercase();
+    let message = clean_error(stderr);
+    if lowered.contains("az login")
+        || lowered.contains("aadsts")
+        || lowered.contains("not logged in")
+        || lowered.contains("failed to authenticate")
+        || lowered.contains("please run 'az login'")
+    {
+        return AzRestError::NotLoggedIn(message);
+    }
+    if lowered.contains("command not found") || lowered.contains("not recognized") {
+        return AzRestError::NotInstalled;
+    }
+    AzRestError::Command(if message.is_empty() {
+        format!("Azure CLI exited with status {}", code.unwrap_or(1))
+    } else {
+        message
+    })
+}
+
+fn clean_error(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("WARNING:"))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let error_line = lines
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("ERROR:"))
+        .copied();
+    let line = error_line.or_else(|| lines.last().copied()).unwrap_or("");
+    let line = line.strip_prefix("ERROR:").unwrap_or(line).trim();
+    truncate(line, 400)
+}
+
+fn network_error(err: reqwest::Error, url: &str) -> AzRestError {
+    if err.is_timeout() {
+        AzRestError::Network(format!(
+            "the request to {url} timed out after {}s.",
+            HTTP_TIMEOUT.as_secs()
+        ))
+    } else {
+        AzRestError::Network(format!("the request to {url} failed: {err}"))
+    }
+}
+
+fn join<T>(
+    handle: std::thread::ScopedJoinHandle<'_, Result<T, AzRestError>>,
+    label: &str,
+) -> Result<T, AzRestError> {
+    handle.join().unwrap_or_else(|_| {
+        Err(AzRestError::Command(format!(
+            "the {label} worker stopped unexpectedly"
+        )))
+    })
+}
+
+fn collect<T>(result: Result<Vec<T>, AzRestError>, errors: &mut Vec<String>) -> Vec<T> {
+    match result {
+        Ok(items) => items,
+        Err(err) => {
+            errors.push(err.message());
+            Vec::new()
+        }
+    }
+}
+
+fn trim_org(org_url: &str) -> &str {
+    org_url.trim_end_matches('/')
+}
+
+fn org_api(org_url: &str, path: &str) -> String {
+    format!("{}/_apis/{path}", trim_org(org_url))
+}
+
+fn project_api(org_url: &str, project: &str, path: &str) -> String {
+    format!(
+        "{}/{}/_apis/{path}",
+        trim_org(org_url),
+        encode_component(project)
+    )
+}
+
+/// The completed-PR history page URL. GET-only and explicit: the caller passes the page size and
+/// offset that the state layer already bounded.
+fn pull_requests_url(org_url: &str, project: &str, status: &str, top: u32, skip: u32) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/pullrequests?searchCriteria.status={}&$top={top}&$skip={skip}&api-version=7.1",
+            encode_component(status)
+        ),
+    )
+}
+
+/// The preview policy-evaluations endpoint re-runs one evaluation when PATCHed with no body.
+fn policy_evaluation_requeue_request(
+    org_url: &str,
+    project: &str,
+    evaluation_id: &str,
+) -> (Method, String, Option<&'static Value>) {
+    (
+        Method::PATCH,
+        project_api(
+            org_url,
+            project,
+            &format!(
+                "policy/evaluations/{}?api-version=7.1-preview.1",
+                encode_component(evaluation_id)
+            ),
+        ),
+        None,
+    )
+}
+
+/// A one-level Git Items listing at a branch or tag. The scope path is normalized by the caller;
+/// `encode_component` still encodes every slash and space so refs and paths are query-safe.
+fn repo_tree_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    scope_path: &str,
+    reference: &str,
+    kind: RepoRefKind,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/items?scopePath={}&recursionLevel=OneLevel&versionDescriptor.version={}&versionDescriptor.versionType={}&api-version=7.1",
+            encode_component(repository),
+            encode_component(scope_path),
+            encode_component(reference),
+            kind.version_type()
+        ),
+    )
+}
+
+/// The rendered README for a root listing. README.md wins, then other Markdown variants, then a
+/// plain README, with reports and text last. Matching is case-insensitive so `readme.md` works on
+/// repositories that do not use the conventional casing.
+fn readme_path(entries: &[RepoTreeEntry]) -> Option<String> {
+    let mut best: Option<((usize, usize), &str)> = None;
+    for entry in entries.iter().filter(|entry| !entry.is_folder) {
+        let name = entry
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(entry.path.as_str())
+            .to_ascii_lowercase();
+        let rank = match name.as_str() {
+            "readme.md" => 0,
+            "readme.markdown" => 1,
+            "readme" => 2,
+            "readme.txt" => 3,
+            "readme.rst" => 4,
+            _ if name.starts_with("readme") => 5,
+            _ => continue,
+        };
+        // Root READMEs win over nested documentation, then the Markdown preference applies.
+        let depth = entry.path.matches('/').count();
+        let rank = (depth, rank);
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, entry.path.as_str()));
+        }
+    }
+    best.map(|(_, path)| path.to_string())
+}
+
+/// One Git item with its content at a branch, tag or commit.
+fn repo_file_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    path: &str,
+    version: &str,
+    version_type: &str,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/items?path={}&versionDescriptor.version={}&versionDescriptor.versionType={}&includeContent=true&api-version=7.1",
+            encode_component(repository),
+            encode_component(path),
+            encode_component(version),
+            encode_component(version_type)
+        ),
+    )
+}
+
+fn array_items(value: &Value) -> &[Value] {
+    if let Some(items) = value.as_array() {
+        items
+    } else if let Some(items) = value.get("value").and_then(Value::as_array) {
+        items
+    } else {
+        &[]
+    }
+}
+
+fn s(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn opt_s(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn as_i64(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn as_u64(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    let mut out: String = value.chars().take(max).collect();
+    if value.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn short_error_body(body: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(message) = value.get("message").and_then(Value::as_str)
+    {
+        return truncate(message.trim(), 300);
+    }
+    truncate(body, 300)
+}
+
+fn parse_projects(value: &Value, org_url: &str) -> Vec<Project> {
+    let org_name = org_name_from_url(org_url);
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        let name = s(item, "name");
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Project {
+            org_url: org_url.to_string(),
+            org_name: org_name.clone(),
+            name,
+            id: s(item, "id"),
+            description: s(item, "description"),
+            visibility: s(item, "visibility"),
+            last_update: opt_s(item, "lastUpdateTime"),
+            selected: false,
+        });
+    }
+    out.sort_by_key(|project| project.name.to_ascii_lowercase());
+    out
+}
+
+fn parse_tags(value: &Value) -> Vec<RepoTag> {
+    let mut tags: Vec<RepoTag> = array_items(value)
+        .iter()
+        .filter_map(|item| {
+            let reference = s(item, "name");
+            let name = reference
+                .strip_prefix("refs/tags/")
+                .or_else(|| reference.strip_prefix("tags/"))
+                .unwrap_or(&reference);
+            if name.is_empty() {
+                return None;
+            }
+            let peeled = s(item, "peeledObjectId");
+            let object = if peeled.is_empty() {
+                s(item, "objectId")
+            } else {
+                peeled
+            };
+            Some(RepoTag {
+                name: name.to_string(),
+                commit: object.chars().take(8).collect(),
+            })
+        })
+        .collect();
+    sort_tags_newest_first(&mut tags);
+    tags
+}
+
+fn parse_branches(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        let reference = s(item, "name");
+        let Some(branch) = reference
+            .strip_prefix("refs/heads/")
+            .or_else(|| reference.strip_prefix("heads/"))
+            .filter(|branch| !branch.is_empty())
+        else {
+            continue;
+        };
+        out.push(branch.to_string());
+    }
+    out.sort_by_key(|branch| branch.to_ascii_lowercase());
+    out.dedup();
+    out
+}
+
+/// Folders first, then names, with the requested folder itself and empty paths dropped. The
+/// per-directory cap is applied here so a pathological folder never reaches the state cache whole.
+fn parse_repo_tree(value: &Value, scope_path: &str) -> RepoTreePage {
+    let scope = normalize_item_path(scope_path);
+    let mut entries = Vec::new();
+    for item in array_items(value) {
+        let raw_path = s(item, "path");
+        if raw_path.trim().is_empty() {
+            continue;
+        }
+        let path = normalize_item_path(&raw_path);
+        if path == scope {
+            continue;
+        }
+        let object_type = s(item, "gitObjectType");
+        let is_folder = item
+            .get("isFolder")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| object_type.eq_ignore_ascii_case("tree"));
+        let size = item.get("size").and_then(Value::as_u64).or_else(|| {
+            item.get("contentMetadata")
+                .and_then(|meta| meta.get("size"))
+                .and_then(Value::as_u64)
+        });
+        entries.push(RepoTreeEntry {
+            name: item_name(&path).to_string(),
+            path,
+            is_folder,
+            object_id: opt_s(item, "objectId").filter(|id| !id.is_empty()),
+            size,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_folder.cmp(&a.is_folder).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    let truncated = entries.len() > MAX_TREE_ENTRIES_PER_DIR;
+    entries.truncate(MAX_TREE_ENTRIES_PER_DIR);
+    RepoTreePage { entries, truncated }
+}
+
+fn parse_repos(value: &Value, org_url: &str, project: &str) -> Vec<Repo> {
+    let org_name = org_name_from_url(org_url);
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        let name = s(item, "name");
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Repo {
+            org_url: org_url.to_string(),
+            org_name: org_name.clone(),
+            project: project.to_string(),
+            id: s(item, "id"),
+            default_branch: strip_ref(&s(item, "defaultBranch")),
+            web_url: opt_s(item, "webUrl")
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| repo_web_url(org_url, project, &name)),
+            size: as_u64(item.get("size")),
+            name,
+        });
+    }
+    out.sort_by_key(|repo| repo.name.to_ascii_lowercase());
+    out
+}
+
+fn parse_pull_requests(value: &Value, org_url: &str, project: &str) -> Vec<PullRequest> {
+    array_items(value)
+        .iter()
+        .filter_map(|item| parse_pull_request(item, org_url, project))
+        .collect()
+}
+
+fn parse_pull_request(item: &Value, org_url: &str, project: &str) -> Option<PullRequest> {
+    let id = as_i64(item.get("pullRequestId"))?;
+    let org_name = org_name_from_url(org_url);
+    let repo = item
+        .get("repository")
+        .map(|repository| s(repository, "name"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "—".into());
+    let created = s(item, "creationDate");
+    let closed = opt_s(item, "closedDate");
+    let updated = opt_s(item, "lastUpdatedDate")
+        .filter(|value| !value.is_empty())
+        .or_else(|| closed.clone())
+        .unwrap_or_else(|| created.clone());
+    let author = item
+        .get("createdBy")
+        .map(|user| (s(user, "displayName"), s(user, "uniqueName")))
+        .unwrap_or_default();
+    let mut reviewers: Vec<Reviewer> = item
+        .get("reviewers")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|reviewer| Reviewer {
+                    id: s(reviewer, "id"),
+                    name: s(reviewer, "displayName"),
+                    unique_name: s(reviewer, "uniqueName"),
+                    vote: as_i64(reviewer.get("vote")).unwrap_or(0) as i32,
+                    required: reviewer
+                        .get("isRequired")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    reviewers.sort_by(|a, b| b.vote.cmp(&a.vote).then_with(|| a.name.cmp(&b.name)));
+
+    let web_url = pr_web_url(org_url, project, &repo, id);
+    Some(PullRequest {
+        org_url: org_url.to_string(),
+        org_name,
+        project: project.to_string(),
+        project_id: item
+            .get("repository")
+            .and_then(|repository| repository.get("project"))
+            .map(|project| s(project, "id"))
+            .unwrap_or_default(),
+        repo,
+        id,
+        title: s(item, "title"),
+        description: s(item, "description"),
+        author: author.0,
+        author_unique: author.1,
+        source: strip_ref(&s(item, "sourceRefName")),
+        target: strip_ref(&s(item, "targetRefName")),
+        created,
+        updated,
+        closed,
+        status: s(item, "status"),
+        merge_status: s(item, "mergeStatus"),
+        draft: item
+            .get("isDraft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        reviewers,
+        web_url,
+        last_merge_source_commit: item
+            .get("lastMergeSourceCommit")
+            .and_then(|commit| opt_s(commit, "commitId"))
+            .unwrap_or_default(),
+        auto_complete: item
+            .get("autoCompleteSetBy")
+            .filter(|value| !value.is_null())
+            .and_then(|set_by| {
+                let id = opt_s(set_by, "id").unwrap_or_default();
+                let name = opt_s(set_by, "displayName")
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| opt_s(set_by, "uniqueName"))
+                    .unwrap_or_else(|| id.clone());
+                if id.trim().is_empty() && name.trim().is_empty() {
+                    return None;
+                }
+                let options = item.get("completionOptions");
+                Some(PrAutoComplete {
+                    set_by: name,
+                    merge_strategy: options
+                        .and_then(|options| opt_s(options, "mergeStrategy"))
+                        .unwrap_or_default(),
+                    delete_source_branch: options
+                        .and_then(|options| options.get("deleteSourceBranch"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            }),
+    })
+}
+
+fn parse_current_user_id(value: &Value) -> Option<String> {
+    value
+        .get("authenticatedUser")
+        .and_then(|user| opt_s(user, "id"))
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn parse_commits(value: &Value) -> Vec<PrCommit> {
+    array_items(value)
+        .iter()
+        .filter_map(|item| {
+            let id = opt_s(item, "commitId").filter(|id| !id.is_empty())?;
+            let author = item.get("author").unwrap_or(&Value::Null);
+            Some(PrCommit {
+                id,
+                message: opt_s(item, "comment").unwrap_or_default(),
+                author_name: opt_s(author, "name").unwrap_or_default(),
+                author_email: opt_s(author, "email").unwrap_or_default(),
+                authored: opt_s(author, "date").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn parse_iterations(value: &Value) -> Vec<PrIteration> {
+    let mut out: Vec<PrIteration> = array_items(value)
+        .iter()
+        .filter_map(|item| {
+            let id = as_i64(item.get("id"))?;
+            let commit = |key: &str| {
+                item.get(key)
+                    .and_then(|commit| opt_s(commit, "commitId"))
+                    .unwrap_or_default()
+            };
+            Some(PrIteration {
+                id: id as i32,
+                source_commit: commit("sourceRefCommit"),
+                target_commit: commit("targetRefCommit"),
+                common_commit: commit("commonRefCommit"),
+                created: s(item, "createdDate"),
+            })
+        })
+        .collect();
+    out.sort_by_key(|iteration| iteration.id);
+    out
+}
+
+fn parse_changes(value: &Value) -> Vec<PrChange> {
+    let entries = value
+        .get("changeEntries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| array_items(value));
+    let mut out = Vec::new();
+    for entry in entries {
+        let item = entry.get("item").unwrap_or(&Value::Null);
+        let original_path = opt_s(entry, "originalPath")
+            .filter(|path| !path.is_empty())
+            .or_else(|| opt_s(item, "originalPath").filter(|path| !path.is_empty()));
+        let mut path = s(item, "path");
+        if path.is_empty() {
+            path = original_path.clone().unwrap_or_default();
+        }
+        if path.is_empty() {
+            continue;
+        }
+        out.push(PrChange {
+            path,
+            original_path,
+            change_type: s(entry, "changeType"),
+            object_id: opt_s(item, "objectId").filter(|id| !id.is_empty()),
+            is_folder: item
+                .get("isFolder")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            is_binary: item.get("isBinary").and_then(Value::as_bool),
+        });
+    }
+    out
+}
+
+fn parse_file_content(value: &Value, path: &str) -> FileContent {
+    if value
+        .get("isFolder")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || value
+            .get("gitObjectType")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("tree"))
+    {
+        return FileContent {
+            missing: true,
+            note: Some("This path is a folder, not a file.".into()),
+            ..FileContent::default()
+        };
+    }
+    if value
+        .get("isBinary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return FileContent::binary();
+    }
+    match value.get("content") {
+        Some(Value::String(content)) => diff::content_from_text(path, content.clone()),
+        Some(Value::Null) | None => FileContent {
+            missing: true,
+            note: Some("File content is unavailable at this version.".into()),
+            ..FileContent::default()
+        },
+        Some(other) => diff::content_from_text(path, other.to_string()),
+    }
+}
+
+fn vote_body(vote: i32) -> Result<Value, AzRestError> {
+    if matches!(vote, 10 | 5 | -5 | -10 | 0) {
+        Ok(json!({ "vote": vote }))
+    } else {
+        Err(AzRestError::Command(format!(
+            "A pull-request vote must be 10, 5, -5, -10 or 0, not {vote}."
+        )))
+    }
+}
+
+fn pull_request_url(pr: &PullRequest) -> String {
+    project_api(
+        &pr.org_url,
+        &pr.project,
+        &format!(
+            "git/repositories/{}/pullRequests/{}?api-version=7.1",
+            encode_component(&pr.repo),
+            pr.id
+        ),
+    )
+}
+
+fn create_pull_request_url(org_url: &str, project: &str, repository: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullRequests?api-version=7.1",
+            encode_component(repository)
+        ),
+    )
+}
+
+fn create_pull_request_request(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    request: NewPullRequest<'_>,
+) -> Result<(Method, String, Value), AzRestError> {
+    Ok((
+        Method::POST,
+        create_pull_request_url(org_url, project, repository),
+        create_pull_request_body(request)?,
+    ))
+}
+
+/// Normalize a branch the form may receive as either `main` or `refs/heads/main`.
+fn branch_ref(value: &str) -> Option<String> {
+    let name = strip_ref(value.trim()).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(format!("refs/heads/{name}"))
+    }
+}
+
+fn create_pull_request_body(request: NewPullRequest<'_>) -> Result<Value, AzRestError> {
+    let source = branch_ref(request.source).ok_or_else(|| {
+        AzRestError::Command("Choose a source branch for the pull request.".into())
+    })?;
+    let target = branch_ref(request.target).ok_or_else(|| {
+        AzRestError::Command("Choose a target branch for the pull request.".into())
+    })?;
+    if source.chars().count() > 1_024 || target.chars().count() > 1_024 {
+        return Err(AzRestError::Command(
+            "A branch name is limited to 1,024 characters.".into(),
+        ));
+    }
+    if source.eq_ignore_ascii_case(&target) {
+        return Err(AzRestError::Command(
+            "The source and target branches must be different.".into(),
+        ));
+    }
+    let title = request.title.trim();
+    if title.is_empty() {
+        return Err(AzRestError::Command(
+            "A pull-request title cannot be empty.".into(),
+        ));
+    }
+    if title.chars().count() > 4_000 {
+        return Err(AzRestError::Command(
+            "The pull-request title is limited to 4,000 characters.".into(),
+        ));
+    }
+    if request.description.chars().count() > 100_000 {
+        return Err(AzRestError::Command(
+            "The pull-request description is limited to 100,000 characters.".into(),
+        ));
+    }
+    Ok(json!({
+        "sourceRefName": source,
+        "targetRefName": target,
+        "title": title,
+        "description": request.description,
+        "isDraft": request.draft,
+    }))
+}
+
+fn reviewer_url(pr: &PullRequest, identity_id: &str) -> String {
+    project_api(
+        &pr.org_url,
+        &pr.project,
+        &format!(
+            "git/repositories/{}/pullRequests/{}/reviewers/{}?api-version=7.1",
+            encode_component(&pr.repo),
+            pr.id,
+            encode_component(identity_id)
+        ),
+    )
+}
+
+fn identity_search_url(org_url: &str, query: &str) -> String {
+    let org = org_name_from_url(org_url);
+    format!(
+        "https://vssps.dev.azure.com/{}/_apis/identities?searchFilter=General&filterValue={}&queryMembership=None&api-version=7.1",
+        encode_component(&org),
+        encode_component(query)
+    )
+}
+
+fn abandon_body() -> Value {
+    json!({ "status": "abandoned" })
+}
+
+fn auto_complete_body(
+    identity_id: &str,
+    strategy: MergeStrategy,
+    delete_source_branch: bool,
+) -> Result<Value, AzRestError> {
+    let identity_id = identity_id.trim();
+    if identity_id.is_empty() {
+        return Err(AzRestError::Command(
+            "The signed-in user id is unavailable, so auto-complete was not set.".into(),
+        ));
+    }
+    Ok(json!({
+        "autoCompleteSetBy": { "id": identity_id },
+        "completionOptions": {
+            "mergeStrategy": strategy.api_value(),
+            "deleteSourceBranch": delete_source_branch,
+        }
+    }))
+}
+
+fn cancel_auto_complete_body() -> Value {
+    json!({ "autoCompleteSetBy": null })
+}
+
+fn draft_body(draft: bool) -> Value {
+    json!({ "isDraft": draft })
+}
+
+fn edit_pull_request_body(title: &str, description: &str) -> Result<Value, AzRestError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(AzRestError::Command(
+            "A pull-request title cannot be empty.".into(),
+        ));
+    }
+    if title.chars().count() > 4_000 {
+        return Err(AzRestError::Command(
+            "The pull-request title is limited to 4,000 characters.".into(),
+        ));
+    }
+    if description.chars().count() > 100_000 {
+        return Err(AzRestError::Command(
+            "The pull-request description is limited to 100,000 characters.".into(),
+        ));
+    }
+    Ok(json!({ "title": title, "description": description }))
+}
+
+fn reviewer_body(identity_id: &str) -> Result<Value, AzRestError> {
+    let identity_id = identity_id.trim();
+    if identity_id.is_empty() {
+        return Err(AzRestError::Command(
+            "Choose a reviewer with an Azure DevOps identity id.".into(),
+        ));
+    }
+    Ok(json!({ "id": identity_id }))
+}
+
+fn parse_identities(value: &Value) -> Vec<IdentityRef> {
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        let id = opt_s(item, "id").unwrap_or_default();
+        if id.trim().is_empty() || out.iter().any(|identity: &IdentityRef| identity.id == id) {
+            continue;
+        }
+        let account = item
+            .get("properties")
+            .and_then(|properties| properties.get("Account"))
+            .and_then(|account| account.get("$value"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let unique_name = opt_s(item, "uniqueName")
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(account);
+        out.push(IdentityRef {
+            id,
+            display_name: opt_s(item, "displayName").unwrap_or_default(),
+            unique_name,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.unique_name.cmp(&b.unique_name))
+    });
+    out
+}
+
+fn completion_body(
+    last_merge_source_commit: &str,
+    strategy: MergeStrategy,
+    delete_source_branch: bool,
+    bypass_policy: bool,
+    bypass_reason: Option<&str>,
+) -> Result<Value, AzRestError> {
+    let commit = last_merge_source_commit.trim();
+    if commit.is_empty() {
+        return Err(AzRestError::Command(
+            "The pull request has no source commit. Refresh it and try again.".into(),
+        ));
+    }
+    let mut options = json!({
+        "mergeStrategy": strategy.api_value(),
+        "deleteSourceBranch": delete_source_branch,
+    });
+    if bypass_policy {
+        options["bypassPolicy"] = json!(true);
+        if let Some(reason) = bypass_reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            options["bypassReason"] = json!(reason);
+        }
+    }
+    Ok(json!({
+        "status": "completed",
+        "lastMergeSourceCommit": { "commitId": commit },
+        "completionOptions": options,
+    }))
+}
+
+fn parse_pipelines(value: &Value, org_url: &str, project: &str) -> Vec<Pipeline> {
+    let org_name = org_name_from_url(org_url);
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        let Some(id) = as_i64(item.get("id")) else {
+            continue;
+        };
+        let name = s(item, "name");
+        if name.is_empty() {
+            continue;
+        }
+        let folder = s(item, "path");
+        let queue_status = s(item, "queueStatus");
+        out.push(Pipeline {
+            org_url: org_url.to_string(),
+            org_name: org_name.clone(),
+            project: project.to_string(),
+            id,
+            name,
+            folder: folder.trim_start_matches('\\').to_string(),
+            web_url: pipeline_web_url(org_url, project, id),
+            disabled: queue_status.eq_ignore_ascii_case("disabled")
+                || queue_status.eq_ignore_ascii_case("paused"),
+        });
+    }
+    out.sort_by_key(|pipeline| pipeline.name.to_ascii_lowercase());
+    out
+}
+
+fn parse_runs(value: &Value, org_url: &str, project: &str) -> Vec<PipelineRun> {
+    let org_name = org_name_from_url(org_url);
+    array_items(value)
+        .iter()
+        .map(|item| parse_run_value(item, org_url, &org_name, project))
+        .collect()
+}
+
+fn parse_run_value(item: &Value, org_url: &str, org_name: &str, project: &str) -> PipelineRun {
+    let definition = item.get("definition").unwrap_or(&Value::Null);
+    let id = as_i64(item.get("id")).unwrap_or(0);
+    PipelineRun {
+        org_url: org_url.to_string(),
+        org_name: org_name.to_string(),
+        project: project.to_string(),
+        pipeline_id: as_i64(definition.get("id")).unwrap_or(0),
+        pipeline_name: s(definition, "name"),
+        id,
+        build_number: s(item, "buildNumber"),
+        status: s(item, "status"),
+        result: s(item, "result"),
+        queue_time: opt_s(item, "queueTime").unwrap_or_default(),
+        start_time: opt_s(item, "startTime"),
+        finish_time: opt_s(item, "finishTime"),
+        source_branch: strip_ref(&s(item, "sourceBranch")),
+        requested_by: item
+            .get("requestedBy")
+            .map(|user| s(user, "displayName"))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "—".into()),
+        repo: item
+            .get("repository")
+            .map(|repository| s(repository, "name"))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_default(),
+        web_url: run_web_url(org_url, project, id),
+    }
+}
+
+fn parse_timeline(value: &Value) -> Vec<TimelineRecord> {
+    let mut records = Vec::new();
+    let timeline_items = value
+        .get("records")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| array_items(value));
+    for (index, item) in timeline_items.iter().enumerate() {
+        let record_id = s(item, "id");
+        if record_id.is_empty() {
+            continue;
+        }
+        let parent = opt_s(item, "parentId").filter(|parent| !parent.is_empty());
+        let order = item
+            .get("order")
+            .and_then(Value::as_f64)
+            .unwrap_or(index as f64);
+        records.push(TimelineRecord {
+            id: record_id,
+            parent,
+            kind: s(item, "type"),
+            name: s(item, "name"),
+            state: s(item, "state"),
+            result: s(item, "result"),
+            start_time: opt_s(item, "startTime"),
+            finish_time: opt_s(item, "finishTime"),
+            log_id: item.get("log").and_then(|log| as_i64(log.get("id"))),
+            order,
+            depth: 0,
+        });
+    }
+    order_timeline(records)
+}
+
+fn parse_log_lines(value: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = value
+        .get("value")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| match row {
+                    Value::String(line) => line.clone(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.len() > MAX_LOG_LINES {
+        lines = lines.split_off(lines.len() - MAX_LOG_LINES);
+        lines.insert(0, "… earlier lines omitted …".into());
+    }
+    lines
+}
+
+fn parse_policies(value: &Value) -> Vec<Policy> {
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        let config = item.get("configuration").unwrap_or(&Value::Null);
+        let kind = config
+            .get("type")
+            .map(|kind| s(kind, "displayName"))
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or_else(|| "Policy".into());
+        let build = config
+            .get("settings")
+            .and_then(|settings| opt_s(settings, "displayName"))
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                item.get("context")
+                    .and_then(|context| opt_s(context, "buildDefinitionName"))
+                    .filter(|name| !name.is_empty())
+            });
+        let name = match (kind.to_ascii_lowercase().contains("build"), build) {
+            (true, Some(build)) => format!("Build · {build}"),
+            (_, Some(extra)) if !extra.eq_ignore_ascii_case(&kind) => {
+                format!("{kind} · {extra}")
+            }
+            _ => kind.clone(),
+        };
+        let context = item.get("context").unwrap_or(&Value::Null);
+        let build_id = as_i64(context.get("buildId"))
+            .or_else(|| as_i64(context.get("buildRunId")))
+            .or_else(|| as_i64(context.get("runId")))
+            .or_else(|| {
+                context
+                    .get("build")
+                    .and_then(|build| as_i64(build.get("id")))
+            })
+            .or_else(|| as_i64(item.get("buildId")));
+        out.push(Policy {
+            name,
+            kind,
+            status: s(item, "status"),
+            blocking: config
+                .get("isBlocking")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            detail: config
+                .get("settings")
+                .and_then(|settings| {
+                    opt_s(settings, "filenamePatterns").or_else(|| opt_s(settings, "displayName"))
+                })
+                .unwrap_or_default(),
+            evaluation_id: s(item, "evaluationId"),
+            build_id,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.blocking.cmp(&a.blocking).then_with(|| {
+            b.failed().cmp(&a.failed()).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        })
+    });
+    out
+}
+
+/// Build the JSON body for `POST /_apis/build/builds`.
+fn trigger_body(pipeline_id: i64, branch: &str, parameters: &str) -> Result<Value, AzRestError> {
+    let mut body = Map::new();
+    body.insert("definition".into(), json!({ "id": pipeline_id }));
+
+    let branch = strip_ref(branch.trim());
+    if !branch.is_empty() {
+        body.insert(
+            "sourceBranch".into(),
+            Value::String(format!("refs/heads/{branch}")),
+        );
+    }
+
+    let parameters = parse_parameters(parameters)?;
+    if !parameters.is_empty() {
+        let encoded = serde_json::to_string(&parameters).map_err(|err| {
+            AzRestError::Malformed(format!("could not encode runtime parameters: {err}"))
+        })?;
+        body.insert("parameters".into(), Value::String(encoded));
+    }
+    Ok(Value::Object(body))
+}
+
+fn parse_parameters(input: &str) -> Result<Map<String, Value>, AzRestError> {
+    let mut map = Map::new();
+    for token in input.split_whitespace() {
+        let token = token.trim();
+        if token.is_empty() || token.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = token.split_once('=') else {
+            return Err(AzRestError::Command(format!(
+                "Runtime parameters need name=value: `{token}`"
+            )));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AzRestError::Command(format!(
+                "Runtime parameters need a name before `=`: `{token}`"
+            )));
+        }
+        map.insert(name.to_string(), Value::String(value.to_string()));
+    }
+    Ok(map)
+}
+
+fn parse_token_response(value: &Value) -> Result<Token, AzRestError> {
+    let access_token = value
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            AzRestError::Malformed(
+                "the Azure CLI access-token response did not include `accessToken`.".into(),
+            )
+        })?
+        .to_string();
+    let expires_at = token_expiry(value, &access_token)
+        .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(30));
+    Ok(Token {
+        access_token,
+        expires_at,
+    })
+}
+
+fn token_expiry(value: &Value, access_token: &str) -> Option<DateTime<Utc>> {
+    // The JWT's own `exp` claim is exact and timezone-free; prefer it over the CLI's local-time
+    // `expiresOn` string.
+    jwt_expiry(access_token)
+        .or_else(|| value.get("expires_on").and_then(epoch_seconds))
+        .or_else(|| value.get("expiresOn").and_then(epoch_seconds))
+        .or_else(|| {
+            value
+                .get("expires_on")
+                .and_then(Value::as_str)
+                .and_then(parse_datetime)
+        })
+        .or_else(|| {
+            value
+                .get("expiresOn")
+                .and_then(Value::as_str)
+                .and_then(parse_datetime)
+        })
+}
+
+fn jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| URL_SAFE.decode(payload))
+        .ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = value.get("exp")?.as_i64()?;
+    DateTime::from_timestamp(exp, 0)
+}
+
+fn epoch_seconds(value: &Value) -> Option<DateTime<Utc>> {
+    let secs = match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|seconds| seconds as i64))?,
+        Value::String(text) if text.trim().chars().all(|c| c.is_ascii_digit()) => {
+            text.trim().parse().ok()?
+        }
+        _ => return None,
+    };
+    DateTime::from_timestamp(secs, 0)
+}
+
+fn parse_datetime(value: &str) -> Option<DateTime<Utc>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(datetime) = DateTime::parse_from_rfc3339(value) {
+        return Some(datetime.with_timezone(&Utc));
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f %:z",
+        "%Y-%m-%d %H:%M:%S %:z",
+        "%Y-%m-%dT%H:%M:%S%.f%:z",
+    ] {
+        if let Ok(datetime) = DateTime::parse_from_str(value, format) {
+            return Some(datetime.with_timezone(&Utc));
+        }
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(value, format) {
+            // `az` reports `expiresOn` in local time without an offset.
+            return Some(
+                Local
+                    .from_local_datetime(&naive)
+                    .earliest()
+                    .map(|datetime| datetime.with_timezone(&Utc))
+                    .unwrap_or_else(|| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)),
+            );
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Org;
+
+    fn jwt(payload: &str) -> String {
+        let encode = |part: &str| URL_SAFE_NO_PAD.encode(part);
+        format!(
+            "{}.{}.signature",
+            encode(r#"{"alg":"none","typ":"JWT"}"#),
+            encode(payload)
+        )
+    }
+
+    fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+
+    #[test]
+    fn auth_methods_round_trip_and_do_not_leak_secrets_in_debug() {
+        assert_eq!(AuthMethod::parse("pat"), AuthMethod::Pat);
+        assert_eq!(AuthMethod::parse("azure_cli"), AuthMethod::AzureCli);
+        assert_eq!(AuthMethod::parse("something-else"), AuthMethod::AzureCli);
+        assert_eq!(AuthMethod::Pat.as_str(), "pat");
+        assert!(format!("{:?}", Auth::Pat("secret".into())).contains("<redacted>"));
+        assert!(!format!("{:?}", Auth::Pat("secret".into())).contains("secret"));
+    }
+
+    #[test]
+    fn pat_uses_basic_auth_with_an_empty_username() {
+        assert_eq!(Auth::Pat("abc".into()).header_value(), "Basic OmFiYw==");
+        assert!(Auth::Pat("abc".into()).is_pat());
+        assert_eq!(Auth::Bearer("abc".into()).header_value(), "Bearer abc");
+        assert!(!Auth::Bearer("abc".into()).is_pat());
+    }
+
+    #[test]
+    fn pat_authorization_never_needs_the_cli_and_reports_a_missing_token() {
+        let config = AuthConfig {
+            inner: Arc::new(Mutex::new(AuthInner {
+                method: AuthMethod::Pat,
+                program: None,
+                pat: Some("abc".into()),
+                token: None,
+            })),
+            refresh: Arc::new(Mutex::new(())),
+        };
+        let auth = config.authorization(false).expect("saved PAT");
+        assert_eq!(auth.header_value(), "Basic OmFiYw==");
+
+        config.set_pat(None);
+        assert!(matches!(
+            config.authorization(false),
+            Err(AzRestError::PatMissing)
+        ));
+    }
+
+    #[test]
+    fn completed_pull_request_page_url_is_bounded() {
+        let url = pull_requests_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "completed",
+            100,
+            200,
+        );
+        assert!(url.contains("git/pullrequests?searchCriteria.status=completed"));
+        assert!(url.contains("$top=100"));
+        assert!(url.contains("$skip=200"));
+        assert!(url.contains("api-version=7.1"));
+    }
+
+    #[test]
+    fn az_rest_is_clone_and_send() {
+        assert_send_sync_clone::<AzRest>();
+    }
+
+    #[test]
+    fn api_urls_encode_projects_and_queries() {
+        assert_eq!(
+            org_api(
+                "https://dev.azure.com/contoso/",
+                "projects?$top=500&api-version=7.1"
+            ),
+            "https://dev.azure.com/contoso/_apis/projects?$top=500&api-version=7.1"
+        );
+        assert_eq!(
+            project_api(
+                "https://dev.azure.com/contoso",
+                "My Project/Sub",
+                "git/repositories?api-version=7.1"
+            ),
+            "https://dev.azure.com/contoso/My%20Project%2FSub/_apis/git/repositories?api-version=7.1"
+        );
+
+        let artifact = format!("vstfs:///CodeReview/CodeReviewId/{}/{}", "project-1", 42);
+        let url = project_api(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            &format!(
+                "policy/evaluations?artifactId={}&api-version=7.1-preview.1",
+                encode_component(&artifact)
+            ),
+        );
+        assert!(
+            url.contains("artifactId=vstfs%3A%2F%2F%2FCodeReview%2FCodeReviewId%2Fproject-1%2F42")
+        );
+        assert!(url.ends_with("api-version=7.1-preview.1"));
+    }
+
+    #[test]
+    fn parses_projects_from_rest() {
+        let value = json!({
+            "count": 2,
+            "value": [
+                {
+                    "id": "p1",
+                    "name": "Platform",
+                    "description": "Core services",
+                    "visibility": "private",
+                    "lastUpdateTime": "2026-01-02T03:04:05.123Z"
+                },
+                {
+                    "id": "p2",
+                    "name": "zeta",
+                    "description": "",
+                    "visibility": "public"
+                }
+            ]
+        });
+        let projects = parse_projects(&value, "https://dev.azure.com/contoso/");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].name, "Platform");
+        assert_eq!(projects[0].org_name, "contoso");
+        assert_eq!(projects[0].id, "p1");
+        assert_eq!(projects[0].visibility, "private");
+        assert_eq!(
+            projects[0].last_update.as_deref(),
+            Some("2026-01-02T03:04:05.123Z")
+        );
+        assert_eq!(projects[1].name, "zeta");
+        assert_eq!(projects[1].last_update, None);
+    }
+
+    #[test]
+    fn parses_branches_and_excludes_tags() {
+        let value = json!({
+            "count": 6,
+            "value": [
+                { "name": "refs/heads/main" },
+                { "name": "refs/heads/Zeta" },
+                { "name": "refs/tags/v1.0.0" },
+                { "name": "refs/heads/main" },
+                { "name": "refs/heads/alpha" },
+                { "name": "refs/heads/" }
+            ]
+        });
+        assert_eq!(parse_branches(&value), vec!["alpha", "main", "Zeta"]);
+        assert_eq!(
+            parse_branches(&json!({ "value": [] })),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn repo_tree_url_encodes_scope_ref_and_kind() {
+        let url = repo_tree_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "Catalog Repo",
+            "/src",
+            "feature/cache",
+            RepoRefKind::Tag,
+        );
+        assert!(url.starts_with(
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog%20Repo/items?"
+        ));
+        assert!(url.contains("scopePath=%2Fsrc"));
+        assert!(url.contains("recursionLevel=OneLevel"));
+        assert!(url.contains("versionDescriptor.version=feature%2Fcache"));
+        assert!(url.contains("versionDescriptor.versionType=tag"));
+        assert!(url.ends_with("api-version=7.1"));
+
+        let commit = repo_tree_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            "/",
+            "213612f86b2919e08b3ea598b83ee16e321b6263",
+            RepoRefKind::Commit,
+        );
+        assert!(
+            commit.contains("versionDescriptor.version=213612f86b2919e08b3ea598b83ee16e321b6263")
+        );
+        assert!(commit.contains("versionDescriptor.versionType=commit"));
+    }
+
+    #[test]
+    fn readme_picker_prefers_markdown_and_ignores_folders() {
+        let entry = |path: &str, is_folder: bool| RepoTreeEntry {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            is_folder,
+            object_id: None,
+            size: None,
+        };
+        let entries = vec![
+            entry("/README", false),
+            entry("/readme.rst", false),
+            entry("/README.md", false),
+            entry("/docs", true),
+            entry("/README2.txt", false),
+        ];
+        assert_eq!(readme_path(&entries).as_deref(), Some("/README.md"));
+
+        let mixed = vec![entry("/docs/readme", false), entry("/readme.txt", false)];
+        assert_eq!(readme_path(&mixed).as_deref(), Some("/readme.txt"));
+        let none = vec![entry("/docs", true), entry("/Catalog.sln", false)];
+        assert_eq!(readme_path(&none), None);
+    }
+
+    #[test]
+    fn repo_file_url_uses_the_selected_version_descriptor() {
+        let url = repo_file_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            "/src/main.rs",
+            "main",
+            "branch",
+        );
+        assert!(url.contains("path=%2Fsrc%2Fmain.rs"));
+        assert!(url.contains("versionDescriptor.version=main"));
+        assert!(url.contains("versionDescriptor.versionType=branch"));
+        assert!(url.contains("includeContent=true"));
+        assert!(url.ends_with("api-version=7.1"));
+    }
+
+    #[test]
+    fn parses_repo_tree_folders_first_and_skips_the_scope_item() {
+        let value = json!({
+            "count": 5,
+            "value": [
+                { "path": "/src", "gitObjectType": "tree", "objectId": "tree-1" },
+                { "path": "/README.md", "gitObjectType": "blob", "size": 123, "objectId": "blob-1" },
+                { "path": "/docs", "isFolder": true },
+                { "path": "/", "isFolder": true },
+                {
+                    "path": "/src/main.rs",
+                    "gitObjectType": "blob",
+                    "contentMetadata": { "size": 42 }
+                }
+            ]
+        });
+        let page = parse_repo_tree(&value, "/");
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/docs", "/src", "/src/main.rs", "/README.md"]
+        );
+        assert!(page.entries[0].is_folder);
+        assert_eq!(page.entries[1].object_id.as_deref(), Some("tree-1"));
+        assert_eq!(page.entries[2].size, Some(42));
+        assert_eq!(page.entries[3].size, Some(123));
+        assert!(!page.truncated);
+    }
+
+    #[test]
+    fn repo_tree_parser_caps_each_directory() {
+        let value = json!({
+            "value": (0..MAX_TREE_ENTRIES_PER_DIR + 25)
+                .map(|index| json!({
+                    "path": format!("/file-{index}.rs"),
+                    "gitObjectType": "blob"
+                }))
+                .collect::<Vec<_>>()
+        });
+        let page = parse_repo_tree(&value, "/");
+        assert_eq!(page.entries.len(), MAX_TREE_ENTRIES_PER_DIR);
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn parses_tags_newest_version_first() {
+        let value = json!({
+            "value": [
+                { "name": "refs/tags/v1.9.8", "objectId": "11111111" },
+                { "name": "refs/tags/v1.10.1", "objectId": "22222222" },
+                { "name": "refs/tags/v1.10.2", "peeledObjectId": "33333333" }
+            ]
+        });
+        let tags = parse_tags(&value);
+        assert_eq!(
+            tags.iter().map(|tag| tag.name.as_str()).collect::<Vec<_>>(),
+            ["v1.10.2", "v1.10.1", "v1.9.8"]
+        );
+        assert_eq!(tags[0].commit, "33333333");
+    }
+
+    #[test]
+    fn parses_repos_and_strips_refs() {
+        let value = json!({
+            "count": 2,
+            "value": [
+                {
+                    "id": "r1",
+                    "name": "Catalog",
+                    "defaultBranch": "refs/heads/main",
+                    "webUrl": "https://dev.azure.com/contoso/Platform/_git/Catalog",
+                    "size": 1234
+                },
+                {
+                    "id": "r2",
+                    "name": "GatewayApi",
+                    "defaultBranch": "refs/heads/develop",
+                    "size": "42"
+                }
+            ]
+        });
+        let repos = parse_repos(&value, "https://dev.azure.com/contoso", "Platform");
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name, "Catalog");
+        assert_eq!(repos[0].default_branch, "main");
+        assert_eq!(
+            repos[0].web_url,
+            "https://dev.azure.com/contoso/Platform/_git/Catalog"
+        );
+        assert_eq!(repos[0].size, 1234);
+        assert_eq!(repos[1].name, "GatewayApi");
+        assert_eq!(repos[1].default_branch, "develop");
+        assert_eq!(
+            repos[1].web_url,
+            "https://dev.azure.com/contoso/Platform/_git/GatewayApi"
+        );
+        assert_eq!(repos[1].size, 42);
+    }
+
+    #[test]
+    fn parses_pull_requests_from_rest() {
+        let value = json!({
+            "count": 1,
+            "value": [{
+                "pullRequestId": 42,
+                "title": "Add caching",
+                "description": "Adds a read-through cache.",
+                "status": "active",
+                "creationDate": "2026-11-01T10:00:00.000Z",
+                "lastUpdatedDate": "2026-11-02T11:00:00.000Z",
+                "sourceRefName": "refs/heads/feature/cache",
+                "targetRefName": "refs/heads/main",
+                "mergeStatus": "succeeded",
+                "isDraft": true,
+                "autoCompleteSetBy": {
+                    "id": "user-1",
+                    "displayName": "Alex Doe",
+                    "uniqueName": "alex@contoso.com"
+                },
+                "completionOptions": {
+                    "mergeStrategy": "squash",
+                    "deleteSourceBranch": true
+                },
+                "createdBy": {
+                    "displayName": "Alex Doe",
+                    "uniqueName": "alex@contoso.com"
+                },
+                "repository": { "name": "Catalog" },
+                "reviewers": [
+                    {
+                        "id": "sam-id",
+                        "displayName": "Sam",
+                        "uniqueName": "sam@contoso.com",
+                        "vote": 0,
+                        "isRequired": false
+                    },
+                    {
+                        "displayName": "Rae",
+                        "uniqueName": "rae@contoso.com",
+                        "vote": 10,
+                        "isRequired": true
+                    }
+                ]
+            }]
+        });
+        let prs = parse_pull_requests(&value, "https://dev.azure.com/contoso", "Platform");
+        assert_eq!(prs.len(), 1);
+        let pr = &prs[0];
+        assert_eq!(pr.id, 42);
+        assert_eq!(pr.repo, "Catalog");
+        assert_eq!(pr.description, "Adds a read-through cache.");
+        assert_eq!(pr.source, "feature/cache");
+        assert_eq!(pr.target, "main");
+        assert_eq!(pr.author, "Alex Doe");
+        assert_eq!(pr.author_unique, "alex@contoso.com");
+        assert_eq!(pr.merge_status, "succeeded");
+        assert!(pr.draft);
+        assert_eq!(pr.status, "active");
+        assert_eq!(pr.project_id, "");
+        let auto = pr.auto_complete.as_ref().expect("auto-complete");
+        assert_eq!(auto.set_by, "Alex Doe");
+        assert_eq!(auto.merge_strategy, "squash");
+        assert!(auto.delete_source_branch);
+        assert_eq!(pr.reviewers[0].name, "Rae");
+        assert!(pr.reviewers[0].required);
+        assert_eq!(pr.reviewers[1].name, "Sam");
+        assert_eq!(pr.reviewers[1].id, "sam-id");
+        assert_eq!(
+            pr.web_url,
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/42"
+        );
+    }
+
+    #[test]
+    fn parses_a_single_pull_request_for_the_link_opener() {
+        let value = json!({
+            "pullRequestId": 31999,
+            "title": "Linked PR",
+            "status": "active",
+            "creationDate": "2026-11-01T10:00:00.000Z",
+            "sourceRefName": "refs/heads/feature/link",
+            "targetRefName": "refs/heads/main",
+            "createdBy": { "displayName": "Alex Doe", "uniqueName": "alex@contoso.com" },
+            "repository": {
+                "name": "Catalog",
+                "project": { "id": "proj-platform" }
+            }
+        });
+        let pr = parse_pull_request(&value, "https://dev.azure.com/contoso", "Platform")
+            .expect("single PR");
+        assert_eq!(pr.id, 31999);
+        assert_eq!(pr.repo, "Catalog");
+        assert_eq!(pr.project_id, "proj-platform");
+        assert_eq!(pr.status, "active");
+        assert!(
+            parse_pull_request(
+                &json!({"title": "no id"}),
+                "https://dev.azure.com/contoso",
+                "Platform"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parses_pipeline_queue_status_as_disabled() {
+        let value = json!({
+            "count": 2,
+            "value": [
+                {
+                    "id": 101,
+                    "name": "Catalog CI",
+                    "path": "\\",
+                    "queueStatus": "enabled"
+                },
+                {
+                    "id": 202,
+                    "name": "Design tokens",
+                    "path": "\\Frontend\\Design",
+                    "queueStatus": "disabled"
+                }
+            ]
+        });
+        let pipelines = parse_pipelines(&value, "https://dev.azure.com/contoso", "Platform");
+        assert_eq!(pipelines.len(), 2);
+        assert!(!pipelines[0].disabled);
+        assert!(pipelines[1].disabled);
+        assert_eq!(pipelines[1].folder, "Frontend\\Design");
+    }
+
+    #[test]
+    fn parses_pipeline_runs_defensively() {
+        let value = json!({
+            "count": 2,
+            "value": [
+                {
+                    "id": 8842,
+                    "buildNumber": "20261129.1",
+                    "status": "completed",
+                    "result": "succeeded",
+                    "queueTime": "2026-11-29T08:00:00Z",
+                    "startTime": "2026-11-29T08:00:10Z",
+                    "finishTime": "2026-11-29T08:05:00Z",
+                    "sourceBranch": "refs/heads/main",
+                    "requestedBy": { "displayName": "Alex Doe" },
+                    "repository": { "name": "Catalog" },
+                    "definition": { "id": 101, "name": "Catalog CI" }
+                },
+                {
+                    "id": 8841,
+                    "status": "inProgress",
+                    "queueTime": "2026-11-29T07:00:00Z"
+                }
+            ]
+        });
+        let runs = parse_runs(&value, "https://dev.azure.com/contoso", "Platform");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].id, 8842);
+        assert_eq!(runs[0].pipeline_id, 101);
+        assert_eq!(runs[0].pipeline_name, "Catalog CI");
+        assert_eq!(runs[0].build_number, "20261129.1");
+        assert_eq!(runs[0].source_branch, "main");
+        assert_eq!(runs[0].requested_by, "Alex Doe");
+        assert_eq!(runs[0].repo, "Catalog");
+        assert_eq!(
+            runs[0].web_url,
+            "https://dev.azure.com/contoso/Platform/_build/results?buildId=8842"
+        );
+        assert_eq!(runs[1].id, 8841);
+        assert_eq!(runs[1].pipeline_id, 0);
+        assert_eq!(runs[1].requested_by, "—");
+        assert_eq!(runs[1].repo, "");
+        assert_eq!(runs[1].result, "");
+    }
+
+    #[test]
+    fn parses_timeline_in_parent_first_order() {
+        let value = json!({
+            "records": [
+                {
+                    "id": "stage-1",
+                    "type": "Stage",
+                    "name": "Build",
+                    "state": "completed",
+                    "result": "succeeded",
+                    "order": 2,
+                    "startTime": "2026-11-29T08:00:00Z",
+                    "finishTime": "2026-11-29T08:04:00Z",
+                    "log": { "id": 5 }
+                },
+                {
+                    "id": "job-1",
+                    "parentId": "stage-1",
+                    "type": "Job",
+                    "name": "Compile",
+                    "state": "completed",
+                    "result": "succeeded",
+                    "order": 1,
+                    "log": { "id": 6 }
+                },
+                {
+                    "id": "job-2",
+                    "parentId": "stage-1",
+                    "type": "Job",
+                    "name": "Test",
+                    "order": 2
+                }
+            ]
+        });
+        let records = parse_timeline(&value);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].id, "stage-1");
+        assert_eq!(records[0].depth, 0);
+        assert_eq!(records[0].log_id, Some(5));
+        assert_eq!(records[1].id, "job-1");
+        assert_eq!(records[1].depth, 1);
+        assert_eq!(records[1].parent.as_deref(), Some("stage-1"));
+        assert_eq!(records[2].id, "job-2");
+        assert_eq!(records[2].depth, 1);
+    }
+
+    #[test]
+    fn policy_requeue_uses_a_bodyless_preview_patch() {
+        let (method, url, body) = policy_evaluation_requeue_request(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "eval/catalog 1",
+        );
+        assert_eq!(method, Method::PATCH);
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_apis/policy/evaluations/eval%2Fcatalog%201?api-version=7.1-preview.1"
+        );
+        assert!(body.is_none(), "the requeue endpoint takes no request body");
+    }
+
+    #[test]
+    fn parses_policies_with_names_and_blocking_order() {
+        let value = json!({
+            "count": 2,
+            "value": [
+                {
+                    "evaluationId": "eval-build",
+                    "status": "approved",
+                    "context": { "buildId": "8842" },
+                    "configuration": {
+                        "isBlocking": true,
+                        "type": { "displayName": "Build" },
+                        "settings": {
+                            "displayName": "Catalog CI",
+                            "filenamePatterns": "/src/*"
+                        }
+                    }
+                },
+                {
+                    "evaluationId": "eval-review",
+                    "status": "rejected",
+                    "context": { "build": { "id": 9001 } },
+                    "configuration": {
+                        "isBlocking": false,
+                        "type": { "displayName": "Required reviewers" },
+                        "settings": { "displayName": "Team leads" }
+                    }
+                }
+            ]
+        });
+        let policies = parse_policies(&value);
+        assert_eq!(policies.len(), 2);
+        assert_eq!(policies[0].name, "Build · Catalog CI");
+        assert_eq!(policies[0].kind, "Build");
+        assert!(policies[0].blocking);
+        assert_eq!(policies[0].detail, "/src/*");
+        assert_eq!(policies[0].evaluation_id, "eval-build");
+        assert_eq!(policies[0].build_id, Some(8842));
+        assert!(policies[0].passed());
+        assert!(!policies[0].can_rerun());
+        assert_eq!(policies[1].name, "Required reviewers · Team leads");
+        assert!(!policies[1].blocking);
+        assert!(policies[1].failed());
+        assert_eq!(policies[1].detail, "Team leads");
+        assert_eq!(policies[1].evaluation_id, "eval-review");
+        assert_eq!(policies[1].build_id, Some(9001));
+        assert!(policies[1].can_rerun());
+    }
+
+    #[test]
+    fn policy_cache_payloads_without_new_fields_still_deserialize() {
+        let policies: Vec<Policy> = serde_json::from_value(json!([
+            {
+                "name": "Required reviewers",
+                "kind": "Required reviewers",
+                "status": "rejected",
+                "blocking": true,
+                "detail": ""
+            }
+        ]))
+        .expect("legacy policy");
+        assert_eq!(policies[0].evaluation_id, "");
+        assert_eq!(policies[0].build_id, None);
+        assert!(!policies[0].can_rerun());
+    }
+
+    #[test]
+    fn caps_log_lines_and_keeps_the_note() {
+        let lines: Vec<String> = (0..MAX_LOG_LINES + 5)
+            .map(|i| format!("line {i}"))
+            .collect();
+        let value = json!({ "count": lines.len(), "value": lines });
+        let parsed = parse_log_lines(&value);
+        assert_eq!(parsed.len(), MAX_LOG_LINES + 1);
+        assert_eq!(parsed[0], "… earlier lines omitted …");
+        assert_eq!(parsed[1], "line 5");
+        assert_eq!(parsed.last().unwrap(), "line 2004");
+    }
+
+    #[test]
+    fn parses_jwt_expiry_before_cli_strings() {
+        let token = jwt(r#"{"exp":1893456000,"aud":"499b84ac-1321-427f-aa17-267ca6975798"}"#);
+        let value = json!({
+            "accessToken": token,
+            "expiresOn": "1999-01-01 00:00:00.000000"
+        });
+        let parsed = parse_token_response(&value).expect("token");
+        assert_eq!(parsed.expires_at.timestamp(), 1_893_456_000);
+        assert_eq!(
+            parsed.access_token,
+            value["accessToken"].as_str().expect("token string")
+        );
+    }
+
+    #[test]
+    fn accepts_epoch_and_rfc3339_expiry_fallbacks() {
+        let epoch = parse_token_response(&json!({
+            "accessToken": "opaque",
+            "expires_on": "1893456000"
+        }))
+        .expect("epoch token");
+        assert_eq!(epoch.expires_at.timestamp(), 1_893_456_000);
+
+        let rfc3339 = parse_token_response(&json!({
+            "accessToken": "opaque",
+            "expiresOn": "2030-01-01T00:00:00Z"
+        }))
+        .expect("rfc3339 token");
+        assert_eq!(rfc3339.expires_at.timestamp(), 1_893_456_000);
+
+        let offset = parse_token_response(&json!({
+            "accessToken": "opaque",
+            "expiresOn": "2030-01-01 00:00:00.000000 +00:00"
+        }))
+        .expect("offset token");
+        assert_eq!(offset.expires_at.timestamp(), 1_893_456_000);
+
+        assert!(parse_token_response(&json!({ "expiresOn": "2030-01-01T00:00:00Z" })).is_err());
+    }
+
+    #[test]
+    fn trigger_body_encodes_parameters_and_branch() {
+        let body = trigger_body(101, "refs/heads/feature/cache", "env=prod count=2").expect("body");
+        assert_eq!(body["definition"]["id"], 101);
+        assert_eq!(body["sourceBranch"], "refs/heads/feature/cache");
+        let parameters: Value =
+            serde_json::from_str(body["parameters"].as_str().expect("parameters"))
+                .expect("parameter JSON");
+        assert_eq!(parameters, json!({ "count": "2", "env": "prod" }));
+
+        let body = trigger_body(101, "main", "").expect("body");
+        assert_eq!(body["sourceBranch"], "refs/heads/main");
+        assert!(body.get("parameters").is_none());
+
+        let body = trigger_body(101, "", "").expect("body");
+        assert!(body.get("sourceBranch").is_none());
+        assert!(trigger_body(101, "main", "not-a-pair").is_err());
+    }
+
+    #[test]
+    fn parses_current_user_iterations_and_changes_defensively() {
+        let user = json!({
+            "authenticatedUser": {
+                "id": "f8af34b8-2729-6305-ba16-cab0809c6f0d",
+                "providerDisplayName": "Martin Trojan"
+            }
+        });
+        assert_eq!(
+            parse_current_user_id(&user).as_deref(),
+            Some("f8af34b8-2729-6305-ba16-cab0809c6f0d")
+        );
+        assert_eq!(parse_current_user_id(&json!({})), None);
+
+        let iterations = parse_iterations(&json!({
+            "value": [
+                {
+                    "id": 2,
+                    "createdDate": "2026-11-02T10:00:00Z",
+                    "sourceRefCommit": { "commitId": "source-2" },
+                    "targetRefCommit": { "commitId": "target-2" },
+                    "commonRefCommit": { "commitId": "common-2" }
+                },
+                {
+                    "id": 1,
+                    "sourceRefCommit": { "commitId": "source-1" },
+                    "targetRefCommit": { "commitId": "target-1" }
+                }
+            ]
+        }));
+        assert_eq!(iterations.len(), 2);
+        assert_eq!(iterations[0].id, 1);
+        assert_eq!(iterations[0].source_commit, "source-1");
+        assert_eq!(iterations[0].target_commit, "target-1");
+        assert_eq!(iterations[1].id, 2);
+        assert_eq!(iterations[1].common_commit, "common-2");
+
+        let commits = parse_commits(&json!({
+            "value": [
+                {
+                    "commitId": "abc123",
+                    "comment": "Add pagination",
+                    "author": {
+                        "name": "Marta Kovač",
+                        "email": "marta@contoso.com",
+                        "date": "2026-11-02T10:00:00Z"
+                    }
+                },
+                { "comment": "malformed without an id" }
+            ]
+        }));
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, "abc123");
+        assert_eq!(commits[0].message, "Add pagination");
+        assert_eq!(commits[0].author_name, "Marta Kovač");
+        assert_eq!(commits[0].author_email, "marta@contoso.com");
+
+        let changes = parse_changes(&json!({
+            "changeEntries": [
+                {
+                    "changeTrackingId": 1,
+                    "changeType": "edit",
+                    "item": { "path": "/src/app.rs", "objectId": "abc" }
+                },
+                {
+                    "changeTrackingId": 2,
+                    "changeType": "delete",
+                    "originalPath": "/old/deleted.rs",
+                    "item": { "path": null, "objectId": "def" }
+                },
+                {
+                    "changeTrackingId": 3,
+                    "changeType": "rename",
+                    "originalPath": "/src/before.rs",
+                    "item": { "path": "/src/after.rs" }
+                },
+                {
+                    "changeTrackingId": 4,
+                    "changeType": "add",
+                    "item": { "path": "/assets", "isFolder": true }
+                }
+            ]
+        }));
+        assert_eq!(changes.len(), 4);
+        assert_eq!(changes[0].path, "/src/app.rs");
+        assert_eq!(changes[0].label(), "M");
+        assert_eq!(changes[1].path, "/old/deleted.rs");
+        assert_eq!(changes[1].label(), "D");
+        assert_eq!(changes[2].old_path(), Some("src/before.rs"));
+        assert_eq!(changes[2].label(), "R");
+        assert!(changes[3].is_folder);
+    }
+
+    #[test]
+    fn parses_file_content_and_caps_it() {
+        let text = parse_file_content(
+            &json!({
+                "path": "/src/app.rs",
+                "gitObjectType": "blob",
+                "content": "fn main() {}\n"
+            }),
+            "/src/app.rs",
+        );
+        assert_eq!(text.text.as_deref(), Some("fn main() {}\n"));
+        assert!(!text.binary);
+
+        let missing = parse_file_content(&json!({ "path": "/gone.txt" }), "/gone.txt");
+        assert!(missing.missing);
+        assert!(missing.note.is_some());
+
+        let binary = parse_file_content(
+            &json!({ "path": "/logo.png", "content": "not really a png" }),
+            "/logo.png",
+        );
+        assert!(binary.binary);
+
+        let folder = parse_file_content(&json!({ "path": "/src", "isFolder": true }), "/src");
+        assert!(folder.missing);
+    }
+
+    #[test]
+    fn vote_payload_allows_the_azure_devops_vote_set_and_reset() {
+        for vote in [10, 5, -5, -10, 0] {
+            assert_eq!(
+                vote_body(vote).expect("supported vote"),
+                json!({ "vote": vote })
+            );
+        }
+        assert!(vote_body(1).is_err());
+        assert!(vote_body(-1).is_err());
+        assert!(vote_body(11).is_err());
+    }
+
+    #[test]
+    fn pr_management_bodies_urls_and_identity_search_are_explicit() {
+        let pr = PullRequest {
+            org_url: "https://dev.azure.com/contoso".into(),
+            project: "Platform".into(),
+            repo: "Catalog".into(),
+            id: 42,
+            ..PullRequest::default()
+        };
+        assert_eq!(
+            pull_request_url(&pr),
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pullRequests/42?api-version=7.1"
+        );
+        assert_eq!(
+            reviewer_url(&pr, "identity-1"),
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pullRequests/42/reviewers/identity-1?api-version=7.1"
+        );
+        let identity = identity_search_url("https://dev.azure.com/contoso", "alex@contoso.com");
+        assert!(identity.starts_with(
+            "https://vssps.dev.azure.com/contoso/_apis/identities?searchFilter=General&filterValue=alex%40contoso.com"
+        ));
+        assert!(identity.ends_with("queryMembership=None&api-version=7.1"));
+
+        assert_eq!(abandon_body(), json!({ "status": "abandoned" }));
+        assert_eq!(
+            cancel_auto_complete_body(),
+            json!({ "autoCompleteSetBy": null })
+        );
+        assert_eq!(draft_body(true), json!({ "isDraft": true }));
+        assert_eq!(draft_body(false), json!({ "isDraft": false }));
+        assert_eq!(
+            auto_complete_body("user-1", MergeStrategy::Squash, true).expect("auto-complete"),
+            json!({
+                "autoCompleteSetBy": { "id": "user-1" },
+                "completionOptions": {
+                    "mergeStrategy": "squash",
+                    "deleteSourceBranch": true
+                }
+            })
+        );
+        assert!(auto_complete_body("  ", MergeStrategy::Squash, false).is_err());
+        assert_eq!(
+            edit_pull_request_body("  New title  ", "Body").expect("edit"),
+            json!({ "title": "New title", "description": "Body" })
+        );
+        assert!(edit_pull_request_body("  ", "Body").is_err());
+        assert_eq!(
+            reviewer_body("identity-1").expect("reviewer"),
+            json!({ "id": "identity-1" })
+        );
+        assert!(reviewer_body("").is_err());
+
+        let identities = parse_identities(&json!({
+            "value": [
+                {
+                    "id": "id-1",
+                    "displayName": "Alex Morgan",
+                    "uniqueName": "alex@contoso.com"
+                },
+                {
+                    "id": "id-2",
+                    "displayName": "Sam Lee",
+                    "properties": { "Account": { "$value": "sam@contoso.com" } }
+                },
+                { "displayName": "missing id" }
+            ]
+        }));
+        assert_eq!(identities.len(), 2);
+        assert_eq!(identities[0].display_name, "Alex Morgan");
+        assert_eq!(identities[1].unique_name, "sam@contoso.com");
+    }
+
+    #[test]
+    fn create_pull_request_url_and_body_serialize_explicit_branch_refs() {
+        let (method, url, body) = create_pull_request_request(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "Catalog Repo",
+            NewPullRequest {
+                source: "feature/cache",
+                target: "main",
+                title: "  Add a read-through cache  ",
+                description: "Warms the catalog after deploys.",
+                draft: false,
+            },
+        )
+        .expect("create request");
+        assert_eq!(method, Method::POST);
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog%20Repo/pullRequests?api-version=7.1"
+        );
+        assert_eq!(
+            body,
+            json!({
+                "sourceRefName": "refs/heads/feature/cache",
+                "targetRefName": "refs/heads/main",
+                "title": "Add a read-through cache",
+                "description": "Warms the catalog after deploys.",
+                "isDraft": false,
+            })
+        );
+
+        let draft = create_pull_request_body(NewPullRequest {
+            source: "refs/heads/feature/cache",
+            target: "refs/heads/main",
+            title: "Draft change",
+            description: "",
+            draft: true,
+        })
+        .expect("draft body");
+        assert_eq!(draft["sourceRefName"], "refs/heads/feature/cache");
+        assert_eq!(draft["targetRefName"], "refs/heads/main");
+        assert_eq!(draft["isDraft"], true);
+        assert_eq!(draft["description"], "");
+
+        let invalid = |source, target, title| {
+            create_pull_request_body(NewPullRequest {
+                source,
+                target,
+                title,
+                description: "",
+                draft: false,
+            })
+        };
+        assert!(invalid("main", "main", "Same branch").is_err());
+        assert!(invalid("MAIN", "main", "Same branch").is_err());
+        assert!(invalid("   ", "main", "Missing source").is_err());
+        assert!(invalid("feature/cache", "  ", "Missing target").is_err());
+        assert!(invalid("feature/cache", "main", "   ").is_err());
+
+        let parsed = parse_pull_request(
+            &json!({
+                "pullRequestId": 32001,
+                "title": "Add a read-through cache",
+                "description": "Warms the catalog after deploys.",
+                "status": "active",
+                "creationDate": "2026-12-01T10:00:00.000Z",
+                "sourceRefName": "refs/heads/feature/cache",
+                "targetRefName": "refs/heads/main",
+                "isDraft": false,
+                "repository": { "name": "Catalog" },
+                "createdBy": {
+                    "displayName": "Alex Doe",
+                    "uniqueName": "alex@contoso.com"
+                }
+            }),
+            "https://dev.azure.com/contoso",
+            "Platform",
+        )
+        .expect("created PR parses");
+        assert_eq!(parsed.id, 32001);
+        assert_eq!(parsed.repo, "Catalog");
+        assert_eq!(parsed.source, "feature/cache");
+        assert_eq!(parsed.target, "main");
+        assert_eq!(parsed.status, "active");
+        assert!(!parsed.draft);
+    }
+
+    #[test]
+    fn completion_payload_carries_the_source_commit_and_strategy() {
+        let body =
+            completion_body("abc123", MergeStrategy::Squash, true, false, None).expect("body");
+        assert_eq!(
+            body,
+            json!({
+                "status": "completed",
+                "lastMergeSourceCommit": { "commitId": "abc123" },
+                "completionOptions": {
+                    "mergeStrategy": "squash",
+                    "deleteSourceBranch": true,
+                }
+            })
+        );
+        assert!(completion_body("", MergeStrategy::NoFastForward, false, false, None).is_err());
+        assert!(completion_body("   ", MergeStrategy::Rebase, false, false, None).is_err());
+    }
+
+    #[test]
+    fn force_completion_payload_sets_bypass_policy_and_reason() {
+        let body = completion_body(
+            "abc123",
+            MergeStrategy::RebaseMerge,
+            false,
+            true,
+            Some("hotfix approved by release owners"),
+        )
+        .expect("force body");
+        assert_eq!(
+            body,
+            json!({
+                "status": "completed",
+                "lastMergeSourceCommit": { "commitId": "abc123" },
+                "completionOptions": {
+                    "mergeStrategy": "rebaseMerge",
+                    "deleteSourceBranch": false,
+                    "bypassPolicy": true,
+                    "bypassReason": "hotfix approved by release owners",
+                }
+            })
+        );
+
+        let blank_reason = completion_body("abc123", MergeStrategy::Squash, true, true, Some("  "))
+            .expect("blank reason body");
+        assert_eq!(
+            blank_reason["completionOptions"],
+            json!({
+                "mergeStrategy": "squash",
+                "deleteSourceBranch": true,
+                "bypassPolicy": true,
+            }),
+            "a blank reason is omitted while bypassPolicy stays explicit"
+        );
+    }
+
+    #[test]
+    fn snapshot_and_methods_are_available_for_org_inputs() {
+        // Compile-time coverage for the provider surface the app uses.
+        let org = Org::new("contoso", "https://dev.azure.com/contoso");
+        assert_eq!(org.name, "contoso");
+        let _ = AuthMethod::AzureCli.token_source();
+    }
+
+    /// Read-only smoke test against the signed-in Azure CLI. Opt in with
+    /// `DEBRIDGE_LIVE_TEST=1 DEBRIDGE_LIVE_ORG=contoso cargo test live_read_only_smoke -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_read_only_smoke() {
+        if std::env::var("DEBRIDGE_LIVE_TEST").is_err() {
+            return;
+        }
+        let Some(org) = std::env::var("DEBRIDGE_LIVE_ORG").ok() else {
+            return;
+        };
+        let Ok(org) = crate::az::normalize_org(&org) else {
+            return;
+        };
+        let rest = AzRest::detect().expect("Azure CLI");
+        let projects = rest.projects(&org.url).expect("projects");
+        assert!(!projects.is_empty());
+        let project = std::env::var("DEBRIDGE_LIVE_PROJECT")
+            .ok()
+            .and_then(|name| {
+                projects
+                    .iter()
+                    .find(|project| project.name == name)
+                    .cloned()
+            })
+            .or_else(|| projects.first().cloned())
+            .expect("project");
+        let snapshot = rest.snapshot(&org, &project);
+        println!(
+            "{} / {}: {} repos, {} open PRs, {} merged, {} pipelines, {} runs; errors: {:#?}",
+            org.name,
+            project.name,
+            snapshot.repos.len(),
+            snapshot.prs_open.len(),
+            snapshot.prs_merged.len(),
+            snapshot.pipelines.len(),
+            snapshot.runs.len(),
+            snapshot.errors
+        );
+        let sample_repo = snapshot
+            .repos
+            .iter()
+            .find(|repo| repo.name == "GatewayApi")
+            .or_else(|| snapshot.repos.first());
+        if let Some(repo) = sample_repo {
+            let tags = rest
+                .tags(&org.url, &project.name, &repo.name)
+                .expect("repository tags");
+            println!(
+                "tags for {}: {} ({:?})",
+                repo.name,
+                tags.len(),
+                tags.first().map(|tag| (&tag.name, &tag.commit))
+            );
+            assert!(tags.iter().all(|tag| !tag.name.starts_with("refs/")));
+
+            let branches = rest
+                .branches(&org.url, &project.name, &repo.name)
+                .expect("repository branches");
+            println!(
+                "branches for {}: {} ({:?})",
+                repo.name,
+                branches.len(),
+                branches.first()
+            );
+            assert!(branches.iter().all(|branch| !branch.starts_with("refs/")));
+        }
+        if let Some(pr) = snapshot.prs_open.first() {
+            let policies = rest
+                .policies(&org.url, &project.name, &project.id, pr.id)
+                .expect("policies");
+            println!("policies for #{}: {}", pr.id, policies.len());
+        }
+        if let Some(run) = snapshot
+            .runs
+            .iter()
+            .find(|run| run.status.eq_ignore_ascii_case("completed"))
+        {
+            let detail = rest
+                .run_detail(&org.url, &project.name, run.id)
+                .expect("run detail");
+            assert!(detail.error.is_none(), "{:?}", detail.error);
+        }
+    }
+}

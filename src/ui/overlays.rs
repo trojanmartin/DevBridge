@@ -1,0 +1,3286 @@
+//! Modal overlays: organization setup, pipeline trigger, cancel confirmation, shortcuts and toast.
+
+use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Field,
+    IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface, ScrollBar, Spinner,
+    TextArea, TextInput, popover,
+};
+
+use super::components::*;
+use super::shortcut_label;
+use crate::icons;
+use crate::model::{MergeStrategy, project_web_url, relative_time};
+use crate::state::{PrActionKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase};
+
+pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
+    if s.shortcuts_open {
+        out.push(shortcuts_modal(k));
+    }
+    if s.repo_actions_menu && s.screen == Screen::Repositories && s.selected_repo_ref().is_some() {
+        out.push(repo_actions_menu(s, k));
+    }
+    if s.trigger.is_some() {
+        out.push(trigger_modal(s, k));
+    }
+    if s.confirm_cancel.is_some() {
+        out.push(cancel_modal(s, k));
+    }
+    if s.org_form.open && s.screen != Screen::Setup {
+        out.push(org_modal(s, k));
+    }
+    if s.confirm_remove_org.is_some() {
+        out.push(remove_org_modal(s, k));
+    }
+    if s.confirm_reject.is_some() {
+        out.push(reject_pr_modal(s, k));
+    }
+    if s.merge_form.is_some() {
+        out.push(complete_pr_modal(s, k));
+    }
+    if s.pr_action.is_some() {
+        out.push(pr_action_modal(s, k));
+    }
+    if s.pr_create.is_some() {
+        out.push(pr_create_modal(s, k, popover_layers));
+    }
+    if s.jira_create.is_some() && s.selected_pr.is_some() {
+        out.push(super::prs::jira_create_modal(s, k, popover_layers));
+    }
+    if s.pr_reviewers_form.is_some() {
+        out.push(reviewers_modal(s, k));
+    }
+    if s.pr_action_menu.is_some() {
+        out.push(pr_action_menu(s, k));
+    }
+    if s.pr_row_menu.is_some() && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
+        out.push(pr_row_menu(s, k));
+    }
+    if s.workspace_menu {
+        out.push(super::sidebar::workspace_popover(s, k));
+    }
+    if s.sidebar_rail_repos {
+        out.push(super::sidebar::rail_repos_popover(s, k));
+    }
+    if let Some(menu) = &s.sidebar_menu {
+        out.push(sidebar_row_menu(s, k, menu));
+    }
+    if s.link_form.open {
+        out.push(super::link::modal(s, k));
+    }
+    if s.settings_open {
+        out.push(super::settings::modal(s, k));
+    }
+    if s.update.modal_open {
+        out.push(update_modal(s, k));
+    }
+    if let Some(toast) = &s.toast {
+        out.push(toast_card(k, toast.text.clone(), toast.error));
+    }
+    if s.palette_open {
+        out.push(super::palette::modal(s, k));
+    }
+}
+
+pub(super) fn modal_frame<S: 'static>(
+    k: &Kit,
+    key: &str,
+    width: f32,
+    content: El,
+    dismiss: impl Fn(&mut S) + 'static,
+) -> El {
+    el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(0.52)),
+        )
+        .child(
+            col()
+                .w(width)
+                .max_h(720.0)
+                .padding(20.0)
+                .gap(14.0)
+                .radius(k.radius.xl)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .box_shadow(rune::Shadow {
+                    y: 18.0,
+                    blur: 50.0,
+                    color: Color::BLACK.alpha(0.4),
+                    ..Default::default()
+                })
+                .modal(true, dismiss)
+                .child(content),
+        )
+}
+
+pub(super) fn modal_header<S: 'static>(
+    k: &Kit,
+    title: &str,
+    subtitle: &str,
+    close: impl Fn(&mut S) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(title).font(subpage(k)).color(k.c.text_base))
+                .child(text(subtitle).font(k.ty.small).color(k.c.text_muted)),
+        )
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Close")
+                .on_press(close)
+                .build(k),
+        )
+}
+
+fn org_modal(s: &State, k: &Kit) -> El {
+    let form = &s.org_form;
+    let filter = form.filter.text.trim().to_ascii_lowercase();
+    let visible: Vec<&crate::model::Project> = form
+        .projects
+        .iter()
+        .filter(|project| {
+            filter.is_empty()
+                || project.name.to_ascii_lowercase().contains(&filter)
+                || project.description.to_ascii_lowercase().contains(&filter)
+        })
+        .collect();
+    let mut content = col().w_full().gap(14.0).child(modal_header(
+        k,
+        "Add organization",
+        "Connect another Azure DevOps organization and choose projects to monitor.",
+        |s: &mut State| s.close_org_form(),
+    ));
+
+    if form.projects.is_empty() {
+        content = content.child(
+            Field::new()
+                .label("Organization")
+                .control(
+                    TextInput::new(&form.input)
+                        .label("Organization")
+                        .placeholder("contoso or https://dev.azure.com/contoso")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.org_form.input)
+                        .on_submit(|s: &mut State, _| s.fetch_org_projects())
+                        .build(k),
+                )
+                .build(k),
+        );
+        let mut actions = row().w_full().gap(8.0).center_y();
+        actions = actions
+            .child(
+                Button::new(if form.loading {
+                    "Fetching…"
+                } else {
+                    "Fetch projects"
+                })
+                .variant(ButtonVariant::Submit)
+                .disabled(form.loading)
+                .on_press(|s: &mut State| s.fetch_org_projects())
+                .build(k),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.close_org_form())
+                    .build(k),
+            );
+        if form.loading {
+            actions = actions.child(Spinner::new().size(14.0).build(k));
+        }
+        content = content.child(actions);
+        if let Some(default) = &s.env.default_org {
+            let default_name = crate::az::org_name_from_url(default);
+            content = content.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(format!(
+                            "Azure CLI's default organization is {default_name}."
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                    )
+                    .child(text_action(
+                        k,
+                        &format!("Use {default_name}"),
+                        k.c.text_accent,
+                        |s: &mut State| s.use_default_org(),
+                    )),
+            );
+        }
+    } else {
+        let org_name = form
+            .org
+            .as_ref()
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        content = content.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "{org_name} · {} of {} projects",
+                        visible.len(),
+                        form.projects.len()
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .grow(1.0),
+                )
+                .child(text_action(k, "Select shown", k.c.text_accent, {
+                    let names: Vec<String> = visible.iter().map(|p| p.name.clone()).collect();
+                    move |s: &mut State| s.org_form.chosen.extend(names.clone())
+                }))
+                .child(text_action(k, "Clear", k.c.text_faint, |s: &mut State| {
+                    s.org_form.chosen.clear()
+                })),
+        );
+        content = content.child(
+            TextInput::new(&form.filter)
+                .label("Filter projects")
+                .placeholder("Search projects…")
+                .width(None)
+                .leading_icon(&icons::SEARCH)
+                .clear_button()
+                .on_edit(|s: &mut State| &mut s.org_form.filter)
+                .build(k)
+                .key("project-filter"),
+        );
+
+        let mut list = col().w_full().gap(2.0);
+        for project in &visible {
+            let chosen = form.chosen.contains(&project.name);
+            let name = project.name.clone();
+            list = list.child(project_option(k, project, chosen, move |s: &mut State| {
+                if !s.org_form.chosen.remove(&name) {
+                    s.org_form.chosen.insert(name.clone());
+                }
+            }));
+        }
+        let list = highlight_filter_matches(
+            list,
+            k,
+            &[form.filter.text.as_str()],
+            "filter-hit-org-projects",
+        );
+        if visible.is_empty() {
+            content = content.child(
+                text(format!("No projects match “{}”.", form.filter.text.trim()))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .padding(12.0),
+            );
+        } else {
+            content = content.child(
+                el().w_full().h(project_list_height(visible.len())).child(
+                    col()
+                        .w_full()
+                        .h_full()
+                        .scroll(rune::ScrollSpec::default())
+                        .scroll_edge_fade(18.0)
+                        .child(list)
+                        .scroll_bar_styled(
+                            rune_kit::ScrollBarStyle::from_kit(k)
+                                .always_visible()
+                                .thumb(k.c.text_faint)
+                                .thumb_hover(k.c.text_muted)
+                                .track(k.c.layer_02),
+                        ),
+                ),
+            );
+        }
+        content = content.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new(if form.chosen.len() == 1 {
+                        "Add 1 project".to_string()
+                    } else {
+                        format!("Add {} projects", form.chosen.len())
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .disabled(form.chosen.is_empty())
+                    .on_press(|s: &mut State| s.save_org())
+                    .build(k),
+                )
+                .child(
+                    Button::new("Back")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| {
+                            s.org_form.projects.clear();
+                            s.org_form.chosen.clear();
+                            s.org_form.org = None;
+                            s.org_form.filter = rune::TextEdit::default();
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    if let Some(error) = &form.error {
+        content = content.child(banner(
+            k,
+            Tone::Danger,
+            "Could not add organization",
+            error,
+            None,
+        ));
+    }
+    if let Some(org) = &form.org
+        && s.orgs.iter().any(|existing| existing.url == org.url)
+    {
+        content = content.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Already configured")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Remove organization")
+                        .variant(ButtonVariant::Danger)
+                        .on_press({
+                            let org = org.clone();
+                            move |s: &mut State| s.request_remove_org(&org)
+                        })
+                        .build(k)
+                        .key("remove-org"),
+                ),
+        );
+    }
+    content = content.child(
+        text("DevBridge never stores credentials. Azure CLI owns authentication.")
+            .font(k.ty.small)
+            .color(k.c.text_faint),
+    );
+    modal_frame(k, "org-modal", 560.0, content, |s: &mut State| {
+        s.close_org_form()
+    })
+}
+
+fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
+    const ROW_HEIGHT: f32 = 28.0;
+    const VISIBLE_ROWS: usize = 6;
+
+    let state = s.branch_state(&form.org_url, &form.project, &form.repo);
+    let loading = state.is_some_and(|state| state.loading);
+    let error = state.and_then(|state| state.error.as_deref());
+    let suggestions =
+        s.branch_suggestions(&form.org_url, &form.project, &form.repo, &form.branch.text);
+
+    let mut content = col().w_full().gap(3.0);
+    if let Some(error) = error {
+        content = content.child(
+            text("Branch suggestions are unavailable. Type a name to run anyway.")
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .help(error),
+        );
+    }
+    if loading && suggestions.is_empty() {
+        return content.child(
+            row()
+                .w_full()
+                .h(ROW_HEIGHT)
+                .px(6.0)
+                .gap(7.0)
+                .center_y()
+                .child(Spinner::new().size(11.0).build(k))
+                .child(
+                    text("Loading branches…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    if suggestions.is_empty() {
+        return content.child(
+            text("Type a branch name or wait for suggestions")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .padding(6.0),
+        );
+    }
+
+    let mut list = col().w_full().gap(1.0);
+    for branch in &suggestions {
+        let chosen = branch == form.branch.text.trim();
+        let name = branch.clone();
+        list = list.child(
+            k.interactive(
+                row()
+                    .w_full()
+                    .h(ROW_HEIGHT)
+                    .px(6.0)
+                    .gap(7.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(if chosen {
+                        selection_fill(k)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .child(icon(&icons::BRANCH, 12.0).color(if chosen {
+                        k.c.icon_accent
+                    } else {
+                        k.c.icon_faint
+                    }))
+                    .child(
+                        text(branch.clone())
+                            .font(if chosen { k.ty.ui_medium } else { k.ty.ui })
+                            .color(if chosen {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            })
+                            .truncate()
+                            .grow(1.0),
+                    ),
+            )
+            .key(format!("trigger-branch-{branch}"))
+            .on_press(move |s: &mut State| {
+                if let Some(form) = &mut s.trigger {
+                    form.branch = rune::TextEdit::new(name.clone());
+                }
+            }),
+        );
+    }
+
+    let visible = suggestions.len();
+    let height = visible as f32 * ROW_HEIGHT + (visible.saturating_sub(1)) as f32;
+    if visible > VISIBLE_ROWS {
+        content.child(
+            el().w_full()
+                .h(height.min(VISIBLE_ROWS as f32 * ROW_HEIGHT + 6.0))
+                .child(
+                    col()
+                        .w_full()
+                        .h_full()
+                        .scroll(ScrollSpec::default())
+                        .scroll_edge_fade(10.0)
+                        .child(list)
+                        .scroll_bar(k),
+                ),
+        )
+    } else {
+        content.child(list)
+    }
+}
+
+fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
+    let _ = s;
+    let mut content = col().w_full().gap(10.0);
+    if form.parameters_loading {
+        content = content.child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Reading runtime parameters from the pipeline YAML…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    if let Some(error) = &form.parameters_error {
+        content = content.child(
+            text(format!("Parameter metadata unavailable: {error}"))
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .wrap(),
+        );
+    }
+
+    if !form.parameter_fields.is_empty() {
+        let mut fields = col().w_full().gap(10.0);
+        for (index, field) in form.parameter_fields.iter().enumerate() {
+            fields = fields.child(trigger_parameter_field(k, index, field));
+        }
+        content = content.child(
+            el().w_full()
+                .max_h(280.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(10.0)
+                .child(fields)
+                .scroll_bar(k),
+        );
+        content = content.child(
+            text("Runtime parameters are read from the pipeline YAML. Empty values use the pipeline defaults.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    }
+
+    let label = if form.parameter_fields.is_empty() {
+        "Runtime parameters"
+    } else {
+        "Additional parameters"
+    };
+    content.child(
+        Field::new()
+            .label(label)
+            .suffix("One name=value pair per line. Leave blank to use pipeline defaults.")
+            .control(
+                TextArea::new(&form.parameters)
+                    .label(label)
+                    .placeholder("NAME=value")
+                    .width(None)
+                    .rows(if form.parameter_fields.is_empty() {
+                        3
+                    } else {
+                        2
+                    })
+                    .on_edit(|s: &mut State| &mut s.trigger.as_mut().expect("open").parameters)
+                    .build(k),
+            )
+            .build(k),
+    )
+}
+
+fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerParameter) -> El {
+    let definition = &field.definition;
+    let label = definition.label().to_string();
+    let suffix = if definition.help.is_some() {
+        definition.help.clone().unwrap_or_default()
+    } else if definition.values.is_empty() {
+        format!(
+            "{} · default {}",
+            definition.kind,
+            definition.default.as_deref().unwrap_or("—")
+        )
+    } else {
+        format!("{} · choose one", definition.kind)
+    };
+    if definition.kind.eq_ignore_ascii_case("boolean") {
+        let checked = field.value.text.trim().eq_ignore_ascii_case("true");
+        return Checkbox::new(checked)
+            .label(label)
+            .description(suffix)
+            .on_toggle(move |s: &mut State| {
+                let Some(form) = &mut s.trigger else {
+                    return;
+                };
+                let Some(field) = form.parameter_fields.get_mut(index) else {
+                    return;
+                };
+                let on = field.value.text.trim().eq_ignore_ascii_case("true");
+                field.value = rune::TextEdit::new(if on { "false" } else { "true" });
+            })
+            .build(k)
+            .key(format!("trigger-parameter-{index}"));
+    }
+    if !definition.values.is_empty() {
+        let mut values = row().w_full().gap(5.0).flex_wrap();
+        for (value_index, value) in definition.values.iter().enumerate() {
+            let chosen = field.value.text.trim() == value;
+            let value = value.clone();
+            values = values.child(
+                chip(k, value.clone(), chosen, move |s: &mut State| {
+                    let Some(form) = &mut s.trigger else {
+                        return;
+                    };
+                    let Some(field) = form.parameter_fields.get_mut(index) else {
+                        return;
+                    };
+                    field.value = rune::TextEdit::new(value.clone());
+                })
+                .key(format!("trigger-parameter-{index}-value-{value_index}")),
+            );
+        }
+        return Field::new()
+            .label(label)
+            .suffix(suffix)
+            .control(values)
+            .build(k)
+            .key(format!("trigger-parameter-{index}"));
+    }
+    Field::new()
+        .label(label)
+        .suffix(suffix)
+        .control(
+            TextInput::new(&field.value)
+                .label(definition.label())
+                .placeholder(definition.default.clone().unwrap_or_default())
+                .width(None)
+                .on_edit(move |s: &mut State| {
+                    &mut s.trigger.as_mut().expect("open").parameter_fields[index].value
+                })
+                .build(k),
+        )
+        .build(k)
+        .key(format!("trigger-parameter-{index}"))
+}
+
+fn trigger_modal(s: &State, k: &Kit) -> El {
+    let Some(form) = &s.trigger else { return el() };
+    let mut content = col().w_full().gap(14.0).child(modal_header(
+        k,
+        "Run pipeline",
+        &format!(
+            "{} · {} / {}",
+            form.pipeline_name, form.org_name, form.project
+        ),
+        |s: &mut State| s.close_trigger(),
+    ));
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(badge(k, "Manual run", Tone::Accent))
+            .child(
+                text(format!("Pipeline {}", form.pipeline_id))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    content = content.child(
+        Field::new()
+            .label("Branch")
+            .control(
+                TextInput::new(&form.branch)
+                    .label("Branch")
+                    .placeholder("main")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.trigger.as_mut().expect("open").branch)
+                    .build(k),
+            )
+            .build(k),
+    );
+    content = content.child(branch_suggestions(s, k, form));
+    content = content.child(trigger_parameters(s, k, form));
+    if let Some(error) = &form.error {
+        content = content.child(banner(
+            k,
+            Tone::Danger,
+            "Could not queue the pipeline",
+            error,
+            None,
+        ));
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(if form.running {
+                    "Queuing…"
+                } else {
+                    "Queue run"
+                })
+                .variant(ButtonVariant::Submit)
+                .icon(&icons::PLAY)
+                .disabled(form.running)
+                .on_press(|s: &mut State| s.submit_trigger())
+                .build(k),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(form.running)
+                    .on_press(|s: &mut State| s.close_trigger())
+                    .build(k),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text("Queues through the REST API")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    modal_frame(k, "trigger-modal", 540.0, content, |s: &mut State| {
+        s.close_trigger()
+    })
+}
+
+fn cancel_modal(s: &State, k: &Kit) -> El {
+    let Some(run) = &s.confirm_cancel else {
+        return el();
+    };
+    let content = col()
+        .gap(14.0)
+        .child(
+            row()
+                .gap(12.0)
+                .items_start()
+                .child(icon_tile(
+                    38.0,
+                    &icons::WARNING,
+                    20.0,
+                    k.c.danger.fg,
+                    k.c.danger.fg.alpha(0.12),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(
+                            text("Cancel this run?")
+                                .font(subpage(k))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {} · #{}",
+                                run.pipeline_name, run.project, run.build_number
+                            ))
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted),
+                        ),
+                ),
+        )
+        .child(
+            text("Running jobs and stages will be stopped. This cannot be undone.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Keep running")
+                        .variant(ButtonVariant::Submit)
+                        .on_press(|s: &mut State| s.confirm_cancel = None)
+                        .build(k),
+                )
+                .child(
+                    Button::new("Cancel run")
+                        .variant(ButtonVariant::Danger)
+                        .icon(&icons::STOP)
+                        .on_press(|s: &mut State| s.confirm_cancel_run())
+                        .build(k),
+                ),
+        );
+    modal_frame(k, "cancel-modal", 440.0, content, |s: &mut State| {
+        s.confirm_cancel = None
+    })
+}
+
+fn remove_org_modal(s: &State, k: &Kit) -> El {
+    let Some(org) = &s.confirm_remove_org else {
+        return el();
+    };
+    let content = col()
+        .gap(14.0)
+        .child(
+            row()
+                .gap(12.0)
+                .items_start()
+                .child(icon_tile(
+                    38.0,
+                    &icons::DELETE,
+                    20.0,
+                    k.c.danger.fg,
+                    k.c.danger.fg.alpha(0.12),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(
+                            text(format!("Remove {}?", org.name))
+                                .font(subpage(k))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("DevBridge will forget this organization.")
+                                .font(k.ty.ui)
+                                .color(k.c.text_muted),
+                        ),
+                ),
+        )
+        .child(
+            text("Its selected projects, favourites, recents and cached data will be removed from the local database. Azure DevOps itself is not changed.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Keep organization")
+                        .variant(ButtonVariant::Submit)
+                        .on_press(|s: &mut State| s.confirm_remove_org = None)
+                        .build(k),
+                )
+                .child(
+                    Button::new("Remove organization")
+                        .variant(ButtonVariant::Danger)
+                        .icon(&icons::DELETE)
+                        .on_press(|s: &mut State| s.confirm_remove_organization())
+                        .build(k)
+                        .key("confirm-remove-org"),
+                ),
+        );
+    modal_frame(k, "remove-org-modal", 460.0, content, |s: &mut State| {
+        s.confirm_remove_org = None
+    })
+}
+
+/// The compact inbox row `⋯` menu. It only lists actions that already apply to the row, so
+/// drafts do not show completion, conflicts do not show auto-complete, and a cast vote hides its
+/// duplicate. Nothing is written until one item is pressed.
+fn pr_row_menu(s: &State, k: &Kit) -> El {
+    let Some(pr) = &s.pr_row_menu else {
+        return el();
+    };
+    let actions = super::prs::row_actions(s, pr);
+    let busy = s.vote_busy(pr) || s.merge_busy(pr);
+    let pr_number = format!("#{}", pr.id);
+    let mut rows = col().w_full().gap(1.0);
+    let mut any = false;
+    if actions.complete {
+        any = true;
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::CHECK,
+            "Complete",
+            "",
+            false,
+            busy,
+            false,
+            format!("pr-row-complete-{}", pr.id),
+            "Complete this pull request with an explicit merge strategy",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.request_merge(&target);
+            },
+        ));
+    }
+    if actions.auto_complete {
+        any = true;
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::CLOCK,
+            "Set auto-complete",
+            "",
+            false,
+            busy,
+            false,
+            format!("pr-row-auto-complete-{}", pr.id),
+            "Set auto-complete so Azure DevOps completes it when its policies pass",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.open_pr_auto_complete(&target);
+            },
+        ));
+    }
+    if actions.cancel_auto_complete {
+        any = true;
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::CLOSE,
+            "Cancel auto-complete",
+            "",
+            false,
+            busy,
+            false,
+            format!("pr-row-cancel-auto-complete-{}", pr.id),
+            "Cancel the pending Azure DevOps auto-complete",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.open_pr_action(&target, PrActionKind::CancelAutoComplete);
+            },
+        ));
+    }
+    if actions.publish {
+        any = true;
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::CHECK,
+            "Publish draft",
+            "",
+            false,
+            busy,
+            false,
+            format!("pr-row-publish-{}", pr.id),
+            "Publish this draft as ready for review",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.open_pr_action(&target, PrActionKind::SetDraft { draft: false });
+            },
+        ));
+    }
+    if actions.reject {
+        any = true;
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::CLOSE,
+            "Reject",
+            "−10",
+            false,
+            busy,
+            true,
+            format!("pr-row-reject-{}", pr.id),
+            "Reject this pull request in Azure DevOps, with confirmation",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.request_reject(&target);
+            },
+        ));
+    }
+    if !any {
+        rows = rows.child(
+            text("No row actions apply to this pull request.")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    let body = col()
+        .key("pr-row-menu-card")
+        .w(280.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Pull request row actions")
+        .child(
+            row()
+                .w_full()
+                .padding(6.0)
+                .pb(2.0)
+                .gap(7.0)
+                .center_y()
+                .child(
+                    text(format!("{pr_number} · {}", pr.title))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .truncate(),
+                ),
+        )
+        .child(rows);
+    let anchor = format!("pr-row-more-{}", pr.id);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_pr_row_menu()),
+        &anchor,
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+fn pr_action_menu(s: &State, k: &Kit) -> El {
+    let Some(pr) = &s.pr_action_menu else {
+        return el();
+    };
+    let busy = s.vote_busy(pr);
+    let my_vote = s.current_user_vote(pr);
+    let active = pr.is_active();
+    let merge_busy = s.merge_busy(pr);
+    let force_allowed = s.pr_can_force_complete(pr);
+    let no_vote = my_vote.is_none() || my_vote == Some(0);
+    let auto = pr.auto_complete.as_ref();
+
+    let mut header = row()
+        .w_full()
+        .padding(6.0)
+        .pb(2.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text("Pull request actions")
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint),
+        )
+        .child(el().grow(1.0));
+    if busy {
+        header = header.child(Spinner::new().size(12.0).build(k));
+    } else if let Some(vote) = my_vote {
+        let (label, tone) = super::prs::vote_summary(vote);
+        header = header.child(badge(k, label, tone).key("pr-action-menu-state"));
+    }
+
+    let pr_for = pr.clone();
+    let votes_available = active && !pr.draft;
+    let auto_allowed = active && !pr.draft && !pr.has_conflicts();
+    let mut rows = col().w_full().gap(1.0);
+    if votes_available {
+        rows = rows
+            .child(action_menu_item(
+                k,
+                &icons::COMMENT,
+                "Approve with suggestions",
+                "+5",
+                my_vote == Some(5),
+                busy || my_vote == Some(5),
+                false,
+                "pr-vote-approve-suggestions",
+                "Approve with suggestions (+5)",
+                {
+                    let pr = pr_for.clone();
+                    move |s: &mut State| s.vote_from_action_menu(&pr, 5)
+                },
+            ))
+            .child(action_menu_item(
+                k,
+                &icons::CLOCK,
+                "Wait for author",
+                "−5",
+                my_vote == Some(-5),
+                busy || my_vote == Some(-5),
+                false,
+                "pr-vote-wait",
+                "Wait for the author (−5)",
+                {
+                    let pr = pr_for.clone();
+                    move |s: &mut State| s.vote_from_action_menu(&pr, -5)
+                },
+            ))
+            .child(action_menu_item(
+                k,
+                &icons::REFRESH,
+                "Reset vote",
+                "0",
+                my_vote == Some(0),
+                busy || no_vote,
+                false,
+                "pr-vote-reset",
+                "Reset your vote to No vote (0)",
+                {
+                    let pr = pr_for.clone();
+                    move |s: &mut State| s.vote_from_action_menu(&pr, 0)
+                },
+            ))
+            .child(divider(k).my(3.0));
+    }
+    if force_allowed {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::WARNING,
+            "Force complete",
+            "",
+            false,
+            busy || merge_busy,
+            true,
+            "pr-menu-force-complete",
+            "Bypass blocking policies and complete with a merge strategy. Requires Azure DevOps bypass permission.",
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| s.request_force_merge(&pr)
+            },
+        ));
+    }
+    if auto_allowed {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::CLOCK,
+            if auto.is_some() {
+                "Update auto-complete"
+            } else {
+                "Set auto-complete"
+            },
+            "",
+            false,
+            busy,
+            false,
+            "pr-menu-auto-complete",
+            "Set auto-complete with a merge strategy and optional source-branch deletion",
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| s.open_pr_auto_complete(&pr)
+            },
+        ));
+    }
+    rows = rows
+        .child(divider(k).my(3.0))
+        .child(action_menu_item(
+            k,
+            &icons::FILE,
+            "Edit title and description",
+            "",
+            false,
+            busy || !active,
+            false,
+            "pr-menu-edit",
+            "Edit the pull-request title and description",
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| {
+                    s.open_pr_action(
+                        &pr,
+                        PrActionKind::Edit {
+                            title: Box::new(rune::TextEdit::new(pr.title.clone())),
+                            description: Box::new(rune::TextEdit::new(pr.description.clone())),
+                        },
+                    )
+                }
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::PULL_REQUEST,
+            "Manage reviewers",
+            "",
+            false,
+            busy || !active,
+            false,
+            "pr-menu-reviewers",
+            "Add or remove Azure DevOps reviewers while preserving existing votes",
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| s.open_pr_reviewers(&pr)
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::PULL_REQUEST,
+            if pr.draft {
+                "Publish as ready"
+            } else {
+                "Convert to draft"
+            },
+            "",
+            false,
+            busy || !active,
+            false,
+            "pr-menu-draft",
+            if pr.draft {
+                "Publish this draft as ready for review"
+            } else {
+                "Convert this pull request to draft"
+            },
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| {
+                    s.open_pr_action(&pr, PrActionKind::SetDraft { draft: !pr.draft })
+                }
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::ERROR,
+            "Abandon pull request",
+            "",
+            false,
+            busy || !active,
+            true,
+            "pr-menu-abandon",
+            "Abandon this pull request after confirmation",
+            {
+                let pr = pr_for;
+                move |s: &mut State| s.open_pr_action(&pr, PrActionKind::Abandon)
+            },
+        ));
+
+    let body = col()
+        .key("pr-action-menu-card")
+        .w(340.0)
+        .h(400.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Pull request actions")
+        .child(header)
+        .child(popover::fit_scroll(rows).grow(1.0));
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_pr_action_menu()),
+        "pr-action-menu",
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_menu_item(
+    k: &Kit,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    shortcut: &str,
+    selected: bool,
+    disabled: bool,
+    danger: bool,
+    key: impl Into<String>,
+    help: &'static str,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    action_menu_item_tx(
+        k,
+        glyph,
+        label,
+        shortcut,
+        selected,
+        disabled,
+        danger,
+        key,
+        help,
+        move |s, _| on_press(s),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_menu_item_tx(
+    k: &Kit,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    shortcut: &str,
+    selected: bool,
+    disabled: bool,
+    danger: bool,
+    key: impl Into<String>,
+    help: &'static str,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let fg = if disabled {
+        k.c.text_faint
+    } else if danger {
+        k.c.danger.fg
+    } else {
+        k.c.text_base
+    };
+    let mut item = row()
+        .w_full()
+        .gap(9.0)
+        .padding(3.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .opacity(if disabled { 0.48 } else { 1.0 })
+        .child(icon(glyph, 14.0).color(if disabled {
+            k.c.text_faint
+        } else if danger {
+            k.c.danger.fg
+        } else if selected {
+            k.c.icon_accent
+        } else {
+            k.c.icon_muted
+        }))
+        .child(text(label).font(k.ty.ui).color(fg).grow(1.0).truncate())
+        .child(if shortcut.is_empty() {
+            el()
+        } else {
+            text(shortcut).font(k.ty.small_medium).color(k.c.text_faint)
+        })
+        .child(if selected {
+            icon_el(&icons::CHECK, 14.0, k.c.icon_accent)
+        } else {
+            el()
+        })
+        .key(key)
+        .help(help);
+    if !disabled {
+        item = k.interactive(item).on_press_tx(on_press);
+    }
+    item
+}
+
+fn repo_actions_menu(s: &State, k: &Kit) -> El {
+    let Some(repo) = s.selected_repo_ref() else {
+        return el();
+    };
+    let favourite = s.is_favorite("repo", &repo.org_url, &repo.project, &repo.id);
+    let refresh_disabled = s.sync.in_flight > 0 || !s.ready();
+    let mut rows = col().w_full().gap(1.0).child(action_menu_item(
+        k,
+        &icons::CHEVRON_LEFT,
+        "Back to repositories",
+        "",
+        false,
+        false,
+        false,
+        "repo-menu-back",
+        "Leave this repository workspace",
+        |s: &mut State| s.close_repo_detail(),
+    ));
+    rows = rows
+        .child(action_menu_item(
+            k,
+            &icons::STAR,
+            if favourite {
+                "Remove favourite"
+            } else {
+                "Add favourite"
+            },
+            "",
+            favourite,
+            false,
+            false,
+            "repo-menu-favorite",
+            "Include or exclude this repository under Favourites",
+            {
+                let repo = repo.clone();
+                move |s: &mut State| {
+                    s.toggle_favorite("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
+                    s.close_repo_actions_menu();
+                }
+            },
+        ))
+        .child(action_menu_item_tx(
+            k,
+            &icons::EXTERNAL,
+            "Open in Azure DevOps",
+            "",
+            false,
+            false,
+            false,
+            "repo-menu-ado",
+            "Open this repository in the browser",
+            {
+                let url = repo.web_url.clone();
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_repo_actions_menu();
+                    open_external(tx, &url);
+                }
+            },
+        ))
+        .child(divider(k).my(3.0))
+        .child(action_menu_item(
+            k,
+            &icons::REFRESH,
+            "Refresh repository",
+            shortcut_label("mod+r").as_str(),
+            false,
+            refresh_disabled,
+            false,
+            "repo-menu-refresh",
+            "Reload repository data and the README",
+            |s: &mut State| {
+                s.close_repo_actions_menu();
+                s.refresh_current();
+            },
+        ));
+    let body = col()
+        .key("repo-actions-menu-card")
+        .w(280.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Repository actions")
+        .child(
+            row()
+                .w_full()
+                .padding(6.0)
+                .pb(2.0)
+                .gap(7.0)
+                .center_y()
+                .child(
+                    text(repo.name.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .truncate(),
+                ),
+        )
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_repo_actions_menu()),
+        "repo-actions-menu-toggle",
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
+    let (title, subtitle, anchor, width, rows) = match menu {
+        SidebarMenu::Project(project) => {
+            let collapsed = s.is_sidebar_project_collapsed(&project.key());
+            let refresh_disabled = s.sync.in_flight > 0 || !s.ready();
+            let link = project_web_url(&project.org_url, &project.name);
+            let toggle_key = project.key();
+            let choose_org = project.org_url.clone();
+            let choose_project = project.name.clone();
+            let refresh_org = project.org_url.clone();
+            let refresh_project = project.name.clone();
+            let copy_link = link.clone();
+            let open_link = link;
+            let rows = col()
+                .w_full()
+                .gap(1.0)
+                .child(action_menu_item(
+                    k,
+                    if collapsed {
+                        &icons::CHEVRON_RIGHT
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    },
+                    if collapsed {
+                        "Expand project"
+                    } else {
+                        "Collapse project"
+                    },
+                    "",
+                    false,
+                    s.sidebar_filter_active(),
+                    false,
+                    "sidebar-menu-toggle",
+                    "Show or hide this project's repositories",
+                    move |s: &mut State| {
+                        s.close_sidebar_menu();
+                        s.toggle_sidebar_project(&toggle_key);
+                    },
+                ))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::FOLDER,
+                    "Choose repositories",
+                    "",
+                    false,
+                    false,
+                    false,
+                    "sidebar-menu-repos",
+                    "Open Workspace with this project's repository checklist revealed",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        s.open_workspace_for_project(&choose_org, &choose_project);
+                        tx.focus_when_shown("workspace-menu-close", false);
+                    },
+                ))
+                .child(action_menu_item(
+                    k,
+                    &icons::REFRESH,
+                    "Refresh project",
+                    "",
+                    false,
+                    refresh_disabled,
+                    false,
+                    "sidebar-menu-refresh",
+                    "Reload this project's repositories, pull requests and pipelines",
+                    move |s: &mut State| {
+                        s.close_sidebar_menu();
+                        s.refresh_project(&refresh_org, &refresh_project);
+                    },
+                ))
+                .child(divider(k).my(3.0))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::LINK,
+                    "Copy project link",
+                    "",
+                    false,
+                    false,
+                    false,
+                    "sidebar-menu-copy",
+                    "Copy the Azure DevOps project URL",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        tx.copy(copy_link.clone());
+                        s.toast("Project link copied", false);
+                    },
+                ))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::EXTERNAL,
+                    "Open in Azure DevOps",
+                    "",
+                    false,
+                    false,
+                    false,
+                    "sidebar-menu-ado",
+                    "Open this project in the browser",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        open_external(tx, &open_link);
+                    },
+                ));
+            (
+                project.name.clone(),
+                project.org_name.clone(),
+                format!("sidebar-project-more-{}", project.id),
+                280.0,
+                rows,
+            )
+        }
+        SidebarMenu::Repo(repo) => {
+            let favourite = s.is_favorite("repo", &repo.org_url, &repo.project, &repo.id);
+            let refresh_disabled = s.sync.in_flight > 0 || !s.ready();
+            let open_repo = repo.clone();
+            let favourite_repo = repo.clone();
+            let refresh_org = repo.org_url.clone();
+            let refresh_project = repo.project.clone();
+            let hide_repo = repo.clone();
+            let copy_link = repo.web_url.clone();
+            let open_link = repo.web_url.clone();
+            let rows = col()
+                .w_full()
+                .gap(1.0)
+                .child(action_menu_item(
+                    k,
+                    &icons::REPO,
+                    "Open repository",
+                    "",
+                    false,
+                    false,
+                    false,
+                    "sidebar-menu-open",
+                    "Open this repository's workspace",
+                    move |s: &mut State| {
+                        s.close_sidebar_menu();
+                        s.open_sidebar_repo(&open_repo);
+                    },
+                ))
+                .child(action_menu_item(
+                    k,
+                    &icons::STAR,
+                    if favourite {
+                        "Remove favourite"
+                    } else {
+                        "Add favourite"
+                    },
+                    "",
+                    favourite,
+                    false,
+                    false,
+                    "sidebar-menu-favourite",
+                    "Pin or unpin this repository in the sidebar",
+                    move |s: &mut State| {
+                        s.toggle_favorite(
+                            "repo",
+                            &favourite_repo.org_url,
+                            &favourite_repo.project,
+                            &favourite_repo.id,
+                            &favourite_repo.name,
+                        );
+                        s.close_sidebar_menu();
+                    },
+                ))
+                .child(divider(k).my(3.0))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::LINK,
+                    "Copy repository link",
+                    "",
+                    false,
+                    false,
+                    false,
+                    "sidebar-menu-copy",
+                    "Copy the Azure DevOps repository URL",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        tx.copy(copy_link.clone());
+                        s.toast("Repository link copied", false);
+                    },
+                ))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::EXTERNAL,
+                    "Open in Azure DevOps",
+                    "",
+                    false,
+                    false,
+                    false,
+                    "sidebar-menu-ado",
+                    "Open this repository in the browser",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        open_external(tx, &open_link);
+                    },
+                ))
+                .child(divider(k).my(3.0))
+                .child(action_menu_item(
+                    k,
+                    &icons::REFRESH,
+                    "Refresh project",
+                    "",
+                    false,
+                    refresh_disabled,
+                    false,
+                    "sidebar-menu-refresh",
+                    "Reload this project's cached data",
+                    move |s: &mut State| {
+                        s.close_sidebar_menu();
+                        s.refresh_project(&refresh_org, &refresh_project);
+                    },
+                ))
+                .child(action_menu_item(
+                    k,
+                    &icons::DELETE,
+                    "Hide from sync",
+                    "",
+                    false,
+                    false,
+                    true,
+                    "sidebar-menu-hide",
+                    "Stop syncing this repository; it stays available in Workspace",
+                    move |s: &mut State| {
+                        s.close_sidebar_menu();
+                        s.sidebar_hide_repo(&hide_repo);
+                    },
+                ));
+            (
+                repo.name.clone(),
+                format!("{} · {}", repo.org_name, repo.project),
+                format!("sidebar-repo-more-{}", repo.id),
+                300.0,
+                rows,
+            )
+        }
+    };
+    let body = col()
+        .key("sidebar-menu-card")
+        .w(width)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Sidebar actions")
+        .child(
+            row()
+                .w_full()
+                .padding(6.0)
+                .gap(7.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(1.0)
+                        .child(
+                            text(title)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(subtitle)
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Close actions")
+                        .on_press(|s: &mut State| s.close_sidebar_menu())
+                        .build(k)
+                        .key("sidebar-menu-close"),
+                ),
+        )
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_sidebar_menu()),
+        &anchor,
+        Placement::BottomEnd,
+        4.0,
+    )
+}
+
+fn pr_action_modal(s: &State, k: &Kit) -> El {
+    let Some(action) = &s.pr_action else {
+        return el();
+    };
+    let pr = &action.pr;
+    let busy = action.busy;
+    let (title, subtitle, confirm_label, danger) = match &action.kind {
+        PrActionKind::Abandon => (
+            "Abandon pull request",
+            "Close this pull request without merging it.",
+            "Abandon pull request",
+            true,
+        ),
+        PrActionKind::AutoComplete { .. } => (
+            "Set auto-complete",
+            "Azure DevOps completes this pull request when its policies pass.",
+            "Set auto-complete",
+            false,
+        ),
+        PrActionKind::CancelAutoComplete => (
+            "Cancel auto-complete",
+            "Stop Azure DevOps from completing this pull request automatically.",
+            "Cancel auto-complete",
+            false,
+        ),
+        PrActionKind::SetDraft { draft } => (
+            if *draft {
+                "Convert to draft"
+            } else {
+                "Publish as ready"
+            },
+            if *draft {
+                "Draft pull requests cannot be completed until they are published."
+            } else {
+                "Publishing makes this pull request ready for review and completion."
+            },
+            if *draft {
+                "Convert to draft"
+            } else {
+                "Publish as ready"
+            },
+            false,
+        ),
+        PrActionKind::Edit { .. } => (
+            "Edit pull request",
+            "Change the pull-request title and description.",
+            "Save changes",
+            false,
+        ),
+    };
+    let mut content =
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(modal_header(k, title, subtitle, |s: &mut State| {
+                s.cancel_pr_action()
+            }));
+    content = content.child(
+        padded_card(k)
+            .gap(4.0)
+            .child(
+                text(format!("#{} · {}", pr.id, pr.title))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+            )
+            .child(
+                text(format!(
+                    "{} → {} · {} / {}",
+                    pr.source, pr.target, pr.project, pr.repo
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+            ),
+    );
+    if let Some(error) = &action.error {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Could not update pull request",
+                error,
+                None,
+            )
+            .key("pr-action-error"),
+        );
+    }
+    content = match &action.kind {
+        PrActionKind::Abandon => content.child(
+            banner(
+                k,
+                Tone::Danger,
+                "This abandons the pull request",
+                "Azure DevOps closes the pull request without merging. This cannot be undone from DevBridge.",
+                None,
+            )
+            .key("pr-abandon-warning"),
+        ),
+        PrActionKind::AutoComplete {
+            strategy,
+            delete_source_branch,
+        } => {
+            let mut strategies = col()
+                .w_full()
+                .gap(2.0)
+                .role("radiogroup")
+                .label("Merge strategy");
+            for option in MergeStrategy::ALL {
+                strategies = strategies.child(
+                    RadioItem::new(option.label(), *strategy == option)
+                        .description(option.description())
+                        .surface(RadioSurface::Layer1)
+                        .disabled(busy)
+                        .on_select(move |s: &mut State| s.set_auto_complete_strategy(option))
+                        .build(k)
+                        .key(format!("pr-auto-strategy-{}", option.slug())),
+                );
+            }
+            content
+                .child(
+                    col()
+                        .w_full()
+                        .gap(7.0)
+                        .child(
+                            text("Merge strategy")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        )
+                        .child(strategies),
+                )
+                .child(
+                    Checkbox::new(*delete_source_branch)
+                        .label("Delete source branch after completing")
+                        .description("Applied when auto-complete succeeds.")
+                        .disabled(busy)
+                        .on_toggle(|s: &mut State| s.toggle_auto_complete_delete_branch())
+                        .build(k)
+                        .key("pr-auto-delete-branch"),
+                )
+        }
+        PrActionKind::CancelAutoComplete => {
+            let detail = pr
+                .auto_complete
+                .as_ref()
+                .map(|auto| {
+                    format!(
+                        "Set by {}{}.",
+                        auto.set_by,
+                        if auto.merge_strategy.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · merge strategy {}", auto.merge_strategy)
+                        }
+                    )
+                })
+                .unwrap_or_else(|| "No auto-complete details are cached.".into());
+            content.child(
+                banner(
+                    k,
+                    Tone::Info,
+                    "Auto-complete is currently set",
+                    &detail,
+                    None,
+                )
+                .key("pr-cancel-auto-warning"),
+            )
+        }
+        PrActionKind::SetDraft { draft } => content.child(
+            banner(
+                k,
+                if *draft { Tone::Warning } else { Tone::Info },
+                if *draft {
+                    "The pull request becomes a draft"
+                } else {
+                    "The pull request becomes ready for review"
+                },
+                if *draft {
+                    "Draft pull requests cannot be completed until they are published."
+                } else {
+                    "Reviewers and policies can evaluate the pull request again."
+                },
+                None,
+            )
+            .key("pr-draft-warning"),
+        ),
+        PrActionKind::Edit { title, description } => content
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(
+                        text("Title")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_faint),
+                    )
+                    .child(
+                        TextInput::new(title)
+                            .label("Pull-request title")
+                            .width(None)
+                            .disabled(busy)
+                            .on_edit(|s: &mut State| {
+                                match &mut s.pr_action.as_mut().expect("action").kind {
+                                    PrActionKind::Edit { title, .. } => title,
+                                    _ => unreachable!("edit action"),
+                                }
+                            })
+                            .build(k)
+                            .key("pr-edit-title"),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(
+                        text("Description")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_faint),
+                    )
+                    .child(
+                        TextArea::new(description)
+                            .label("Pull-request description")
+                            .placeholder("Describe the change…")
+                            .rows(7)
+                            .max_height(200.0)
+                            .width(None)
+                            .disabled(busy)
+                            .on_edit(|s: &mut State| {
+                                match &mut s.pr_action.as_mut().expect("action").kind {
+                                    PrActionKind::Edit { description, .. } => description,
+                                    _ => unreachable!("edit action"),
+                                }
+                            })
+                            .build(k)
+                            .key("pr-edit-description"),
+                    ),
+            ),
+    };
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(if busy { "Saving…" } else { confirm_label })
+                    .variant(if danger {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .icon(if danger { &icons::ERROR } else { &icons::CHECK })
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.submit_pr_action())
+                    .build(k)
+                    .key("pr-action-confirm"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.cancel_pr_action())
+                    .build(k)
+                    .key("pr-action-cancel"),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text("Writes to Azure DevOps")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    let body = content
+        .max_h(560.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0);
+    let content = col().w_full().gap(14.0).child(body);
+    modal_frame(k, "pr-action-modal", 560.0, content, |s: &mut State| {
+        s.cancel_pr_action()
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PrCreateBranch {
+    Source,
+    Target,
+}
+
+fn pr_create_source_picker(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_create.as_mut().expect("create form").source_picker
+}
+
+fn pr_create_target_picker(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_create.as_mut().expect("create form").target_picker
+}
+
+fn pr_create_branch_field(
+    s: &State,
+    k: &Kit,
+    form: &crate::state::PrCreateForm,
+    field: PrCreateBranch,
+    popover_layers: &mut Vec<El>,
+) -> El {
+    let source = matches!(field, PrCreateBranch::Source);
+    let (label, placeholder, value, key) = match field {
+        PrCreateBranch::Source => (
+            "Source branch",
+            "Select a source branch",
+            &form.source,
+            "pr-create-source",
+        ),
+        PrCreateBranch::Target => (
+            "Target branch",
+            "Select a target branch",
+            &form.target,
+            "pr-create-target",
+        ),
+    };
+    let busy = form.busy;
+    let branch_state = s.branch_state(&form.repo.org_url, &form.repo.project, &form.repo.name);
+    let loading = branch_state.is_some_and(|state| state.loading);
+    let error = branch_state.and_then(|state| state.error.as_deref());
+    let branches = branch_state
+        .map(|state| state.branches.as_slice())
+        .unwrap_or(&[]);
+    let manual = if source {
+        form.source_manual
+    } else {
+        form.target_manual
+    };
+
+    let typed_input = |manual_key: &'static str| {
+        TextInput::new(value)
+            .label(label)
+            .placeholder(if source { "feature/my-change" } else { "main" })
+            .width(None)
+            .disabled(busy)
+            .on_edit(move |s: &mut State| {
+                let form = s.pr_create.as_mut().expect("create form");
+                match field {
+                    PrCreateBranch::Source => &mut form.source,
+                    PrCreateBranch::Target => &mut form.target,
+                }
+            })
+            .build(k)
+            .key(manual_key)
+    };
+
+    if branches.is_empty() {
+        let mut block = col().w_full().gap(4.0).key(key);
+        if loading {
+            block = block.child(
+                Field::new()
+                    .label(label)
+                    .control(
+                        row()
+                            .w_full()
+                            .h(30.0)
+                            .px(9.0)
+                            .gap(7.0)
+                            .center_y()
+                            .radius(k.radius.md)
+                            .border(1.0, k.c.border_base)
+                            .fill(k.c.layer_01)
+                            .key(format!("{key}-loading"))
+                            .child(Spinner::new().size(12.0).build(k))
+                            .child(
+                                text("Loading cached branches…")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .build(k),
+            );
+            return block;
+        }
+        // A failed or empty branch cache is the one case where free text is necessary.
+        block = block
+            .child(
+                Field::new()
+                    .label(label)
+                    .control(typed_input(if source {
+                        "pr-create-source-manual"
+                    } else {
+                        "pr-create-target-manual"
+                    }))
+                    .build(k),
+            )
+            .child(
+                text(if let Some(error) = error {
+                    format!("Cached branches are unavailable ({error}). Type the branch name.")
+                } else {
+                    "No cached branches. Type the branch name.".to_string()
+                })
+                .font(k.ty.small)
+                .color(if error.is_some() {
+                    k.c.warning.fg
+                } else {
+                    k.c.text_faint
+                })
+                .wrap()
+                .key(format!("{key}-fallback")),
+            );
+        return block;
+    }
+
+    let options: Vec<ComboboxOption> = branches
+        .iter()
+        .map(|branch| {
+            let mut option = ComboboxOption::new(branch.clone(), branch.clone());
+            if branch == &form.repo.default_branch {
+                option.detail = "default branch".into();
+            }
+            option
+        })
+        .collect();
+    let current = branches
+        .iter()
+        .any(|branch| branch == value.text.trim())
+        .then_some(value.text.trim());
+    let combo = if source {
+        Combobox::new(key, &form.source_picker, &options, pr_create_source_picker)
+    } else {
+        Combobox::new(key, &form.target_picker, &options, pr_create_target_picker)
+    };
+    let combo = combo
+        .label(label)
+        .current(current)
+        .placeholder(placeholder)
+        .search_placeholder("Search cached branches…")
+        .empty_message("No cached branch matches")
+        .width(250.0)
+        .max_height(220.0)
+        .disabled(busy)
+        .on_choose(move |s: &mut State, branch: &str, _| {
+            s.set_pr_create_branch(source, branch);
+        })
+        .build(k, popover_layers);
+    let mut block = col()
+        .w_full()
+        .gap(4.0)
+        .key(key)
+        .child(Field::new().label(label).control(combo).build(k));
+    if manual {
+        block = block.child(typed_input(if source {
+            "pr-create-source-manual"
+        } else {
+            "pr-create-target-manual"
+        }));
+    }
+    let mut footer = row().w_full().gap(8.0).center_y();
+    if let Some(error) = error {
+        footer = footer.child(
+            text(format!("Cached branches may be stale: {error}"))
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .grow(1.0)
+                .truncate()
+                .help(error),
+        );
+    } else if loading {
+        footer = footer.child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(Spinner::new().size(10.0).build(k))
+                .child(
+                    text("Refreshing cached branches…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    footer = footer.child(el().grow(1.0)).child(
+        text_action(
+            k,
+            if manual {
+                "Use cached list"
+            } else {
+                "Type a branch"
+            },
+            k.c.text_accent,
+            move |s: &mut State| s.toggle_pr_create_manual_branch(source),
+        )
+        .key(if source {
+            "pr-create-source-manual-toggle"
+        } else {
+            "pr-create-target-manual-toggle"
+        }),
+    );
+    block.child(footer)
+}
+
+fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
+    let Some(form) = &s.pr_create else {
+        return el();
+    };
+    let busy = form.busy;
+    let mut content = col().w_full().gap(14.0).child(modal_header(
+        k,
+        "New pull request",
+        &format!(
+            "{} · {} / {}",
+            form.repo.name, form.repo.org_name, form.repo.project
+        ),
+        |s: &mut State| s.close_pr_create_form(),
+    ));
+    if let Some(error) = &form.error {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Could not create the pull request",
+                error,
+                None,
+            )
+            .key("pr-create-error"),
+        );
+    }
+
+    let branch_row = row()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            pr_create_branch_field(s, k, form, PrCreateBranch::Source, popover_layers)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            IconButton::new(&icons::SWAP)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .help("Swap source and target branches")
+                .on_press(|s: &mut State| s.swap_pr_create_branches())
+                .build(k)
+                .key("pr-create-swap")
+                .mt(22.0),
+        )
+        .child(
+            pr_create_branch_field(s, k, form, PrCreateBranch::Target, popover_layers)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    let mut fields = col()
+        .w_full()
+        .gap(12.0)
+        .child(branch_row)
+        .child(
+            Field::new()
+                .label("Title")
+                .control(
+                    TextInput::new(&form.title)
+                        .label("Pull-request title")
+                        .placeholder("Summarize the change")
+                        .width(None)
+                        .disabled(busy)
+                        .on_edit(|s: &mut State| {
+                            &mut s.pr_create.as_mut().expect("create form").title
+                        })
+                        .build(k)
+                        .key("pr-create-title"),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Description")
+                .control(
+                    TextArea::new(&form.description)
+                        .label("Pull-request description")
+                        .placeholder("Describe the change…")
+                        .rows(5)
+                        .max_height(150.0)
+                        .width(None)
+                        .disabled(busy)
+                        .on_edit(|s: &mut State| {
+                            &mut s.pr_create.as_mut().expect("create form").description
+                        })
+                        .build(k)
+                        .key("pr-create-description"),
+                )
+                .build(k),
+        )
+        .child(
+            Checkbox::new(form.draft)
+                .label("Create as draft")
+                .description("Draft pull requests cannot be completed until they are published.")
+                .disabled(busy)
+                .on_toggle(|s: &mut State| s.toggle_pr_create_draft())
+                .build(k)
+                .key("pr-create-draft"),
+        )
+        .child(
+            text("Branches are chosen from the cached ref list. Use Type a branch only for a branch Azure DevOps has not returned yet.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    fields = fields
+        .max_h(470.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0);
+    content = content.child(fields);
+
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(if busy {
+                    "Creating…"
+                } else {
+                    "Create pull request"
+                })
+                .variant(ButtonVariant::Submit)
+                .icon(&icons::PULL_REQUEST)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.submit_pr_create())
+                .build(k)
+                .key("pr-create-submit"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.close_pr_create_form())
+                    .build(k)
+                    .key("pr-create-cancel"),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text("Creates through the REST API")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    modal_frame(k, "pr-create-modal", 620.0, content, |s: &mut State| {
+        s.close_pr_create_form()
+    })
+}
+
+fn reviewers_modal(s: &State, k: &Kit) -> El {
+    let Some(form) = &s.pr_reviewers_form else {
+        return el();
+    };
+    let busy = form.lookup_busy || form.action_busy.is_some();
+    let mut content = col().w_full().gap(12.0).child(modal_header(
+        k,
+        "Manage reviewers",
+        "Add or remove Azure DevOps reviewers. Existing reviewer votes are preserved.",
+        |s: &mut State| s.close_pr_reviewers(),
+    ));
+    content = content.child(
+        padded_card(k)
+            .gap(4.0)
+            .child(
+                text(format!("#{} · {}", form.pr.id, form.pr.title))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+            )
+            .child(
+                text(format!(
+                    "{} → {} · {} / {}",
+                    form.pr.source, form.pr.target, form.pr.project, form.pr.repo
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+            ),
+    );
+    if let Some(error) = &form.action_error {
+        content = content.child(
+            banner(k, Tone::Danger, "Reviewer update failed", error, None)
+                .key("pr-reviewers-error"),
+        );
+    }
+    if let Some(error) = &form.lookup_error {
+        content = content.child(
+            banner(k, Tone::Warning, "Reviewer lookup failed", error, None)
+                .key("pr-reviewers-lookup-error"),
+        );
+    }
+    if let Some(pending) = &form.pending_remove {
+        content = content.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .padding(10.0)
+                .radius(k.radius.md)
+                .fill(k.c.danger.fg.alpha(0.08))
+                .border(1.0, k.c.danger.fg.alpha(0.2))
+                .key("pr-reviewer-remove-confirm")
+                .child(icon(&icons::ERROR, 15.0).color(k.c.danger.fg))
+                .child(
+                    text(format!("Remove {}?", pending.label()))
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.confirm_remove_pr_reviewer())
+                        .build(k)
+                        .key("pr-reviewer-remove-yes"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.cancel_remove_pr_reviewer())
+                        .build(k)
+                        .key("pr-reviewer-remove-cancel"),
+                ),
+        );
+    }
+    let mut current = col().w_full().gap(2.0).key("pr-reviewers-current");
+    current = current.child(
+        text(format!("Reviewers ({})", form.pr.reviewers.len()))
+            .font(k.ty.small_medium)
+            .color(k.c.text_faint),
+    );
+    if form.pr.reviewers.is_empty() {
+        current = current.child(
+            text("No reviewers are assigned.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        );
+    }
+    for reviewer in &form.pr.reviewers {
+        let removing = form
+            .action_busy
+            .as_deref()
+            .is_some_and(|busy| busy.eq_ignore_ascii_case(&reviewer.unique_name));
+        let row_key = if reviewer.id.is_empty() {
+            format!("pr-reviewer-{}", reviewer.unique_name)
+        } else {
+            format!("pr-reviewer-{}", reviewer.id)
+        };
+        current = current.child(
+            row()
+                .w_full()
+                .key(row_key)
+                .gap(8.0)
+                .py(5.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .child(avatar(
+                    k,
+                    crate::model::initials(&reviewer.name),
+                    20.0,
+                    if reviewer.approved() {
+                        Tone::Success
+                    } else if reviewer.rejected() {
+                        Tone::Danger
+                    } else {
+                        Tone::Muted
+                    },
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(0.0)
+                        .child(
+                            text(reviewer.name.clone())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(
+                            text(reviewer.unique_name.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        ),
+                )
+                .child(badge(k, reviewer.vote_label(), reviewer_tone(reviewer)))
+                .child(if removing {
+                    Spinner::new().size(12.0).build(k)
+                } else if busy {
+                    el()
+                } else {
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help(format!("Remove {}", reviewer.name))
+                        .on_press({
+                            let reviewer = reviewer.clone();
+                            move |s: &mut State| s.request_remove_pr_reviewer(&reviewer)
+                        })
+                        .build(k)
+                        .key(format!("pr-reviewer-remove-{}", reviewer.unique_name))
+                }),
+        );
+    }
+    content = content.child(current);
+    content = content.child(divider(k));
+    content = content.child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                text("Add reviewer")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&form.query)
+                            .label("Search reviewers")
+                            .placeholder("Email or display name")
+                            .width(None)
+                            .disabled(busy)
+                            .on_edit(|s: &mut State| {
+                                &mut s.pr_reviewers_form.as_mut().expect("reviewers").query
+                            })
+                            .on_submit(|s: &mut State, _| s.search_reviewer_identities())
+                            .build(k)
+                            .grow(1.0)
+                            .key("pr-reviewer-search"),
+                    )
+                    .child(
+                        Button::new(if form.lookup_busy {
+                            "Searching…"
+                        } else {
+                            "Search"
+                        })
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.search_reviewer_identities())
+                        .build(k)
+                        .key("pr-reviewer-search-button"),
+                    ),
+            ),
+    );
+    if form.lookup_busy {
+        content = content.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .key("pr-reviewers-loading")
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Searching Azure DevOps identities…")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if !form.results.is_empty() {
+        let mut results = col().w_full().gap(2.0).key("pr-reviewer-results");
+        for identity in &form.results {
+            let already = form.pr.reviewers.iter().any(|reviewer| {
+                reviewer.id == identity.id
+                    || (!reviewer.unique_name.is_empty()
+                        && reviewer
+                            .unique_name
+                            .eq_ignore_ascii_case(&identity.unique_name))
+            });
+            let adding = form
+                .action_busy
+                .as_deref()
+                .is_some_and(|busy| busy.eq_ignore_ascii_case(&identity.unique_name));
+            results = results.child(
+                row()
+                    .w_full()
+                    .key(format!("pr-reviewer-result-{}", identity.id))
+                    .gap(8.0)
+                    .py(5.0)
+                    .center_y()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                    .child(avatar(
+                        k,
+                        crate::model::initials(if identity.display_name.is_empty() {
+                            &identity.unique_name
+                        } else {
+                            &identity.display_name
+                        }),
+                        20.0,
+                        Tone::Accent,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(0.0)
+                            .child(
+                                text(if identity.display_name.is_empty() {
+                                    identity.unique_name.clone()
+                                } else {
+                                    identity.display_name.clone()
+                                })
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .truncate(),
+                            )
+                            .child(
+                                text(identity.unique_name.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(if adding {
+                        Spinner::new().size(12.0).build(k)
+                    } else {
+                        Button::new(if already { "Added" } else { "Add" })
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy || already)
+                            .on_press({
+                                let identity = identity.clone();
+                                move |s: &mut State| s.add_pr_reviewer(&identity)
+                            })
+                            .build(k)
+                            .key(format!("pr-reviewer-add-{}", identity.id))
+                    }),
+            );
+        }
+        content = content.child(results);
+    } else if !form.query.text.trim().is_empty() && !form.lookup_busy {
+        content = content.child(
+            text("No matching identities found.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .key("pr-reviewers-empty"),
+        );
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Close")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.close_pr_reviewers())
+                    .build(k)
+                    .key("pr-reviewers-close"),
+            ),
+    );
+    let body = content
+        .max_h(600.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0);
+    let content = col().w_full().gap(12.0).child(body);
+    modal_frame(k, "pr-reviewers-modal", 620.0, content, |s: &mut State| {
+        s.close_pr_reviewers()
+    })
+}
+
+fn reviewer_tone(reviewer: &crate::model::Reviewer) -> Tone {
+    if reviewer.approved() {
+        Tone::Success
+    } else if reviewer.rejected() {
+        Tone::Danger
+    } else if reviewer.vote == -5 {
+        Tone::Warning
+    } else {
+        Tone::Muted
+    }
+}
+
+fn reject_pr_modal(s: &State, k: &Kit) -> El {
+    let Some(pr) = &s.confirm_reject else {
+        return el();
+    };
+    let busy = s.vote_busy(pr);
+    let content = col()
+        .gap(14.0)
+        .child(
+            row()
+                .gap(12.0)
+                .items_start()
+                .child(
+                    el().size(38.0, 38.0)
+                        .radius(10.0)
+                        .center()
+                        .fill(k.c.danger.fg.alpha(0.12))
+                        .child(icon(&icons::ERROR, 20.0).color(k.c.danger.fg)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(
+                            text("Reject this pull request?")
+                                .font(ts(18.0, 600.0, 24.0))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(format!("#{} · {}", pr.id, pr.title))
+                                .font(k.ty.ui)
+                                .color(k.c.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                ),
+        )
+        .child(
+            text("Your Azure DevOps vote changes to Rejected. You can approve or vote again later; this dialog is only here to prevent an accidental click.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Keep current vote")
+                        .variant(ButtonVariant::Submit)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.cancel_reject())
+                        .build(k),
+                )
+                .child(
+                    Button::new(if busy { "Rejecting…" } else { "Reject pull request" })
+                        .variant(ButtonVariant::Danger)
+                        .icon(&icons::ERROR)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.confirm_reject_vote())
+                        .build(k)
+                        .key("confirm-reject-pr"),
+                ),
+        );
+    modal_frame(k, "reject-pr-modal", 500.0, content, |s: &mut State| {
+        s.cancel_reject()
+    })
+}
+
+fn complete_pr_modal(s: &State, k: &Kit) -> El {
+    let Some(form) = &s.merge_form else {
+        return el();
+    };
+    let busy = form.busy;
+    let force = form.bypass_policy;
+    let pr = &form.pr;
+    let header = modal_header(
+        k,
+        if force {
+            "Force complete pull request"
+        } else {
+            "Complete pull request"
+        },
+        if force {
+            "Bypass blocking policies and merge in Azure DevOps. Requires bypass permission."
+        } else {
+            "Merge the source branch into the target branch in Azure DevOps."
+        },
+        |s: &mut State| s.cancel_merge(),
+    );
+    let mut content = col().w_full().gap(14.0);
+
+    content = content.child(
+        padded_card(k)
+            .key("merge-pr-summary")
+            .gap(4.0)
+            .child(
+                text(format!("#{} · {}", pr.id, pr.title))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+            )
+            .child(
+                text(format!(
+                    "{} → {} · {} / {}",
+                    pr.source, pr.target, pr.project, pr.repo
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+            ),
+    );
+
+    if force {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Force complete bypasses blocking policies",
+                "Azure DevOps records the bypass and requires bypass permission. Without that permission the completion is rejected and the pull request stays open. This cannot be undone.",
+                None,
+            )
+            .key("merge-force-warning"),
+        );
+    }
+    if pr.last_merge_source_commit.trim().is_empty() {
+        content = content.child(
+            banner(
+                k,
+                Tone::Warning,
+                "Refresh required",
+                "This pull request has no source commit in the local snapshot. Refresh it before completing.",
+                None,
+            )
+            .key("merge-no-commit"),
+        );
+    }
+    if let Some(error) = &form.error {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Could not complete pull request",
+                error,
+                None,
+            )
+            .key("merge-error"),
+        );
+    }
+
+    let mut strategies = col()
+        .w_full()
+        .gap(2.0)
+        .role("radiogroup")
+        .label("Merge strategy");
+    for strategy in MergeStrategy::ALL {
+        strategies = strategies.child(
+            RadioItem::new(strategy.label(), form.strategy == strategy)
+                .description(strategy.description())
+                .surface(RadioSurface::Layer1)
+                .disabled(busy)
+                .on_select(move |s: &mut State| s.set_merge_strategy(strategy))
+                .build(k)
+                .key(format!("merge-strategy-{}", strategy.slug())),
+        );
+    }
+    content = content.child(
+        col()
+            .w_full()
+            .gap(7.0)
+            .child(
+                text("Merge strategy")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            )
+            .child(strategies),
+    );
+
+    content = content.child(
+        Checkbox::new(form.delete_source_branch)
+            .label("Delete source branch after completing")
+            .description("Only applies when Azure DevOps accepts the completion.")
+            .disabled(busy)
+            .on_toggle(|s: &mut State| s.toggle_merge_delete_branch())
+            .build(k)
+            .key("merge-delete-branch"),
+    );
+
+    if force {
+        content = content.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text("Bypass reason").font(k.ty.small).color(k.c.text_faint))
+                .child(
+                    TextInput::new(&form.bypass_reason)
+                        .label("Bypass reason")
+                        .placeholder("Why is this completion bypassing policy?")
+                        .width(None)
+                        .height(32.0)
+                        .disabled(busy)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .merge_form
+                                .as_mut()
+                                .expect("merge form open")
+                                .bypass_reason
+                        })
+                        .build(k)
+                        .key("merge-bypass-reason"),
+                )
+                .child(
+                    text("Stored with the Azure DevOps completion when provided.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+
+    if !force {
+        content = content.child(
+            banner(
+                k,
+                Tone::Warning,
+                "This completes the pull request",
+                "Azure DevOps applies the selected merge strategy and closes the pull request. This cannot be undone.",
+                None,
+            )
+            .key("merge-warning"),
+        );
+    }
+
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(if busy {
+                    "Completing…"
+                } else if force {
+                    "Force complete pull request"
+                } else {
+                    "Complete pull request"
+                })
+                .variant(if force {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .icon(&icons::CHECK)
+                .disabled(busy || pr.last_merge_source_commit.trim().is_empty())
+                .on_press(|s: &mut State| s.confirm_merge())
+                .build(k)
+                .key("merge-confirm"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.cancel_merge())
+                    .build(k)
+                    .key("merge-cancel"),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text("Writes to Azure DevOps")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+
+    let body = content
+        .max_h(560.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0);
+    let content = col().w_full().gap(14.0).child(header).child(body);
+
+    modal_frame(k, "merge-pr-modal", 560.0, content, |s: &mut State| {
+        s.cancel_merge()
+    })
+}
+
+fn shortcuts_modal(k: &Kit) -> El {
+    let mut content = col().w_full().gap(14.0).child(modal_header(
+        k,
+        "Keyboard shortcuts",
+        "Navigate and refresh without leaving the keyboard.",
+        |s: &mut State| s.shortcuts_open = false,
+    ));
+    let mut rows = col().w_full().gap(2.0);
+    for (chord, label) in super::SHORTCUTS {
+        rows = rows.child(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .child(text(*label).font(k.ty.ui).color(k.c.text_muted).grow(1.0))
+                .child(
+                    text(shortcut_label(chord))
+                        .font(k.ty.mono)
+                        .color(k.c.text_base),
+                ),
+        );
+    }
+    content = content.child(rows);
+    content = content.child(
+        text(if cfg!(target_os = "macos") {
+            "⌘ is Command. ⌥↑ and ⌥↓ work even in the page filter; J/K wait until no field has focus."
+        } else {
+            "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus."
+        })
+        .font(k.ty.small)
+        .color(k.c.text_faint),
+    );
+    modal_frame(k, "shortcuts-modal", 480.0, content, |s: &mut State| {
+        s.shortcuts_open = false
+    })
+}
+
+fn update_modal(s: &State, k: &Kit) -> El {
+    let phase = s.update.phase;
+    let release_version = s
+        .update
+        .release
+        .as_ref()
+        .and_then(|release| release.version().ok())
+        .map(|version| version.to_string())
+        .or_else(|| {
+            s.update
+                .release
+                .as_ref()
+                .map(|release| release.tag_name.trim_start_matches(['v', 'V']).to_string())
+        })
+        .filter(|version| !version.is_empty());
+    let title = match phase {
+        UpdatePhase::Downloading => "Downloading update",
+        UpdatePhase::Ready => "Ready to install",
+        UpdatePhase::Error => "Update failed",
+        _ => "Update available",
+    };
+    let subtitle = match phase {
+        UpdatePhase::Downloading => "Fetching the archive and checking its SHA-256 checksum.",
+        UpdatePhase::Ready => {
+            "The verified build is staged. Restart DevBridge to finish installing."
+        }
+        UpdatePhase::Error => "The update could not be prepared. Nothing was installed.",
+        _ => "A newer DevBridge build is available from GitHub Releases.",
+    };
+    let mut content =
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(modal_header(k, title, subtitle, |s: &mut State| {
+                s.dismiss_update()
+            }));
+
+    if let Some(version) = &release_version {
+        content = content.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text("New").font(k.ty.small).color(k.c.text_faint))
+                .child(badge(k, format!("v{version}"), Tone::Accent))
+                .child(
+                    text("Current")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .pl(6.0),
+                )
+                .child(badge(
+                    k,
+                    format!("v{}", env!("CARGO_PKG_VERSION")),
+                    Tone::Muted,
+                )),
+        );
+    }
+
+    if let Some(release) = &s.update.release {
+        let mut details = Vec::new();
+        if let Some(name) = release
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            details.push(name.to_string());
+        }
+        if let Some(published) = release
+            .published_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|published| !published.is_empty())
+        {
+            details.push(format!("Published {}", relative_time(published)));
+        }
+        if let Some(size) = release.download_size().filter(|size| *size > 0) {
+            details.push(format!("{:.1} MB download", size as f64 / 1_048_576.0));
+        }
+        if !details.is_empty() {
+            content = content.child(
+                text(details.join(" · "))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
+        }
+    }
+
+    if let Some(release) = &s.update.release {
+        let notes = release.notes();
+        let notes = if notes.trim().is_empty() {
+            "No release notes were provided.".to_string()
+        } else {
+            notes
+        };
+        content = content.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Release notes")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    el().w_full()
+                        .max_h(250.0)
+                        .scroll(ScrollSpec::default())
+                        .scroll_edge_fade(10.0)
+                        .child(selectable_text(
+                            k,
+                            text(notes)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        )),
+                ),
+        );
+    }
+
+    if phase == UpdatePhase::Error {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Update failed",
+                s.update.error.as_deref().unwrap_or("The update failed."),
+                None,
+            )
+            .key("update-error"),
+        );
+    }
+
+    let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
+    match phase {
+        UpdatePhase::Available => {
+            actions = actions
+                .child(
+                    Button::new("Download & install")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::ARROW_DOWN)
+                        .on_press(|s: &mut State| s.download_update())
+                        .build(k)
+                        .key("update-download"),
+                )
+                .child(
+                    Button::new("Later")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.dismiss_update())
+                        .build(k)
+                        .key("update-later"),
+                )
+                .child(
+                    Button::new("Skip this version")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.skip_update())
+                        .build(k)
+                        .key("update-skip"),
+                );
+        }
+        UpdatePhase::Downloading => {
+            actions = actions
+                .child(Spinner::new().size(15.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text("Downloading and verifying…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                );
+        }
+        UpdatePhase::Ready => {
+            actions = actions
+                .child(
+                    Button::new("Restart & install")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::CHECK)
+                        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
+                        .build(k)
+                        .key("update-install"),
+                )
+                .child(
+                    Button::new("Later")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.dismiss_update())
+                        .build(k)
+                        .key("update-later"),
+                );
+        }
+        UpdatePhase::Error => {
+            let retry = if s.update.staged.is_some() {
+                Button::new("Retry install")
+                    .variant(ButtonVariant::Submit)
+                    .icon(&icons::REFRESH)
+                    .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
+                    .build(k)
+                    .key("update-retry")
+            } else {
+                Button::new("Retry")
+                    .variant(ButtonVariant::Submit)
+                    .icon(&icons::REFRESH)
+                    .on_press(|s: &mut State| s.retry_update())
+                    .build(k)
+                    .key("update-retry")
+            };
+            actions = actions.child(retry).child(
+                Button::new("Close")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.dismiss_update())
+                    .build(k)
+                    .key("update-close"),
+            );
+        }
+        _ => {
+            actions = actions.child(
+                Button::new("Close")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.dismiss_update())
+                    .build(k)
+                    .key("update-close"),
+            );
+        }
+    }
+
+    if matches!(
+        phase,
+        UpdatePhase::Available | UpdatePhase::Ready | UpdatePhase::Error
+    ) {
+        let url = s
+            .update
+            .release
+            .as_ref()
+            .map(|release| release.html_url.trim())
+            .filter(|url| !url.is_empty())
+            .unwrap_or(crate::updater::RELEASES_PAGE_URL)
+            .to_string();
+        actions = actions.child(el().grow(1.0)).child(
+            Button::new("Open release page")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::EXTERNAL)
+                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
+                .build(k),
+        );
+    }
+    content = content.child(actions);
+
+    content = content.child(
+        text("Downloads come from the public GitHub Releases page and are verified against SHA256SUMS.txt before they can be installed.")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .w_full()
+            .wrap_anywhere(),
+    );
+
+    modal_frame(k, "update-modal", 620.0, content, |s: &mut State| {
+        s.dismiss_update()
+    })
+}
+
+fn toast_card(k: &Kit, message: String, error: bool) -> El {
+    let tone = if error { Tone::Danger } else { Tone::Success };
+    let fg = tone_fg(k, tone);
+    el().key("toast")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .inert()
+        .justify_center()
+        .items_end()
+        .padding(24.0)
+        .child(
+            row()
+                .max_w(520.0)
+                .padding(11.0)
+                .pl(13.0)
+                .gap(9.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(k.c.bg_base)
+                .border(1.0, fg.alpha(0.25))
+                .box_shadow(rune::Shadow {
+                    y: 8.0,
+                    blur: 22.0,
+                    color: Color::BLACK.alpha(0.32),
+                    ..Default::default()
+                })
+                .child(icon(if error { &icons::ERROR } else { &icons::CHECK }, 15.0).color(fg))
+                .child(text(message).font(k.ty.ui).color(k.c.text_base).wrap()),
+        )
+}
