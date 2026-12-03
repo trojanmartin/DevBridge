@@ -343,6 +343,11 @@ pub fn org_name_from_url(url: &str) -> String {
     trimmed.to_string()
 }
 
+/// The Azure DevOps portal root. The Organization step prefills this for personal access token
+/// sign-in so the user appends their organization name; on its own it names no organization, so
+/// [`normalize_org`] rejects it instead of attempting a fetch.
+pub const DEVOPS_BASE_URL: &str = "https://dev.azure.com/";
+
 /// Accept `name`, `https://dev.azure.com/name`, or `https://name.visualstudio.com`.
 pub fn normalize_org(input: &str) -> Result<Org, String> {
     let input = input.trim().trim_end_matches('/');
@@ -351,6 +356,13 @@ pub fn normalize_org(input: &str) -> Result<Org, String> {
     }
     if input.contains(char::is_whitespace) {
         return Err("Organization names cannot contain spaces.".into());
+    }
+    let host = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("http://"))
+        .unwrap_or(input);
+    if host.eq_ignore_ascii_case("dev.azure.com") {
+        return Err("Enter your organization name, for example `contoso`.".into());
     }
     let (name, url) = if let Some(rest) = input
         .strip_prefix("https://dev.azure.com/")
@@ -489,6 +501,21 @@ mod tests {
         );
         assert!(normalize_org("two words").is_err());
         assert!(normalize_org("").is_err());
+    }
+
+    #[test]
+    fn bare_devops_base_url_is_not_an_organization() {
+        for input in [
+            "https://dev.azure.com",
+            "https://dev.azure.com/",
+            "http://dev.azure.com/",
+        ] {
+            let error = normalize_org(input).expect_err("the base URL names no organization");
+            assert!(
+                error.contains("organization name"),
+                "unexpected error for {input}: {error}"
+            );
+        }
     }
 
     #[test]

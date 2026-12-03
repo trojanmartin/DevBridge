@@ -1072,6 +1072,9 @@ pub struct OrgForm {
     pub org: Option<Org>,
     pub projects: Vec<Project>,
     pub chosen: HashSet<String>,
+    /// The value written by the wizard's automatic prefill. An auth-method switch may replace
+    /// the input only while it is still empty or equal to this value, never after a user edit.
+    pub prefilled: Option<String>,
 }
 
 /// The onboarding flow is one step at a time; set-up only reaches the Dashboard after the
@@ -4334,6 +4337,11 @@ impl State {
         self.env = Environment::default();
         self.env_checked = false;
         self.recheck_environment();
+        // Reconcile the Organization input immediately, before the probe answers, so switching
+        // sources never leaves the other source's prefill behind. User edits stay untouched.
+        if self.screen == Screen::Setup && self.setup_step != SetupStep::Repositories {
+            self.prefill_org_input();
+        }
     }
 
     /// Hide the one-time post-onboarding Dashboard welcome.
@@ -11927,8 +11935,9 @@ impl State {
     }
 
     pub fn use_default_org(&mut self) {
-        if let Some(org) = &self.env.default_org {
+        if let Some(org) = self.env.default_org.clone() {
             self.org_form.input = TextEdit::new(org.clone());
+            self.org_form.prefilled = Some(org);
             self.org_form.error = None;
         }
     }
@@ -12075,14 +12084,17 @@ impl State {
         self.setup_repos_seq = self.setup_repos_seq.wrapping_add(1);
         self.setup_repos_loading = false;
         self.setup_repos_error = None;
+        if self.setup_step == SetupStep::Organization {
+            self.prefill_org_input();
+        }
     }
 
     pub fn setup_continue(&mut self) {
         match self.setup_step {
             SetupStep::SignIn => {
                 if self.ready() {
-                    self.prefill_default_org();
                     self.setup_step = SetupStep::Organization;
+                    self.prefill_org_input();
                     self.setup_repos_error = None;
                 }
             }
@@ -12097,13 +12109,55 @@ impl State {
         }
     }
 
-    fn prefill_default_org(&mut self) {
-        if self.org_form.input.text.trim().is_empty()
-            && let Some(default) = self.env.default_org.clone()
-        {
-            self.org_form.input = TextEdit::new(default);
-            self.org_form.error = None;
+    /// The value the Organization step accepts from the selected credential source. Azure CLI
+    /// sign-in uses the default organization discovered by the environment probe; a personal
+    /// access token has no such default, so it starts from the portal root and the user appends
+    /// the organization name.
+    fn org_prefill_value(&self) -> Option<String> {
+        match self.auth_method {
+            AuthMethod::AzureCli => self
+                .env
+                .default_org
+                .clone()
+                .filter(|default| !default.trim().is_empty()),
+            AuthMethod::Pat => Some(crate::az::DEVOPS_BASE_URL.to_string()),
         }
+    }
+
+    /// Fill the Organization input from the credential source. This is pure in-memory work: the
+    /// CLI default organization was already read by the environment probe.
+    ///
+    /// Only an empty input, or the exact value this prefill wrote earlier, is replaced. That
+    /// keeps an async probe landing, or a credential-source switch, from clobbering text the
+    /// user typed.
+    fn prefill_org_input(&mut self) {
+        let current = self.org_form.input.text.trim().to_string();
+        let untouched = current.is_empty()
+            || self
+                .org_form
+                .prefilled
+                .as_deref()
+                .is_some_and(|previous| current.eq_ignore_ascii_case(previous.trim()));
+        if !untouched {
+            return;
+        }
+        match self.org_prefill_value() {
+            Some(value) => {
+                if self.org_form.input.text != value {
+                    self.org_form.input = TextEdit::new(value.clone());
+                }
+                self.org_form.prefilled = Some(value);
+            }
+            None => {
+                // The only value we may clear is an earlier prefill (for example PAT's portal
+                // root after switching back to a CLI without a default organization).
+                if !current.is_empty() {
+                    self.org_form.input = TextEdit::default();
+                }
+                self.org_form.prefilled = None;
+            }
+        }
+        self.org_form.error = None;
     }
 
     fn setup_fetch_repositories(&mut self) {
@@ -14362,8 +14416,8 @@ impl State {
                 self.pat_saved = crate::az_rest::AuthConfig::shared().has_pat();
                 self.backend = Backend::detect();
                 self.load_jira_for_visible_prs();
-                if self.screen == Screen::Setup {
-                    self.prefill_default_org();
+                if self.screen == Screen::Setup && self.setup_step == SetupStep::Organization {
+                    self.prefill_org_input();
                 }
                 if self.screen != Screen::Setup
                     && self.ready()
@@ -17287,6 +17341,104 @@ mod tests {
             env: current_pat,
         }));
         assert!(state.env.logged_in);
+    }
+
+    #[test]
+    fn organization_step_prefills_the_cli_default_without_background_work() {
+        let mut state = State::init();
+        state.screen = Screen::Setup;
+        state.setup_step = SetupStep::SignIn;
+        state.auth_method = AuthMethod::AzureCli;
+        state.env = Environment {
+            installed: true,
+            logged_in: true,
+            default_org: Some("https://dev.azure.com/contoso".into()),
+            ..Environment::default()
+        };
+
+        state.setup_continue();
+
+        assert_eq!(state.setup_step, SetupStep::Organization);
+        assert_eq!(state.org_form.input.text, "https://dev.azure.com/contoso");
+        assert!(
+            state.shared.drain().is_empty(),
+            "prefilling is pure in-memory work"
+        );
+    }
+
+    #[test]
+    fn pat_organization_prefills_the_portal_root() {
+        let mut state = State::init();
+        state.screen = Screen::Setup;
+        state.setup_step = SetupStep::SignIn;
+        state.auth_method = AuthMethod::Pat;
+        state.env = Environment {
+            installed: true,
+            logged_in: true,
+            default_org: Some("https://dev.azure.com/ignored".into()),
+            ..Environment::default()
+        };
+
+        state.setup_continue();
+
+        assert_eq!(state.setup_step, SetupStep::Organization);
+        assert_eq!(state.org_form.input.text, crate::az::DEVOPS_BASE_URL);
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn organization_prefill_reconciles_only_untouched_values() {
+        let mut state = State::init();
+        state.screen = Screen::Setup;
+        state.setup_step = SetupStep::Organization;
+        state.auth_method = AuthMethod::AzureCli;
+        state.env = Environment {
+            default_org: Some("https://dev.azure.com/contoso".into()),
+            ..Environment::default()
+        };
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, "https://dev.azure.com/contoso");
+
+        // Switching sources replaces a value this prefill wrote.
+        state.auth_method = AuthMethod::Pat;
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, crate::az::DEVOPS_BASE_URL);
+        state.auth_method = AuthMethod::AzureCli;
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, "https://dev.azure.com/contoso");
+
+        // A user edit wins over both an auth switch and a later probe.
+        state.org_form.input = TextEdit::new("my-team");
+        state.auth_method = AuthMethod::Pat;
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, "my-team");
+        state.auth_method = AuthMethod::AzureCli;
+        state.env.default_org = Some("https://dev.azure.com/fabrikam".into());
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, "my-team");
+    }
+
+    #[test]
+    fn bare_devops_base_url_reports_a_validation_error_without_a_fetch() {
+        let mut state = State::init();
+        state.screen = Screen::Setup;
+        state.setup_step = SetupStep::Organization;
+        state.org_form.input = TextEdit::new(crate::az::DEVOPS_BASE_URL);
+
+        state.fetch_org_projects();
+
+        let error = state
+            .org_form
+            .error
+            .as_deref()
+            .expect("the base URL is rejected before any request");
+        assert!(
+            error.contains("organization name"),
+            "unexpected error: {error}"
+        );
+        assert!(!state.org_form.loading);
+        assert!(state.org_form.org.is_none());
+        assert!(state.org_form.projects.is_empty());
     }
 
     #[test]
