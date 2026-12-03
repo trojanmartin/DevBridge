@@ -1255,6 +1255,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // The read-only onboarding tips own the keyboard until dismissed. Escape and Enter both
+    // close them; nothing else runs underneath.
+    if s.show_setup_tips {
+        if ev.key == rune::Key::Escape || ev.key == rune::Key::Enter {
+            s.dismiss_setup_tips();
+        }
+        return true;
+    }
+
     // The link form owns the keyboard while open. Escape closes it (even during a fetch);
     // Return submits, with the text field's own on_submit as the primary path.
     if s.link_form.open {

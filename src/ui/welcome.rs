@@ -374,3 +374,133 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
         );
     card
 }
+
+/// The one-time post-onboarding tips modal. It is read-only: dismissing it only clears the
+/// transient flag, and nothing here fetches or starts a worker.
+pub fn tips_modal(k: &Kit) -> El {
+    let tips = [
+        (
+            "Move without the mouse",
+            "J/K or Alt+↑/↓ moves the selection, Enter opens it and Esc goes back.".to_string(),
+        ),
+        (
+            "Approve from the inbox",
+            "Press A on an eligible pull request, or open a row's ⋯ menu for the rest.".to_string(),
+        ),
+        (
+            "Explore a repository",
+            "Open Repositories for README, files, branches and pull request diffs.".to_string(),
+        ),
+        (
+            "Find anything",
+            format!(
+                "{} opens the command palette; the keyboard button in the sidebar lists every shortcut.",
+                super::shortcut_label("mod+k")
+            ),
+        ),
+    ];
+
+    let mut list = col().w_full().gap(12.0);
+    for (index, (title, detail)) in tips.into_iter().enumerate() {
+        list = list.child(
+            row()
+                .w_full()
+                .gap(11.0)
+                .items_start()
+                .child(
+                    el().size(24.0, 24.0)
+                        .radius(12.0)
+                        .center()
+                        .fill(k.c.bg_accent.alpha(0.12))
+                        .child(
+                            text((index + 1).to_string())
+                                .font(ts(12.0, 600.0, 12.0))
+                                .color(k.c.text_accent),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(
+                            text(detail)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                ),
+        );
+    }
+
+    let content = col()
+        .w_full()
+        .gap(16.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(icon_tile(
+                    38.0,
+                    &icons::INFO,
+                    19.0,
+                    k.c.icon_accent,
+                    k.c.bg_accent.alpha(0.12),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("A few tips to get started")
+                                .font(subpage(k))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("You're all set. These shortcuts make the daily loop faster.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .help("Close tips")
+                        .on_press(|s: &mut State| s.dismiss_setup_tips())
+                        .build(k)
+                        .key("setup-tips-close"),
+                ),
+        )
+        .child(list)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Open Settings to change connections at any time.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Got it")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::CHECK)
+                        .on_press(|s: &mut State| s.dismiss_setup_tips())
+                        .build(k)
+                        .key("setup-tips-dismiss"),
+                ),
+        );
+
+    modal_frame(k, "setup-tips-modal", 580.0, content, |s: &mut State| {
+        s.dismiss_setup_tips()
+    })
+}

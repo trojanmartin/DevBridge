@@ -43,7 +43,7 @@ fn main() {
                 "setup-welcome-configured",
                 fixtures::setup_welcome_configured,
             ),
-            ("dashboard-tips", fixtures::dashboard_tips),
+            ("setup-tips", fixtures::setup_tips),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
             (
@@ -1479,7 +1479,7 @@ mod tests {
                 "setup-welcome-configured",
                 fixtures::setup_welcome_configured,
             ),
-            ("dashboard-tips", fixtures::dashboard_tips),
+            ("setup-tips", fixtures::setup_tips),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
             (
@@ -17242,14 +17242,14 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_tips_follow_the_welcome_and_dismiss_without_network_work() {
+    fn tips_modal_follows_the_welcome_and_dismisses_without_network_work() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::setup_welcome, size);
             click(&mut runtime, "setup-welcome-skip");
             settle(&mut runtime);
 
             assert!(runtime.state.show_setup_tips, "{size:?}");
-            assert!(runtime.find("setup-tips").is_some(), "{size:?}");
+            assert!(runtime.find("setup-tips-modal").is_some(), "{size:?}");
             assert!(runtime.find("setup-tips-dismiss").is_some(), "{size:?}");
             assert_eq!(
                 runtime
@@ -17264,7 +17264,7 @@ mod tests {
             click(&mut runtime, "setup-tips-dismiss");
             settle(&mut runtime);
             assert!(!runtime.state.show_setup_tips, "{size:?}");
-            assert!(runtime.find("setup-tips").is_none(), "{size:?}");
+            assert!(runtime.find("setup-tips-modal").is_none(), "{size:?}");
             assert!(
                 runtime.take_url_requests().is_empty(),
                 "tips and their dismissal must not open anything"
@@ -17277,11 +17277,17 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_tips_render_from_the_fixture_scene() {
-        let runtime = render_sized(fixtures::dashboard_tips, (1040.0, 680.0));
-        assert!(runtime.find("setup-tips").is_some());
+    fn tips_modal_renders_from_the_fixture_scene() {
+        let mut runtime = render_sized(fixtures::setup_tips, (1040.0, 680.0));
+        assert!(runtime.find("setup-tips-modal").is_some());
         assert!(runtime.find("setup-tips-dismiss").is_some());
         assert!(runtime.state.shared.drain().is_empty());
+
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        settle(&mut runtime);
+        assert!(!runtime.state.show_setup_tips);
+        assert!(runtime.find("setup-tips-modal").is_none());
+        assert!(runtime.take_url_requests().is_empty());
     }
 
     #[test]

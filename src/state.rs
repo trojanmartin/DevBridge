@@ -7162,6 +7162,7 @@ impl State {
     /// UI key path.
     pub(crate) fn modal_overlay_open(&self) -> bool {
         self.setup_welcome.open
+            || self.show_setup_tips
             || self.palette_open
             || self.settings_open
             || self.shortcuts_open

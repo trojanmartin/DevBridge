@@ -1734,9 +1734,10 @@ pub fn setup_welcome_configured(s: &mut State) {
     s.release_tracker_url = rune::TextEdit::new("https://releases.contoso.com");
 }
 
-/// Dashboard with the one-time post-onboarding tips card visible.
-pub fn dashboard_tips(s: &mut State) {
+/// Dashboard with the one-time post-onboarding tips modal visible.
+pub fn setup_tips(s: &mut State) {
     dashboard(s);
+    s.welcome_seen = true;
     s.setup_tips_seen = true;
     s.show_setup_tips = true;
 }

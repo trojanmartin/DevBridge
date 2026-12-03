@@ -77,6 +77,9 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.setup_welcome.open {
         out.push(super::welcome::modal(s, k));
     }
+    if s.show_setup_tips && !s.setup_welcome.open {
+        out.push(super::welcome::tips_modal(k));
+    }
     if let Some(toast) = &s.toast {
         out.push(toast_card(k, toast.text.clone(), toast.error));
     }
