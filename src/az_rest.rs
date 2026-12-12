@@ -2427,13 +2427,48 @@ fn create_pull_request_body(request: NewPullRequest<'_>) -> Result<Value, AzRest
             "The pull-request description is limited to 100,000 characters.".into(),
         ));
     }
-    Ok(json!({
+    let mut body = json!({
         "sourceRefName": source,
         "targetRefName": target,
         "title": title,
         "description": request.description,
         "isDraft": request.draft,
-    }))
+    });
+    let reviewers = create_reviewers(&request.reviewers)?;
+    if !reviewers.is_empty() {
+        body["reviewers"] = Value::Array(reviewers);
+    }
+    Ok(body)
+}
+
+/// Azure DevOps caps a pull request at 50 reviewers. The form is expected to stay well below that;
+/// the REST body still enforces it so a malformed form can never become a write.
+const MAX_CREATE_REVIEWERS: usize = crate::model::MAX_PR_REVIEWERS;
+
+/// The `reviewers` array for a creation request: trimmed, deduplicated by identity id, in the
+/// order the form selected them. Blank ids are rejected instead of silently dropped.
+fn create_reviewers(reviewers: &[IdentityRef]) -> Result<Vec<Value>, AzRestError> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for reviewer in reviewers {
+        let id = reviewer.id.trim();
+        if id.is_empty() {
+            return Err(AzRestError::Command(
+                "Every selected reviewer needs an Azure DevOps identity id.".into(),
+            ));
+        }
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        out.push(json!({ "id": id }));
+    }
+    if out.len() > MAX_CREATE_REVIEWERS {
+        return Err(AzRestError::Command(format!(
+            "A pull request can have at most {MAX_CREATE_REVIEWERS} reviewers."
+        )));
+    }
+    Ok(out)
 }
 
 fn reviewer_url(pr: &PullRequest, identity_id: &str) -> String {
@@ -3849,6 +3884,7 @@ mod tests {
                 title: "  Add a read-through cache  ",
                 description: "Warms the catalog after deploys.",
                 draft: false,
+                reviewers: Vec::new(),
             },
         )
         .expect("create request");
@@ -3874,12 +3910,17 @@ mod tests {
             title: "Draft change",
             description: "",
             draft: true,
+            reviewers: Vec::new(),
         })
         .expect("draft body");
         assert_eq!(draft["sourceRefName"], "refs/heads/feature/cache");
         assert_eq!(draft["targetRefName"], "refs/heads/main");
         assert_eq!(draft["isDraft"], true);
         assert_eq!(draft["description"], "");
+        assert!(
+            draft.get("reviewers").is_none(),
+            "a form with no reviewers sends no reviewers key"
+        );
 
         let invalid = |source, target, title| {
             create_pull_request_body(NewPullRequest {
@@ -3888,6 +3929,7 @@ mod tests {
                 title,
                 description: "",
                 draft: false,
+                reviewers: Vec::new(),
             })
         };
         assert!(invalid("main", "main", "Same branch").is_err());
@@ -3922,6 +3964,62 @@ mod tests {
         assert_eq!(parsed.target, "main");
         assert_eq!(parsed.status, "active");
         assert!(!parsed.draft);
+    }
+
+    #[test]
+    fn create_pull_request_body_dedupes_and_validates_reviewers() {
+        let identity = |id: &str| IdentityRef {
+            id: id.into(),
+            display_name: "Reviewer".into(),
+            unique_name: "reviewer@contoso.com".into(),
+        };
+        let body = create_pull_request_body(NewPullRequest {
+            source: "feature/cache",
+            target: "main",
+            title: "Add reviewers",
+            description: "Requested review from the platform team.",
+            draft: false,
+            reviewers: vec![
+                identity(" id-1 "),
+                identity("id-2"),
+                identity("id-1"),
+                identity("   "),
+            ],
+        });
+        assert!(
+            body.is_err(),
+            "a reviewer without an identity id is rejected"
+        );
+
+        let body = create_pull_request_body(NewPullRequest {
+            source: "feature/cache",
+            target: "main",
+            title: "Add reviewers",
+            description: "",
+            draft: false,
+            reviewers: vec![identity(" id-1 "), identity("id-2"), identity("id-1")],
+        })
+        .expect("body");
+        assert_eq!(
+            body["reviewers"],
+            json!([{ "id": "id-1" }, { "id": "id-2" }])
+        );
+
+        let many: Vec<IdentityRef> = (0..51)
+            .map(|index| identity(&format!("id-{index}")))
+            .collect();
+        let too_many = create_pull_request_body(NewPullRequest {
+            source: "feature/cache",
+            target: "main",
+            title: "Add reviewers",
+            description: "",
+            draft: false,
+            reviewers: many,
+        });
+        assert_eq!(
+            too_many.expect_err("more than 50 reviewers").to_string(),
+            "A pull request can have at most 50 reviewers."
+        );
     }
 
     #[test]

@@ -164,15 +164,22 @@ pub struct PullRequest {
     pub auto_complete: Option<PrAutoComplete>,
 }
 
+/// Azure DevOps' cap on reviewers when a pull request is created.
+pub const MAX_PR_REVIEWERS: usize = 50;
+
 /// Explicit fields for creating a pull request. Branch values may be typed with or without the
 /// `refs/heads/` prefix; [`crate::az_rest::AzRest::create_pull_request`] normalizes them.
-#[derive(Clone, Copy, Debug)]
+///
+/// Reviewers are owned rather than borrowed so the form can move them across into the worker
+/// thread that sends the request. The REST body deduplicates them by identity id.
+#[derive(Clone, Debug)]
 pub struct NewPullRequest<'a> {
     pub source: &'a str,
     pub target: &'a str,
     pub title: &'a str,
     pub description: &'a str,
     pub draft: bool,
+    pub reviewers: Vec<IdentityRef>,
 }
 
 /// The completion options stored with an Azure DevOps auto-complete request.

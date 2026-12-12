@@ -19772,4 +19772,182 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pr_create_form_shows_selected_reviewers_and_a_bounded_picker_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_create, size);
+            let reviewers = vec![
+                crate::model::IdentityRef {
+                    id: "identity-alex".into(),
+                    display_name: "Alex Morgan".into(),
+                    unique_name: "alex@contoso.com".into(),
+                },
+                crate::model::IdentityRef {
+                    id: "identity-sam".into(),
+                    display_name: "Sam Lee".into(),
+                    unique_name: "sam@contoso.com".into(),
+                },
+            ];
+            runtime.update(|state, _| {
+                if let Some(form) = state.pr_create.as_mut() {
+                    form.reviewers = reviewers.clone();
+                    form.reviewer_query = rune::TextEdit::new("alex");
+                    form.reviewer_results = (0..8)
+                        .map(|index| crate::model::IdentityRef {
+                            id: format!("result-{index}"),
+                            display_name: format!("Identity {index}"),
+                            unique_name: format!("identity{index}@contoso.com"),
+                        })
+                        .collect();
+                }
+            });
+            settle(&mut runtime);
+
+            for key in [
+                "pr-create-modal",
+                "pr-create-reviewers",
+                "pr-create-reviewer-search",
+                "pr-create-reviewer-chip-identity-alex",
+                "pr-create-reviewer-chip-identity-sam",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} is missing from the create form at {size:?}"
+                );
+            }
+            assert!(
+                runtime.find("pr-create-template-hint").is_none(),
+                "no template hint appears without an applied template at {size:?}"
+            );
+            let [x, y, w, h] = keyed_rect(&runtime, "pr-create-modal");
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= size.0 + 0.5 && y + h <= size.1 + 0.5,
+                "the create form overlay covers {size:?}: {x},{y} {w}x{h}"
+            );
+            let search = keyed_rect(&runtime, "pr-create-reviewer-search");
+            assert!(
+                search[0] >= x && search[0] + search[2] <= x + w + 0.5,
+                "the reviewer search stays inside the form at {size:?}: {search:?} vs {x},{w}"
+            );
+            let fields = keyed_rect(&runtime, "pr-create-fields");
+            let submit = keyed_rect(&runtime, "pr-create-submit");
+            assert!(
+                fields[1] >= 0.0 && fields[1] + fields[3] <= size.1 + 0.5,
+                "the scrollable field area stays inside the window at {size:?}: {fields:?}"
+            );
+            assert!(
+                submit[2] > 0.0
+                    && submit[1] >= fields[1] + fields[3] - 0.5
+                    && submit[1] + submit[3] <= size.1 + 0.5,
+                "the submit action sits below the fields and inside the window at {size:?}: {submit:?} vs {fields:?}"
+            );
+
+            // Eight results are offered; only five rows render, in a bounded scroller.
+            let rows = keyed_prefix_elements(&runtime, "pr-create-reviewer-result-");
+            assert_eq!(
+                rows.len(),
+                5,
+                "the picker shows at most five rows at {size:?}"
+            );
+            let results = keyed_rect(&runtime, "pr-create-reviewer-results");
+            assert!(
+                results[3] <= 150.0 + 0.5,
+                "the result list stays bounded at {size:?}: {results:?}"
+            );
+            for (index, row) in rows.iter().enumerate() {
+                assert!(
+                    row.rect[0] >= x && row.rect[0] + row.rect[2] <= x + w + 0.5,
+                    "reviewer row stays inside the form's width at {size:?}: {:?}",
+                    row.rect
+                );
+                if index == 0 {
+                    // Only the first row must sit in the visible list; the rest scrolls.
+                    assert!(
+                        row.rect[1] >= results[1] - 1.0
+                            && row.rect[1] + row.rect[3] <= results[1] + results[3] + 0.5,
+                        "the first reviewer row sits in the bounded list at {size:?}: {:?} vs {results:?}",
+                        row.rect
+                    );
+                }
+            }
+
+            // The selected identities are chips, and pressing one removes it without any request.
+            click(&mut runtime, "pr-create-reviewer-chip-identity-alex");
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .pr_create
+                    .as_ref()
+                    .is_some_and(|form| form.reviewers.len() == 1),
+                "pressing a chip removes that reviewer at {size:?}"
+            );
+            assert!(
+                runtime
+                    .find("pr-create-reviewer-chip-identity-alex")
+                    .is_none(),
+                "{size:?}"
+            );
+            click(&mut runtime, "pr-create-reviewer-result-result-0");
+            settle(&mut runtime);
+            assert!(
+                runtime.state.pr_create.as_ref().is_some_and(|form| form
+                    .reviewers
+                    .iter()
+                    .any(|reviewer| reviewer.id == "result-0")),
+                "pressing a result selects that identity at {size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "selecting and removing reviewers starts no worker at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_create_form_applies_a_template_hint_and_never_starts_network_work_on_render() {
+        let mut state = State::init();
+        fixtures::pr_create(&mut state);
+        if let Some(form) = state.pr_create.as_mut() {
+            // The fixture fills the description; an empty, untouched field is what receives a
+            // template.
+            form.description = rune::TextEdit::default();
+            form.description_touched = false;
+            form.template_request = 3;
+        }
+        assert!(state.apply(state::Msg::PrCreateTemplate {
+            request: 3,
+            path: Some(".azuredevops/pull_request_template.md".into()),
+            result: Ok(Some("## Checklist\n\n- [ ] Tests added".into())),
+        }));
+        let mut runtime = render_state(state, (1040.0, 680.0));
+        settle(&mut runtime);
+        assert!(
+            runtime.state.pr_create.as_ref().is_some_and(|form| {
+                form.description.text == "## Checklist\n\n- [ ] Tests added"
+                    && form.template_hint.as_deref()
+                        == Some(".azuredevops/pull_request_template.md")
+            }),
+            "the template fills the description and records its path"
+        );
+        assert!(
+            runtime.find("pr-create-template-hint").is_some(),
+            "the quiet template hint appears under the description"
+        );
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "render never starts a template, reviewer or create worker"
+        );
+        let [x, y, w, h] = keyed_rect(&runtime, "pr-create-modal");
+        let submit = keyed_rect(&runtime, "pr-create-submit");
+        assert!(
+            x >= 0.0 && y >= 0.0 && x + w <= 1040.5 && y + h <= 680.5,
+            "the create form overlay covers the window: {x},{y} {w}x{h}"
+        );
+        assert!(
+            submit[1] + submit[3] <= 680.5,
+            "the create action stays inside the minimum window: {submit:?}"
+        );
+    }
 }

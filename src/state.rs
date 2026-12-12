@@ -1242,10 +1242,55 @@ pub struct PrCreateForm {
     pub target_manual: bool,
     pub title: TextEdit,
     pub description: TextEdit,
+    /// The form's requested reviewers, in the order the user selected them.
+    pub reviewers: Vec<IdentityRef>,
+    /// The inline identity search. Typing is an explicit user action that starts one bounded
+    /// lookup worker; render never searches.
+    pub reviewer_query: TextEdit,
+    pub reviewer_results: Vec<IdentityRef>,
+    pub reviewer_lookup_busy: bool,
+    pub reviewer_lookup_error: Option<String>,
+    /// The lookup request the results belong to; replies for an older request are ignored.
+    pub reviewer_lookup_request: u64,
+    /// The user typed in the description, so the repository template must never replace it.
+    pub description_touched: bool,
+    /// The repository template path that was applied, for the quiet hint under the description.
+    pub template_hint: Option<String>,
+    /// The template read this form asked for; replies for an older form request are ignored.
+    pub template_request: u64,
     pub draft: bool,
     pub busy: bool,
     pub error: Option<String>,
     pub request: u64,
+}
+
+/// The template candidates tried, in order, when the New pull request form opens. The first
+/// existing text file is applied to an untouched, empty description.
+pub const PR_TEMPLATE_PATHS: [&str; 3] = [
+    ".azuredevops/pull_request_template.md",
+    "docs/pull_request_template.md",
+    "pull_request_template.md",
+];
+
+/// Templates are capped so a huge Markdown file can never fill the description field.
+pub const PR_TEMPLATE_MAX_CHARS: usize = 20_000;
+
+/// The identity picker shows a bounded number of rows; the REST lookup is capped at the same 20.
+pub const PR_CREATE_REVIEWER_RESULT_LIMIT: usize = 20;
+
+impl PrCreateForm {
+    /// The explicit creation request this form would send right now. Used by the submit path so
+    /// the payload is built in one place.
+    pub fn request(&self) -> NewPullRequest<'_> {
+        NewPullRequest {
+            source: &self.source.text,
+            target: &self.target.text,
+            title: &self.title.text,
+            description: &self.description.text,
+            draft: self.draft,
+            reviewers: self.reviewers.clone(),
+        }
+    }
 }
 
 /// Validate the creation form before a request is allowed to leave the process. The REST body
@@ -1281,6 +1326,46 @@ fn validate_pr_create(
         return Err("The pull-request description is limited to 100,000 characters.".into());
     }
     Ok(())
+}
+
+/// Read the repository's pull-request template with the form's one bounded background read.
+/// Missing, binary and oversized candidates are skipped; the first existing text file wins and is
+/// capped at [`PR_TEMPLATE_MAX_CHARS`]. A read failure is never surfaced: creation must still work.
+fn read_pr_create_template(
+    backend: &Backend,
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    reference: &str,
+) -> (Option<String>, Result<Option<String>, String>) {
+    for path in PR_TEMPLATE_PATHS {
+        let content = match backend.repo_file_content(
+            org_url,
+            project,
+            repository,
+            path,
+            reference,
+            RepoRefKind::Branch,
+        ) {
+            Ok(content) => content,
+            // 404/400 already arrives as `FileContent::missing`; anything else is equally
+            // non-fatal, so the next candidate gets its turn.
+            Err(_) => continue,
+        };
+        if content.missing || content.binary || content.too_large {
+            continue;
+        }
+        let Some(text) = content.text else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let capped: String = trimmed.chars().take(PR_TEMPLATE_MAX_CHARS).collect();
+        return (Some(path.to_string()), Ok(Some(capped)));
+    }
+    (None, Ok(None))
 }
 
 /// Reviewer management form. Existing reviewer votes are preserved; only the targeted
@@ -2650,6 +2735,19 @@ pub enum Msg {
         request: u64,
         result: Result<PullRequest, String>,
     },
+    /// Answer to the New pull request form's inline reviewer search. The request number keeps an
+    /// older lookup from replacing the newest results.
+    PrCreateReviewerLookup {
+        request: u64,
+        result: Result<Vec<IdentityRef>, String>,
+    },
+    /// Answer to the one bounded template read the New pull request form starts when it opens.
+    /// `path` is the candidate that produced the text, used only for the quiet hint.
+    PrCreateTemplate {
+        request: u64,
+        path: Option<String>,
+        result: Result<Option<String>, String>,
+    },
     ReviewerLookup {
         key: String,
         request: u64,
@@ -3187,6 +3285,8 @@ pub struct State {
     pub pr_reviewers_form: Option<ReviewerForm>,
     pr_action_seq: u64,
     pr_create_seq: u64,
+    pr_create_reviewer_seq: u64,
+    pr_create_template_seq: u64,
     repo_overview_seq: u64,
     pr_reviewer_lookup_seq: u64,
     pr_reviewer_change_seq: u64,
@@ -3753,6 +3853,8 @@ impl State {
             pr_reviewers_form: None,
             pr_action_seq: 0,
             pr_create_seq: 0,
+            pr_create_reviewer_seq: 0,
+            pr_create_template_seq: 0,
             repo_overview_seq: 0,
             pr_reviewer_lookup_seq: 0,
             pr_reviewer_change_seq: 0,
@@ -10942,6 +11044,15 @@ impl State {
             target_manual: false,
             title: TextEdit::default(),
             description: TextEdit::default(),
+            reviewers: Vec::new(),
+            reviewer_query: TextEdit::default(),
+            reviewer_results: Vec::new(),
+            reviewer_lookup_busy: false,
+            reviewer_lookup_error: None,
+            reviewer_lookup_request: 0,
+            description_touched: false,
+            template_hint: None,
+            template_request: 0,
             draft: false,
             busy: false,
             error: None,
@@ -10949,8 +11060,57 @@ impl State {
             repo: repo.clone(),
         });
         self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        self.load_pr_create_template(&repo);
         self.clear_pending_focus();
         true
+    }
+
+    /// One bounded background template read for the form that just opened. Only explicit opening
+    /// starts it; the reply is applied by `Msg::PrCreateTemplate` when it arrives.
+    fn load_pr_create_template(&mut self, repo: &Repo) {
+        let Some(form) = self.pr_create.as_mut() else {
+            return;
+        };
+        let reference = if repo.default_branch.trim().is_empty() {
+            form.target.text.trim().to_string()
+        } else {
+            repo.default_branch.trim().to_string()
+        };
+        if reference.is_empty() {
+            return;
+        }
+        self.pr_create_template_seq = self.pr_create_template_seq.wrapping_add(1).max(1);
+        let request = self.pr_create_template_seq;
+        form.template_request = request;
+        let Some(backend) = self.backend.clone() else {
+            // Headless fixtures and tests have no provider; creation still works without a
+            // template and the form must not report this as an error.
+            return;
+        };
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-template".into())
+            .spawn(move || {
+                let (path, result) =
+                    read_pr_create_template(&backend, &org_url, &project, &repository, &reference);
+                shared.post(Msg::PrCreateTemplate {
+                    request,
+                    path,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(form) = self.pr_create.as_mut()
+        {
+            // A failed worker is not an error the user needs to see: the form simply has no
+            // template, exactly like a repository without one.
+            form.template_request = 0;
+        }
     }
 
     pub fn close_pr_create_form(&mut self) {
@@ -11012,6 +11172,111 @@ impl State {
         }
     }
 
+    /// Typing in the reviewer search is an explicit user action: it starts one bounded identity
+    /// lookup worker, and stale replies are dropped by request number. Render never searches.
+    pub fn search_pr_create_reviewers(&mut self) {
+        let Some(form) = self.pr_create.as_mut().filter(|form| !form.busy) else {
+            return;
+        };
+        let query = form.reviewer_query.text.trim().to_string();
+        // A single character matches most of an organization; two is the shortest useful prefix.
+        if query.chars().count() < 2 {
+            form.reviewer_lookup_busy = false;
+            form.reviewer_lookup_error = None;
+            form.reviewer_results.clear();
+            form.reviewer_lookup_request = 0;
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            form.reviewer_lookup_busy = false;
+            form.reviewer_results.clear();
+            form.reviewer_lookup_error = Some("No Azure DevOps provider is available.".into());
+            return;
+        };
+        let org_url = form.repo.org_url.clone();
+        self.pr_create_reviewer_seq = self.pr_create_reviewer_seq.wrapping_add(1).max(1);
+        let request = self.pr_create_reviewer_seq;
+        if let Some(form) = self.pr_create.as_mut() {
+            form.reviewer_lookup_busy = true;
+            form.reviewer_lookup_error = None;
+            form.reviewer_results.clear();
+            form.reviewer_lookup_request = request;
+        }
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-create-reviewers".into())
+            .spawn(move || {
+                let result = backend
+                    .search_identities(&org_url, &query)
+                    .map_err(|err| err.message());
+                shared.post(Msg::PrCreateReviewerLookup { request, result });
+            });
+        if spawned.is_err()
+            && let Some(form) = self.pr_create.as_mut()
+        {
+            form.reviewer_lookup_busy = false;
+            form.reviewer_lookup_error = Some("Could not start the reviewer search worker.".into());
+        }
+    }
+
+    /// Clear the inline reviewer search without touching the selected reviewers.
+    pub fn clear_pr_create_reviewer_search(&mut self) {
+        let Some(form) = self.pr_create.as_mut() else {
+            return;
+        };
+        form.reviewer_query = TextEdit::default();
+        form.reviewer_results.clear();
+        form.reviewer_lookup_busy = false;
+        form.reviewer_lookup_error = None;
+        form.reviewer_lookup_request = 0;
+    }
+
+    /// Select a reviewer from the inline results. This is form state only; nothing is written
+    /// until the user submits the pull request.
+    pub fn add_pr_create_reviewer(&mut self, identity: &IdentityRef) {
+        let Some(form) = self.pr_create.as_mut().filter(|form| !form.busy) else {
+            return;
+        };
+        if identity.id.trim().is_empty() {
+            form.reviewer_lookup_error = Some(
+                "That identity has no Azure DevOps id and cannot be added as a reviewer.".into(),
+            );
+            return;
+        }
+        let already = form.reviewers.iter().any(|reviewer| {
+            reviewer.id == identity.id
+                || (!reviewer.unique_name.is_empty()
+                    && !identity.unique_name.is_empty()
+                    && reviewer
+                        .unique_name
+                        .eq_ignore_ascii_case(&identity.unique_name))
+        });
+        if already {
+            return;
+        }
+        if form.reviewers.len() >= crate::model::MAX_PR_REVIEWERS {
+            form.reviewer_lookup_error = Some(format!(
+                "A pull request can have at most {} reviewers.",
+                crate::model::MAX_PR_REVIEWERS
+            ));
+            return;
+        }
+        form.reviewers.push(identity.clone());
+        // The row leaves the results immediately so the same person is not offered twice.
+        form.reviewer_results
+            .retain(|result| result.id != identity.id);
+        form.reviewer_lookup_error = None;
+        form.error = None;
+    }
+
+    pub fn remove_pr_create_reviewer(&mut self, identity_id: &str) {
+        let Some(form) = self.pr_create.as_mut().filter(|form| !form.busy) else {
+            return;
+        };
+        form.reviewers.retain(|reviewer| reviewer.id != identity_id);
+        form.error = None;
+    }
+
     /// Send the explicit creation request on a worker. Validation errors stay in the form; no
     /// request is sent until this explicit submit.
     pub fn submit_pr_create(&mut self) {
@@ -11021,12 +11286,15 @@ impl State {
         if form.busy {
             return;
         }
+        let create = form.request();
+        // Own the payload so it can move into the worker; the form keeps its selection on error.
+        let source = create.source.to_string();
+        let target = create.target.to_string();
+        let title = create.title.to_string();
+        let description = create.description.to_string();
+        let draft = create.draft;
+        let reviewers = create.reviewers;
         let repo = form.repo.clone();
-        let source = form.source.text.clone();
-        let target = form.target.text.clone();
-        let title = form.title.text.clone();
-        let description = form.description.text.clone();
-        let draft = form.draft;
         if let Err(error) = validate_pr_create(&source, &target, &title, &description) {
             if let Some(form) = self.pr_create.as_mut() {
                 form.error = Some(error);
@@ -11061,6 +11329,7 @@ impl State {
                             title: &title,
                             description: &description,
                             draft,
+                            reviewers,
                         },
                     )
                     .map_err(|err| err.message());
@@ -15492,6 +15761,51 @@ impl State {
                             form.error = Some(error);
                         }
                     }
+                }
+                true
+            }
+            Msg::PrCreateReviewerLookup { request, result } => {
+                let Some(form) = self
+                    .pr_create
+                    .as_mut()
+                    .filter(|form| form.reviewer_lookup_request == request)
+                else {
+                    return true;
+                };
+                form.reviewer_lookup_busy = false;
+                match result {
+                    Ok(mut identities) => {
+                        identities.truncate(PR_CREATE_REVIEWER_RESULT_LIMIT);
+                        form.reviewer_results = identities;
+                        form.reviewer_lookup_error = None;
+                    }
+                    Err(error) => {
+                        form.reviewer_results.clear();
+                        form.reviewer_lookup_error = Some(error);
+                    }
+                }
+                true
+            }
+            Msg::PrCreateTemplate {
+                request,
+                path,
+                result,
+            } => {
+                let Some(form) = self
+                    .pr_create
+                    .as_mut()
+                    .filter(|form| form.template_request == request && !form.busy)
+                else {
+                    return true;
+                };
+                // A template never replaces typed text, and a failed read stays silent: creation
+                // must work exactly as before on a repository without a template.
+                if form.description_touched || !form.description.text.trim().is_empty() {
+                    return true;
+                }
+                if let Ok(Some(text)) = result {
+                    form.description = TextEdit::new(text);
+                    form.template_hint = path;
                 }
                 true
             }
@@ -22719,6 +23033,258 @@ parameters:
         }));
         assert!(state.pr_create.is_none());
         assert_eq!(state.selected_pr.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn pr_create_submits_the_selected_reviewers_and_keeps_them_on_failure() {
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        assert!(state.open_pr_create_form());
+        let first = IdentityRef {
+            id: "id-1".into(),
+            display_name: "Alex Morgan".into(),
+            unique_name: "alex@contoso.com".into(),
+        };
+        let second = IdentityRef {
+            id: "id-2".into(),
+            display_name: "Sam Lee".into(),
+            unique_name: "sam@contoso.com".into(),
+        };
+        if let Some(form) = state.pr_create.as_mut() {
+            form.source = TextEdit::new("feature/proj-41851-catalog");
+            form.title = TextEdit::new("Warm the catalog page cache");
+            form.reviewers = vec![first.clone(), second.clone()];
+        }
+        let payload = state.pr_create.as_ref().expect("form").request();
+        assert_eq!(payload.source, "feature/proj-41851-catalog");
+        assert_eq!(
+            payload
+                .reviewers
+                .iter()
+                .map(|reviewer| reviewer.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id-1", "id-2"]
+        );
+        assert!(state.shared.drain().is_empty(), "form state sends nothing");
+
+        state.submit_pr_create();
+        let form = state.pr_create.as_ref().expect("form stays open");
+        assert_eq!(
+            form.error.as_deref(),
+            Some("No Azure DevOps provider is available.")
+        );
+        assert_eq!(
+            form.reviewers.len(),
+            2,
+            "a failed submit keeps the selection"
+        );
+        assert!(state.shared.drain().is_empty());
+        if let Some(form) = state.pr_create.as_mut() {
+            form.request = 11;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::PrCreated {
+            request: 11,
+            result: Err("Azure DevOps rejected the pull request.".into()),
+        }));
+        let form = state.pr_create.as_ref().expect("form stays open");
+        assert_eq!(
+            form.reviewers
+                .iter()
+                .map(|reviewer| reviewer.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id-1", "id-2"],
+            "a rejected request keeps the reviewers selected for the retry"
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pr_create_reviewer_lookup_is_bounded_and_drops_stale_replies() {
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        assert!(state.open_pr_create_form());
+
+        // A one-character prefix is not a search, and nothing is posted without a provider.
+        if let Some(form) = state.pr_create.as_mut() {
+            form.reviewer_query = TextEdit::new("a");
+        }
+        state.search_pr_create_reviewers();
+        let form = state.pr_create.as_ref().expect("form");
+        assert_eq!(form.reviewer_lookup_request, 0);
+        assert!(form.reviewer_lookup_error.is_none());
+        assert!(state.shared.drain().is_empty());
+
+        if let Some(form) = state.pr_create.as_mut() {
+            form.reviewer_query = TextEdit::new("al");
+        }
+        state.search_pr_create_reviewers();
+        let form = state.pr_create.as_ref().expect("form");
+        assert!(
+            form.reviewer_lookup_error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "the lookup reports a missing provider instead of reaching the network"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        let identities: Vec<IdentityRef> = (0..25)
+            .map(|index| IdentityRef {
+                id: format!("id-{index}"),
+                display_name: format!("Reviewer {index}"),
+                unique_name: format!("reviewer{index}@contoso.com"),
+            })
+            .collect();
+        if let Some(form) = state.pr_create.as_mut() {
+            form.reviewer_lookup_request = 6;
+            form.reviewer_lookup_busy = true;
+        }
+        assert!(state.apply(Msg::PrCreateReviewerLookup {
+            request: 5,
+            result: Ok(identities.clone()),
+        }));
+        let form = state.pr_create.as_ref().expect("form");
+        assert!(
+            form.reviewer_lookup_busy && form.reviewer_results.is_empty(),
+            "a reply for an older request never replaces the newest results"
+        );
+
+        assert!(state.apply(Msg::PrCreateReviewerLookup {
+            request: 6,
+            result: Ok(identities),
+        }));
+        let form = state.pr_create.as_ref().expect("form");
+        assert!(!form.reviewer_lookup_busy);
+        assert_eq!(form.reviewer_results.len(), 20, "the lookup is bounded");
+
+        // Selecting a result is form state only and never offers the same person twice.
+        let picked = state.pr_create.as_ref().expect("form").reviewer_results[0].clone();
+        state.add_pr_create_reviewer(&picked);
+        state.add_pr_create_reviewer(&picked);
+        let form = state.pr_create.as_ref().expect("form");
+        assert_eq!(form.reviewers.len(), 1);
+        assert!(
+            form.reviewer_results
+                .iter()
+                .all(|identity| identity.id != form.reviewers[0].id),
+            "a selected identity leaves the result list"
+        );
+        let id = form.reviewers[0].id.clone();
+        state.remove_pr_create_reviewer(&id);
+        assert!(state.pr_create.as_ref().expect("form").reviewers.is_empty());
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pr_create_template_only_fills_an_empty_untouched_description() {
+        let identity = |state: &State| {
+            state
+                .pr_create
+                .as_ref()
+                .and_then(|form| form.template_hint.clone())
+        };
+        let description = |state: &State| {
+            state
+                .pr_create
+                .as_ref()
+                .map(|form| form.description.text.clone())
+                .unwrap_or_default()
+        };
+        let template = "# Pull request\n\n- [ ] Tests added\n";
+
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        assert!(state.open_pr_create_form());
+        if let Some(form) = state.pr_create.as_mut() {
+            form.template_request = 4;
+        }
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 4,
+            path: Some(".azuredevops/pull_request_template.md".into()),
+            result: Ok(Some(template.into())),
+        }));
+        assert_eq!(description(&state), template);
+        assert_eq!(
+            identity(&state).as_deref(),
+            Some(".azuredevops/pull_request_template.md")
+        );
+
+        // A stale reply, a missing template and a failed read all leave the form untouched.
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        assert!(state.open_pr_create_form());
+        if let Some(form) = state.pr_create.as_mut() {
+            form.template_request = 5;
+        }
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 4,
+            path: Some("pull_request_template.md".into()),
+            result: Ok(Some(template.into())),
+        }));
+        assert_eq!(description(&state), "");
+        assert!(identity(&state).is_none());
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 5,
+            path: None,
+            result: Ok(None),
+        }));
+        assert_eq!(
+            description(&state),
+            "",
+            "a missing template is not an error"
+        );
+        assert!(identity(&state).is_none());
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 5,
+            path: None,
+            result: Err("Azure DevOps rejected the template read.".into()),
+        }));
+        assert_eq!(description(&state), "");
+        state.close_pr_create_form();
+        assert!(state.pr_create.is_none());
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 5,
+            path: Some("pull_request_template.md".into()),
+            result: Ok(Some(template.into())),
+        }));
+        assert!(
+            state.pr_create.is_none(),
+            "a closed form ignores late replies"
+        );
+
+        // Typed text always wins, even when the reply is for the current request.
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        assert!(state.open_pr_create_form());
+        if let Some(form) = state.pr_create.as_mut() {
+            form.template_request = 7;
+            form.description_touched = true;
+            form.description = TextEdit::new("Typed before the template arrived.");
+        }
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 7,
+            path: Some("pull_request_template.md".into()),
+            result: Ok(Some(template.into())),
+        }));
+        assert_eq!(description(&state), "Typed before the template arrived.");
+        assert!(identity(&state).is_none());
+
+        // An untouched description that already has text (for example a restored draft) stays.
+        if let Some(form) = state.pr_create.as_mut() {
+            form.description_touched = false;
+        }
+        assert!(state.apply(Msg::PrCreateTemplate {
+            request: 7,
+            path: Some("pull_request_template.md".into()),
+            result: Ok(Some(template.into())),
+        }));
+        assert_eq!(description(&state), "Typed before the template arrived.");
+        assert!(state.shared.drain().is_empty());
     }
 
     #[test]
