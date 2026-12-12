@@ -2636,22 +2636,21 @@ pub fn settings_about(s: &mut State) {
 
 fn update_release() -> updater::Release {
     updater::Release {
-        tag_name: "v0.2.0".into(),
-        name: Some("DevBridge 0.2.0".into()),
+        tag_name: "v0.4.0".into(),
         body: Some(
-            "What's new in 0.2.0\n\n\
+            "What's new in 0.4.0\n\n\
              • Faster pull-request refresh and diff prefetch\n\
              • Verified in-app update downloads\n\
              • Clearer review readiness and keyboard focus\n\n\
              macOS 13 or newer. Azure CLI sign-in is required for Azure DevOps access."
                 .into(),
         ),
-        html_url: "https://github.com/trojanmartin/DevBridge/releases/tag/v0.2.0".into(),
+        html_url: "https://github.com/trojanmartin/DevBridge/releases/tag/v0.4.0".into(),
         published_at: Some(ago(180)),
         assets: vec![updater::ReleaseAsset {
-            name: "DevBridge-0.2.0-macos-arm64.zip".into(),
+            name: "DevBridge-0.4.0-macos-arm64.zip".into(),
             browser_download_url:
-                "https://github.com/trojanmartin/DevBridge/releases/download/v0.2.0/DevBridge-0.2.0-macos-arm64.zip"
+                "https://github.com/trojanmartin/DevBridge/releases/download/v0.4.0/DevBridge-0.4.0-macos-arm64.zip"
                     .into(),
             size: 21_208_349,
         }],
@@ -2672,7 +2671,7 @@ pub fn update_ready(s: &mut State) {
     update_prompt(s);
     s.update.phase = UpdatePhase::Ready;
     s.update.staged = Some(updater::StagedUpdate {
-        version: updater::Version::parse("0.2.0").expect("fixture update version"),
+        version: updater::Version::parse("0.4.0").expect("fixture update version"),
         target: updater::Target::MacOsArm64,
         staged_path: std::path::PathBuf::from("/private/tmp/DevBridge.app"),
         temp_dir: std::path::PathBuf::from("/private/tmp/devbridge-update-fixture"),

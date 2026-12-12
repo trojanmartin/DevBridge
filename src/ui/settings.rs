@@ -2,8 +2,8 @@
 
 use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, Switch,
-    TextInput,
+    Button, ButtonVariant, ControlSize, Field, IconButton, IconButtonVariant, Kit, ScrollBar,
+    Spinner, Switch, TextInput,
 };
 
 use super::components::*;
@@ -917,32 +917,48 @@ fn version_card(s: &State, k: &Kit) -> El {
 
 fn updates_card(s: &State, k: &Kit) -> El {
     let phase = s.update.phase;
+    let current = env!("CARGO_PKG_VERSION");
     let version = s
         .update
         .release
         .as_ref()
         .and_then(|release| release.version().ok())
         .map(|version| version.to_string());
+    let checked = s
+        .update
+        .last_checked
+        .as_deref()
+        .map(|at| format!("checked {}", relative_time(at)));
+    let size = s
+        .update
+        .release
+        .as_ref()
+        .and_then(|release| release.download_size())
+        .filter(|size| *size > 0)
+        .map(|size| format!("{:.1} MB", size as f64 / 1_048_576.0));
+    let published = s
+        .update
+        .release
+        .as_ref()
+        .and_then(|release| release.published_at.as_deref())
+        .map(str::trim)
+        .filter(|published| !published.is_empty())
+        .map(relative_time);
+    let meta = [size, published]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
     let status = match phase {
-        UpdatePhase::Idle => s
-            .update
-            .last_checked
-            .as_deref()
-            .map(|at| format!("Last checked {}.", relative_time(at)))
+        UpdatePhase::Idle => checked
+            .as_ref()
+            .map(|checked| format!("Last {checked}."))
             .unwrap_or_else(|| "Not checked yet.".to_string()),
         UpdatePhase::Checking => "Checking GitHub Releases…".to_string(),
-        UpdatePhase::UpToDate => {
-            let checked = s
-                .update
-                .last_checked
-                .as_deref()
-                .map(|at| format!(" Last checked {}.", relative_time(at)))
-                .unwrap_or_default();
-            format!(
-                "DevBridge {} is up to date.{checked}",
-                env!("CARGO_PKG_VERSION")
-            )
-        }
+        UpdatePhase::UpToDate => match &checked {
+            Some(checked) => format!("DevBridge v{current} is up to date · {checked}."),
+            None => format!("DevBridge v{current} is up to date."),
+        },
         UpdatePhase::Available => {
             let skipped = s
                 .update
@@ -956,22 +972,30 @@ fn updates_card(s: &State, k: &Kit) -> El {
                         .and_then(crate::updater::Version::parse),
                 )
                 .is_some_and(|(version, skipped)| version == skipped);
-            format!(
-                "Version {} is available.{}",
-                version.as_deref().unwrap_or("newer"),
-                if skipped {
-                    " Automatic prompts are skipped for this version."
-                } else {
-                    ""
-                }
-            )
+            let mut parts = vec![
+                version
+                    .as_ref()
+                    .map(|version| format!("v{current} → v{version}"))
+                    .unwrap_or_else(|| format!("v{current} → newer")),
+            ];
+            if !meta.is_empty() {
+                parts.push(meta.clone());
+            }
+            if let Some(checked) = &checked {
+                parts.push(checked.clone());
+            }
+            let mut status = format!("{}.", parts.join(" · "));
+            if skipped {
+                status.push_str(" Automatic prompts are skipped for this version.");
+            }
+            status
         }
         UpdatePhase::Downloading => format!(
-            "Downloading and verifying version {}…",
+            "Downloading and verifying v{}…",
             version.as_deref().unwrap_or("newer")
         ),
         UpdatePhase::Ready => format!(
-            "Version {} is downloaded and verified. Restart DevBridge to install it.",
+            "Version v{} is downloaded and verified. Restart to install.",
             version.as_deref().unwrap_or("newer")
         ),
         UpdatePhase::Error => s
@@ -997,18 +1021,14 @@ fn updates_card(s: &State, k: &Kit) -> El {
                         .gap(2.0)
                         .child(card_title(k, "Updates"))
                         .child(
-                            text("Portable builds from the public GitHub Releases page. No account or token is used.")
+                            text("Public GitHub Releases. No account or token is used.")
                                 .font(k.ty.small)
                                 .color(k.c.text_muted)
                                 .w_full()
                                 .wrap_anywhere(),
                         ),
                 )
-                .child(badge(
-                    k,
-                    format!("v{}", env!("CARGO_PKG_VERSION")),
-                    Tone::Muted,
-                )),
+                .child(badge(k, format!("v{current}"), Tone::Muted)),
         )
         .child(
             row()
@@ -1026,7 +1046,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Once an hour after launch, on the public GitHub Releases API.")
+                            text("Hourly, from GitHub Releases.")
                                 .font(k.ty.small)
                                 .color(k.c.text_faint)
                                 .w_full()
@@ -1037,9 +1057,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
                     Switch::new(s.update.auto_check)
                         .label("Check for updates automatically")
                         .hide_label()
-                        .on_toggle(|s: &mut State| {
-                            s.set_update_auto_check(!s.update.auto_check)
-                        })
+                        .on_toggle(|s: &mut State| s.set_update_auto_check(!s.update.auto_check))
                         .build(k)
                         .key("about-update-toggle"),
                 ),
@@ -1056,20 +1074,32 @@ fn updates_card(s: &State, k: &Kit) -> El {
                 .wrap_anywhere()
                 .key("about-update-status"),
         );
-    if let Some(at) = s.update.last_checked.as_deref()
-        && !matches!(
-            phase,
-            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate
-        )
-    {
-        card = card.child(
-            text(format!("Last checked {}.", relative_time(at)))
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        );
-    }
 
     let mut actions = row().w_full().gap(8.0).center_y().flex_wrap();
+    if matches!(phase, UpdatePhase::Available | UpdatePhase::Ready) && !s.update.modal_open {
+        actions = actions.child(
+            Button::new(if phase == UpdatePhase::Ready {
+                "Restart & install"
+            } else {
+                "Review & update"
+            })
+            .variant(ButtonVariant::Submit)
+            .icon(if phase == UpdatePhase::Ready {
+                &icons::CHECK
+            } else {
+                &icons::ARROW_DOWN
+            })
+            .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                if s.update.phase == UpdatePhase::Ready {
+                    s.install_update(tx);
+                } else {
+                    s.open_update_prompt();
+                }
+            })
+            .build(k)
+            .key("about-update-show"),
+        );
+    }
     actions = actions.child(
         Button::new(if phase == UpdatePhase::Checking {
             "Checking…"
@@ -1083,25 +1113,16 @@ fn updates_card(s: &State, k: &Kit) -> El {
         .build(k)
         .key("about-update-check"),
     );
-    if matches!(phase, UpdatePhase::Available | UpdatePhase::Ready) && !s.update.modal_open {
-        actions = actions.child(
-            Button::new(if phase == UpdatePhase::Ready {
-                "Restart & install"
-            } else {
-                "Show update"
-            })
-            .variant(ButtonVariant::Submit)
-            .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
-                if s.update.phase == UpdatePhase::Ready {
-                    s.install_update(tx);
-                } else {
-                    s.open_update_prompt();
-                }
-            })
-            .build(k)
-            .key("about-update-show"),
-        );
-    }
+    card = card.child(actions);
+
+    let mut footer = row().w_full().gap(10.0).center_y().child(
+        text("Downloads start only when you ask.")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere(),
+    );
     if matches!(
         phase,
         UpdatePhase::Available | UpdatePhase::Ready | UpdatePhase::Error | UpdatePhase::UpToDate
@@ -1114,23 +1135,17 @@ fn updates_card(s: &State, k: &Kit) -> El {
             .filter(|url| !url.is_empty())
             .unwrap_or(crate::updater::RELEASES_PAGE_URL)
             .to_string();
-        actions = actions.child(
+        footer = footer.child(
             Button::new("Open release page")
-                .variant(ButtonVariant::GhostMuted)
+                .variant(ButtonVariant::GhostFaint)
+                .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL)
                 .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
                 .build(k)
                 .key("about-update-release"),
         );
     }
-    card = card.child(actions);
-    card = card.child(
-        text("Downloads start only when you ask. Update checks never store a token.")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap_anywhere(),
-    );
+    card = card.child(footer);
     card
 }
 

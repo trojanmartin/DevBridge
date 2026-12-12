@@ -219,7 +219,6 @@ mod tests {
         let version = tag.trim_start_matches(['v', 'V']);
         updater::Release {
             tag_name: tag.into(),
-            name: Some(format!("DevBridge {version}")),
             body: Some(format!(
                 "## DevBridge {version}\n\n- Faster updates\n- Verified downloads"
             )),
@@ -14653,8 +14652,12 @@ mod tests {
                     "missing update control {key} at {size:?}"
                 );
             }
-            assert!(has_text(&runtime, "Release notes"));
+            assert!(has_text(
+                &runtime,
+                "## DevBridge 9.0.0\n\n- Faster updates\n- Verified downloads"
+            ));
             assert!(has_text(&runtime, "v9.0.0"));
+            assert!(has_text(&runtime, "Update & restart"));
             let [x, y, w, h] = keyed_rect(&runtime, "update-modal");
             assert!(
                 x >= 0.0 && y >= 0.0 && x + w <= size.0 + 0.5 && y + h <= size.1 + 0.5,
@@ -14698,6 +14701,16 @@ mod tests {
                 Some("9.0.0")
             );
             assert!(skip_runtime.state.shared.drain().is_empty());
+
+            let mut one_click = render_state(available_update_state("v9.0.0"), size);
+            click(&mut one_click, "update-download");
+            assert_eq!(one_click.state.update.phase, state::UpdatePhase::Error);
+            assert!(
+                !one_click.state.update.install_when_ready,
+                "test downloads cannot leave a pending install behind"
+            );
+            assert!(one_click.state.update.installer.is_none());
+            assert!(one_click.state.shared.drain().is_empty());
         }
     }
 

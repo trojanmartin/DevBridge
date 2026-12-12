@@ -2858,7 +2858,8 @@ pub struct SidebarProjectView<'a> {
 }
 
 /// The update surface's coarse lifecycle. `Available` holds release notes that have not been
-/// downloaded; `Ready` holds a verified, staged build waiting for the user to restart.
+/// downloaded; `Ready` holds a verified, staged build that the one-click flow installs from
+/// `poll`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpdatePhase {
     #[default]
@@ -2888,6 +2889,9 @@ pub struct UpdateState {
     /// explicit install action started it.
     pub installer: Option<updater::Installer>,
     pub modal_open: bool,
+    /// The explicit one-click update asked to install as soon as the verified build is staged.
+    /// `poll` consumes this flag so installation never starts from a render path.
+    pub install_when_ready: bool,
     /// Whether the in-flight or last completed check was requested from Settings.
     pub manual: bool,
     pub error: Option<String>,
@@ -2906,6 +2910,7 @@ impl Default for UpdateState {
             staged: None,
             installer: None,
             modal_open: false,
+            install_when_ready: false,
             manual: false,
             error: None,
             skipped_version: None,
@@ -7213,6 +7218,7 @@ impl State {
         self.update.error = None;
         self.update.modal_open = false;
         self.update.staged = None;
+        self.update.install_when_ready = false;
         self.update.next_auto_check = None;
         let checked_at = now_iso();
         self.update.last_checked = Some(checked_at.clone());
@@ -7232,9 +7238,10 @@ impl State {
         }
     }
 
-    /// Download, verify and unpack the available release. No archive is installed until the
-    /// explicit restart action.
-    pub fn download_update(&mut self) {
+    /// The prompt's one-click action: download, verify and then install/restart as soon as the
+    /// verified build is staged. The user's click is the explicit install authorization; `poll`
+    /// performs the install so no render path ever starts a process.
+    pub fn update_and_restart(&mut self) {
         if self.update.phase != UpdatePhase::Available {
             return;
         }
@@ -7245,7 +7252,9 @@ impl State {
     }
 
     fn begin_update_download(&mut self, release: Release) {
+        self.update.install_when_ready = true;
         if !update_network_enabled() {
+            self.update.install_when_ready = false;
             self.update.phase = UpdatePhase::Error;
             self.update.error = Some("Update downloads are disabled in automated tests.".into());
             self.update.modal_open = true;
@@ -7274,6 +7283,7 @@ impl State {
     /// Spawn the detached installer and ask the app to quit through Rune's request channel. The
     /// helper waits for this process to exit before replacing the bundle or executable.
     pub fn install_update(&mut self, tx: &mut Tx) {
+        self.update.install_when_ready = false;
         let Some(staged) = self.update.staged.as_ref() else {
             return;
         };
@@ -7304,6 +7314,7 @@ impl State {
         if self.update.phase == UpdatePhase::Downloading {
             return;
         }
+        self.update.install_when_ready = false;
         self.update.modal_open = false;
     }
 
@@ -7313,6 +7324,7 @@ impl State {
         if self.update.phase != UpdatePhase::Available {
             return;
         }
+        self.update.install_when_ready = false;
         if let Some(version) = self
             .update
             .release
@@ -16795,6 +16807,16 @@ impl State {
             changed |= self.apply(msg);
         }
 
+        // The one-click update continues here, after the verified download was staged. Keeping the
+        // install on `poll` means render never starts a process or quits the app.
+        if self.update.phase == UpdatePhase::Ready && self.update.install_when_ready {
+            self.install_update(tx);
+            changed = true;
+            if self.update.installer.is_some() {
+                return true;
+            }
+        }
+
         changed |= self.update_check_due(now, tx);
 
         if let Some(due) = self.jira_link_search_due {
@@ -23774,7 +23796,6 @@ parameters:
         let version = tag.trim_start_matches(['v', 'V']);
         Release {
             tag_name: tag.into(),
-            name: Some(format!("DevBridge {version}")),
             body: Some("Release notes".into()),
             html_url: format!("https://github.com/trojanmartin/DevBridge/releases/tag/{tag}"),
             published_at: Some("2026-12-01T10:00:00Z".into()),
@@ -23984,9 +24005,14 @@ parameters:
         state.update.phase = UpdatePhase::Available;
         state.update.release = Some(update_release("v9.0.0"));
         state.update.modal_open = true;
-        state.download_update();
+        state.update_and_restart();
         assert_eq!(state.update.phase, UpdatePhase::Error);
         assert!(state.update.modal_open);
+        assert!(
+            !state.update.install_when_ready,
+            "a disabled test download must clear the one-click install intent"
+        );
+        assert!(state.update.installer.is_none());
         assert!(state.shared.drain().is_empty());
 
         let mut state = State::init();
@@ -24002,6 +24028,36 @@ parameters:
         assert_eq!(state.update.phase, UpdatePhase::Error);
         assert!(state.update.installer.is_none());
         assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn one_click_update_installs_as_soon_as_the_verified_download_is_staged() {
+        let mut state = State::init();
+        state.update.phase = UpdatePhase::Downloading;
+        state.update.install_when_ready = true;
+        assert!(state.apply(Msg::UpdateDownloaded(Ok(StagedUpdate {
+            version: updater::Version::parse("9.0.0").expect("version"),
+            target: updater::Target::MacOsArm64,
+            staged_path: std::path::PathBuf::from("/tmp/DevBridge.app"),
+            temp_dir: std::path::PathBuf::from("/tmp/devbridge-update-test"),
+        }))));
+        assert_eq!(state.update.phase, UpdatePhase::Ready);
+
+        let mut tx = Tx::default();
+        state.poll(0.0, &mut tx);
+
+        // Tests cannot spawn the real installer, so the disabled install path is the observable
+        // proof that the click continued into installation without a second user action.
+        assert_eq!(state.update.phase, UpdatePhase::Error);
+        assert!(
+            state
+                .update
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Installing updates is disabled"))
+        );
+        assert!(!state.update.install_when_ready);
+        assert!(state.update.installer.is_none());
     }
 
     #[test]

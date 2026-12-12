@@ -182,8 +182,6 @@ pub struct Release {
     #[serde(default)]
     pub tag_name: String,
     #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
     pub body: Option<String>,
     #[serde(default)]
     pub html_url: String,
@@ -925,7 +923,6 @@ mod tests {
     fn release_json_parses_notes_and_assets() {
         let release = Release::from_json(release_json()).expect("release JSON");
         assert_eq!(release.tag_name, "v1.4.0");
-        assert_eq!(release.name.as_deref(), Some("DevBridge 1.4.0"));
         assert_eq!(
             release.published_at.as_deref(),
             Some("2026-12-01T10:00:00Z")

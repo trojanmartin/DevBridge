@@ -3020,105 +3020,83 @@ fn update_modal(s: &State, k: &Kit) -> El {
         _ => "Update available",
     };
     let subtitle = match phase {
-        UpdatePhase::Downloading => "Fetching the archive and checking its SHA-256 checksum.",
-        UpdatePhase::Ready => {
-            "The verified build is staged. Restart DevBridge to finish installing."
-        }
-        UpdatePhase::Error => "The update could not be prepared. Nothing was installed.",
-        _ => "A newer DevBridge build is available from GitHub Releases.",
+        UpdatePhase::Downloading => "DevBridge restarts when the download finishes.",
+        UpdatePhase::Ready => "Restart to finish installing.",
+        UpdatePhase::Error => "Nothing was installed.",
+        _ => "Downloads, verifies and restarts DevBridge.",
     };
     let mut content =
         col()
             .w_full()
-            .gap(14.0)
+            .gap(12.0)
             .child(modal_header(k, title, subtitle, |s: &mut State| {
                 s.dismiss_update()
             }));
 
-    if let Some(version) = &release_version {
-        content = content.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(text("New").font(k.ty.small).color(k.c.text_faint))
-                .child(badge(k, format!("v{version}"), Tone::Accent))
+    // One compact row: the version ramp on the left, size and relative publish time on the right.
+    let size = s
+        .update
+        .release
+        .as_ref()
+        .and_then(|release| release.download_size())
+        .filter(|size| *size > 0)
+        .map(|size| format!("{:.1} MB", size as f64 / 1_048_576.0));
+    let published = s
+        .update
+        .release
+        .as_ref()
+        .and_then(|release| release.published_at.as_deref())
+        .map(str::trim)
+        .filter(|published| !published.is_empty())
+        .map(relative_time);
+    let meta = [size, published]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if release_version.is_some() || !meta.is_empty() {
+        let mut version_row = row().w_full().gap(6.0).center_y();
+        if let Some(version) = &release_version {
+            version_row = version_row
                 .child(
-                    text("Current")
+                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .pl(6.0),
+                        .color(k.c.text_faint),
                 )
-                .child(badge(
-                    k,
-                    format!("v{}", env!("CARGO_PKG_VERSION")),
-                    Tone::Muted,
-                )),
-        );
+                .child(text("→").font(k.ty.small).color(k.c.text_faint))
+                .child(badge(k, format!("v{version}"), Tone::Accent));
+        }
+        version_row = version_row.child(el().grow(1.0));
+        if !meta.is_empty() {
+            version_row =
+                version_row.child(text(meta).font(k.ty.small).color(k.c.text_faint).truncate());
+        }
+        content = content.child(version_row);
     }
 
-    if let Some(release) = &s.update.release {
-        let mut details = Vec::new();
-        if let Some(name) = release
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-        {
-            details.push(name.to_string());
-        }
-        if let Some(published) = release
-            .published_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|published| !published.is_empty())
-        {
-            details.push(format!("Published {}", relative_time(published)));
-        }
-        if let Some(size) = release.download_size().filter(|size| *size > 0) {
-            details.push(format!("{:.1} MB download", size as f64 / 1_048_576.0));
-        }
-        if !details.is_empty() {
-            content = content.child(
-                text(details.join(" · "))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
-        }
-    }
-
-    if let Some(release) = &s.update.release {
+    // The error banner already explains the failure, so skip the notes there.
+    if phase != UpdatePhase::Error
+        && let Some(release) = &s.update.release
+    {
         let notes = release.notes();
         let notes = if notes.trim().is_empty() {
             "No release notes were provided.".to_string()
         } else {
             notes
         };
-        content = content.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("Release notes")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    el().w_full()
-                        .max_h(250.0)
-                        .scroll(ScrollSpec::default())
-                        .scroll_edge_fade(10.0)
-                        .child(selectable_text(
-                            k,
-                            text(notes)
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        )),
-                ),
+        content = content.child(divider(k)).child(
+            el().w_full()
+                .max_h(190.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(10.0)
+                .child(selectable_text(
+                    k,
+                    text(notes)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                )),
         );
     }
 
@@ -3127,7 +3105,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
             banner(
                 k,
                 Tone::Danger,
-                "Update failed",
+                "Error",
                 s.update.error.as_deref().unwrap_or("The update failed."),
                 None,
             )
@@ -3140,10 +3118,10 @@ fn update_modal(s: &State, k: &Kit) -> El {
         UpdatePhase::Available => {
             actions = actions
                 .child(
-                    Button::new("Download & install")
+                    Button::new("Update & restart")
                         .variant(ButtonVariant::Submit)
                         .icon(&icons::ARROW_DOWN)
-                        .on_press(|s: &mut State| s.download_update())
+                        .on_press(|s: &mut State| s.update_and_restart())
                         .build(k)
                         .key("update-download"),
                 )
@@ -3153,23 +3131,12 @@ fn update_modal(s: &State, k: &Kit) -> El {
                         .on_press(|s: &mut State| s.dismiss_update())
                         .build(k)
                         .key("update-later"),
-                )
-                .child(
-                    Button::new("Skip this version")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.skip_update())
-                        .build(k)
-                        .key("update-skip"),
                 );
         }
         UpdatePhase::Downloading => {
             actions = actions
                 .child(Spinner::new().size(15.0).color(k.c.icon_accent).build(k))
-                .child(
-                    text("Downloading and verifying…")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                );
+                .child(text("Downloading…").font(k.ty.small).color(k.c.text_muted));
         }
         UpdatePhase::Ready => {
             actions = actions
@@ -3236,23 +3203,30 @@ fn update_modal(s: &State, k: &Kit) -> El {
             .filter(|url| !url.is_empty())
             .unwrap_or(crate::updater::RELEASES_PAGE_URL)
             .to_string();
-        actions = actions.child(el().grow(1.0)).child(
+        // Low-emphasis links stay reachable without competing with the primary action.
+        let mut footer = row().w_full().gap(4.0).center_y();
+        if phase == UpdatePhase::Available {
+            footer = footer.child(
+                Button::new("Skip this version")
+                    .variant(ButtonVariant::GhostFaint)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.skip_update())
+                    .build(k)
+                    .key("update-skip"),
+            );
+        }
+        footer = footer.child(
             Button::new("Open release page")
-                .variant(ButtonVariant::GhostMuted)
+                .variant(ButtonVariant::GhostFaint)
+                .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL)
                 .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
                 .build(k),
         );
+        content = content.child(actions).child(footer);
+    } else {
+        content = content.child(actions);
     }
-    content = content.child(actions);
-
-    content = content.child(
-        text("Downloads come from the public GitHub Releases page and are verified against SHA256SUMS.txt before they can be installed.")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap_anywhere(),
-    );
 
     modal_frame(k, "update-modal", 620.0, content, |s: &mut State| {
         s.dismiss_update()
