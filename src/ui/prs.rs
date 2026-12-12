@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, IconButton,
-    IconButtonVariant, Kit, Markdown, MarkdownStyle, ScrollBar, Spinner, TextArea, TextInput,
+    IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement, ScrollBar, Spinner, TextArea,
+    TextInput, popover,
 };
 
 use super::components::*;
@@ -99,7 +100,16 @@ fn filtered_prs<'a>(
     if let Some(author) = &s.pr_author {
         prs.retain(|p| &p.author_unique == author || &p.author == author);
     }
-    prs.retain(|pr| pr.matches_search(query));
+    if s.pr_followed_only {
+        prs.retain(|pr| s.followed_prs.contains(&pr.key()));
+    }
+    if let Some(id) = pr_number_query(query) {
+        // A number-only query is a direct row lookup: `123` and `#123` mean PR 123, not the
+        // string "123" inside a title or branch.
+        prs.retain(|pr| pr.id == id);
+    } else {
+        prs.retain(|pr| pr.matches_search(query));
+    }
 
     match s.pr_sort {
         PrSort::Updated => prs.sort_by(|a, b| b.activity_time().cmp(a.activity_time())),
@@ -147,6 +157,16 @@ fn project_rank(s: &State) -> impl Fn(&PullRequest) -> usize + '_ {
             .copied()
             .unwrap_or(usize::MAX)
     }
+}
+
+/// A page-filter query that is only a pull-request number (`123` or `#123`). Such a query
+/// matches that id exactly instead of falling through to the text fields.
+fn pr_number_query(query: &str) -> Option<i64> {
+    let digits = query.trim().strip_prefix('#').unwrap_or(query.trim());
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn repo_visible_prs(s: &State) -> Vec<&PullRequest> {
@@ -531,6 +551,228 @@ fn pr_filter_chip(
     .on_press(clear)
 }
 
+/// The always-available **Following** chip. It is a local filter over followed pull requests and
+/// stays visible when nothing matches so the filter can always be cleared.
+fn pr_following_chip(s: &State, k: &Kit) -> El {
+    let active = s.pr_followed_only;
+    let fg = if active {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    };
+    k.interactive(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .gap(6.0)
+            .center()
+            .radius(13.0)
+            .border(
+                1.0,
+                if active {
+                    k.c.border_active
+                } else {
+                    k.c.border_base
+                },
+            )
+            .fill(if active {
+                k.c.bg_accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icon(&icons::BELL, 11.0).color(fg))
+            .child(
+                text("Following")
+                    .font(k.ty.small_medium)
+                    .color(fg)
+                    .key("pr-filter-chip-following-label"),
+            ),
+    )
+    .key("pr-filter-chip-following")
+    .label("Following")
+    .help(if active {
+        "Show every pull request again"
+    } else {
+        "Show only pull requests you follow"
+    })
+    .on_press(|s: &mut State| s.toggle_pr_followed_filter())
+}
+
+/// The **Views** trigger beside Sort and Group. It opens the saved-presets popover in place, so
+/// the filter area keeps its single row.
+fn pr_views_trigger(s: &State, k: &Kit) -> El {
+    let label = if s.pr_presets.is_empty() {
+        "Views".to_string()
+    } else {
+        format!("Views ({})", s.pr_presets.len())
+    };
+    col()
+        .key("pr-preset-trigger-field")
+        .gap(4.0)
+        .child(section_label(k, "Views").key("pr-preset-trigger-label"))
+        .child(
+            Button::new(label)
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::STAR)
+                .control_size(ControlSize::Small)
+                .help("Save the current filters as a named view, or apply a saved one")
+                .on_press(|s: &mut State| s.toggle_pr_presets())
+                .build(k)
+                .key("pr-preset-trigger"),
+        )
+}
+
+fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
+    let mut parts = vec![preset.view.short().to_string()];
+    if let Some(project) = preset
+        .project
+        .as_deref()
+        .and_then(|key| key.rsplit_once('|').map(|(_, name)| name))
+    {
+        parts.push(project.to_string());
+    }
+    if let Some(repo) = &preset.repo {
+        parts.push(repo.clone());
+    }
+    if let Some(author) = &preset.author {
+        parts.push(author.clone());
+    }
+    parts.push(preset.sort.label().to_string());
+    parts.push(preset.group.label().to_string());
+    parts.join(" · ")
+}
+
+fn pr_presets_panel(s: &State, k: &Kit) -> El {
+    let name_empty = s.pr_preset_name.text.trim().is_empty();
+    let mut rows = col().w_full().gap(2.0);
+    if s.pr_presets.is_empty() {
+        rows = rows.child(
+            text("No saved views yet. Set the filters you want, name the view, then save it.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .key("pr-preset-empty"),
+        );
+    }
+    for (index, preset) in s.pr_presets.iter().enumerate() {
+        let active = s.pr_preset_matches(preset);
+        let name = preset.name.clone();
+        let summary = pr_preset_summary(preset);
+        let apply = k
+            .interactive(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(7.0)
+                    .center_y()
+                    .padding(4.0)
+                    .radius(k.radius.sm)
+                    .child(icon(
+                        if active { &icons::CHECK } else { &icons::STAR },
+                        12.0,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(name.clone())
+                                    .font(k.ty.ui)
+                                    .color(if active {
+                                        k.c.text_accent
+                                    } else {
+                                        k.c.text_base
+                                    })
+                                    .truncate()
+                                    .key(format!("pr-preset-name-{index}")),
+                            )
+                            .child(
+                                text(summary)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .truncate(),
+                            ),
+                    ),
+            )
+            .key(format!("pr-preset-{index}"))
+            .label(format!("Apply saved view {name}"))
+            .help("Apply this saved view")
+            .on_press(move |s: &mut State| s.apply_pr_preset(index));
+        let delete = IconButton::new(&icons::DELETE)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Delete this saved view")
+            .on_press(move |s: &mut State| s.delete_pr_preset(index))
+            .build(k)
+            .key(format!("pr-preset-delete-{index}"));
+        rows = rows.child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(apply)
+                .child(delete),
+        );
+    }
+
+    let mut body = col()
+        .key("pr-presets-panel")
+        .w(300.0)
+        .padding(8.0)
+        .gap(6.0)
+        .role("menu")
+        .label("Saved inbox views")
+        .child(
+            row().w_full().gap(6.0).center_y().child(
+                text("Saved views")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .grow(1.0),
+            ),
+        )
+        .child(
+            TextInput::new(&s.pr_preset_name)
+                .label("View name")
+                .placeholder("Name this view…")
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.pr_preset_name)
+                .on_submit(|s: &mut State, _| s.save_pr_preset())
+                .build(k)
+                .key("pr-preset-name"),
+        )
+        .child(
+            Button::new("Save current view")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .help("Save the current view, filters, sort and grouping")
+                .disabled(name_empty)
+                .on_press(|s: &mut State| s.save_pr_preset())
+                .build(k)
+                .key("pr-preset-save"),
+        )
+        .child(divider(k).my(2.0))
+        .child(rows);
+    if s.pr_presets.len() >= crate::state::PR_FILTER_PRESET_LIMIT {
+        body = body.child(
+            text(format!(
+                "The limit of {} saved views is reached.",
+                crate::state::PR_FILTER_PRESET_LIMIT
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .key("pr-preset-limit"),
+        );
+    }
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_pr_presets()),
+        "pr-preset-trigger",
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
 /// The inbox's page-level view tabs. The strip spans the content grid, the active tab is marked
 /// by a bottom rule, and the full labels stay the stable keys at every window size.
 fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 5]) -> El {
@@ -671,6 +913,10 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     } else {
         Vec::new()
     };
+
+    if s.pr_presets_open {
+        layers.push(pr_presets_panel(s, k));
+    }
 
     let mut page = col().key("screen-prs").gap(14.0);
 
@@ -866,6 +1112,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             },
             layers,
         ));
+        filters = filters.child(pr_views_trigger(s, k));
         page = page.child(filters);
 
         let mut chip_row = row()
@@ -873,8 +1120,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .w_full()
             .gap(if compact { 10.0 } else { 12.0 })
             .center_y()
-            .flex_wrap();
-        let mut active = false;
+            .flex_wrap()
+            .child(pr_following_chip(s, k));
+        let mut active = s.pr_followed_only;
         if s.pr_project.is_some() {
             active = true;
             chip_row = chip_row.child(pr_filter_chip(
@@ -920,15 +1168,16 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     s.clear_pr_inbox_filters();
                 })
                 .key("pr-filter-clear-all")
-                .help("Clear the project, repository and author filters"),
+                .help("Clear the project, repository, author and Following filters"),
             );
-            page = page.child(chip_row);
         }
+        page = page.child(chip_row);
     }
 
     if prs.is_empty()
         && s.sync.in_flight > 0
         && query.is_empty()
+        && !s.pr_followed_only
         && s.pr_author.is_none()
         && s.pr_repo.is_none()
         && s.pr_project.is_none()
@@ -938,24 +1187,43 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     }
 
     if prs.is_empty() {
-        let title = if !query.is_empty() {
-            "No pull requests match your search"
+        if s.pr_followed_only {
+            page = page.child(
+                padded_card(k).child(empty_state(
+                    k,
+                    &icons::BELL,
+                    "No followed pull requests",
+                    "Follow a pull request from its ⋯ menu or its detail header to keep it here.",
+                    Some(
+                        Button::new("Show all pull requests")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.toggle_pr_followed_filter())
+                            .build(k)
+                            .key("pr-followed-empty-clear"),
+                    ),
+                )),
+            );
         } else {
-            match s.pr_view {
-                PrView::Open => "No open pull requests",
-                PrView::Merged => "No recently merged pull requests",
-                PrView::Mine => "You haven't created any pull requests here",
-                PrView::Review => "Nothing is waiting for your review",
-                PrView::Updated => "No recent pull-request activity",
-            }
-        };
-        page = page.child(padded_card(k).child(empty_state(
-            k,
-            &icons::PULL_REQUEST,
-            title,
-            "Try another view, project, repository or author.",
-            None,
-        )));
+            let title = if !query.is_empty() {
+                "No pull requests match your search"
+            } else {
+                match s.pr_view {
+                    PrView::Open => "No open pull requests",
+                    PrView::Merged => "No recently merged pull requests",
+                    PrView::Mine => "You haven't created any pull requests here",
+                    PrView::Review => "Nothing is waiting for your review",
+                    PrView::Updated => "No recent pull-request activity",
+                }
+            };
+            page = page.child(padded_card(k).child(empty_state(
+                k,
+                &icons::PULL_REQUEST,
+                title,
+                "Try another view, project, repository or author.",
+                None,
+            )));
+        }
         if s.pr_view == PrView::Merged {
             page = page.child(pr_inbox_history_footer(s, k));
         }
@@ -1430,6 +1698,9 @@ pub(crate) struct RowActions {
     pub(crate) complete: bool,
     pub(crate) auto_complete: bool,
     pub(crate) cancel_auto_complete: bool,
+    /// At least one cached policy is a failed evaluation that can be requeued. Decided only
+    /// from `State::pr_checks`; no detail read is started from render.
+    pub(crate) rerun_checks: bool,
 }
 
 impl RowActions {
@@ -1440,6 +1711,7 @@ impl RowActions {
             || self.complete
             || self.auto_complete
             || self.cancel_auto_complete
+            || self.rerun_checks
     }
 
     fn menu_any(self) -> bool {
@@ -1448,6 +1720,7 @@ impl RowActions {
             || self.complete
             || self.auto_complete
             || self.cancel_auto_complete
+            || self.rerun_checks
     }
 }
 
@@ -1457,9 +1730,14 @@ pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
     if !pr.is_active() {
         return RowActions::default();
     }
+    let rerun_checks = s
+        .pr_checks
+        .get(&pr.key())
+        .is_some_and(|policies| policies.iter().any(Policy::can_rerun));
     if pr.draft {
         return RowActions {
             publish: true,
+            rerun_checks,
             ..RowActions::default()
         };
     }
@@ -1467,6 +1745,7 @@ pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
     let mut actions = RowActions {
         approve: !matches!(vote, Some(10 | 5)),
         reject: vote != Some(-10),
+        rerun_checks,
         ..RowActions::default()
     };
     if pr.auto_complete.is_some() {
@@ -1526,6 +1805,13 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             badge(k, "Older", Tone::Info)
                 .key(format!("pr-history-badge-{}", pr.id))
                 .help("Loaded from older completed pull requests"),
+        );
+    }
+    if s.is_pr_followed(pr) {
+        title_row = title_row.child(
+            icon_el(&icons::BELL, 12.0, k.c.icon_accent)
+                .key(format!("pr-followed-marker-{}", pr.id))
+                .help("You follow this pull request"),
         );
     }
 
@@ -1718,7 +2004,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label("More pull request actions")
-                .help("Reject, publish, complete or set auto-complete for this pull request")
+                .help("Reject, publish, complete, copy or follow this pull request")
                 .on_press(move |s: &mut State| s.open_pr_row_menu(&pr_for_menu))
                 .build(k)
                 .focusable(false)
@@ -1885,6 +2171,13 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .child(pr_number(k, pr, copyable));
     if let Some(merge) = merge_badge(k, pr, copyable) {
         identity = identity.child(merge);
+    }
+    if s.is_pr_followed(pr) {
+        identity = identity.child(
+            icon_el(&icons::BELL, 12.0, k.c.icon_accent)
+                .key("pr-followed-marker-detail")
+                .help("You follow this pull request"),
+        );
     }
     identity = identity
         .child(el().grow(1.0))

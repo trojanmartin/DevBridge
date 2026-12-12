@@ -165,6 +165,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if !pr_nav_blocked(s) && ev.key == rune::Key::Escape && find::close_open(s, tx) {
             return true;
         }
+        // The saved-views popover is inline, not a modal overlay. Escape closes it even while its
+        // name field owns focus; the list shortcuts stay available otherwise.
+        if !pr_nav_blocked(s) && s.pr_presets_open && ev.key == rune::Key::Escape {
+            s.close_pr_presets();
+            tx.blur();
+            return true;
+        }
         // The diff workspace is not modal: global chords still work. File navigation owns
         // Alt+Up/Down even while the topbar filter or a comment field has focus, and Escape
         // must reach the workspace because the focused field would otherwise consume it.
@@ -879,7 +886,7 @@ fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
         if width < 240.0 {
             "Filter loaded PRs…"
         } else {
-            "Filter loaded PRs · author, branch…"
+            "Filter loaded PRs · #number, author…"
         }
     } else if width < 240.0 {
         "Filter…"
@@ -889,7 +896,7 @@ fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
     let Some(view) = &s.diff_view else {
         let help = if pull_requests {
             format!(
-                "Filters the pull requests already loaded on this page by title, author, repository, project, source branch or target branch · {} focuses this field · {} opens the command palette",
+                "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a PR number like #123 · {} focuses this field · {} opens the command palette",
                 shortcut_label("mod+f"),
                 shortcut_label("mod+k")
             )
@@ -1318,6 +1325,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.key == rune::Key::Escape {
             s.close_rail_repos();
         }
+        return true;
+    }
+
+    if s.pr_presets_open && ev.key == rune::Key::Escape {
+        s.close_pr_presets();
         return true;
     }
 

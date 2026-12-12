@@ -863,11 +863,14 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
     };
     let actions = super::prs::row_actions(s, pr);
     let busy = s.vote_busy(pr) || s.merge_busy(pr);
+    let rerun_busy = s.pr_checks.get(&pr.key()).is_some_and(|policies| {
+        policies
+            .iter()
+            .any(|policy| policy.can_rerun() && s.policy_rerun_busy(policy))
+    });
     let pr_number = format!("#{}", pr.id);
     let mut rows = col().w_full().gap(1.0);
-    let mut any = false;
     if actions.complete {
-        any = true;
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -886,7 +889,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         ));
     }
     if actions.auto_complete {
-        any = true;
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -905,7 +907,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         ));
     }
     if actions.cancel_auto_complete {
-        any = true;
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -924,7 +925,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         ));
     }
     if actions.publish {
-        any = true;
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -943,7 +943,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         ));
     }
     if actions.reject {
-        any = true;
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -961,12 +960,64 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             },
         ));
     }
-    if !any {
-        rows = rows.child(
-            text("No row actions apply to this pull request.")
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        );
+    if actions.rerun_checks {
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::REFRESH,
+            "Re-run failed checks",
+            "",
+            false,
+            rerun_busy,
+            false,
+            format!("pr-row-rerun-{}", pr.id),
+            "Re-run failed policy checks",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.rerun_cached_failed_policies(&target);
+            },
+        ));
+    }
+    {
+        // Copy and follow are app-local actions that always apply to the row owning this menu.
+        let target = pr.clone();
+        rows = rows.child(divider(k).my(3.0)).child(action_menu_item_tx(
+            k,
+            &icons::FILE,
+            "Copy as Markdown",
+            "",
+            false,
+            false,
+            false,
+            format!("pr-row-copy-markdown-{}", pr.id),
+            "Copy this pull request as Markdown for a handoff",
+            move |s: &mut State, tx: &mut rune::Tx| {
+                tx.copy(crate::pr_markdown::pr_markdown(&target));
+                s.close_pr_row_menu();
+                s.toast("Pull request copied as Markdown", false);
+            },
+        ));
+        let target = pr.clone();
+        let followed = s.is_pr_followed(pr);
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::BELL,
+            if followed { "Unfollow" } else { "Follow" },
+            "",
+            followed,
+            false,
+            false,
+            format!("pr-row-follow-{}", pr.id),
+            if followed {
+                "Stop following this pull request"
+            } else {
+                "Follow this pull request in the inbox"
+            },
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.toggle_pr_follow(&target);
+            },
+        ));
     }
     let body = col()
         .key("pr-row-menu-card")
@@ -1012,6 +1063,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
     let force_allowed = s.pr_can_force_complete(pr);
     let no_vote = my_vote.is_none() || my_vote == Some(0);
     let auto = pr.auto_complete.as_ref();
+    let followed = s.is_pr_followed(pr);
 
     let mut header = row()
         .w_full()
@@ -1201,6 +1253,48 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
             {
                 let pr = pr_for;
                 move |s: &mut State| s.open_pr_action(&pr, PrActionKind::Abandon)
+            },
+        ))
+        .child(divider(k).my(3.0))
+        .child(action_menu_item_tx(
+            k,
+            &icons::FILE,
+            "Copy as Markdown",
+            "",
+            false,
+            false,
+            false,
+            "pr-copy-markdown",
+            "Copy this pull request as Markdown for a handoff",
+            {
+                let pr = pr.clone();
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    tx.copy(crate::pr_markdown::pr_markdown(&pr));
+                    s.close_pr_action_menu();
+                    s.toast("Pull request copied as Markdown", false);
+                }
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::BELL,
+            if followed { "Unfollow" } else { "Follow" },
+            "",
+            followed,
+            false,
+            false,
+            "pr-follow",
+            if followed {
+                "Stop following this pull request in the inbox"
+            } else {
+                "Follow this pull request in the inbox"
+            },
+            {
+                let pr = pr.clone();
+                move |s: &mut State| {
+                    s.close_pr_action_menu();
+                    s.toggle_pr_follow(&pr);
+                }
             },
         ));
 

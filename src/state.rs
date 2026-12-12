@@ -75,6 +75,8 @@ pub const SIDEBAR_SPLITTER_WIDTH: f32 = 8.0;
 const COLLAPSED_PIPELINE_FOLDERS_PREF: &str = "collapsed_pipeline_folders";
 /// The saved "Only problems" preset. Stored separately so it survives a restart.
 const PIPELINE_ONLY_PROBLEMS_PREF: &str = "pipeline_only_problems";
+/// Named inbox view presets, serialized as one JSON array.
+const PR_FILTER_PRESETS_PREF: &str = "pr_filter_presets";
 /// A latest run is "recent" for the Pipelines filter when it queued within this window.
 const PIPELINE_RECENT_RUN_SECS: i64 = 24 * 60 * 60;
 /// Cached branch lists are a fetched detail, not workspace state, so they live in the cache table.
@@ -284,9 +286,10 @@ impl PrTab {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrView {
+    #[default]
     Open,
     Merged,
     Mine,
@@ -335,7 +338,8 @@ impl PrView {
 }
 
 /// Ordering for the global pull-request inbox. The default keeps the freshest activity first.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrSort {
     #[default]
     Updated,
@@ -385,7 +389,8 @@ impl PrSort {
 }
 
 /// How the global pull-request inbox groups its rows. Project grouping is the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PrGroup {
     #[default]
     Project,
@@ -423,6 +428,63 @@ impl PrGroup {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|group| group.id() == id)
     }
+}
+
+/// A named snapshot of the inbox's view, filters, sort and grouping. Saved presets live in one
+/// JSON pref so they survive a restart and are never fetched.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrFilterPreset {
+    pub name: String,
+    #[serde(default)]
+    pub view: PrView,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub sort: PrSort,
+    #[serde(default)]
+    pub group: PrGroup,
+}
+
+/// Most saved inbox views a user can keep.
+pub const PR_FILTER_PRESET_LIMIT: usize = 20;
+/// Longest saved inbox view name kept in the pref.
+pub const PR_FILTER_PRESET_NAME_MAX: usize = 60;
+
+/// Parse the saved-preset pref. Invalid JSON yields no presets; each parsed preset is
+/// normalized and deduplicated before it can reach the UI.
+pub(crate) fn parse_pr_filter_presets(payload: &str) -> Vec<PrFilterPreset> {
+    let presets = serde_json::from_str::<Vec<PrFilterPreset>>(payload).unwrap_or_default();
+    normalize_pr_filter_presets(presets)
+}
+
+/// Trim, clamp and deduplicate presets by case-insensitive name. This runs on load and on every
+/// save so a hand-edited pref can never grow past the limits.
+pub(crate) fn normalize_pr_filter_presets(presets: Vec<PrFilterPreset>) -> Vec<PrFilterPreset> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for mut preset in presets {
+        preset.name = preset
+            .name
+            .trim()
+            .chars()
+            .take(PR_FILTER_PRESET_NAME_MAX)
+            .collect::<String>();
+        if preset.name.is_empty() {
+            continue;
+        }
+        if !seen.insert(preset.name.to_lowercase()) {
+            continue;
+        }
+        out.push(preset);
+        if out.len() == PR_FILTER_PRESET_LIMIT {
+            break;
+        }
+    }
+    out
 }
 
 /// Whether an unread pull request has never been opened or changed since it was last opened.
@@ -3077,12 +3139,21 @@ pub struct State {
     pub pr_project: Option<String>,
     pub pr_repo: Option<String>,
     pub pr_author: Option<String>,
+    /// Restrict the global inbox to app-local followed pull requests. Cleared with the other
+    /// filters; it never changes the five predefined views.
+    pub pr_followed_only: bool,
     /// Search/open state for the global inbox's filter comboboxes. Transient.
     pub pr_project_filter: ComboboxState,
     pub pr_repo_filter: ComboboxState,
     pub pr_author_filter: ComboboxState,
     pub pr_sort_filter: ComboboxState,
     pub pr_group_filter: ComboboxState,
+    /// Named inbox view presets, persisted as one JSON pref.
+    pub pr_presets: Vec<PrFilterPreset>,
+    /// The inline saved-views popover. Transient.
+    pub pr_presets_open: bool,
+    /// Draft name for the next saved view. Transient.
+    pub pr_preset_name: TextEdit,
     /// The row the list cursor is on. It highlights and receives focus; `selected_pr` is the PR
     /// whose detail owns the page, and only activation (click or Enter) sets that.
     pub pr_cursor: Option<String>,
@@ -3093,6 +3164,9 @@ pub struct State {
     /// Policy checks cached from a previously loaded PR detail, keyed by `PullRequest::key()`.
     /// The inbox reads these for row readiness; it never loads them from render.
     pub pr_checks: HashMap<String, Vec<Policy>>,
+    /// App-local follow/watch markers keyed by `PullRequest::key()`. SQLite is the source of
+    /// truth; this set mirrors it for rendering and filtering.
+    pub followed_prs: HashSet<String>,
     /// Older completed PRs loaded lazily while the inbox is scrolled. Memory only.
     pub pr_inbox_history: PrInboxHistory,
     /// Whether the inbox has been scrolled far enough to arm automatic history loading. The page
@@ -3665,6 +3739,18 @@ impl State {
             .flatten()
             .and_then(|payload| serde_json::from_str::<HashMap<String, Vec<String>>>(&payload).ok())
             .unwrap_or_default();
+        let pr_presets = db
+            .pref(PR_FILTER_PRESETS_PREF)
+            .ok()
+            .flatten()
+            .map(|payload| parse_pr_filter_presets(&payload))
+            .unwrap_or_default();
+        let followed_prs: HashSet<String> = db
+            .load_followed_prs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| row.key())
+            .collect();
 
         let mut state = State {
             screen,
@@ -3712,16 +3798,21 @@ impl State {
             pr_project: None,
             pr_repo: None,
             pr_author: None,
+            pr_followed_only: false,
             pr_project_filter: ComboboxState::default(),
             pr_repo_filter: ComboboxState::default(),
             pr_author_filter: ComboboxState::default(),
             pr_sort_filter: ComboboxState::default(),
             pr_group_filter: ComboboxState::default(),
+            pr_presets,
+            pr_presets_open: false,
+            pr_preset_name: TextEdit::default(),
             pr_cursor: None,
             pr_row_menu: None,
             selected_pr: None,
             pr_detail: None,
             pr_checks: HashMap::new(),
+            followed_prs,
             pr_inbox_history: PrInboxHistory::default(),
             pr_inbox_scrolled: false,
             dashboard_checks: HashMap::new(),
@@ -6160,6 +6251,7 @@ impl State {
         self.pr_project = None;
         self.pr_repo = None;
         self.pr_author = None;
+        self.pr_followed_only = false;
         self.pr_project_filter.close();
         self.pr_repo_filter.close();
         self.pr_author_filter.close();
@@ -6173,6 +6265,150 @@ impl State {
         self.request_focus(FocusTarget::PrList);
     }
 
+    /// Toggle the inbox's **Following** chip. This is a local filter over cached rows.
+    pub fn toggle_pr_followed_filter(&mut self) {
+        self.pr_followed_only = !self.pr_followed_only;
+        self.disarm_pr_inbox_auto_load();
+    }
+
+    /// Whether this pull request carries an app-local follow marker.
+    pub fn is_pr_followed(&self, pr: &PullRequest) -> bool {
+        self.followed_prs.contains(&pr.key())
+    }
+
+    /// Flip the app-local follow marker for one pull request and persist it. This is an explicit
+    /// user action; it never writes to Azure DevOps.
+    pub fn toggle_pr_follow(&mut self, pr: &PullRequest) {
+        let key = pr.key();
+        let follow = !self.followed_prs.contains(&key);
+        if self
+            .db
+            .set_pr_followed(&pr.org_url, &pr.project, pr.id, follow)
+            .is_err()
+        {
+            self.toast("Could not update the followed pull request.", true);
+            return;
+        }
+        if follow {
+            self.followed_prs.insert(key);
+            self.toast(format!("Following #{}", pr.id), false);
+        } else {
+            self.followed_prs.remove(&key);
+            self.toast(format!("Stopped following #{}", pr.id), false);
+        }
+    }
+
+    /// Open the inline saved-views popover with an empty name field.
+    pub fn open_pr_presets(&mut self) {
+        self.pr_preset_name = TextEdit::default();
+        self.pr_presets_open = true;
+    }
+
+    pub fn close_pr_presets(&mut self) {
+        self.pr_presets_open = false;
+    }
+
+    /// The **Views** trigger: one press opens, the next closes.
+    pub fn toggle_pr_presets(&mut self) {
+        if self.pr_presets_open {
+            self.close_pr_presets();
+        } else {
+            self.open_pr_presets();
+        }
+    }
+
+    /// Whether a saved preset exactly describes the current view, filters, sort and grouping.
+    pub fn pr_preset_matches(&self, preset: &PrFilterPreset) -> bool {
+        self.pr_view == preset.view
+            && self.pr_project == preset.project
+            && self.pr_repo == preset.repo
+            && self.pr_author == preset.author
+            && self.pr_sort == preset.sort
+            && self.pr_group == preset.group
+    }
+
+    /// Save the current inbox view under the typed name. Duplicate names are ignored and the
+    /// list is capped; both limits are re-applied before the one JSON pref is written.
+    pub fn save_pr_preset(&mut self) {
+        let name: String = self
+            .pr_preset_name
+            .text
+            .trim()
+            .chars()
+            .take(PR_FILTER_PRESET_NAME_MAX)
+            .collect();
+        if name.is_empty() {
+            return;
+        }
+        let duplicate = self
+            .pr_presets
+            .iter()
+            .any(|preset| preset.name.to_lowercase() == name.to_lowercase());
+        if duplicate {
+            self.toast("A saved view with that name already exists.", true);
+            return;
+        }
+        if self.pr_presets.len() >= PR_FILTER_PRESET_LIMIT {
+            self.toast(
+                format!("You can save up to {PR_FILTER_PRESET_LIMIT} views."),
+                true,
+            );
+            return;
+        }
+        self.pr_presets.push(PrFilterPreset {
+            name,
+            view: self.pr_view,
+            project: self.pr_project.clone(),
+            repo: self.pr_repo.clone(),
+            author: self.pr_author.clone(),
+            sort: self.pr_sort,
+            group: self.pr_group,
+        });
+        self.pr_presets = normalize_pr_filter_presets(std::mem::take(&mut self.pr_presets));
+        self.persist_pr_presets();
+        self.pr_preset_name = TextEdit::default();
+        self.close_pr_presets();
+    }
+
+    /// Apply a saved view. This only changes local filter state, closes the panel and resets the
+    /// list cursor; it never starts a fetch or a history page.
+    pub fn apply_pr_preset(&mut self, index: usize) {
+        let Some(preset) = self.pr_presets.get(index).cloned() else {
+            return;
+        };
+        self.pr_view = preset.view;
+        self.pr_project = preset.project;
+        self.pr_repo = preset.repo;
+        self.pr_author = preset.author;
+        self.pr_sort = preset.sort;
+        self.pr_group = preset.group;
+        self.pr_followed_only = false;
+        self.pr_project_filter.close();
+        self.pr_repo_filter.close();
+        self.pr_author_filter.close();
+        self.pr_sort_filter.close();
+        self.pr_group_filter.close();
+        self.pr_cursor = None;
+        self.disarm_pr_inbox_auto_load();
+        self.close_pr_presets();
+        self.request_focus(FocusTarget::PrList);
+    }
+
+    /// Delete one saved view and persist the remaining list.
+    pub fn delete_pr_preset(&mut self, index: usize) {
+        if index >= self.pr_presets.len() {
+            return;
+        }
+        self.pr_presets.remove(index);
+        self.persist_pr_presets();
+        self.close_pr_presets();
+    }
+
+    fn persist_pr_presets(&mut self) {
+        let payload = serde_json::to_string(&self.pr_presets).unwrap_or_default();
+        let _ = self.db.set_pref(PR_FILTER_PRESETS_PREF, &payload);
+    }
+
     /// Whether a text field owns focus, so list navigation should move the cursor without
     /// stealing focus back from the page filter or an open combobox search.
     pub fn pr_navigation_field_focused(&self) -> bool {
@@ -6182,6 +6418,7 @@ impl State {
             || self.pr_author_filter.search().focused
             || self.pr_sort_filter.search().focused
             || self.pr_group_filter.search().focused
+            || self.pr_preset_name.focused
     }
 
     /// Remember which row the keyboard cursor is on. This never opens detail or starts work.
@@ -10865,8 +11102,20 @@ impl State {
         else {
             return;
         };
-        let failed: Vec<Policy> = detail
-            .policies
+        let policies = detail.policies.clone();
+        self.requeue_failed_policies(pr, &policies);
+    }
+
+    /// Requeue the failed checks cached for an inbox row. The row menu only offers this when
+    /// [`crate::ui::prs::RowActions::rerun_checks`] found a failed evaluation; no detail read is
+    /// started and nothing is fetched to decide eligibility.
+    pub fn rerun_cached_failed_policies(&mut self, pr: &PullRequest) {
+        let policies = self.pr_checks.get(&pr.key()).cloned().unwrap_or_default();
+        self.requeue_failed_policies(pr, &policies);
+    }
+
+    fn requeue_failed_policies(&mut self, pr: &PullRequest, policies: &[Policy]) {
+        let failed: Vec<Policy> = policies
             .iter()
             .filter(|policy| policy.can_rerun())
             .cloned()
@@ -24644,6 +24893,109 @@ parameters:
         assert_eq!(
             state.db.pref(UPDATE_AUTO_CHECK_PREF).unwrap().as_deref(),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn saved_inbox_views_parse_tolerantly_and_stay_bounded() {
+        assert!(parse_pr_filter_presets("not json").is_empty());
+        assert!(parse_pr_filter_presets("{}").is_empty());
+
+        let deduped = normalize_pr_filter_presets(vec![
+            PrFilterPreset {
+                name: "  My review queue  ".into(),
+                ..PrFilterPreset::default()
+            },
+            PrFilterPreset {
+                name: "my REVIEW queue".into(),
+                ..PrFilterPreset::default()
+            },
+            PrFilterPreset {
+                name: "   ".into(),
+                ..PrFilterPreset::default()
+            },
+            PrFilterPreset {
+                name: "x".repeat(100),
+                ..PrFilterPreset::default()
+            },
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].name, "My review queue");
+        assert_eq!(deduped[1].name.chars().count(), PR_FILTER_PRESET_NAME_MAX);
+
+        let many: Vec<PrFilterPreset> = (0..PR_FILTER_PRESET_LIMIT + 5)
+            .map(|index| PrFilterPreset {
+                name: format!("View {index}"),
+                ..PrFilterPreset::default()
+            })
+            .collect();
+        let payload = serde_json::to_string(&many).unwrap();
+        let parsed = parse_pr_filter_presets(&payload);
+        assert_eq!(parsed.len(), PR_FILTER_PRESET_LIMIT);
+        assert_eq!(parsed[0].name, "View 0");
+    }
+
+    #[test]
+    fn saved_inbox_views_save_apply_delete_and_persist_without_history_work() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        state.pr_view = PrView::Merged;
+        state.pr_project = Some("https://dev.azure.com/contoso|Platform".into());
+        state.pr_repo = Some("Catalog".into());
+        state.pr_author = Some("alex@contoso.com".into());
+        state.pr_sort = PrSort::Title;
+        state.pr_group = PrGroup::None;
+        state.pr_preset_name = TextEdit::new("  Review queue  ");
+        let in_flight = state.sync.in_flight;
+        state.save_pr_preset();
+
+        assert_eq!(state.pr_presets.len(), 1);
+        assert_eq!(state.pr_presets[0].name, "Review queue");
+        assert!(!state.pr_presets_open);
+        assert!(state.pr_preset_name.text.is_empty());
+        assert!(
+            state
+                .db
+                .pref(PR_FILTER_PRESETS_PREF)
+                .unwrap()
+                .is_some_and(|payload| payload.contains("Review queue"))
+        );
+
+        state.pr_view = PrView::Open;
+        state.pr_project = None;
+        state.pr_repo = None;
+        state.pr_author = None;
+        state.pr_sort = PrSort::Updated;
+        state.pr_group = PrGroup::Project;
+        state.pr_cursor = Some("stale".into());
+        state.open_pr_presets();
+        state.apply_pr_preset(0);
+
+        assert_eq!(state.pr_view, PrView::Merged);
+        assert_eq!(
+            state.pr_project.as_deref(),
+            Some("https://dev.azure.com/contoso|Platform")
+        );
+        assert_eq!(state.pr_repo.as_deref(), Some("Catalog"));
+        assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(state.pr_sort, PrSort::Title);
+        assert_eq!(state.pr_group, PrGroup::None);
+        assert!(state.pr_cursor.is_none());
+        assert!(!state.pr_presets_open);
+        assert_eq!(state.sync.in_flight, in_flight);
+        assert!(!state.pr_inbox_history.loading);
+
+        state.pr_preset_name = TextEdit::new("review QUEUE");
+        state.save_pr_preset();
+        assert_eq!(state.pr_presets.len(), 1, "duplicate names are ignored");
+
+        state.open_pr_presets();
+        state.delete_pr_preset(0);
+        assert!(state.pr_presets.is_empty());
+        assert!(!state.pr_presets_open);
+        assert_eq!(
+            state.db.pref(PR_FILTER_PRESETS_PREF).unwrap().as_deref(),
+            Some("[]")
         );
     }
 }

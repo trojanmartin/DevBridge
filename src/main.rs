@@ -19,6 +19,7 @@ mod icons;
 mod jira;
 mod model;
 mod pat;
+mod pr_markdown;
 mod pr_title;
 mod release_tracker;
 mod state;
@@ -19906,6 +19907,74 @@ mod tests {
     }
 
     #[test]
+    fn pr_inbox_page_filter_matches_a_pull_request_number() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.state.shared.drain();
+            let in_flight = runtime.state.sync.in_flight;
+            let target = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .find(|pr| pr.id == 31_931)
+                .cloned()
+                .expect("fixture pull request");
+
+            for query in ["31931".to_string(), "#31931".to_string()] {
+                runtime.update(|s, _| s.search = rune::TextEdit::new(query.clone()));
+                runtime.frame(1.0 / 60.0);
+                let visible = ui::prs::visible_prs(&runtime.state);
+                assert_eq!(visible.len(), 1, "{size:?} {query}");
+                assert_eq!(visible[0].id, 31_931, "{size:?} {query}");
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} a number filter starts no worker work"
+                );
+                assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+                assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
+            }
+
+            // A prefix is an id lookup too, so it must not match 31931 by title or branch.
+            runtime.update(|s, _| s.search = rune::TextEdit::new("3193"));
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                ui::prs::visible_prs(&runtime.state).is_empty(),
+                "{size:?} 3193 does not match 31931"
+            );
+
+            // Text queries keep the existing field matching.
+            runtime.update(|s, _| s.search = rune::TextEdit::new("gateway"));
+            runtime.frame(1.0 / 60.0);
+            let visible = ui::prs::visible_prs(&runtime.state);
+            assert!(
+                visible.iter().any(|pr| pr.id == 31_931),
+                "{size:?} text still matches title/branch fields"
+            );
+
+            // The number shorthand never bypasses the repository sync selection.
+            runtime.update(|s, _| {
+                s.search = rune::TextEdit::new("#31931");
+                s.repo_selection.insert(
+                    target.org_url.clone(),
+                    std::collections::HashMap::from([(
+                        target.project.clone(),
+                        vec!["Catalog".to_string()],
+                    )]),
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                ui::prs::visible_prs(&runtime.state).is_empty(),
+                "{size:?} an excluded repository stays hidden"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} repo-allowed filtering stays local"
+            );
+        }
+    }
+
+    #[test]
     fn pr_create_form_applies_a_template_hint_and_never_starts_network_work_on_render() {
         let mut state = State::init();
         fixtures::pr_create(&mut state);
@@ -19949,5 +20018,354 @@ mod tests {
             submit[1] + submit[3] <= 680.5,
             "the create action stays inside the minimum window: {submit:?}"
         );
+    }
+
+    #[test]
+    fn pr_copy_as_markdown_renders_in_both_menus_and_copies_cached_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            let id = 31_931;
+            let row_key = pr_row_key(&runtime.state, "Platform", id);
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &format!("pr-row-more-{id}"));
+            let copy_key = format!("pr-row-copy-markdown-{id}");
+            assert!(runtime.find(&copy_key).is_some(), "{size:?}");
+            click(&mut runtime, &copy_key);
+            let copied = clipboard
+                .text()
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            assert!(
+                copied.starts_with("#31931 fix: PROJ-41053"),
+                "{size:?} {copied}"
+            );
+            assert!(
+                copied.contains("Platform / GatewayApi · Alex Morgan"),
+                "{size:?}"
+            );
+            assert!(
+                copied.contains("**Status:** Active · Mergeable"),
+                "{size:?}"
+            );
+            assert!(copied.contains("pullrequest/31931"), "{size:?}");
+            assert!(runtime.state.pr_row_menu.is_none(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.text.contains("copied as Markdown")),
+                "{size:?}"
+            );
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+        }
+
+        let mut runtime = render(fixtures::pr_detail);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        click(&mut runtime, "pr-action-menu");
+        assert!(runtime.find("pr-copy-markdown").is_some());
+        runtime.update(|_, tx| tx.scroll_into_view("pr-copy-markdown"));
+        settle(&mut runtime);
+        click(&mut runtime, "pr-copy-markdown");
+        let copied = clipboard
+            .text()
+            .map(|text| text.to_string())
+            .unwrap_or_default();
+        assert!(copied.starts_with("#31915 feat: PROJ-41851"), "{copied}");
+        assert!(runtime.state.pr_action_menu.is_none());
+    }
+
+    #[test]
+    fn pr_saved_views_panel_saves_applies_deletes_and_fits_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let platform = project_key(&runtime.state, "Platform");
+            runtime.update(|s, _| {
+                s.pr_view = state::PrView::Merged;
+                s.pr_project = Some(platform);
+                s.pr_sort = state::PrSort::Title;
+                s.pr_group = state::PrGroup::None;
+            });
+            runtime.frame(1.0 / 60.0);
+            runtime.state.shared.drain();
+
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            assert!(runtime.find("pr-preset-empty").is_some(), "{size:?}");
+            assert!(disabled(&runtime, "pr-preset-save"), "{size:?}");
+            let rect = keyed_rect(&runtime, "pr-presets-panel");
+            assert!(rect[0] >= 0.0, "{size:?} panel starts on screen: {rect:?}");
+            assert!(
+                rect[0] + rect[2] <= size.0,
+                "{size:?} panel fits horizontally: {rect:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} opening the panel starts no work"
+            );
+
+            click(&mut runtime, "pr-preset-name");
+            type_text(&mut runtime, "Review queue");
+            assert!(!disabled(&runtime, "pr-preset-save"), "{size:?}");
+            click(&mut runtime, "pr-preset-save");
+            assert!(runtime.state.pr_presets.len() == 1, "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .is_some_and(|payload| payload.contains("Review queue")),
+                "{size:?} the preset is persisted"
+            );
+
+            runtime.update(|s, _| {
+                s.pr_view = state::PrView::Open;
+                s.pr_project = None;
+                s.pr_sort = state::PrSort::Updated;
+                s.pr_group = state::PrGroup::Project;
+                s.pr_cursor = Some("stale".into());
+            });
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-preset-0").is_some(), "{size:?}");
+            click(&mut runtime, "pr-preset-0");
+            assert_eq!(runtime.state.pr_view, state::PrView::Merged, "{size:?}");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Title, "{size:?}");
+            assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
+            assert!(runtime.state.pr_project.is_some(), "{size:?}");
+            assert_ne!(
+                runtime.state.pr_cursor.as_deref(),
+                Some("stale"),
+                "{size:?} applying a view resets the list cursor"
+            );
+            assert!(!runtime.state.pr_presets_open, "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
+
+            // A case-insensitive duplicate is refused, not appended.
+            click(&mut runtime, "pr-preset-trigger");
+            click(&mut runtime, "pr-preset-name");
+            type_text(&mut runtime, "REVIEW QUEUE");
+            click(&mut runtime, "pr-preset-save");
+            assert_eq!(runtime.state.pr_presets.len(), 1, "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(!runtime.state.pr_presets_open, "{size:?} Escape closes");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+
+            click(&mut runtime, "pr-preset-trigger");
+            click(&mut runtime, "pr-preset-delete-0");
+            assert!(runtime.state.pr_presets.is_empty(), "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .as_deref(),
+                Some("[]"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} saved views start no worker work"
+            );
+            assert_eq!(runtime.state.selected_pr, None, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_row_rerun_checks_requires_a_cached_failed_evaluation() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let pr = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .find(|row| row.id == 31_931)
+                .cloned()
+                .expect("fixture pull request");
+            let row_key = pr_row_key(&runtime.state, "Platform", pr.id);
+            let rerun_key = format!("pr-row-rerun-{}", pr.id);
+            assert!(!ui::prs::row_actions(&runtime.state, &pr).rerun_checks);
+
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
+            assert!(runtime.find(&rerun_key).is_none(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+
+            runtime.update(|s, _| {
+                s.pr_checks.insert(
+                    pr.key(),
+                    vec![
+                        crate::model::Policy {
+                            name: "Build · Gateway".into(),
+                            kind: "Build".into(),
+                            status: "approved".into(),
+                            blocking: true,
+                            evaluation_id: "eval-approved".into(),
+                            ..crate::model::Policy::default()
+                        },
+                        crate::model::Policy {
+                            name: "Build · Gateway failures".into(),
+                            kind: "Build".into(),
+                            status: "rejected".into(),
+                            blocking: true,
+                            evaluation_id: "eval-gateway".into(),
+                            ..crate::model::Policy::default()
+                        },
+                    ],
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            let actions = ui::prs::row_actions(&runtime.state, &pr);
+            assert!(actions.rerun_checks, "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} eligibility is decided from the cache"
+            );
+
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
+            assert!(runtime.find(&rerun_key).is_some(), "{size:?}");
+            click(&mut runtime, &rerun_key);
+            assert!(runtime.state.pr_row_menu.is_none(), "{size:?}");
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .policy_rerun_errors
+                    .contains_key("eval-gateway"),
+                "{size:?} the explicit requeue path ran"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.error && toast.text.contains("provider")),
+                "{size:?}"
+            );
+            assert!(
+                !runtime
+                    .state
+                    .policy_rerun_errors
+                    .contains_key("eval-approved"),
+                "{size:?} only failed evaluations are requeued"
+            );
+
+            // A passing evaluation never exposes the action.
+            runtime.update(|s, _| {
+                s.toast = None;
+                s.policy_rerun_errors.clear();
+                s.pr_checks.insert(
+                    pr.key(),
+                    vec![crate::model::Policy {
+                        status: "approved".into(),
+                        evaluation_id: "eval-approved".into(),
+                        ..crate::model::Policy::default()
+                    }],
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(!ui::prs::row_actions(&runtime.state, &pr).rerun_checks);
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
+            assert!(runtime.find(&rerun_key).is_none(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} rendering requeue eligibility starts no work"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+        }
+    }
+
+    #[test]
+    fn pr_following_filter_markers_and_clear_all_are_app_local() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let pr = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .find(|row| row.id == 31_931)
+                .cloned()
+                .expect("fixture pull request");
+            let marker = format!("pr-followed-marker-{}", pr.id);
+            assert!(
+                runtime.find("pr-filter-chip-following").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.find(&marker).is_none(), "{size:?}");
+
+            runtime.update(|s, _| s.toggle_pr_follow(&pr));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.is_pr_followed(&pr), "{size:?}");
+            assert!(runtime.find(&marker).is_some(), "{size:?}");
+            assert_eq!(
+                runtime.state.db.load_followed_prs().unwrap().len(),
+                1,
+                "{size:?}"
+            );
+
+            click(&mut runtime, "pr-filter-chip-following");
+            assert!(runtime.state.pr_followed_only, "{size:?}");
+            let visible = ui::prs::visible_prs(&runtime.state);
+            assert!(!visible.is_empty(), "{size:?}");
+            assert!(
+                visible.iter().all(|row| runtime.state.is_pr_followed(row)),
+                "{size:?} only followed rows remain"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} following filters locally"
+            );
+
+            runtime.update(|s, _| s.pr_author = Some("nobody@example.com".into()));
+            runtime.frame(1.0 / 60.0);
+            assert!(ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-chip-following").is_some(),
+                "{size:?} the chip survives an empty result"
+            );
+            assert!(
+                runtime.find("pr-followed-empty-clear").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
+
+            click(&mut runtime, "pr-filter-clear-all");
+            assert!(!runtime.state.pr_followed_only, "{size:?}");
+            assert!(runtime.state.pr_author.is_none(), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-chip-following").is_some(),
+                "{size:?}"
+            );
+            assert!(!ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
+        }
+
+        let mut runtime = render(fixtures::pr_detail);
+        let pr = runtime
+            .state
+            .selected_pr_ref()
+            .cloned()
+            .expect("fixture PR");
+        runtime.update(|s, _| s.toggle_pr_follow(&pr));
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("pr-followed-marker-detail").is_some());
+        click(&mut runtime, "pr-action-menu");
+        assert!(runtime.find("pr-follow").is_some());
+        runtime.update(|_, tx| tx.scroll_into_view("pr-follow"));
+        settle(&mut runtime);
+        click(&mut runtime, "pr-follow");
+        assert!(!runtime.state.is_pr_followed(&pr));
+        assert!(runtime.state.pr_action_menu.is_none());
+        assert!(runtime.state.db.load_followed_prs().unwrap().is_empty());
     }
 }

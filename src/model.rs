@@ -447,6 +447,22 @@ impl PrSeen {
     }
 }
 
+/// An app-local follow/watch marker for one pull request. Keyed like [`PullRequest::key`] so the
+/// inbox can match cached rows without another lookup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowedPr {
+    pub org_url: String,
+    pub project: String,
+    pub pr_id: i64,
+    pub followed_at: String,
+}
+
+impl FollowedPr {
+    pub fn key(&self) -> String {
+        format!("{}|{}|{}", self.org_url, self.project, self.pr_id)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Pipeline {
     pub org_url: String,

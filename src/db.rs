@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Favorite, Org, PrSeen, Project, Recent, Snapshot, now_iso};
+use crate::model::{Favorite, FollowedPr, Org, PrSeen, Project, Recent, Snapshot, now_iso};
 
 pub struct Store {
     conn: Connection,
@@ -116,6 +116,13 @@ impl Store {
                 seen_at TEXT NOT NULL,
                 PRIMARY KEY (org_url, project, pr_id)
             );
+            CREATE TABLE IF NOT EXISTS pr_followed (
+                org_url TEXT NOT NULL,
+                project TEXT NOT NULL,
+                pr_id INTEGER NOT NULL,
+                followed_at TEXT NOT NULL,
+                PRIMARY KEY (org_url, project, pr_id)
+            );
             CREATE TABLE IF NOT EXISTS prefs (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -127,7 +134,7 @@ impl Store {
             );
             "#,
         )?;
-        self.conn.pragma_update(None, "user_version", 1)?;
+        self.conn.pragma_update(None, "user_version", 2)?;
         Ok(())
     }
 
@@ -161,6 +168,8 @@ impl Store {
         self.conn
             .execute("DELETE FROM recents WHERE org_url = ?1", params![url])?;
         self.delete_pr_seen(url)?;
+        self.conn
+            .execute("DELETE FROM pr_followed WHERE org_url = ?1", params![url])?;
         self.conn.execute(
             "DELETE FROM cache WHERE key LIKE ?1",
             params![format!("{url}|%")],
@@ -372,6 +381,55 @@ impl Store {
     pub fn delete_pr_seen(&mut self, org_url: &str) -> rusqlite::Result<()> {
         self.conn
             .execute("DELETE FROM pr_seen WHERE org_url = ?1", params![org_url])?;
+        Ok(())
+    }
+
+    pub fn load_followed_prs(&self) -> rusqlite::Result<Vec<FollowedPr>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT org_url, project, pr_id, followed_at FROM pr_followed ORDER BY followed_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FollowedPr {
+                org_url: row.get(0)?,
+                project: row.get(1)?,
+                pr_id: row.get(2)?,
+                followed_at: row.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Add or remove one app-local follow marker. This never touches Azure DevOps.
+    pub fn set_pr_followed(
+        &mut self,
+        org_url: &str,
+        project: &str,
+        pr_id: i64,
+        followed: bool,
+    ) -> rusqlite::Result<()> {
+        if followed {
+            self.conn.execute(
+                "INSERT INTO pr_followed (org_url, project, pr_id, followed_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(org_url, project, pr_id) DO NOTHING",
+                params![org_url, project, pr_id, now_iso()],
+            )?;
+        } else {
+            self.delete_pr_followed(org_url, project, pr_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_pr_followed(
+        &mut self,
+        org_url: &str,
+        project: &str,
+        pr_id: i64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM pr_followed WHERE org_url = ?1 AND project = ?2 AND pr_id = ?3",
+            params![org_url, project, pr_id],
+        )?;
         Ok(())
     }
 
@@ -667,6 +725,47 @@ mod tests {
 
         store.delete_org(&org().url).unwrap();
         assert!(store.load_pr_seen().unwrap().is_empty());
+    }
+
+    #[test]
+    fn followed_prs_round_trip_and_follow_org_removal() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.save_org(&org()).unwrap();
+        assert!(store.load_followed_prs().unwrap().is_empty());
+
+        store
+            .set_pr_followed(&org().url, "Alpha", 31_915, true)
+            .unwrap();
+        store
+            .set_pr_followed(&org().url, "Alpha", 31_931, true)
+            .unwrap();
+        let rows = store.load_followed_prs().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|row| row.key() == "https://dev.azure.com/contoso|Alpha|31931")
+        );
+
+        // Following twice is idempotent instead of adding a duplicate row.
+        store
+            .set_pr_followed(&org().url, "Alpha", 31_915, true)
+            .unwrap();
+        assert_eq!(store.load_followed_prs().unwrap().len(), 2);
+
+        store
+            .set_pr_followed(&org().url, "Alpha", 31_915, false)
+            .unwrap();
+        assert_eq!(store.load_followed_prs().unwrap().len(), 1);
+        store
+            .delete_pr_followed(&org().url, "Alpha", 31_931)
+            .unwrap();
+        assert!(store.load_followed_prs().unwrap().is_empty());
+
+        store
+            .set_pr_followed(&org().url, "Alpha", 31_915, true)
+            .unwrap();
+        store.delete_org(&org().url).unwrap();
+        assert!(store.load_followed_prs().unwrap().is_empty());
     }
 
     #[test]
