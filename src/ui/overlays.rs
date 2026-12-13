@@ -2469,191 +2469,141 @@ fn pr_create_branch_field(
     block.child(footer)
 }
 
-/// A selected reviewer as a compact removable chip. The whole chip removes the reviewer, and the
-/// trailing × makes that affordance visible.
-fn pr_create_reviewer_chip(k: &Kit, reviewer: &crate::model::IdentityRef) -> El {
-    let name = if reviewer.display_name.trim().is_empty() {
-        reviewer.unique_name.clone()
-    } else {
-        reviewer.display_name.clone()
-    };
-    let id = reviewer.id.clone();
-    let help = format!("Remove {name} from the reviewers");
-    k.interactive(
-        row()
-            .h(24.0)
-            .px(8.0)
-            .gap(5.0)
-            .center()
-            .radius(12.0)
-            .border(1.0, k.c.border_base)
-            .fill(k.c.layer_02)
-            .child(
-                text(name.clone())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .max_w(180.0),
-            )
-            .child(icon(&icons::CLOSE, 9.0).color(k.c.icon_muted)),
-    )
-    .help(help)
-    .key(format!("pr-create-reviewer-chip-{id}"))
-    .label(name)
-    .on_press(move |s: &mut State| s.remove_pr_create_reviewer(&id))
-}
-
-/// One inline reviewer search result. Pressing the row adds the identity to the form; nothing is
-/// sent until the pull request is created.
-fn pr_create_reviewer_result(k: &Kit, identity: &crate::model::IdentityRef) -> El {
-    let name = if identity.display_name.trim().is_empty() {
-        identity.unique_name.clone()
-    } else {
-        identity.display_name.clone()
-    };
-    let id = identity.id.clone();
-    k.interactive(
-        row()
-            .w_full()
-            .gap(8.0)
-            .py(4.0)
-            .px(6.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .child(avatar(
-                k,
-                crate::model::initials(if identity.display_name.is_empty() {
-                    &identity.unique_name
-                } else {
-                    &identity.display_name
-                }),
-                18.0,
-                Tone::Accent,
-            ))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(0.0)
-                    .child(
-                        text(name.clone())
-                            .font(k.ty.ui)
-                            .color(k.c.text_base)
-                            .truncate(),
-                    )
-                    .child(
-                        text(identity.unique_name.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .truncate(),
-                    ),
-            )
-            .child(icon(&icons::PLUS, 12.0).color(k.c.text_faint)),
-    )
-    .help(format!("Add {name} as a reviewer"))
-    .key(format!("pr-create-reviewer-result-{id}"))
-    .label(format!("Add {name} as a reviewer"))
-    .on_press(move |s: &mut State| {
-        if let Some(form) = s.pr_create.as_ref()
-            && let Some(identity) = form
-                .reviewer_results
-                .iter()
-                .find(|identity| identity.id == id)
-        {
-            let identity = identity.clone();
-            s.add_pr_create_reviewer(&identity);
-        }
-    })
-}
-
-/// The form's reviewer picker: selected chips, one bounded search and at most five result rows.
-/// Typing is the only trigger; render never searches.
-fn pr_create_reviewers_field(k: &Kit, form: &crate::state::PrCreateForm) -> El {
+/// The form's reviewer picker: a multi-select combobox over the bounded identity lookup. Only
+/// cached lookup results become options, selected reviewers render as removable chips, and
+/// Backspace on an empty search removes the last chip. Render never searches; typing is the only
+/// trigger and replies for an older request never replace newer results.
+fn pr_create_reviewers_field(
+    k: &Kit,
+    form: &crate::state::PrCreateForm,
+    popover_layers: &mut Vec<El>,
+) -> El {
     let busy = form.busy;
-    let mut block = col().w_full().gap(6.0).key("pr-create-reviewers");
-    if !form.reviewers.is_empty() {
-        let mut chips = row()
-            .w_full()
-            .gap(6.0)
-            .flex_wrap()
-            .layer_opacity(if busy { 0.5 } else { 1.0 })
-            .key("pr-create-reviewer-chips");
-        for reviewer in &form.reviewers {
-            chips = chips.child(pr_create_reviewer_chip(k, reviewer));
-        }
-        block = block.child(chips);
-    }
-    block = block.child(
-        TextInput::new(&form.reviewer_query)
-            .label("Search people")
-            .placeholder("Search people…")
-            .leading_icon(&icons::SEARCH)
-            .clear_button()
-            .width(None)
-            .disabled(busy)
-            .on_edit(|s: &mut State| &mut s.pr_create.as_mut().expect("create form").reviewer_query)
-            .on_change(|s: &mut State, _: &mut rune::Tx| s.search_pr_create_reviewers())
-            .on_action(|s: &mut State, _: &mut rune::Tx| s.clear_pr_create_reviewer_search())
-            .build(k)
-            .key("pr-create-reviewer-search"),
-    );
-    if form.reviewer_lookup_busy {
-        block = block.child(
-            row()
-                .w_full()
-                .gap(7.0)
-                .center_y()
-                .key("pr-create-reviewer-loading")
-                .child(Spinner::new().size(11.0).build(k))
-                .child(
-                    text("Searching people…")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
-        );
-    } else if let Some(error) = &form.reviewer_lookup_error {
-        block = block.child(
+    let at_limit = form.reviewers.len() >= crate::model::MAX_PR_REVIEWERS;
+    let selected: Vec<String> = form
+        .reviewers
+        .iter()
+        .map(|reviewer| reviewer.id.clone())
+        .collect();
+    let labels: Vec<String> = form
+        .reviewers
+        .iter()
+        .map(|reviewer| {
+            if reviewer.display_name.trim().is_empty() {
+                reviewer.unique_name.clone()
+            } else {
+                reviewer.display_name.clone()
+            }
+        })
+        .collect();
+    let options: Vec<ComboboxOption> = form
+        .reviewer_results
+        .iter()
+        .filter(|identity| !selected.iter().any(|id| id == &identity.id))
+        .map(|identity| {
+            let name = if identity.display_name.trim().is_empty() {
+                identity.unique_name.clone()
+            } else {
+                identity.display_name.clone()
+            };
+            let mut option = ComboboxOption::new(identity.id.clone(), name);
+            option.detail = identity.unique_name.clone();
+            option.disabled = at_limit || identity.id.trim().is_empty();
+            option
+        })
+        .collect();
+    let mut field = col().w_full().gap(6.0).key("pr-create-reviewers");
+    let picker = Combobox::new(
+        "pr-create-reviewer",
+        &form.reviewer_picker,
+        &options,
+        |s: &mut State| &mut s.pr_create.as_mut().expect("create form").reviewer_picker,
+    )
+    .label("Reviewers")
+    .placeholder("Search people…")
+    .search_placeholder("Search people…")
+    .search_label("Search people")
+    .empty_message(if form.reviewer_lookup_busy {
+        "Searching people…"
+    } else {
+        "No matching people."
+    })
+    .multiple(true)
+    .selected(selected)
+    .selected_labels(labels)
+    .fill()
+    .max_height(200.0)
+    .disabled(busy)
+    .on_search_change(|s: &mut State, query: &str, _: &mut rune::Tx| {
+        s.search_pr_create_reviewers_query(query);
+    })
+    .on_choose(|s: &mut State, id: &str, _: &mut rune::Tx| {
+        s.add_pr_create_reviewer_by_id(id);
+    })
+    .on_remove(|s: &mut State, id: &str, _: &mut rune::Tx| {
+        s.remove_pr_create_reviewer(id);
+    })
+    .footer(reviewer_picker_footer(k, form, at_limit));
+    field = field.child(picker.build(k, popover_layers));
+    if let Some(error) = &form.reviewer_lookup_error {
+        // The popover carries its own status; keep one quiet line on the form for a failed
+        // provider that would otherwise only be visible while the picker is open.
+        field = field.child(
             text(error.clone())
                 .font(k.ty.small)
                 .color(k.c.warning.fg)
                 .wrap()
                 .key("pr-create-reviewer-error"),
         );
-    } else {
-        // Already-selected identities never appear again, and the row list stays at five.
-        let results: Vec<&crate::model::IdentityRef> = form
-            .reviewer_results
-            .iter()
-            .filter(|identity| {
-                !form
-                    .reviewers
-                    .iter()
-                    .any(|selected| selected.id == identity.id)
-            })
-            .take(5)
-            .collect();
-        if !results.is_empty() {
-            let mut list = col()
-                .w_full()
-                .gap(2.0)
-                .key("pr-create-reviewer-results")
-                .max_h(150.0)
-                .layer_opacity(if busy { 0.5 } else { 1.0 })
-                .scroll(ScrollSpec::default());
-            for identity in results {
-                list = list.child(pr_create_reviewer_result(k, identity));
-            }
-            block = block.child(list);
-        } else if form.reviewer_query.text.trim().chars().count() >= 2 {
-            block = block.child(
-                text("No matching people.")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .key("pr-create-reviewer-empty"),
-            );
-        }
     }
-    Field::new().label("Reviewers").control(block).build(k)
+    Field::new().label("Reviewers").control(field).build(k)
+}
+
+/// Status pinned under the picker's result list: the in-flight lookup, the reviewer cap, or a
+/// failed lookup. It never starts work by itself.
+fn reviewer_picker_footer(k: &Kit, form: &crate::state::PrCreateForm, at_limit: bool) -> El {
+    if form.reviewer_lookup_busy {
+        return row()
+            .w_full()
+            .gap(7.0)
+            .center_y()
+            .px(8.0)
+            .py(6.0)
+            .key("pr-create-reviewer-loading")
+            .child(Spinner::new().size(11.0).build(k))
+            .child(
+                text("Searching people…")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+    }
+    if let Some(error) = &form.reviewer_lookup_error {
+        return text(error.clone())
+            .font(k.ty.small)
+            .color(k.c.warning.fg)
+            .wrap()
+            .px(8.0)
+            .py(6.0)
+            .key("pr-create-reviewer-footer-error");
+    }
+    if at_limit {
+        return text(format!(
+            "Reviewer limit reached ({}).",
+            crate::model::MAX_PR_REVIEWERS
+        ))
+        .font(k.ty.small)
+        .color(k.c.text_faint)
+        .px(8.0)
+        .py(6.0)
+        .key("pr-create-reviewer-limit");
+    }
+    text("Type at least two characters to search people.")
+        .font(k.ty.small)
+        .color(k.c.text_faint)
+        .wrap()
+        .px(8.0)
+        .py(6.0)
+        .key("pr-create-reviewer-hint")
 }
 
 fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
@@ -2757,7 +2707,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     }
     fields = fields
         .child(description_block)
-        .child(pr_create_reviewers_field(k, form))
+        .child(pr_create_reviewers_field(k, form, popover_layers))
         .child(
             Checkbox::new(form.draft)
                 .label("Create as draft")

@@ -21,6 +21,7 @@ mod model;
 mod pat;
 mod pr_markdown;
 mod pr_title;
+mod prose;
 mod release_tracker;
 mod state;
 mod ui;
@@ -22951,134 +22952,190 @@ mod tests {
     }
 
     #[test]
-    fn pr_create_form_shows_selected_reviewers_and_a_bounded_picker_at_both_sizes() {
-        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::pr_create, size);
-            let reviewers = vec![
-                crate::model::IdentityRef {
-                    id: "identity-alex".into(),
-                    display_name: "Alex Morgan".into(),
-                    unique_name: "alex@contoso.com".into(),
-                },
-                crate::model::IdentityRef {
-                    id: "identity-sam".into(),
-                    display_name: "Sam Lee".into(),
-                    unique_name: "sam@contoso.com".into(),
-                },
-            ];
-            runtime.update(|state, _| {
-                if let Some(form) = state.pr_create.as_mut() {
-                    form.reviewers = reviewers.clone();
-                    form.reviewer_query = rune::TextEdit::new("alex");
-                    form.reviewer_results = (0..8)
-                        .map(|index| crate::model::IdentityRef {
-                            id: format!("result-{index}"),
-                            display_name: format!("Identity {index}"),
-                            unique_name: format!("identity{index}@contoso.com"),
-                        })
-                        .collect();
+    fn pr_create_form_shows_selected_reviewers_and_a_bounded_picker_at_both_sizes_and_themes() {
+        for light in [false, true] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized(fixtures::pr_create, size);
+                if light {
+                    runtime.update(|state, _| state.theme = crate::state::ThemeChoice::Light);
                 }
-            });
-            settle(&mut runtime);
+                let reviewers = vec![
+                    crate::model::IdentityRef {
+                        id: "identity-alex".into(),
+                        display_name: "Alex Morgan".into(),
+                        unique_name: "alex@contoso.com".into(),
+                    },
+                    crate::model::IdentityRef {
+                        id: "identity-sam".into(),
+                        display_name: "Sam Lee".into(),
+                        unique_name: "sam@contoso.com".into(),
+                    },
+                ];
+                runtime.update(|state, _| {
+                    if let Some(form) = state.pr_create.as_mut() {
+                        form.reviewers = reviewers.clone();
+                    }
+                });
+                settle(&mut runtime);
 
-            for key in [
-                "pr-create-modal",
-                "pr-create-reviewers",
-                "pr-create-reviewer-search",
-                "pr-create-reviewer-chip-identity-alex",
-                "pr-create-reviewer-chip-identity-sam",
-            ] {
-                assert!(
-                    runtime.find(key).is_some(),
-                    "{key} is missing from the create form at {size:?}"
-                );
-            }
-            assert!(
-                runtime.find("pr-create-template-hint").is_none(),
-                "no template hint appears without an applied template at {size:?}"
-            );
-            let [x, y, w, h] = keyed_rect(&runtime, "pr-create-modal");
-            assert!(
-                x >= 0.0 && y >= 0.0 && x + w <= size.0 + 0.5 && y + h <= size.1 + 0.5,
-                "the create form overlay covers {size:?}: {x},{y} {w}x{h}"
-            );
-            let search = keyed_rect(&runtime, "pr-create-reviewer-search");
-            assert!(
-                search[0] >= x && search[0] + search[2] <= x + w + 0.5,
-                "the reviewer search stays inside the form at {size:?}: {search:?} vs {x},{w}"
-            );
-            let fields = keyed_rect(&runtime, "pr-create-fields");
-            let submit = keyed_rect(&runtime, "pr-create-submit");
-            assert!(
-                fields[1] >= 0.0 && fields[1] + fields[3] <= size.1 + 0.5,
-                "the scrollable field area stays inside the window at {size:?}: {fields:?}"
-            );
-            assert!(
-                submit[2] > 0.0
-                    && submit[1] >= fields[1] + fields[3] - 0.5
-                    && submit[1] + submit[3] <= size.1 + 0.5,
-                "the submit action sits below the fields and inside the window at {size:?}: {submit:?} vs {fields:?}"
-            );
-
-            // Eight results are offered; only five rows render, in a bounded scroller.
-            let rows = keyed_prefix_elements(&runtime, "pr-create-reviewer-result-");
-            assert_eq!(
-                rows.len(),
-                5,
-                "the picker shows at most five rows at {size:?}"
-            );
-            let results = keyed_rect(&runtime, "pr-create-reviewer-results");
-            assert!(
-                results[3] <= 150.0 + 0.5,
-                "the result list stays bounded at {size:?}: {results:?}"
-            );
-            for (index, row) in rows.iter().enumerate() {
-                assert!(
-                    row.rect[0] >= x && row.rect[0] + row.rect[2] <= x + w + 0.5,
-                    "reviewer row stays inside the form's width at {size:?}: {:?}",
-                    row.rect
-                );
-                if index == 0 {
-                    // Only the first row must sit in the visible list; the rest scrolls.
+                for key in [
+                    "pr-create-modal",
+                    "pr-create-reviewers",
+                    "pr-create-reviewer-value-trigger",
+                    "pr-create-reviewer-chip-identity-alex",
+                    "pr-create-reviewer-chip-identity-sam",
+                ] {
                     assert!(
-                        row.rect[1] >= results[1] - 1.0
-                            && row.rect[1] + row.rect[3] <= results[1] + results[3] + 0.5,
-                        "the first reviewer row sits in the bounded list at {size:?}: {:?} vs {results:?}",
+                        runtime.find(key).is_some(),
+                        "{key} is missing from the create form at {size:?}"
+                    );
+                }
+                assert!(
+                    runtime.find("pr-create-template-hint").is_none(),
+                    "no template hint appears without an applied template at {size:?}"
+                );
+                let [x, y, w, h] = keyed_rect(&runtime, "pr-create-modal");
+                assert!(
+                    x >= 0.0 && y >= 0.0 && x + w <= size.0 + 0.5 && y + h <= size.1 + 0.5,
+                    "the create form overlay covers {size:?}: {x},{y} {w}x{h}"
+                );
+                let picker = keyed_rect(&runtime, "pr-create-reviewer-value-trigger");
+                assert!(
+                    picker[0] >= x && picker[0] + picker[2] <= x + w + 0.5,
+                    "the reviewer picker stays inside the form at {size:?}: {picker:?} vs {x},{w}"
+                );
+                let fields = keyed_rect(&runtime, "pr-create-fields");
+                let submit = keyed_rect(&runtime, "pr-create-submit");
+                assert!(
+                    fields[1] >= 0.0 && fields[1] + fields[3] <= size.1 + 0.5,
+                    "the scrollable field area stays inside the window at {size:?}: {fields:?}"
+                );
+                assert!(
+                    submit[2] > 0.0
+                        && submit[1] >= fields[1] + fields[3] - 0.5
+                        && submit[1] + submit[3] <= size.1 + 0.5,
+                    "the submit action sits below the fields and inside the window at {size:?}: {submit:?} vs {fields:?}"
+                );
+
+                // The selected identities are chips, and pressing a chip's remove button removes it
+                // without any request.
+                click(&mut runtime, "pr-create-reviewer-chip-remove-identity-alex");
+                settle(&mut runtime);
+                assert!(
+                    runtime
+                        .state
+                        .pr_create
+                        .as_ref()
+                        .is_some_and(|form| form.reviewers.len() == 1),
+                    "pressing a chip removes that reviewer at {size:?}"
+                );
+                assert!(
+                    runtime
+                        .find("pr-create-reviewer-chip-identity-alex")
+                        .is_none(),
+                    "{size:?}"
+                );
+
+                // Opening the picker runs the query hook with an empty search and clears
+                // stale lookup results; render itself never searches.
+                runtime.update(|state, _| {
+                    if let Some(form) = state.pr_create.as_mut() {
+                        let search = form.reviewer_picker.search_mut();
+                        search.text = "stale".into();
+                        search.focus = 5;
+                        form.reviewer_query = rune::TextEdit::new("stale");
+                        form.reviewer_results = vec![crate::model::IdentityRef {
+                            id: "stale".into(),
+                            display_name: "Stale Result".into(),
+                            unique_name: "stale@contoso.com".into(),
+                        }];
+                    }
+                });
+                click(&mut runtime, "pr-create-reviewer-value-trigger");
+                settle(&mut runtime);
+                let form = runtime.state.pr_create.as_ref().expect("form");
+                assert!(
+                    form.reviewer_results.is_empty() && form.reviewer_query.text.is_empty(),
+                    "opening the picker starts a fresh bounded search at {size:?}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "an empty search starts no worker at {size:?}"
+                );
+
+                // Eight lookup results become a bounded option list; choosing one adds only
+                // that identity and never starts a worker from render.
+                runtime.update(|state, _| {
+                    if let Some(form) = state.pr_create.as_mut() {
+                        form.reviewer_results = (0..8)
+                            .map(|index| crate::model::IdentityRef {
+                                id: format!("result-{index}"),
+                                display_name: format!("Alex Result {index}"),
+                                unique_name: format!("alex{index}@contoso.com"),
+                            })
+                            .collect();
+                        let search = form.reviewer_picker.search_mut();
+                        search.text = "alex".into();
+                        search.focus = 4;
+                    }
+                });
+                settle(&mut runtime);
+                assert!(
+                    runtime.find("pr-create-reviewer-hint").is_some(),
+                    "the picker footer is present at {size:?}"
+                );
+                let rows = keyed_prefix_elements(&runtime, "pr-create-reviewer-option-");
+                assert!(
+                    !rows.is_empty() && rows.len() <= 8,
+                    "the picker bounds its mounted options at {size:?}: {}",
+                    rows.len()
+                );
+                for row in &rows {
+                    assert!(
+                        row.rect[0] >= x && row.rect[0] + row.rect[2] <= x + w + 0.5,
+                        "reviewer option stays inside the form's width at {size:?}: {:?}",
                         row.rect
                     );
                 }
-            }
+                click(&mut runtime, "pr-create-reviewer-option-result-0");
+                settle(&mut runtime);
+                assert!(
+                    runtime.state.pr_create.as_ref().is_some_and(|form| form
+                        .reviewers
+                        .iter()
+                        .any(|reviewer| reviewer.id == "result-0")),
+                    "choosing a result adds that identity at {size:?}"
+                );
 
-            // The selected identities are chips, and pressing one removes it without any request.
-            click(&mut runtime, "pr-create-reviewer-chip-identity-alex");
-            settle(&mut runtime);
-            assert!(
-                runtime
+                // Backspace on an empty search removes the last chip.
+                let before = runtime
                     .state
                     .pr_create
                     .as_ref()
-                    .is_some_and(|form| form.reviewers.len() == 1),
-                "pressing a chip removes that reviewer at {size:?}"
-            );
-            assert!(
-                runtime
-                    .find("pr-create-reviewer-chip-identity-alex")
-                    .is_none(),
-                "{size:?}"
-            );
-            click(&mut runtime, "pr-create-reviewer-result-result-0");
-            settle(&mut runtime);
-            assert!(
-                runtime.state.pr_create.as_ref().is_some_and(|form| form
-                    .reviewers
-                    .iter()
-                    .any(|reviewer| reviewer.id == "result-0")),
-                "pressing a result selects that identity at {size:?}"
-            );
-            assert!(
-                runtime.state.shared.drain().is_empty(),
-                "selecting and removing reviewers starts no worker at {size:?}"
-            );
+                    .map_or(0, |form| form.reviewers.len());
+                runtime.update(|state, _| {
+                    if let Some(form) = state.pr_create.as_mut() {
+                        let search = form.reviewer_picker.search_mut();
+                        search.text.clear();
+                        search.focus = 0;
+                    }
+                });
+                press(&mut runtime, plain_key(rune::Key::Backspace));
+                let after = runtime
+                    .state
+                    .pr_create
+                    .as_ref()
+                    .map_or(0, |form| form.reviewers.len());
+                assert_eq!(
+                    after,
+                    before - 1,
+                    "Backspace removes the last selected reviewer at {size:?}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "selecting and removing reviewers starts no worker at {size:?}"
+                );
+            }
         }
     }
 
@@ -23123,6 +23180,303 @@ mod tests {
             assert!(
                 runtime.state.shared.drain().is_empty(),
                 "filtering renders from state at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_prose_pills_links_and_decorates_cached_tokens_in_both_themes() {
+        let content = "See [the runbook](https://example.com/runbook), PROJ-41851, #31915 \
+and @Alex Morgan. Unknown PROJ-99999, #99999 and @Nobody stay plain.";
+        for (fixture, theme) in [
+            (fixtures::pr_detail as fn(&mut State), "dark"),
+            (fixtures::pr_detail_light as fn(&mut State), "light"),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized(fixture, size);
+                runtime.update(|state, _| {
+                    let key = state
+                        .pr_comments
+                        .as_ref()
+                        .map(|comments| comments.key.clone())
+                        .expect("fixture comments");
+                    let thread = crate::comments::PrThread {
+                        id: 99_001,
+                        status: Some("active".into()),
+                        comments: vec![crate::comments::PrThreadComment {
+                            id: 990_011,
+                            author: Some(crate::comments::PrThreadAuthor {
+                                display_name: Some("Alex Morgan".into()),
+                                unique_name: Some("alex@contoso.com".into()),
+                            }),
+                            content: Some(content.into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    if let Some(comments) = state.pr_comments.as_mut() {
+                        comments.key = key;
+                        comments.threads = crate::comments::ThreadIndex::from_threads(vec![thread]);
+                        comments.loading = false;
+                        comments.error = None;
+                    }
+                });
+                settle(&mut runtime);
+                let body = "pr-comment-body-99001-990011";
+                assert!(runtime.find(body).is_some(), "{theme} {size:?}");
+
+                let jira = keyed_prefix_elements(&runtime, &format!("{body}-jira-PROJ-41851"));
+                assert_eq!(jira.len(), 1, "cached Jira key is a chip: {theme} {size:?}");
+                let pull = keyed_prefix_elements(&runtime, &format!("{body}-pr-31915"));
+                assert_eq!(
+                    pull.len(),
+                    1,
+                    "cached PR number is a chip: {theme} {size:?}"
+                );
+                let mention =
+                    keyed_prefix_elements(&runtime, &format!("{body}-mention-Alex-Morgan"));
+                assert_eq!(
+                    mention.len(),
+                    1,
+                    "cached mention is a badge: {theme} {size:?}"
+                );
+                for unresolved in [
+                    format!("{body}-jira-PROJ-99999"),
+                    format!("{body}-pr-99999"),
+                    format!("{body}-mention-Nobody"),
+                ] {
+                    assert!(
+                        keyed_prefix_elements(&runtime, &unresolved).is_empty(),
+                        "unresolved {unresolved} stays plain: {theme} {size:?}"
+                    );
+                }
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "inline decorations start no work: {theme} {size:?}"
+                );
+
+                // A pill link keeps the existing external routing.
+                let (x, y) = runtime
+                    .find("https://example.com/runbook")
+                    .unwrap_or_else(|| panic!("pill link at {theme} {size:?}"));
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(1.0 / 60.0);
+                assert_eq!(
+                    runtime.take_url_requests(),
+                    vec!["https://example.com/runbook".to_string()],
+                    "pill link opens externally: {theme} {size:?}"
+                );
+
+                // Pressing the Jira chip opens its cached issue URL.
+                let key = jira[0].key.clone().expect("Jira chip key");
+                runtime.update(|_, tx| tx.scroll_into_view(&key));
+                runtime.frame(1.0 / 60.0);
+                assert_eq!(
+                    click_and_take_urls(&mut runtime, &key),
+                    vec!["https://contoso.atlassian.net/browse/PROJ-41851".to_string()],
+                    "Jira chip opens its issue: {theme} {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pr_description_decorates_resolved_tokens_and_routes_links() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            runtime.update(|state, _| {
+                edit_pr(state, 31_915, |pr| {
+                    pr.description = "See [the runbook](https://example.com/runbook) and \
+PROJ-41851 / #31915 / @Marta Kovač. PROJ-99999 stays plain."
+                        .into();
+                });
+            });
+            settle(&mut runtime);
+            let prefix = "pr-description-31915";
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{prefix}-jira-PROJ-41851")).len(),
+                1,
+                "{size:?}"
+            );
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{prefix}-pr-31915")).len(),
+                1,
+                "{size:?}"
+            );
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{prefix}-mention-Marta-Kova")).len(),
+                1,
+                "{size:?}"
+            );
+            assert!(
+                keyed_prefix_elements(&runtime, &format!("{prefix}-jira-PROJ-99999")).is_empty(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "description decorations start no work at {size:?}"
+            );
+            let (x, y) = runtime
+                .find("https://example.com/runbook")
+                .unwrap_or_else(|| panic!("description pill link at {size:?}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.take_url_requests(),
+                vec!["https://example.com/runbook".to_string()],
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_readme_renders_pill_links_and_resolved_tokens() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repositories, size);
+            runtime.update(|state, _| {
+                state.jira_issues.insert(
+                    "PROJ-41851".into(),
+                    crate::jira::JiraIssue {
+                        key: "PROJ-41851".into(),
+                        summary: "Catalog pagination".into(),
+                        web_url: "https://contoso.atlassian.net/browse/PROJ-41851".into(),
+                        ..Default::default()
+                    },
+                );
+                if let Some(repo) = state.selected_repo_ref().cloned()
+                    && let Some(overview) = state.repo_overview.get_mut(&repo.key())
+                    && let Some(readme) = overview.readme.as_mut()
+                {
+                    readme.content = "# Catalog\n\nDocs: [runbook](https://example.com/readme). \
+Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
+                        .into();
+                }
+            });
+            settle(&mut runtime);
+            let body = "repo-overview-readme-body";
+            assert!(runtime.find(body).is_some(), "{size:?}");
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{body}-jira-PROJ-41851")).len(),
+                1,
+                "{size:?}"
+            );
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{body}-pr-31915")).len(),
+                1,
+                "{size:?}"
+            );
+            assert!(
+                keyed_prefix_elements(&runtime, &format!("{body}-jira-PROJ-99999")).is_empty(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "README decorations start no work at {size:?}"
+            );
+            let (x, y) = runtime
+                .find("https://example.com/readme")
+                .unwrap_or_else(|| panic!("README pill link at {size:?}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.take_url_requests(),
+                vec!["https://example.com/readme".to_string()],
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_comment_prose_resolves_tokens_without_network_work() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_comments, size);
+            runtime.update(|state, _| {
+                state.jira_issues.insert(
+                    "PROJ-41851".into(),
+                    crate::jira::JiraIssue {
+                        key: "PROJ-41851".into(),
+                        summary: "Catalog pagination".into(),
+                        web_url: "https://contoso.atlassian.net/browse/PROJ-41851".into(),
+                        ..Default::default()
+                    },
+                );
+                let thread = crate::comments::PrThread {
+                    id: 991_001,
+                    status: Some("active".into()),
+                    thread_context: Some(crate::comments::PrThreadContext {
+                        file_path: Some("/src/Catalog.Api/Program.cs".into()),
+                        right_file_start: Some(crate::comments::PrLinePosition {
+                            line: Some(86),
+                            offset: Some(1),
+                        }),
+                        ..Default::default()
+                    }),
+                    comments: vec![crate::comments::PrThreadComment {
+                        id: 991_011,
+                        author: Some(crate::comments::PrThreadAuthor {
+                            display_name: Some("Alex Morgan".into()),
+                            unique_name: Some("alex@contoso.com".into()),
+                        }),
+                        content: Some(
+                            "Cached [runbook](https://example.com/diff) PROJ-41851 #31931 \
+@Alex Morgan and plain PROJ-99999."
+                                .into(),
+                        ),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                if let Some(view) = state.diff_view.as_mut() {
+                    view.threads = crate::comments::ThreadIndex::from_threads(vec![thread]);
+                    view.threads_loading = false;
+                }
+                let pr = state.diff_view.as_ref().map(|view| view.pr.clone());
+                if let Some(pr) = pr {
+                    let prose = state.prose_links_for_pr(&pr);
+                    if let Some(view) = state.diff_view.as_mut() {
+                        view.prose = prose;
+                    }
+                }
+            });
+            settle(&mut runtime);
+            let body = "diff-comment-body-991001-991011";
+            assert!(runtime.find(body).is_some(), "{size:?}");
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{body}-jira-PROJ-41851")).len(),
+                1,
+                "{size:?}"
+            );
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{body}-pr-31931")).len(),
+                1,
+                "{size:?}"
+            );
+            assert_eq!(
+                keyed_prefix_elements(&runtime, &format!("{body}-mention-Alex-Morgan")).len(),
+                1,
+                "{size:?}"
+            );
+            assert!(
+                keyed_prefix_elements(&runtime, &format!("{body}-jira-PROJ-99999")).is_empty(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "diff comment decorations start no work at {size:?}"
+            );
+            let (x, y) = runtime
+                .find("https://example.com/diff")
+                .unwrap_or_else(|| panic!("diff pill link at {size:?}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.take_url_requests(),
+                vec!["https://example.com/diff".to_string()],
+                "{size:?}"
             );
         }
     }

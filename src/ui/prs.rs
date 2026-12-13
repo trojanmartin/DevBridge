@@ -6,8 +6,8 @@ use std::rc::Rc;
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, CopyButton,
-    IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement, ScrollBar, Spinner,
-    TextArea, TextInput, popover,
+    IconButton, IconButtonVariant, Kit, Placement, ScrollBar, Spinner, TextArea, TextInput,
+    popover,
 };
 
 use super::components::*;
@@ -3065,16 +3065,20 @@ fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool) -> El {
 }
 
 /// Render one pull-request comment body as Markdown. Comments are user-authored text, so
-/// links open externally and the rendered body remains selectable; empty system comments keep
-/// the compact dash placeholder.
-pub(crate) fn comment_markdown(k: &Kit, body: &str, key: String) -> El {
+/// links open externally, Jira keys and pull-request numbers resolve against cached state, and
+/// the rendered body remains selectable; empty system comments keep the compact dash
+/// placeholder.
+pub(crate) fn comment_markdown(
+    k: &Kit,
+    body: &str,
+    key: String,
+    links: &crate::prose::ProseLinks,
+) -> El {
     if body.trim().is_empty() {
         return text("—").font(k.ty.small).color(k.c.text_faint).key(key);
     }
-    let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
     prose_selection(
-        Markdown::new(body.to_string())
-            .style(style)
+        crate::prose::styled(k, body.to_string(), links, &key)
             .selectable(true)
             .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
                 open_external(tx, url);
@@ -3089,7 +3093,12 @@ pub(crate) fn comment_markdown(k: &Kit, body: &str, key: String) -> El {
 /// description, while file-level threads stay reachable in a compact File comments section.
 /// Line threads stay inline in the diff viewer. New comments and status changes are explicit
 /// actions here; rendering never starts a request or a write.
-fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
+fn pr_comments_section(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    links: &crate::prose::ProseLinks,
+) -> El {
     let comments = s
         .pr_comments
         .as_ref()
@@ -3324,7 +3333,7 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .key("pr-comments-group-general"),
         );
         for thread in &general_threads {
-            section = section.child(pr_thread_card(k, pr, comments, thread));
+            section = section.child(pr_thread_card(k, pr, comments, thread, links));
         }
     }
 
@@ -3360,7 +3369,7 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     )),
             );
             for thread in threads {
-                section = section.child(pr_thread_card(k, pr, comments, thread));
+                section = section.child(pr_thread_card(k, pr, comments, thread, links));
             }
         }
     }
@@ -3480,6 +3489,7 @@ fn pr_thread_card(
     pr: &PullRequest,
     comments: &crate::state::PrComments,
     thread: &PrThread,
+    links: &crate::prose::ProseLinks,
 ) -> El {
     let tone = super::diff::thread_status_tone(thread);
     let menu = comments.menu;
@@ -3737,6 +3747,7 @@ fn pr_thread_card(
                 k,
                 body,
                 format!("pr-comment-body-{}-{}", thread.id, comment.id),
+                links,
             ));
         }
         if index == 0 {
@@ -4306,6 +4317,7 @@ fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
 }
 
 fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El {
+    let prose_links = s.prose_links_for_pr(pr);
     let mut card = focus_list(
         padded_card(k).w_full().gap(12.0).key("pr-detail"),
         "Pull request overview",
@@ -4341,22 +4353,21 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
                 text("No description.").font(k.ty.ui).color(k.c.text_muted),
             ));
         } else {
-            let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
+            let description_key = format!("pr-description-{}", pr.id);
             description = description.child(
                 col()
                     .w_full()
                     .max_h(180.0)
                     .scroll(ScrollSpec::default())
                     .child(prose_selection(
-                        Markdown::new(description_text)
-                            .style(style)
+                        crate::prose::styled(k, description_text, &prose_links, &description_key)
                             .selectable(true)
                             .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
                                 open_external(tx, url);
                             })
                             .build(k)
                             .w_full()
-                            .key(format!("pr-description-{}", pr.id)),
+                            .key(description_key),
                     ))
                     .scroll_bar(k),
             );
@@ -4365,7 +4376,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
     card = card.child(description);
 
     card = card.child(divider(k));
-    card = card.child(pr_comments_section(s, k, pr));
+    card = card.child(pr_comments_section(s, k, pr, &prose_links));
 
     if show_checks {
         card = card.child(divider(k));

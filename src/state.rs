@@ -1646,6 +1646,9 @@ pub struct PrCreateForm {
     /// The inline identity search. Typing is an explicit user action that starts one bounded
     /// lookup worker; render never searches.
     pub reviewer_query: TextEdit,
+    /// Open/search state for the multi-select reviewer picker. Only the bounded lookup results
+    /// become options; the query itself never adds anyone.
+    pub reviewer_picker: ComboboxState,
     pub reviewer_results: Vec<IdentityRef>,
     pub reviewer_lookup_busy: bool,
     pub reviewer_lookup_error: Option<String>,
@@ -2782,6 +2785,10 @@ pub struct DiffView {
     pub comment_edit: Option<CommentEditState>,
     /// The signed-in identity captured when the view opened; `None` hides own-comment actions.
     pub me_unique: Option<String>,
+    /// Cached Jira issues, pull requests and comment authors used to decorate inline prose in
+    /// diff threads. Refreshed when the view opens and when its threads arrive; render only reads
+    /// it and never fetches.
+    pub prose: crate::prose::ProseLinks,
     /// Active All / Unresolved / Mine inline-thread filter.
     pub thread_filter: PrThreadFilter,
     /// The line the user last selected, highlighted in the diff.
@@ -9435,6 +9442,7 @@ impl State {
             me_unique,
             ..DiffView::default()
         });
+        self.refresh_diff_prose();
         if cached.is_none()
             && self.backend.is_none()
             && let Some(view) = self.diff_view.as_mut()
@@ -10696,19 +10704,28 @@ impl State {
     fn load_diff_threads(&mut self, pr: &PullRequest, force: bool) {
         let key = pr.key();
         let cached = self.pr_threads_cache.get(&key).cloned();
+        let mut settled_from_cache = false;
         if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key) {
             if let Some(cached) = &cached {
                 view.threads = ThreadIndex::from_threads(cached.threads.clone());
                 view.threads_error = None;
                 if !force && cached.fetched_at.elapsed() < THREADS_CACHE_TTL {
                     view.threads_loading = false;
-                    return;
+                    settled_from_cache = true;
                 }
             }
-            view.threads_loading = true;
-            view.threads_error = None;
+            if !settled_from_cache {
+                view.threads_loading = true;
+                view.threads_error = None;
+            }
+        }
+        if settled_from_cache {
+            // Cached comments carry mention names the freshly opened view needs to resolve.
+            self.refresh_diff_prose();
+            return;
         }
         self.ensure_diff_threads_request(pr, force);
+        self.refresh_diff_prose();
     }
 
     /// Start a thread read unless a fresh cache entry or the same in-flight read already covers
@@ -13692,6 +13709,7 @@ impl State {
             description: TextEdit::default(),
             reviewers: Vec::new(),
             reviewer_query: TextEdit::default(),
+            reviewer_picker: ComboboxState::default(),
             reviewer_results: Vec::new(),
             reviewer_lookup_busy: false,
             reviewer_lookup_error: None,
@@ -13818,13 +13836,16 @@ impl State {
         }
     }
 
-    /// Typing in the reviewer search is an explicit user action: it starts one bounded identity
-    /// lookup worker, and stale replies are dropped by request number. Render never searches.
-    pub fn search_pr_create_reviewers(&mut self) {
+    /// Run the bounded identity lookup for `query`. The combobox calls this from its search
+    /// edit, so typing is the explicit user action that starts one worker; stale replies are
+    /// dropped by request number and render never searches. The query text itself never adds a
+    /// reviewer.
+    pub fn search_pr_create_reviewers_query(&mut self, query: &str) {
         let Some(form) = self.pr_create.as_mut().filter(|form| !form.busy) else {
             return;
         };
-        let query = form.reviewer_query.text.trim().to_string();
+        let query = query.trim().to_string();
+        form.reviewer_query = TextEdit::new(query.clone());
         // A single character matches most of an organization; two is the shortest useful prefix.
         if query.chars().count() < 2 {
             form.reviewer_lookup_busy = false;
@@ -13863,18 +13884,6 @@ impl State {
             form.reviewer_lookup_busy = false;
             form.reviewer_lookup_error = Some("Could not start the reviewer search worker.".into());
         }
-    }
-
-    /// Clear the inline reviewer search without touching the selected reviewers.
-    pub fn clear_pr_create_reviewer_search(&mut self) {
-        let Some(form) = self.pr_create.as_mut() else {
-            return;
-        };
-        form.reviewer_query = TextEdit::default();
-        form.reviewer_results.clear();
-        form.reviewer_lookup_busy = false;
-        form.reviewer_lookup_error = None;
-        form.reviewer_lookup_request = 0;
     }
 
     /// Select a reviewer from the inline results. This is form state only; nothing is written
@@ -13921,6 +13930,20 @@ impl State {
         };
         form.reviewers.retain(|reviewer| reviewer.id != identity_id);
         form.error = None;
+    }
+
+    /// Select a reviewer by the stable option id reported by the multi-select combobox. Only an
+    /// identity already returned by the bounded lookup can be added.
+    pub fn add_pr_create_reviewer_by_id(&mut self, identity_id: &str) {
+        let identity = self.pr_create.as_ref().and_then(|form| {
+            form.reviewer_results
+                .iter()
+                .find(|identity| identity.id == identity_id)
+                .cloned()
+        });
+        if let Some(identity) = identity {
+            self.add_pr_create_reviewer(&identity);
+        }
     }
 
     /// Send the explicit creation request on a worker. Validation errors stay in the form; no
@@ -14860,6 +14883,90 @@ impl State {
             jira::pr_keys(title, source_branch)
         } else {
             jira::extract_keys_for(&format!("{title}\n{source_branch}"), &projects)
+        }
+    }
+
+    /// Cached inline-link context for a pull request's Markdown prose. Jira issues come from the
+    /// in-memory cache, pull requests from the same organization/project (the PR's own repository
+    /// first), and mentions from the reviewers, the author, the signed-in user and cached comment
+    /// authors. Nothing here fetches; unresolved tokens stay plain.
+    pub fn prose_links_for_pr(&self, pr: &PullRequest) -> crate::prose::ProseLinks {
+        let jira = self
+            .jira_issues
+            .iter()
+            .map(|(key, issue)| (key.clone(), issue.web_url.clone()));
+        let mut prs = Vec::new();
+        for same_repo in [true, false] {
+            for snapshot in self
+                .snapshots
+                .values()
+                .filter(|snapshot| snapshot.org_url == pr.org_url && snapshot.project == pr.project)
+            {
+                for row in snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()) {
+                    if (row.repo == pr.repo) == same_repo {
+                        prs.push(row.clone());
+                    }
+                }
+            }
+        }
+        let mut mentions = Vec::new();
+        if let Some(me) = &self.env.user {
+            mentions.push(me.display_name.clone());
+        }
+        mentions.push(pr.author.clone());
+        mentions.extend(pr.reviewers.iter().map(|reviewer| reviewer.name.clone()));
+        if let Some(comments) = self
+            .pr_comments
+            .as_ref()
+            .filter(|comments| comments.key == pr.key())
+        {
+            for thread in comments.threads.threads() {
+                mentions.extend(thread.comments.iter().map(|comment| comment.author_name()));
+            }
+        }
+        if let Some(view) = self
+            .diff_view
+            .as_ref()
+            .filter(|view| view.pr.key() == pr.key())
+        {
+            for thread in view.threads.threads() {
+                mentions.extend(thread.comments.iter().map(|comment| comment.author_name()));
+            }
+        }
+        crate::prose::ProseLinks::new(jira, prs, mentions)
+    }
+
+    /// Cached inline-link context for a repository README. Mentions resolve only to the signed-in
+    /// user: a README has no pull-request comment or reviewer context.
+    pub fn prose_links_for_repo(&self, repo: &Repo) -> crate::prose::ProseLinks {
+        let jira = self
+            .jira_issues
+            .iter()
+            .map(|(key, issue)| (key.clone(), issue.web_url.clone()));
+        let prs = self
+            .snapshots
+            .values()
+            .filter(|snapshot| snapshot.org_url == repo.org_url && snapshot.project == repo.project)
+            .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
+            .cloned();
+        let mentions = self
+            .env
+            .user
+            .iter()
+            .map(|me| me.display_name.clone())
+            .collect::<Vec<_>>();
+        crate::prose::ProseLinks::new(jira, prs, mentions)
+    }
+
+    /// Rebuild the open diff's inline-link context. Called on open, when its threads arrive and
+    /// when a Jira issue finishes loading; never from render.
+    fn refresh_diff_prose(&mut self) {
+        let Some(pr) = self.diff_view.as_ref().map(|view| view.pr.clone()) else {
+            return;
+        };
+        let prose = self.prose_links_for_pr(&pr);
+        if let Some(view) = self.diff_view.as_mut() {
+            view.prose = prose;
         }
     }
 
@@ -20066,6 +20173,7 @@ impl State {
                             comments.loading = false;
                             comments.error = None;
                         }
+                        self.refresh_diff_prose();
                         if self.diff_view.as_ref().is_some_and(|view| view.key == key) {
                             self.remember_diff_progress();
                         } else {
@@ -20879,6 +20987,7 @@ impl State {
                         }
                         self.jira_issues.insert(key, issue);
                         self.jira_error = None;
+                        self.refresh_diff_prose();
                     }
                     Ok(None) => {}
                     Err(error) => self.jira_error = Some(error),
@@ -28519,7 +28628,7 @@ parameters:
         if let Some(form) = state.pr_create.as_mut() {
             form.reviewer_query = TextEdit::new("a");
         }
-        state.search_pr_create_reviewers();
+        state.search_pr_create_reviewers_query("a");
         let form = state.pr_create.as_ref().expect("form");
         assert_eq!(form.reviewer_lookup_request, 0);
         assert!(form.reviewer_lookup_error.is_none());
@@ -28528,7 +28637,7 @@ parameters:
         if let Some(form) = state.pr_create.as_mut() {
             form.reviewer_query = TextEdit::new("al");
         }
-        state.search_pr_create_reviewers();
+        state.search_pr_create_reviewers_query("al");
         let form = state.pr_create.as_ref().expect("form");
         assert!(
             form.reviewer_lookup_error
@@ -28582,6 +28691,82 @@ parameters:
         let id = form.reviewers[0].id.clone();
         state.remove_pr_create_reviewer(&id);
         assert!(state.pr_create.as_ref().expect("form").reviewers.is_empty());
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pr_create_reviewer_picker_only_adds_resolved_identities_and_respects_the_limit() {
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        assert!(state.open_pr_create_form());
+
+        // The query runner clears a single-character prefix without starting work.
+        state.search_pr_create_reviewers_query("a");
+        let form = state.pr_create.as_ref().expect("form");
+        assert_eq!(form.reviewer_lookup_request, 0);
+        assert!(form.reviewer_lookup_error.is_none());
+        assert!(state.shared.drain().is_empty());
+
+        // The option id is only actionable while that identity is in the bounded lookup results.
+        let identity = IdentityRef {
+            id: "identity-picker".into(),
+            display_name: "Picker Person".into(),
+            unique_name: "picker@contoso.com".into(),
+        };
+        state.add_pr_create_reviewer_by_id(&identity.id);
+        assert!(
+            state.pr_create.as_ref().expect("form").reviewers.is_empty(),
+            "an unknown option id is ignored"
+        );
+        if let Some(form) = state.pr_create.as_mut() {
+            form.reviewer_results = vec![identity.clone(), identity.clone()];
+        }
+        state.add_pr_create_reviewer_by_id(&identity.id);
+        state.add_pr_create_reviewer_by_id(&identity.id);
+        assert_eq!(
+            state.pr_create.as_ref().expect("form").reviewers.len(),
+            1,
+            "choosing the same option twice is a no-op"
+        );
+
+        // The Azure DevOps cap is enforced before any request can be built.
+        let extra = IdentityRef {
+            id: "identity-extra".into(),
+            display_name: "Extra Person".into(),
+            unique_name: "extra@contoso.com".into(),
+        };
+        if let Some(form) = state.pr_create.as_mut() {
+            form.reviewers = (0..crate::model::MAX_PR_REVIEWERS)
+                .map(|index| IdentityRef {
+                    id: format!("id-{index}"),
+                    display_name: format!("Reviewer {index}"),
+                    unique_name: format!("reviewer{index}@contoso.com"),
+                })
+                .collect();
+        }
+        state.add_pr_create_reviewer(&extra);
+        let form = state.pr_create.as_ref().expect("form");
+        assert_eq!(form.reviewers.len(), crate::model::MAX_PR_REVIEWERS);
+        assert!(
+            form.reviewer_lookup_error
+                .as_deref()
+                .is_some_and(|error| error.contains("at most 50 reviewers")),
+            "the limit is reported instead of adding a 51st reviewer"
+        );
+
+        // Removing a chip frees the slot again without any worker.
+        state.remove_pr_create_reviewer("id-0");
+        state.add_pr_create_reviewer(&extra);
+        assert!(
+            state
+                .pr_create
+                .as_ref()
+                .expect("form")
+                .reviewers
+                .iter()
+                .any(|reviewer| reviewer.id == "identity-extra")
+        );
         assert!(state.shared.drain().is_empty());
     }
 

@@ -2,8 +2,8 @@
 
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, Markdown,
-    MarkdownStyle, ScrollBar, Spinner, TextInput,
+    Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, ScrollBar,
+    Spinner, TextInput,
 };
 
 use super::components::*;
@@ -335,17 +335,21 @@ fn repo_overview_readme(s: &State, k: &Kit, repo: &Repo) -> El {
             .key("repo-overview-readme-truncated"),
         );
     }
-    let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
+    let links = s.prose_links_for_repo(repo);
     card.child(prose_selection(
-        Markdown::new(readme.content.clone())
-            .style(style)
-            .selectable(true)
-            .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
-                open_external(tx, url);
-            })
-            .build(k)
-            .w_full()
-            .key("repo-overview-readme-body"),
+        crate::prose::styled(
+            k,
+            readme.content.clone(),
+            &links,
+            "repo-overview-readme-body",
+        )
+        .selectable(true)
+        .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
+            open_external(tx, url);
+        })
+        .build(k)
+        .w_full()
+        .key("repo-overview-readme-body"),
     ))
 }
 

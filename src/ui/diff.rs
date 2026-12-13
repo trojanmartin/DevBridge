@@ -4279,6 +4279,7 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                 k,
                 body,
                 format!("diff-comment-body-{}-{}", thread.id, comment.id),
+                &view.prose,
             ));
         }
         if index == 0 {
