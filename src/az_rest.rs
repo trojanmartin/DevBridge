@@ -769,6 +769,23 @@ impl AzRest {
         Ok(parse_pull_requests(&value, org_url, project))
     }
 
+    /// One bounded page of a single repository's pull-request history. The repository path
+    /// parameter must be the repository UUID; Azure DevOps scopes the result server-side, so the
+    /// pager never has to walk the whole project.
+    pub fn repo_pull_requests_page(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository_id: &str,
+        status: &str,
+        top: u32,
+        skip: u32,
+    ) -> Result<Vec<PullRequest>, AzRestError> {
+        let url = repo_pull_requests_url(org_url, project, repository_id, status, top, skip);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_pull_requests(&value, org_url, project))
+    }
+
     /// Create a pull request on an explicit branch pair. Mutating; only called after the user
     /// submits the repository's New pull request form.
     pub fn create_pull_request(
@@ -2157,6 +2174,27 @@ fn pull_requests_url(org_url: &str, project: &str, status: &str, top: u32, skip:
         project,
         &format!(
             "git/pullrequests?searchCriteria.status={}&$top={top}&$skip={skip}&api-version=7.1",
+            encode_component(status)
+        ),
+    )
+}
+
+/// One repository's pull-request history page. The repository id is a UUID path component, not
+/// a name; callers must pass the id from the cached repository list.
+fn repo_pull_requests_url(
+    org_url: &str,
+    project: &str,
+    repository_id: &str,
+    status: &str,
+    top: u32,
+    skip: u32,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullrequests?searchCriteria.status={}&$top={top}&$skip={skip}&api-version=7.1",
+            encode_component(repository_id),
             encode_component(status)
         ),
     )
@@ -3856,6 +3894,50 @@ mod tests {
         assert!(url.contains("$top=100"));
         assert!(url.contains("$skip=200"));
         assert!(url.contains("api-version=7.1"));
+    }
+
+    #[test]
+    fn repository_history_page_url_is_repository_scoped_and_bounded() {
+        let url = repo_pull_requests_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "2f5b8a8e-6c2f-4a0e-9f6e-1b5a2c3d4e5f",
+            "abandoned",
+            100,
+            200,
+        );
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/2f5b8a8e-6c2f-4a0e-9f6e-1b5a2c3d4e5f/pullrequests?searchCriteria.status=abandoned&$top=100&$skip=200&api-version=7.1"
+        );
+        let merged = repo_pull_requests_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "2f5b8a8e",
+            "completed",
+            100,
+            0,
+        );
+        assert!(merged.contains("searchCriteria.status=completed"));
+        assert!(merged.contains("$skip=0"));
+    }
+
+    #[test]
+    fn parses_a_project_wide_history_row_with_closed_date() {
+        let value = json!([{
+            "pullRequestId": 31842,
+            "title": "feat: experimental checkout",
+            "status": "abandoned",
+            "creationDate": "2026-10-01T10:00:00.000Z",
+            "closedDate": "2026-10-02T11:00:00.000Z",
+            "lastUpdatedDate": "2026-10-02T11:00:00.000Z",
+            "repository": { "name": "Catalog", "id": "repo-id" }
+        }]);
+        let prs = parse_pull_requests(&value, "https://dev.azure.com/contoso", "Platform");
+        assert_eq!(prs.len(), 1);
+        assert!(prs[0].is_abandoned());
+        assert_eq!(prs[0].closed.as_deref(), Some("2026-10-02T11:00:00.000Z"));
+        assert_eq!(prs[0].activity_time(), "2026-10-02T11:00:00.000Z");
     }
 
     #[test]

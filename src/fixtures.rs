@@ -35,9 +35,9 @@ use crate::state::{
     DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode, DiffStats, DiffView, MergeForm,
     OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrTab, PrUpdatesState,
     PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
-    RepoOverviewState, RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup,
-    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
-    WelcomeState,
+    RepoOverviewState, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoTagState, RunLog,
+    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
+    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
 };
 use crate::updater;
 
@@ -376,6 +376,27 @@ fn merged_prs() -> Vec<PullRequest> {
             Some(7_900),
         ),
     ]
+}
+
+/// Abandoned pull requests live outside the bounded snapshot, exactly like Azure DevOps history.
+fn abandoned_prs() -> Vec<PullRequest> {
+    vec![pr(
+        "Platform",
+        "proj-platform",
+        "Catalog",
+        31842,
+        "feat: PROJ-41322 experimental checkout preview",
+        "Marta Kovač",
+        "marta.kovac@contoso.com",
+        "feat/PROJ-41322-checkout-preview",
+        "main",
+        18_400,
+        "abandoned",
+        "conflicts",
+        false,
+        vec![reviewer("Alex Morgan", "alex@contoso.com", -5, true)],
+        Some(17_900),
+    )]
 }
 
 fn pipeline_data() -> Vec<Pipeline> {
@@ -2371,6 +2392,54 @@ pub fn repository_prs_detail(s: &mut State) {
             },
         );
     }
+}
+
+/// Repository pull requests with the lazy closed history already loaded: the All filter shows
+/// cached open/merged rows plus one older merged and one abandoned history row.
+pub fn repository_prs_history(s: &mut State) {
+    repository_prs(s);
+    s.repo_pr_filter = RepoPrFilter::All;
+    let Some(repo) = repos().into_iter().find(|repo| repo.name == "Catalog") else {
+        return;
+    };
+    s.selected_repo = Some(repo.key());
+    let older_merged = merged_prs()
+        .into_iter()
+        .find(|pr| pr.project == "Platform" && pr.repo == "Catalog")
+        .map(|mut pr| {
+            pr.id = 31_812;
+            pr.title = "feat: PROJ-40998 archived catalog imports".into();
+            pr.source = "feat/PROJ-40998-archived-imports".into();
+            pr.created = ago(52_400);
+            pr.updated = ago(51_900);
+            pr.closed = Some(ago(51_800));
+            pr
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let abandoned = abandoned_prs()
+        .into_iter()
+        .filter(|pr| pr.repo == repo.name)
+        .collect::<Vec<_>>();
+    s.repo_pr_history = RepoPrHistory {
+        scope: repo.key(),
+        merged: RepoPrHistoryTrack {
+            rows: older_merged,
+            loaded: true,
+            exhausted: true,
+            page: 1,
+            ..RepoPrHistoryTrack::default()
+        },
+        abandoned: RepoPrHistoryTrack {
+            rows: abandoned,
+            loaded: true,
+            exhausted: true,
+            page: 1,
+            ..RepoPrHistoryTrack::default()
+        },
+    };
+    // The history scene is a queue view; a selected PR would hide the queue at compact widths.
+    s.close_pr();
 }
 
 /// Repository-scoped diff workspace with the queue column visible. Used for the wide and compact

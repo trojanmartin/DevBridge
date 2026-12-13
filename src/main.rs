@@ -65,6 +65,7 @@ fn main() {
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
             ("repository-prs-detail", fixtures::repository_prs_detail),
+            ("repository-prs-history", fixtures::repository_prs_history),
             ("repository-diff", fixtures::repository_diff),
             ("pull-requests", fixtures::pull_requests),
             ("pull-requests-inbox", fixtures::pull_requests_inbox),
@@ -1631,6 +1632,7 @@ mod tests {
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
             ("repository-prs-detail", fixtures::repository_prs_detail),
+            ("repository-prs-history", fixtures::repository_prs_history),
             ("repository-diff", fixtures::repository_diff),
             ("pull-requests", fixtures::pull_requests),
             ("pull-requests-inbox", fixtures::pull_requests_inbox),
@@ -4346,6 +4348,156 @@ mod tests {
             tall.state.pr_inbox_history.error.is_some(),
             "scrolling the footer into view loads the next page"
         );
+    }
+
+    #[test]
+    fn repository_pr_history_scene_shows_abandoned_rows_and_end_footer() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_prs_history, size);
+            runtime.update(|s, _| s.close_pr());
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.repo_pr_filter, state::RepoPrFilter::All);
+            for key in [
+                "repo-pr-filter-open",
+                "repo-pr-filter-merged",
+                "repo-pr-filter-abandoned",
+                "repo-pr-filter-all",
+                "repo-open-pr-31915",
+                "repo-merged-pr-31893",
+                "repo-merged-pr-31812",
+                "repo-abandoned-pr-31842",
+                "repo-pr-history-end",
+            ] {
+                assert!(runtime.find(key).is_some(), "missing {key} at {size:?}");
+            }
+            assert!(
+                runtime.find("repo-pr-approve-31842").is_none(),
+                "abandoned rows are read-only in the queue at {size:?}"
+            );
+            for key in [
+                "repo-pr-filter-abandoned",
+                "repo-abandoned-pr-31842",
+                "repo-pr-history-footer",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= -0.5
+                        && rect[1] >= -0.5
+                        && rect[0] + rect[2] <= size.0 + 0.5
+                        && rect[1] + rect[3] <= size.1 + 0.5,
+                    "{key} overflows {size:?}: {rect:?}"
+                );
+            }
+
+            let (x, y) = runtime
+                .find("repo-abandoned-pr-31842")
+                .expect("abandoned row");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.state.selected_pr.as_deref(),
+                Some("https://dev.azure.com/contoso|Platform|31842")
+            );
+            assert!(
+                runtime
+                    .state
+                    .selected_pr_ref()
+                    .is_some_and(|pr| pr.is_abandoned()),
+                "the detail keeps the abandoned row at {size:?}"
+            );
+            assert!(runtime.find("pr-detail").is_some(), "{size:?}");
+            let (x, y) = runtime.find("pr-action-menu").expect("action menu");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-menu-reactivate").is_some(),
+                "Reactivate stays available in detail at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_a_repository_history_filter_shows_loading_not_an_empty_cache() {
+        let mut runtime = render(fixtures::repository_prs);
+        runtime.update(|s, _| {
+            s.backend = crate::backend::Backend::detect();
+            s.close_pr();
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-pr-history-footer").is_none());
+
+        let (x, y) = runtime
+            .find("repo-pr-filter-abandoned")
+            .expect("abandoned filter");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.repo_pr_filter, state::RepoPrFilter::Abandoned);
+        assert!(
+            runtime.state.repo_pr_history.abandoned.loading,
+            "the explicit filter starts the bounded first page"
+        );
+        assert!(
+            runtime.find("repo-pr-history-loading").is_some(),
+            "the queue shows a loading state, not an empty-cache message"
+        );
+        assert!(runtime.find("repo-pr-clear-filters").is_none());
+    }
+
+    #[test]
+    fn abandoned_history_respects_the_queue_search() {
+        let mut runtime = render(fixtures::repository_prs_history);
+        runtime.update(|s, _| s.close_pr());
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-abandoned-pr-31842").is_some());
+        runtime.update(|s, _| s.repo_pr_search = rune::TextEdit::new("no such pull request"));
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-abandoned-pr-31842").is_none());
+        assert!(runtime.find("repo-pr-clear-filters").is_some());
+    }
+
+    #[test]
+    fn repository_history_keyboard_walks_open_merged_and_abandoned_rows() {
+        let mut runtime = render(fixtures::repository_prs_history);
+        assert!(runtime.state.selected_pr.is_none());
+        for _ in 0..4 {
+            press(&mut runtime, alt_arrow(rune::Key::Down));
+        }
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some("https://dev.azure.com/contoso|Platform|31842"),
+            "Alt+Down reaches the abandoned history row"
+        );
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+        press(&mut runtime, alt_arrow(rune::Key::Up));
+        assert_ne!(
+            runtime.state.selected_pr.as_deref(),
+            Some("https://dev.azure.com/contoso|Platform|31842"),
+            "Alt+Up leaves the abandoned row again"
+        );
+    }
+
+    #[test]
+    fn repository_history_error_offers_retry_without_dropping_rows() {
+        let mut runtime = render(fixtures::repository_prs_history);
+        runtime.update(|s, _| {
+            s.backend = crate::backend::Backend::detect();
+            s.repo_pr_filter = state::RepoPrFilter::Abandoned;
+            s.repo_pr_history.abandoned.exhausted = false;
+            s.repo_pr_history.abandoned.error = Some("offline".into());
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-abandoned-pr-31842").is_some());
+        assert!(runtime.find("repo-pr-history-error").is_some());
+        let (x, y) = runtime.find("repo-pr-history-retry").expect("retry action");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.repo_pr_history.abandoned.error.is_none());
+        assert!(runtime.state.repo_pr_history.abandoned.loading);
     }
 
     #[test]

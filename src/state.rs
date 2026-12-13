@@ -584,34 +584,126 @@ pub struct PrActivity {
     pub kind: PrActivityKind,
 }
 
+/// One pull-request state in a repository's queue. Open rows come from the cached snapshot;
+/// merged and abandoned rows can also arrive through the lazy, repository-scoped history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RepoPrStatus {
+    Open,
+    Merged,
+    Abandoned,
+}
+
+impl RepoPrStatus {
+    /// The Azure DevOps `searchCriteria.status` value for this state.
+    pub fn api_status(self) -> &'static str {
+        match self {
+            RepoPrStatus::Open => "active",
+            RepoPrStatus::Merged => "completed",
+            RepoPrStatus::Abandoned => "abandoned",
+        }
+    }
+
+    /// Stable DOM/test key fragment.
+    pub fn slug(self) -> &'static str {
+        match self {
+            RepoPrStatus::Open => "open",
+            RepoPrStatus::Merged => "merged",
+            RepoPrStatus::Abandoned => "abandoned",
+        }
+    }
+
+    pub fn matches(self, pr: &PullRequest) -> bool {
+        match self {
+            RepoPrStatus::Open => pr.is_active(),
+            RepoPrStatus::Merged => pr.is_merged(),
+            RepoPrStatus::Abandoned => pr.is_abandoned(),
+        }
+    }
+
+    /// The state a pull request belongs to in the repository queue.
+    pub fn for_pr(pr: &PullRequest) -> RepoPrStatus {
+        if pr.is_merged() {
+            RepoPrStatus::Merged
+        } else if pr.is_abandoned() {
+            RepoPrStatus::Abandoned
+        } else {
+            RepoPrStatus::Open
+        }
+    }
+}
+
 /// Which section of a repository's pull requests the workspace should show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RepoPrFilter {
     #[default]
     Open,
-    All,
     Merged,
+    Abandoned,
+    All,
 }
 
 impl RepoPrFilter {
-    pub const ALL: [RepoPrFilter; 3] =
-        [RepoPrFilter::Open, RepoPrFilter::All, RepoPrFilter::Merged];
+    pub const ALL: [RepoPrFilter; 4] = [
+        RepoPrFilter::Open,
+        RepoPrFilter::Merged,
+        RepoPrFilter::Abandoned,
+        RepoPrFilter::All,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            RepoPrFilter::All => "Open + merged",
             RepoPrFilter::Open => "Open",
             RepoPrFilter::Merged => "Merged",
+            RepoPrFilter::Abandoned => "Abandoned",
+            RepoPrFilter::All => "All",
         }
     }
 
-    pub fn includes(self, merged: bool) -> bool {
+    /// The row states this filter shows, in queue order.
+    pub fn statuses(self) -> &'static [RepoPrStatus] {
         match self {
-            RepoPrFilter::All => true,
-            RepoPrFilter::Open => !merged,
-            RepoPrFilter::Merged => merged,
+            RepoPrFilter::Open => &[RepoPrStatus::Open],
+            RepoPrFilter::Merged => &[RepoPrStatus::Merged],
+            RepoPrFilter::Abandoned => &[RepoPrStatus::Abandoned],
+            RepoPrFilter::All => &[
+                RepoPrStatus::Open,
+                RepoPrStatus::Merged,
+                RepoPrStatus::Abandoned,
+            ],
         }
     }
+
+    /// The row states that need the lazy project-history endpoint. Open stays cache-only.
+    pub fn history_statuses(self) -> &'static [RepoPrStatus] {
+        match self {
+            RepoPrFilter::Open => &[],
+            RepoPrFilter::Merged => &[RepoPrStatus::Merged],
+            RepoPrFilter::Abandoned => &[RepoPrStatus::Abandoned],
+            RepoPrFilter::All => &[RepoPrStatus::Merged, RepoPrStatus::Abandoned],
+        }
+    }
+
+    pub fn includes(self, status: RepoPrStatus) -> bool {
+        self.statuses().contains(&status)
+    }
+
+    /// The filter that keeps this pull request visible in a repository queue.
+    pub fn for_pr(pr: &PullRequest) -> RepoPrFilter {
+        match RepoPrStatus::for_pr(pr) {
+            RepoPrStatus::Open => RepoPrFilter::Open,
+            RepoPrStatus::Merged => RepoPrFilter::Merged,
+            RepoPrStatus::Abandoned => RepoPrFilter::Abandoned,
+        }
+    }
+}
+
+/// Honest chip count for one repository filter. `known` is false until the first lazy history
+/// page has landed, and `complete` is false while more history may still exist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepoPrFilterCount {
+    pub count: usize,
+    pub known: bool,
+    pub complete: bool,
 }
 
 /// Sort order for a repository's pull-request list.
@@ -1890,6 +1982,65 @@ pub struct PrInboxHistoryPage {
     pub capped: bool,
 }
 
+/// One status track of the selected repository's lazy merged/abandoned history. Rows are memory
+/// only and reset when the repository changes.
+#[derive(Clone, Debug, Default)]
+pub struct RepoPrHistoryTrack {
+    pub rows: Vec<PullRequest>,
+    /// The first page has landed, so the filter chip can show an honest loaded count.
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub exhausted: bool,
+    pub capped: bool,
+    /// The next page index to request, starting at zero.
+    pub page: usize,
+}
+
+/// Lazy history for one repository, split by closed state. The repository-scoped endpoint pages
+/// each status independently; the filter only loads the states it shows.
+#[derive(Clone, Debug, Default)]
+pub struct RepoPrHistory {
+    /// The selected repository key that these pages belong to.
+    pub scope: String,
+    pub merged: RepoPrHistoryTrack,
+    pub abandoned: RepoPrHistoryTrack,
+}
+
+impl RepoPrHistory {
+    pub fn track(&self, status: RepoPrStatus) -> Option<&RepoPrHistoryTrack> {
+        match status {
+            RepoPrStatus::Merged => Some(&self.merged),
+            RepoPrStatus::Abandoned => Some(&self.abandoned),
+            RepoPrStatus::Open => None,
+        }
+    }
+
+    pub fn track_mut(&mut self, status: RepoPrStatus) -> Option<&mut RepoPrHistoryTrack> {
+        match status {
+            RepoPrStatus::Merged => Some(&mut self.merged),
+            RepoPrStatus::Abandoned => Some(&mut self.abandoned),
+            RepoPrStatus::Open => None,
+        }
+    }
+
+    pub fn find_row(&self, key: &str) -> Option<&PullRequest> {
+        self.merged
+            .rows
+            .iter()
+            .chain(self.abandoned.rows.iter())
+            .find(|pr| pr.key() == key)
+    }
+}
+
+/// The worker's answer for one repository-scoped history page.
+#[derive(Clone, Debug, Default)]
+pub struct RepoPrHistoryPage {
+    pub rows: Vec<PullRequest>,
+    pub has_more: bool,
+    pub capped: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PrHistoryTarget {
     org_url: String,
@@ -3074,6 +3225,12 @@ pub enum Msg {
         page: usize,
         result: Result<PrInboxHistoryPage, String>,
     },
+    RepoPrHistoryPage {
+        scope: String,
+        status: RepoPrStatus,
+        page: usize,
+        result: Result<RepoPrHistoryPage, String>,
+    },
     PolicyRerun {
         key: String,
         evaluation_id: String,
@@ -3618,6 +3775,9 @@ pub struct State {
     pub repo_pr_filter: RepoPrFilter,
     pub repo_pr_sort: RepoPrSort,
     pub repo_pr_search: TextEdit,
+    /// Lazy merged/abandoned history for the selected repository. Memory only; never fetched from
+    /// render or refresh, only from an explicit filter/footer action.
+    pub repo_pr_history: RepoPrHistory,
     /// Persisted width and collapsed state for the repository PR queue.
     pub repo_pr_list_width: f32,
     pub repo_pr_list_collapsed: bool,
@@ -4260,6 +4420,7 @@ impl State {
             repo_overview: HashMap::new(),
             repo_actions_menu: false,
             repo_pr_filter: RepoPrFilter::Open,
+            repo_pr_history: RepoPrHistory::default(),
             repo_pr_sort: RepoPrSort::Recent,
             repo_pr_search: TextEdit::default(),
             repo_pr_list_width,
@@ -6290,20 +6451,70 @@ impl State {
         }
     }
 
+    /// All loaded rows for one repository and one state, before filter/search/sort. Cached
+    /// snapshot rows come first; lazy history rows fill in merged/abandoned entries that the
+    /// bounded snapshot does not carry, deduplicated by pull-request key.
+    fn repo_pr_status_rows<'a>(
+        &'a self,
+        repo: &Repo,
+        status: RepoPrStatus,
+    ) -> Vec<&'a PullRequest> {
+        let mut rows: Vec<&PullRequest> = Vec::new();
+        let mut seen: HashSet<(&str, &str, i64)> = HashSet::new();
+        let mut push = |pr: &'a PullRequest| {
+            if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
+                rows.push(pr);
+            }
+        };
+        if let Some(snapshot) = self.snapshot(&repo.org_url, &repo.project) {
+            match status {
+                RepoPrStatus::Open => {
+                    for pr in snapshot
+                        .prs_open
+                        .iter()
+                        .filter(|pr| pr.repo == repo.name && !pr.is_abandoned())
+                    {
+                        push(pr);
+                    }
+                }
+                RepoPrStatus::Merged => {
+                    // The cached merged list already comes from the completed-status endpoint;
+                    // older caches may not carry a per-row status, so trust the list.
+                    for pr in snapshot.prs_merged.iter().filter(|pr| pr.repo == repo.name) {
+                        push(pr);
+                    }
+                }
+                RepoPrStatus::Abandoned => {}
+            }
+        }
+        if status != RepoPrStatus::Open
+            && let Some(track) = self.repo_pr_history.track(status)
+        {
+            for pr in &track.rows {
+                // History pages already drop cached rows on arrival; the key set above keeps a
+                // pinned row from doubling up without rescanning every snapshot here.
+                if pr.org_url == repo.org_url
+                    && pr.project == repo.project
+                    && pr.repo == repo.name
+                    && status.matches(pr)
+                {
+                    push(pr);
+                }
+            }
+        }
+        rows
+    }
+
     /// Pull requests for one repository section, after the workspace filter/search/sort. This is
     /// shared by the list renderer and keyboard navigation so they cannot drift apart.
-    pub fn repo_pr_rows<'a>(&'a self, repo: &Repo, merged: bool) -> Vec<&'a PullRequest> {
-        if !self.repo_pr_filter.includes(merged) {
+    pub fn repo_pr_rows_for_view<'a>(
+        &'a self,
+        repo: &Repo,
+        status: RepoPrStatus,
+    ) -> Vec<&'a PullRequest> {
+        if !self.repo_pr_filter.includes(status) {
             return Vec::new();
         }
-        let Some(snapshot) = self.snapshot(&repo.org_url, &repo.project) else {
-            return Vec::new();
-        };
-        let source = if merged {
-            &snapshot.prs_merged
-        } else {
-            &snapshot.prs_open
-        };
         // The topbar page filter is hidden while a PR owns the detail surface, so it must not
         // keep narrowing the visible queue from behind the scenes. The queue's own filter field
         // stays live and is the only term applied while detail is open.
@@ -6317,9 +6528,9 @@ impl State {
             .into_iter()
             .filter(|term| !term.is_empty())
             .collect();
-        let mut rows: Vec<&PullRequest> = source
-            .iter()
-            .filter(|pr| pr.repo == repo.name)
+        let mut rows: Vec<&PullRequest> = self
+            .repo_pr_status_rows(repo, status)
+            .into_iter()
             .filter(|pr| {
                 terms.iter().all(|term| {
                     [
@@ -6350,6 +6561,208 @@ impl State {
             }
         }
         rows
+    }
+
+    /// Convenience wrapper kept for tests that only distinguish open from merged.
+    #[cfg(test)]
+    pub fn repo_pr_rows<'a>(&'a self, repo: &Repo, merged: bool) -> Vec<&'a PullRequest> {
+        self.repo_pr_rows_for_view(
+            repo,
+            if merged {
+                RepoPrStatus::Merged
+            } else {
+                RepoPrStatus::Open
+            },
+        )
+    }
+
+    /// Honest count for a repository filter chip. Cached open rows are always complete; merged
+    /// and abandoned counts appear once the first lazy page has landed and carry an incomplete
+    /// marker until the history is exhausted or capped.
+    pub fn repo_pr_filter_count(&self, repo: &Repo, filter: RepoPrFilter) -> RepoPrFilterCount {
+        let mut count = 0;
+        let mut known = true;
+        let mut complete = true;
+        for status in filter.statuses() {
+            count += self.repo_pr_status_rows(repo, *status).len();
+            if let Some(track) = self.repo_pr_history.track(*status) {
+                known &= track.loaded || track.exhausted;
+                complete &= track.exhausted;
+            }
+        }
+        if filter == RepoPrFilter::All {
+            // The open cache is always known, so the combined chip can always show a count and
+            // uses the trailing `+` while either history is still growing.
+            known = true;
+        }
+        RepoPrFilterCount {
+            count,
+            known,
+            complete,
+        }
+    }
+
+    /// Show a repository filter and lazily start the history pages it needs. Explicit filter
+    /// actions call this; render paths never do.
+    pub fn set_repo_pr_filter(&mut self, filter: RepoPrFilter) {
+        self.repo_pr_filter = filter;
+        self.ensure_repo_pr_history();
+    }
+
+    /// Start the first page for each closed-state history the active filter shows, but only when
+    /// that state has not been loaded, is not loading and has no retryable error.
+    pub fn ensure_repo_pr_history(&mut self) {
+        for status in self.repo_pr_filter.history_statuses() {
+            let should_load = self.repo_pr_history.track(*status).is_some_and(|track| {
+                !track.loaded && !track.loading && track.error.is_none() && !track.exhausted
+            });
+            if should_load {
+                self.load_repo_pr_history_page(*status);
+            }
+        }
+    }
+
+    /// Explicit "Load older" footer action. It advances every visible closed-state history that
+    /// still has pages; the first call after a reset starts page zero.
+    pub fn load_older_repo_prs(&mut self) {
+        for status in self.repo_pr_filter.history_statuses() {
+            self.load_repo_pr_history_page(*status);
+        }
+    }
+
+    /// Retry only the history tracks that failed.
+    pub fn retry_repo_pr_history(&mut self) {
+        for status in self.repo_pr_filter.history_statuses() {
+            if let Some(track) = self.repo_pr_history.track_mut(*status)
+                && track.error.is_some()
+            {
+                track.error = None;
+                self.load_repo_pr_history_page(*status);
+            }
+        }
+    }
+
+    /// Drop lazily loaded repository history. Called when the selected repository changes.
+    pub fn reset_repo_pr_history(&mut self) {
+        self.repo_pr_history = RepoPrHistory::default();
+    }
+
+    /// Remember a directly fetched closed PR for the selected repository so its detail row is
+    /// visible even before the first history page lands. The next page still advances the cursor.
+    fn pin_repo_pr_history_row(&mut self, pr: &PullRequest) {
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return;
+        };
+        if pr.org_url != repo.org_url || pr.project != repo.project || pr.repo != repo.name {
+            return;
+        }
+        let scope = repo.key();
+        if self.repo_pr_history.scope != scope {
+            self.repo_pr_history = RepoPrHistory {
+                scope,
+                ..RepoPrHistory::default()
+            };
+        }
+        for status in [RepoPrStatus::Merged, RepoPrStatus::Abandoned] {
+            if !status.matches(pr) {
+                continue;
+            }
+            let Some(track) = self.repo_pr_history.track_mut(status) else {
+                continue;
+            };
+            if !track.rows.iter().any(|row| row.key() == pr.key()) {
+                track.rows.push(pr.clone());
+            }
+        }
+    }
+
+    fn load_repo_pr_history_page(&mut self, status: RepoPrStatus) {
+        if !self.repo_pr_filter.includes(status) || status == RepoPrStatus::Open {
+            return;
+        }
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return;
+        };
+        if !self.repo_allowed(&repo.org_url, &repo.project, &repo.name) {
+            return;
+        }
+        let scope = repo.key();
+        if self.repo_pr_history.scope != scope {
+            self.repo_pr_history = RepoPrHistory {
+                scope: scope.clone(),
+                ..RepoPrHistory::default()
+            };
+        }
+        let track = match self.repo_pr_history.track(status) {
+            Some(track) if !track.loading && !track.exhausted => track,
+            _ => return,
+        };
+        if track.page >= PR_HISTORY_MAX_PAGES {
+            let track = self
+                .repo_pr_history
+                .track_mut(status)
+                .expect("closed-state history track");
+            track.exhausted = true;
+            track.capped = true;
+            return;
+        }
+        let page = track.page;
+        let Some(backend) = self.backend.clone() else {
+            let track = self
+                .repo_pr_history
+                .track_mut(status)
+                .expect("closed-state history track");
+            track.error = Some("No Azure DevOps provider is available.".into());
+            return;
+        };
+        let track = self
+            .repo_pr_history
+            .track_mut(status)
+            .expect("closed-state history track");
+        track.loading = true;
+        track.error = None;
+        // Tests and headless fixture runs never reach Azure DevOps. The state stays "loading" so
+        // unit tests can drive the reply by hand and scenes can render a deterministic state.
+        if cfg!(test) || rune::is_headless() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let skip = page as u32 * PR_HISTORY_PAGE_SIZE;
+        let spawned = thread::Builder::new()
+            .name("devbridge-repo-pr-history".into())
+            .spawn(move || {
+                let result = backend
+                    .repo_pull_requests_page(
+                        &repo.org_url,
+                        &repo.project,
+                        &repo,
+                        status.api_status(),
+                        PR_HISTORY_PAGE_SIZE,
+                        skip,
+                    )
+                    .map(|rows| {
+                        let has_more = rows.len() == PR_HISTORY_PAGE_SIZE as usize;
+                        let capped = has_more && page + 1 >= PR_HISTORY_MAX_PAGES;
+                        RepoPrHistoryPage {
+                            rows,
+                            has_more: has_more && !capped,
+                            capped,
+                        }
+                    })
+                    .map_err(|error| error.message());
+                shared.post(Msg::RepoPrHistoryPage {
+                    scope,
+                    status,
+                    page,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(track) = self.repo_pr_history.track_mut(status)
+        {
+            track.loading = false;
+            track.error = Some("Could not start the pull-request history worker.".into());
+        }
     }
 
     /// Live resize for the repository PR queue; persisted when the drag ends.
@@ -6527,9 +6940,9 @@ impl State {
             }
         };
 
-        if let Some((pr, in_merged)) = self.cached_link_pr(&resolved) {
+        if let Some(pr) = self.cached_link_pr(&resolved) {
             self.close_link_form();
-            self.show_linked_pr(&resolved, &pr, in_merged || pr.is_merged());
+            self.show_linked_pr(&resolved, &pr);
             return;
         }
 
@@ -6703,18 +7116,14 @@ impl State {
         })
     }
 
-    fn cached_link_pr(&self, link: &ResolvedAdoLink) -> Option<(PullRequest, bool)> {
+    fn cached_link_pr(&self, link: &ResolvedAdoLink) -> Option<PullRequest> {
         let snapshot = self.snapshot(&link.org.url, &link.project.name)?;
         let matches =
             |pr: &&PullRequest| pr.id == link.id && pr.repo.eq_ignore_ascii_case(&link.repository);
         if let Some(pr) = snapshot.prs_open.iter().find(matches) {
-            return Some((pr.clone(), false));
+            return Some(pr.clone());
         }
-        snapshot
-            .prs_merged
-            .iter()
-            .find(matches)
-            .map(|pr| (pr.clone(), true))
+        snapshot.prs_merged.iter().find(matches).cloned()
     }
 
     /// Clear the global pull-request inbox filters and close their combobox popovers.
@@ -7064,16 +7473,15 @@ impl State {
     }
 
     /// Navigate through the same path a repository PR click uses: the repository workspace, the
-    /// matching Open/Merged queue view, then the normal detail/policy/Jira selection.
-    fn show_linked_pr(&mut self, link: &ResolvedAdoLink, pr: &PullRequest, merged: bool) {
-        self.pr_view = if merged { PrView::Merged } else { PrView::Open };
+    /// matching Open/Merged/Abandoned queue view, then the normal detail/policy/Jira selection.
+    fn show_linked_pr(&mut self, link: &ResolvedAdoLink, pr: &PullRequest) {
+        self.pr_view = if pr.is_merged() {
+            PrView::Merged
+        } else {
+            PrView::Open
+        };
         self.reset_pr_filters();
         self.search = TextEdit::default();
-        self.repo_pr_filter = if merged {
-            RepoPrFilter::Merged
-        } else {
-            RepoPrFilter::Open
-        };
         self.repo_pr_search = TextEdit::default();
 
         let repository = self
@@ -7090,6 +7498,8 @@ impl State {
             self.select_project(link.org.url.clone(), link.project.name.clone());
             self.select_repo(&repository);
             self.show_repo_pull_requests();
+            self.set_repo_pr_filter(RepoPrFilter::for_pr(pr));
+            self.pin_repo_pr_history_row(pr);
         } else {
             self.set_screen(Screen::PullRequests);
             self.select_project(link.org.url.clone(), link.project.name.clone());
@@ -7114,10 +7524,13 @@ impl State {
             snapshot
                 .prs_merged
                 .sort_by(|a, b| b.activity_time().cmp(a.activity_time()));
-        } else {
+        } else if pr.is_active() {
             snapshot.prs_open.push(pr.clone());
             snapshot.prs_open.sort_by(|a, b| b.created.cmp(&a.created));
         }
+        // Abandoned pull requests are not part of the bounded snapshot. A directly fetched one is
+        // pinned into the selected repository's lazy history instead, so it never leaks into the
+        // Open queue or the global inbox.
         let _ = self.db.save_snapshot(&snapshot);
         self.snapshots.insert(key, snapshot);
     }
@@ -7917,6 +8330,7 @@ impl State {
         self.reset_pr_filters();
         self.pipeline_project = None;
         self.selected_repo = None;
+        self.reset_repo_pr_history();
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
@@ -7939,6 +8353,7 @@ impl State {
         self.reset_pr_filters();
         self.pipeline_project = None;
         self.selected_repo = None;
+        self.reset_repo_pr_history();
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
@@ -8604,6 +9019,19 @@ impl State {
             .values()
             .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
             .find(|pr| pr.key() == key)
+            .or_else(|| self.repo_pr_history.find_row(key))
+            .or_else(|| {
+                self.pr_comments
+                    .as_ref()
+                    .filter(|comments| comments.key == key)
+                    .map(|comments| &comments.pr)
+            })
+            .or_else(|| {
+                self.diff_view
+                    .as_ref()
+                    .filter(|view| view.key == key)
+                    .map(|view| &view.pr)
+            })
     }
 
     /// Switch to a non-diff PR tab. The loaded diff is released; the prefetch cache keeps a
@@ -8651,6 +9079,13 @@ impl State {
             .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
             .find(|pr| pr.key() == key)
             .cloned()
+            .or_else(|| self.repo_pr_history.find_row(key).cloned())
+            .or_else(|| {
+                self.pr_comments
+                    .as_ref()
+                    .filter(|comments| comments.key == key)
+                    .map(|comments| comments.pr.clone())
+            })
     }
 
     /// Apply a cached prefetch to a just-opened viewer. The first readable text file is selected
@@ -13212,6 +13647,14 @@ impl State {
             web_url: pr.web_url.clone(),
         };
         self.cache_linked_pr(&link, &pr);
+        if let Some(comments) = self.pr_comments.as_mut()
+            && comments.key == pr.key()
+        {
+            comments.pr = pr.clone();
+        }
+        if pr.is_abandoned() {
+            self.pin_repo_pr_history_row(&pr);
+        }
         if let Some(form) = &mut self.pr_reviewers_form
             && form.pr.key() == pr.key()
         {
@@ -13450,6 +13893,7 @@ impl State {
         self.pr_cursor = None;
         self.selected_pr = None;
         self.selected_repo = None;
+        self.reset_repo_pr_history();
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
@@ -14254,6 +14698,7 @@ impl State {
         self.pr_seen
             .retain(|key, _| !key.starts_with(&format!("{org_url}|")));
         self.selected_repo = None;
+        self.reset_repo_pr_history();
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
@@ -14321,6 +14766,12 @@ impl State {
     }
 
     pub fn refresh_all(&mut self) {
+        self.refresh_all_inner(true);
+    }
+
+    /// Shared refresh path. Automatic polling preserves lazy history (`reset_history = false`);
+    /// an explicit refresh drops it so the queue never shows rows from before the new snapshot.
+    fn refresh_all_inner(&mut self, reset_history: bool) {
         if self.sync.in_flight > 0 || !self.ready() {
             return;
         }
@@ -14347,6 +14798,9 @@ impl State {
         if queued == 0 {
             self.sync.error = Some("The refresh worker is not running.".into());
             return;
+        }
+        if reset_history {
+            self.reset_repo_pr_history();
         }
         self.sync.in_flight = queued;
         self.sync.started_at = Some(now_iso());
@@ -14734,6 +15188,7 @@ impl State {
         self.repo_commits.clear();
         self.repo_code_search.clear();
         self.repo_branch_lists.clear();
+        self.reset_repo_pr_history();
         self.begin_navigation(false);
         self.selected_repo = Some(key);
         self.touch_recent("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
@@ -14763,11 +15218,6 @@ impl State {
         self.select_project(pr.org_url.clone(), pr.project.clone());
         self.select_repo(&repo);
         self.show_repo_pull_requests();
-        if !self.repo_pr_filter.includes(false) {
-            // The Dashboard lists open PRs. Widen a merged-only queue so the selected row stays
-            // visible behind its detail.
-            self.repo_pr_filter = RepoPrFilter::All;
-        }
         self.open_repo_pr(pr);
         true
     }
@@ -14887,6 +15337,7 @@ impl State {
         self.selected_pr = None;
         self.pr_detail = None;
         self.repo_mode = RepoMode::Overview;
+        self.reset_repo_pr_history();
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
     }
@@ -14896,10 +15347,17 @@ impl State {
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
-        if pr.is_merged() && !self.repo_pr_filter.includes(true) {
-            // The open-only default would hide a merged PR the user explicitly opened from the
-            // repository overview; widen the queue so the selected row stays visible.
-            self.repo_pr_filter = RepoPrFilter::All;
+        let status = RepoPrStatus::for_pr(pr);
+        if !self.repo_pr_filter.includes(status) {
+            // Keep the explicitly opened row visible: an active PR widens to All, while a closed
+            // PR switches to the matching history filter and starts its bounded first page.
+            self.set_repo_pr_filter(match status {
+                RepoPrStatus::Open => RepoPrFilter::All,
+                _ => RepoPrFilter::for_pr(pr),
+            });
+        }
+        if status != RepoPrStatus::Open {
+            self.pin_repo_pr_history_row(pr);
         }
         self.select_pr(pr);
         self.request_focus(FocusTarget::RepoPrDetail);
@@ -17750,6 +18208,71 @@ impl State {
                 }
                 true
             }
+            Msg::RepoPrHistoryPage {
+                scope,
+                status,
+                page,
+                result,
+            } => {
+                let repo_matches = self
+                    .selected_repo_ref()
+                    .is_some_and(|repo| repo.key() == scope);
+                let current = self.repo_pr_history.track(status);
+                if !repo_matches
+                    || self.repo_pr_history.scope != scope
+                    || current.is_none_or(|track| track.page != page || !track.loading)
+                {
+                    return false;
+                }
+                match result {
+                    Ok(next) => {
+                        if let Some(track) = self.repo_pr_history.track_mut(status) {
+                            track.loading = false;
+                            track.error = None;
+                            track.loaded = true;
+                            track.page = page + 1;
+                            track.capped = next.capped;
+                            track.exhausted = next.capped || !next.has_more;
+                        }
+                        for pr in next.rows {
+                            if !status.matches(&pr) {
+                                continue;
+                            }
+                            let allowed = self.selected_repo_ref().is_some_and(|repo| {
+                                pr.org_url == repo.org_url
+                                    && pr.project == repo.project
+                                    && pr.repo == repo.name
+                            });
+                            if !allowed
+                                || !self.repo_allowed(&pr.org_url, &pr.project, &pr.repo)
+                                || self.pr_is_cached(&pr)
+                            {
+                                continue;
+                            }
+                            let duplicate = self
+                                .repo_pr_history
+                                .merged
+                                .rows
+                                .iter()
+                                .chain(self.repo_pr_history.abandoned.rows.iter())
+                                .any(|row| row.key() == pr.key());
+                            if duplicate {
+                                continue;
+                            }
+                            if let Some(track) = self.repo_pr_history.track_mut(status) {
+                                track.rows.push(pr);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(track) = self.repo_pr_history.track_mut(status) {
+                            track.loading = false;
+                            track.error = Some(error);
+                        }
+                    }
+                }
+                true
+            }
             Msg::PolicyRerun {
                 key,
                 evaluation_id,
@@ -18233,8 +18756,8 @@ impl State {
                             self.selected_repo = Some(repo.key());
                         }
                         self.show_repo_pull_requests();
-                        if !self.repo_pr_filter.includes(false) {
-                            self.repo_pr_filter = RepoPrFilter::All;
+                        if !self.repo_pr_filter.includes(RepoPrStatus::Open) {
+                            self.set_repo_pr_filter(RepoPrFilter::All);
                         }
                         self.open_repo_pr(&pr);
                         self.toast(format!("Pull request #{} created", pr.id), false);
@@ -19322,7 +19845,6 @@ impl State {
                     Ok(pr) => {
                         self.cache_linked_pr(&target, &pr);
                         self.close_link_form();
-                        let merged = pr.is_merged();
                         let resolved = ResolvedAdoLink {
                             org: Org::new(target.org_name.clone(), target.org_url.clone()),
                             project: Project {
@@ -19338,7 +19860,7 @@ impl State {
                             repository: target.repository.clone(),
                             id: target.id,
                         };
-                        self.show_linked_pr(&resolved, &pr, merged);
+                        self.show_linked_pr(&resolved, &pr);
                     }
                     Err(error) => {
                         self.link_form.busy = false;
@@ -20040,7 +20562,7 @@ impl State {
                     .any(|s| s.running_runs().next().is_some());
                 self.refresh_interval = if running { 30.0 } else { 120.0 };
                 let before = self.sync.in_flight;
-                self.refresh_all();
+                self.refresh_all_inner(false);
                 changed |= self.sync.in_flight > before || self.sync.error.is_some();
                 self.next_auto_refresh = Some(now + self.refresh_interval);
             }
@@ -23569,6 +24091,269 @@ mod tests {
 
         state.repo_pr_search = TextEdit::new("no such pull request");
         assert!(state.repo_pr_rows(&repo, false).is_empty());
+    }
+
+    fn history_pr(id: i64, status: &str, title: &str, minutes_ago: i64) -> PullRequest {
+        let stamp = |offset: i64| {
+            let minutes = (minutes_ago + offset).rem_euclid(24 * 60);
+            format!("2026-11-01T{:02}:{:02}:00Z", minutes / 60, minutes % 60)
+        };
+        PullRequest {
+            org_url: org().url,
+            org_name: org().name,
+            project: "Platform".into(),
+            repo: "GatewayApi".into(),
+            id,
+            title: title.into(),
+            author: "Alex Morgan".into(),
+            status: status.into(),
+            created: stamp(600),
+            updated: stamp(0),
+            closed: Some(stamp(0)),
+            ..PullRequest::default()
+        }
+    }
+
+    fn history_state() -> (State, Repo) {
+        let mut state = State::init();
+        seed(&mut state);
+        let repo = state
+            .snapshot(&org().url, "Platform")
+            .expect("seeded snapshot")
+            .repos[0]
+            .clone();
+        state.screen = Screen::Repositories;
+        state.repo_mode = RepoMode::PullRequests;
+        state.selected_repo = Some(repo.key());
+        state.backend = crate::backend::Backend::detect();
+        (state, repo)
+    }
+
+    #[test]
+    fn repository_pr_queue_defaults_to_open_without_history_work() {
+        let (state, repo) = history_state();
+        assert_eq!(state.repo_pr_filter, RepoPrFilter::Open);
+        assert_eq!(state.repo_pr_filter.statuses(), &[RepoPrStatus::Open]);
+        assert!(state.repo_pr_history.scope.is_empty());
+        assert!(!state.repo_pr_history.merged.loading);
+        assert!(!state.repo_pr_history.abandoned.loading);
+        assert_eq!(
+            state.repo_pr_rows_for_view(&repo, RepoPrStatus::Open).len(),
+            1
+        );
+        assert!(
+            state
+                .repo_pr_rows_for_view(&repo, RepoPrStatus::Merged)
+                .is_empty()
+        );
+        assert!(
+            state
+                .repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned)
+                .is_empty()
+        );
+        let count = state.repo_pr_filter_count(&repo, RepoPrFilter::Merged);
+        assert!(!count.known, "the merged count is hidden until it loads");
+    }
+
+    #[test]
+    fn selecting_a_closed_filter_starts_one_bounded_page() {
+        let (mut state, repo) = history_state();
+        state.set_repo_pr_filter(RepoPrFilter::Merged);
+        let track = &state.repo_pr_history.merged;
+        assert!(
+            track.loading,
+            "the merged page starts on the explicit action"
+        );
+        assert_eq!(track.page, 0);
+        assert_eq!(state.repo_pr_history.scope, repo.key());
+        assert!(!state.repo_pr_history.abandoned.loading);
+        // A repeated ensure call never starts a second worker while the first is in flight.
+        state.ensure_repo_pr_history();
+        assert_eq!(state.repo_pr_history.merged.page, 0);
+        assert!(state.repo_pr_history.merged.loading);
+        // All adds the abandoned track while the merged page is still loading.
+        state.set_repo_pr_filter(RepoPrFilter::All);
+        assert!(state.repo_pr_history.merged.loading);
+        assert!(state.repo_pr_history.abandoned.loading);
+        assert_eq!(state.repo_pr_history.abandoned.page, 0);
+    }
+
+    #[test]
+    fn repository_history_pages_dedupe_against_the_snapshot_and_cap() {
+        let (mut state, repo) = history_state();
+        let cached = state
+            .snapshot(&org().url, "Platform")
+            .expect("seeded snapshot")
+            .prs_merged[0]
+            .clone();
+        let older = history_pr(99, "completed", "Older merged work", 4_000);
+        state.set_repo_pr_filter(RepoPrFilter::Merged);
+        assert!(state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Merged,
+            page: 0,
+            result: Ok(RepoPrHistoryPage {
+                rows: vec![older.clone(), cached],
+                has_more: true,
+                capped: false,
+            }),
+        }));
+        let track = &state.repo_pr_history.merged;
+        assert_eq!(track.rows.len(), 1, "the cached row is not duplicated");
+        assert_eq!(track.page, 1);
+        assert!(track.loaded);
+        assert!(!track.exhausted);
+        let count = state.repo_pr_filter_count(&repo, RepoPrFilter::Merged);
+        assert!(count.known);
+        assert!(!count.complete, "the chip stays honest while pages remain");
+        assert_eq!(count.count, 2);
+        assert_eq!(
+            state
+                .repo_pr_rows_for_view(&repo, RepoPrStatus::Merged)
+                .len(),
+            2,
+            "the cached and older merged rows both show"
+        );
+
+        // The fifth page is the cap: another full page marks the history capped and exhausted.
+        state.repo_pr_history.merged.page = 4;
+        state.repo_pr_history.merged.loading = true;
+        assert!(state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Merged,
+            page: 4,
+            result: Ok(RepoPrHistoryPage {
+                rows: Vec::new(),
+                has_more: false,
+                capped: true,
+            }),
+        }));
+        let track = &state.repo_pr_history.merged;
+        assert!(track.exhausted);
+        assert!(track.capped);
+        let count = state.repo_pr_filter_count(&repo, RepoPrFilter::Merged);
+        assert!(count.complete, "an exhausted history reports a final count");
+    }
+
+    #[test]
+    fn repository_history_abandoned_rows_are_isolated_and_searchable() {
+        let (mut state, repo) = history_state();
+        let first = history_pr(101, "abandoned", "archived checkout", 3_000);
+        let second = history_pr(102, "abandoned", "Beta pricing spike", 7_000);
+        state.set_repo_pr_filter(RepoPrFilter::Abandoned);
+        assert!(state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Abandoned,
+            page: 0,
+            result: Ok(RepoPrHistoryPage {
+                rows: vec![first, second],
+                has_more: false,
+                capped: false,
+            }),
+        }));
+        let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|pr| pr.is_abandoned()));
+        assert!(
+            state
+                .repo_pr_rows_for_view(&repo, RepoPrStatus::Open)
+                .is_empty(),
+            "abandoned rows never leak into the open queue"
+        );
+
+        state.repo_pr_search = TextEdit::new("checkout");
+        let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 101);
+
+        state.repo_pr_search = TextEdit::default();
+        state.repo_pr_sort = RepoPrSort::Title;
+        let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
+        assert_eq!(
+            rows.iter().map(|pr| pr.title.as_str()).collect::<Vec<_>>(),
+            vec!["archived checkout", "Beta pricing spike"]
+        );
+        let count = state.repo_pr_filter_count(&repo, RepoPrFilter::Abandoned);
+        assert!(count.known);
+        assert!(count.complete);
+        assert_eq!(count.count, 2);
+    }
+
+    #[test]
+    fn repository_history_failure_exposes_retry_and_keeps_rows() {
+        let (mut state, repo) = history_state();
+        let row = history_pr(103, "abandoned", "failed page", 2_000);
+        state.set_repo_pr_filter(RepoPrFilter::Abandoned);
+        state.repo_pr_history.abandoned.rows.push(row);
+        assert!(state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Abandoned,
+            page: 0,
+            result: Err("network down".into()),
+        }));
+        let track = &state.repo_pr_history.abandoned;
+        assert!(!track.loading);
+        assert_eq!(track.error.as_deref(), Some("network down"));
+        assert_eq!(
+            state
+                .repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned)
+                .len(),
+            1
+        );
+        state.retry_repo_pr_history();
+        assert!(state.repo_pr_history.abandoned.loading);
+        assert!(state.repo_pr_history.abandoned.error.is_none());
+    }
+
+    #[test]
+    fn switching_repositories_resets_loaded_history() {
+        let (mut state, repo) = history_state();
+        state.set_repo_pr_filter(RepoPrFilter::Merged);
+        state
+            .repo_pr_history
+            .merged
+            .rows
+            .push(history_pr(104, "completed", "loaded page", 1_000));
+        state.repo_pr_history.merged.loaded = true;
+        // Selecting a project clears the repository and its history scope.
+        state.select_project(org().url, "Platform".into());
+        assert!(state.repo_pr_history.scope.is_empty());
+        assert!(state.repo_pr_history.merged.rows.is_empty());
+        state.selected_repo = Some(repo.key());
+        state.set_repo_pr_filter(RepoPrFilter::Merged);
+        assert_eq!(state.repo_pr_history.scope, repo.key());
+    }
+
+    #[test]
+    fn linked_abandoned_pr_selects_the_abandoned_filter_and_pins_its_row() {
+        let (mut state, repo) = history_state();
+        let mut pr = history_pr(105, "abandoned", "linked abandoned", 900);
+        pr.repo = repo.name.clone();
+        let link = ResolvedAdoLink {
+            org: org(),
+            project: project(),
+            repository: repo.name.clone(),
+            id: pr.id,
+        };
+        state.show_linked_pr(&link, &pr);
+        assert_eq!(state.repo_pr_filter, RepoPrFilter::Abandoned);
+        assert_eq!(state.repo_pr_history.scope, repo.key());
+        assert!(
+            state
+                .repo_pr_history
+                .abandoned
+                .rows
+                .iter()
+                .any(|row| row.id == pr.id),
+            "the directly fetched row is pinned until the page lands"
+        );
+        assert_eq!(state.selected_pr.as_deref(), Some(pr.key().as_str()));
+        assert_eq!(
+            state
+                .repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned)
+                .len(),
+            1
+        );
     }
 
     #[test]

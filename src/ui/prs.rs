@@ -174,8 +174,10 @@ fn repo_visible_prs(s: &State) -> Vec<&PullRequest> {
     let Some(repo) = s.selected_repo_ref() else {
         return Vec::new();
     };
-    let mut rows = s.repo_pr_rows(repo, false);
-    rows.extend(s.repo_pr_rows(repo, true));
+    let mut rows = Vec::new();
+    for status in s.repo_pr_filter.statuses() {
+        rows.extend(s.repo_pr_rows_for_view(repo, *status));
+    }
     rows
 }
 

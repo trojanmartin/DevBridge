@@ -121,7 +121,33 @@ impl Backend {
         self.rest.runs(org_url, project, top)
     }
 
-    /// One page of completed pull requests for lazy inbox history. Only the history loader calls
+    /// One bounded page of the repository-scoped pull-request history. The path-scoped endpoint
+    /// (`git/repositories/{repositoryId}/pullrequests`) narrows by repository UUID, so no
+    /// project-wide page has to be filtered client side. Older caches without a repository id
+    /// fall back to the project-wide list and keep only this repository's rows.
+    pub fn repo_pull_requests_page(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &Repo,
+        status: &str,
+        top: u32,
+        skip: u32,
+    ) -> Result<Vec<crate::model::PullRequest>, AzRestError> {
+        if repository.id.trim().is_empty() {
+            let rows = self
+                .rest
+                .pull_requests_page(org_url, project, status, top, skip)?;
+            return Ok(rows
+                .into_iter()
+                .filter(|pr| pr.repo.eq_ignore_ascii_case(&repository.name))
+                .collect());
+        }
+        self.rest
+            .repo_pull_requests_page(org_url, project, &repository.id, status, top, skip)
+    }
+
+    /// One bounded page of completed pull requests for lazy inbox history. Only the history loader calls
     /// this; rendering and refresh never do.
     pub fn completed_pull_requests(
         &self,

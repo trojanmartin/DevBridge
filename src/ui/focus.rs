@@ -109,7 +109,10 @@ fn repo_pr_rows_empty(s: &State) -> bool {
     let Some(repo) = s.selected_repo_ref() else {
         return true;
     };
-    s.repo_pr_rows(repo, false).is_empty() && s.repo_pr_rows(repo, true).is_empty()
+    s.repo_pr_filter
+        .statuses()
+        .iter()
+        .all(|status| s.repo_pr_rows_for_view(repo, *status).is_empty())
 }
 
 /// Whether the open run has a timeline task whose log can be selected. The timeline card then

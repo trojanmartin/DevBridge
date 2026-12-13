@@ -17,7 +17,10 @@ use crate::explorer::{
 };
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
-use crate::state::{PrActivityKind, RepoFilesView, RepoMode, RepoPrFilter, RepoPrSplitDrag, State};
+use crate::state::{
+    PrActivityKind, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrSplitDrag,
+    RepoPrStatus, State,
+};
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
     let projects = s.scoped_projects();
@@ -73,26 +76,7 @@ fn detail(
 ) -> El {
     let content = match s.repo_mode {
         RepoMode::Files => repo_files_card(s, k, repo, compact, viewport_height),
-        RepoMode::PullRequests => {
-            let snapshot = s.snapshot(&repo.org_url, &repo.project);
-            let open: Vec<&PullRequest> = snapshot
-                .map(|snap| {
-                    snap.prs_open
-                        .iter()
-                        .filter(|pr| pr.repo == repo.name)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let merged: Vec<&PullRequest> = snapshot
-                .map(|snap| {
-                    snap.prs_merged
-                        .iter()
-                        .filter(|pr| pr.repo == repo.name)
-                        .collect()
-                })
-                .unwrap_or_default();
-            repo_pr_workspace(s, k, repo, &open, &merged, compact, layers)
-        }
+        RepoMode::PullRequests => repo_pr_workspace(s, k, repo, compact, layers),
         RepoMode::Overview => repo_overview(s, k, repo, compact),
     };
     // The topbar owns the repository identity, mode switch and actions. There is deliberately no
@@ -3527,25 +3511,31 @@ pub(super) fn compact_notice(k: &Kit, title: &str, body: &str) -> El {
         )
 }
 
-fn repo_pr_filter_chips(s: &State, k: &Kit, open_count: usize, merged_count: usize) -> El {
+fn repo_pr_filter_chips(s: &State, k: &Kit, repo: &Repo) -> El {
     let mut filters = row().gap(5.0).flex_wrap().center_y();
     for filter in RepoPrFilter::ALL {
-        let count = match filter {
-            RepoPrFilter::All => open_count + merged_count,
-            RepoPrFilter::Open => open_count,
-            RepoPrFilter::Merged => merged_count,
+        let info = s.repo_pr_filter_count(repo, filter);
+        // Closed history counts stay hidden until the first page lands, and carry a trailing `+`
+        // while more pages may still exist. An unloaded chip is just its label.
+        let label = if !info.known {
+            filter.label().to_string()
+        } else if info.complete {
+            format!("{} {}", filter.label(), info.count)
+        } else {
+            format!("{} {}+", filter.label(), info.count)
         };
         let key = match filter {
             RepoPrFilter::All => "repo-pr-filter-all",
             RepoPrFilter::Open => "repo-pr-filter-open",
             RepoPrFilter::Merged => "repo-pr-filter-merged",
+            RepoPrFilter::Abandoned => "repo-pr-filter-abandoned",
         };
         filters = filters.child(
             chip(
                 k,
-                format!("{} {}", filter.label(), count),
+                label,
                 s.repo_pr_filter == filter,
-                move |s: &mut State| s.repo_pr_filter = filter,
+                move |s: &mut State| s.set_repo_pr_filter(filter),
             )
             .key(key),
         );
@@ -3553,21 +3543,27 @@ fn repo_pr_filter_chips(s: &State, k: &Kit, open_count: usize, merged_count: usi
     filters
 }
 
-fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, merged: bool) -> El {
-    let activity = s.pr_activity_kind(pr);
-    let icon = if merged {
-        icon(&icons::CHECK, 12.0).color(k.c.success.fg)
-    } else {
-        icon(&icons::PULL_REQUEST, 12.0).color(tone_fg(k, pr_tone(pr)))
+fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: RepoPrStatus) -> El {
+    let activity = (status != RepoPrStatus::Abandoned)
+        .then(|| s.pr_activity_kind(pr))
+        .flatten();
+    let icon = match status {
+        RepoPrStatus::Merged => icon(&icons::CHECK, 12.0).color(k.c.success.fg),
+        RepoPrStatus::Abandoned => icon(&icons::CLOSE, 11.0).color(k.c.text_faint),
+        RepoPrStatus::Open => icon(&icons::PULL_REQUEST, 12.0).color(tone_fg(k, pr_tone(pr))),
     };
-    let meta = if merged {
-        format!(
+    let meta = match status {
+        RepoPrStatus::Merged => format!(
             "{} · merged {}",
             pr.author,
             relative_time(pr.activity_time())
-        )
-    } else {
-        format!("{} · opened {}", pr.author, relative_time(&pr.created))
+        ),
+        RepoPrStatus::Abandoned => format!(
+            "{} · abandoned {}",
+            pr.author,
+            relative_time(pr.activity_time())
+        ),
+        RepoPrStatus::Open => format!("{} · opened {}", pr.author, relative_time(&pr.created)),
     };
     let mut title = row().w_full().gap(6.0).center_y().child(icon).child(
         text(pr.title.clone())
@@ -3577,7 +3573,7 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, merged: boo
             .truncate(),
     );
     if let Some(kind) = activity {
-        let label = if merged && kind == PrActivityKind::New {
+        let label = if status == RepoPrStatus::Merged && kind == PrActivityKind::New {
             "Unread"
         } else {
             kind.label()
@@ -3609,11 +3605,7 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, merged: boo
     }
     let pr = pr.clone();
     k.interactive(content)
-        .key(if merged {
-            format!("repo-merged-pr-{}", pr.id)
-        } else {
-            format!("repo-open-pr-{}", pr.id)
-        })
+        .key(format!("repo-{}-pr-{}", status.slug(), pr.id))
         .on_press(move |s: &mut State| s.open_repo_pr(&pr))
         .focusable(true)
         .focus_selected(selected)
@@ -3629,23 +3621,6 @@ pub(crate) fn diff_workspace(s: &State, k: &Kit, compact: bool, layers: &mut Vec
     let Some(repo) = s.selected_repo_ref() else {
         return col().w_full().grow(1.0).min_h(0.0).child(detail);
     };
-    let snapshot = s.snapshot(&repo.org_url, &repo.project);
-    let open: Vec<&PullRequest> = snapshot
-        .map(|snap| {
-            snap.prs_open
-                .iter()
-                .filter(|pr| pr.repo == repo.name)
-                .collect()
-        })
-        .unwrap_or_default();
-    let merged: Vec<&PullRequest> = snapshot
-        .map(|snap| {
-            snap.prs_merged
-                .iter()
-                .filter(|pr| pr.repo == repo.name)
-                .collect()
-        })
-        .unwrap_or_default();
     if compact || s.repo_pr_list_collapsed {
         return row()
             .w_full()
@@ -3655,7 +3630,7 @@ pub(crate) fn diff_workspace(s: &State, k: &Kit, compact: bool, layers: &mut Vec
             .child(repo_pr_queue_rail(s, k, compact))
             .child(detail.grow(1.0).min_w(0.0));
     }
-    let list = repo_pr_list_card(s, k, repo, &open, &merged, compact);
+    let list = repo_pr_list_card(s, k, repo, compact);
     row()
         .key("repo-diff-workspace")
         .w_full()
@@ -3673,10 +3648,7 @@ pub(crate) fn diff_workspace(s: &State, k: &Kit, compact: bool, layers: &mut Vec
 fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
     let count = s
         .selected_repo_ref()
-        .map(|repo| {
-            s.snapshot(&repo.org_url, &repo.project)
-                .map_or(0, |snapshot| snapshot.open_prs_for_repo(&repo.name))
-        })
+        .map(|repo| s.repo_pr_filter_count(repo, s.repo_pr_filter).count)
         .unwrap_or(0);
     k.interactive(
         col()
@@ -3696,9 +3668,9 @@ fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
     )
     .key("repo-pr-queue-rail")
     .help(if compact {
-        format!("Back to the repository pull-request queue ({count} open)")
+        format!("Back to the repository pull-request queue ({count} shown)")
     } else {
-        format!("Show the pull-request queue ({count} open)")
+        format!("Show the pull-request queue ({count} shown)")
     })
     .on_press(move |s: &mut State| {
         if compact {
@@ -3712,20 +3684,9 @@ fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
     .no_focus_ring()
 }
 
-fn repo_pr_workspace(
-    s: &State,
-    k: &Kit,
-    repo: &Repo,
-    open: &[&PullRequest],
-    merged: &[&PullRequest],
-    compact: bool,
-    layers: &mut Vec<El>,
-) -> El {
-    let selected = s.selected_pr.as_ref().and_then(|key| {
-        open.iter()
-            .chain(merged.iter())
-            .find(|pr| pr.key() == *key)
-            .copied()
+fn repo_pr_workspace(s: &State, k: &Kit, repo: &Repo, compact: bool, layers: &mut Vec<El>) -> El {
+    let selected = s.selected_pr_ref().filter(|pr| {
+        pr.org_url == repo.org_url && pr.project == repo.project && pr.repo == repo.name
     });
     let detail = match selected {
         Some(pr) => {
@@ -3739,11 +3700,11 @@ fn repo_pr_workspace(
             k,
             &icons::PULL_REQUEST,
             "Select a pull request",
-            "Choose an open or merged pull request to see its branches, reviewers, checks and Jira context.",
+            "Choose an open, merged or abandoned pull request to see its branches, reviewers, checks and Jira context.",
             None,
         )),
     };
-    let list = repo_pr_list_card(s, k, repo, open, merged, compact);
+    let list = repo_pr_list_card(s, k, repo, compact);
     let body = if compact {
         // Narrow windows use a master-detail pattern: the picker or the selected PR, not both.
         if selected.is_some() {
@@ -3809,16 +3770,14 @@ fn repo_pr_splitter(k: &Kit) -> El {
         .child(el().w(1.0).h_full().fill(k.c.border_muted))
 }
 
-fn repo_pr_list_card(
-    s: &State,
-    k: &Kit,
-    repo: &Repo,
-    open: &[&PullRequest],
-    merged: &[&PullRequest],
-    compact: bool,
-) -> El {
-    let open_rows = s.repo_pr_rows(repo, false);
-    let merged_rows = s.repo_pr_rows(repo, true);
+fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
+    let statuses = s.repo_pr_filter.statuses();
+    let sections: Vec<(RepoPrStatus, Vec<&PullRequest>)> = statuses
+        .iter()
+        .map(|status| (*status, s.repo_pr_rows_for_view(repo, *status)))
+        .collect();
+    let visible = sections.iter().any(|(_, rows)| !rows.is_empty());
+    let count_info = s.repo_pr_filter_count(repo, s.repo_pr_filter);
     let mut card = padded_card(k).w_full().gap(8.0).key("repo-pr-list");
     let mut header = row()
         .w_full()
@@ -3827,7 +3786,11 @@ fn repo_pr_list_card(
         .child(card_title(k, "Repository pull requests").grow(1.0))
         .child(badge(
             k,
-            (open.len() + merged.len()).to_string(),
+            if count_info.complete {
+                count_info.count.to_string()
+            } else {
+                format!("{}+", count_info.count)
+            },
             Tone::Accent,
         ));
     if !compact && s.selected_pr.is_some() {
@@ -3863,7 +3826,7 @@ fn repo_pr_list_card(
         .gap(5.0)
         .flex_wrap()
         .center_y()
-        .child(repo_pr_filter_chips(s, k, open.len(), merged.len()));
+        .child(repo_pr_filter_chips(s, k, repo));
     filters = filters.child(el().grow(1.0)).child(
         chip(k, s.repo_pr_sort.label(), false, |s: &mut State| {
             s.repo_pr_sort = s.repo_pr_sort.toggle();
@@ -3877,22 +3840,44 @@ fn repo_pr_list_card(
     );
     card = card.child(filters);
 
-    let open_visible = s.repo_pr_filter.includes(false) && !open_rows.is_empty();
-    let merged_visible = s.repo_pr_filter.includes(true) && !merged_rows.is_empty();
+    let first_page_loading = s.repo_pr_filter.history_statuses().iter().any(|status| {
+        s.repo_pr_history
+            .track(*status)
+            .is_some_and(|track| track.loading && !track.loaded)
+    });
+    let history_error = s
+        .repo_pr_filter
+        .history_statuses()
+        .iter()
+        .find_map(|status| {
+            s.repo_pr_history
+                .track(*status)
+                .and_then(|track| track.error.as_deref())
+        });
 
-    if open_visible || merged_visible {
+    if visible || first_page_loading {
         let mut list = focus_list(
             col().w_full().gap(8.0).key("repo-pr-queue"),
             "Repository pull requests",
         );
-        if open_visible {
-            list = list.child(pr_section(s, k, "Open", &open_rows, false));
-        }
-        if merged_visible {
-            if open_visible {
+        let mut first = true;
+        for (status, rows) in &sections {
+            if rows.is_empty() {
+                continue;
+            }
+            if !first {
                 list = list.child(divider(k));
             }
-            list = list.child(pr_section(s, k, "Recently merged", &merged_rows, true));
+            first = false;
+            list = list.child(pr_section(s, k, *status, rows));
+        }
+        if first_page_loading {
+            list = list
+                .child(divider(k))
+                .child(repo_pr_history_loading_row(s, k));
+        }
+        if let Some(footer) = repo_pr_history_footer(s, k) {
+            list = list.child(footer);
         }
         card = card.child(
             col()
@@ -3904,8 +3889,7 @@ fn repo_pr_list_card(
                 .scroll_bar(k),
         );
     } else {
-        let filtered =
-            !s.repo_pr_search.text.trim().is_empty() || s.repo_pr_filter != RepoPrFilter::default();
+        let filtered = !s.repo_pr_search.text.trim().is_empty();
         let mut empty = col()
             .w_full()
             .padding(12.0)
@@ -3921,9 +3905,9 @@ fn repo_pr_list_card(
                     .child(icon(&icons::PULL_REQUEST, 14.0).color(k.c.icon_faint))
                     .child(
                         text(if filtered {
-                            "No pull requests match this filter."
+                            "No pull requests match this filter.".to_string()
                         } else {
-                            "No pull requests cached for this repository yet."
+                            repo_pr_empty_text(s)
                         })
                         .font(k.ty.ui)
                         .color(k.c.text_muted)
@@ -3935,8 +3919,38 @@ fn repo_pr_list_card(
             empty = empty.child(
                 text_action(k, "Clear filters", k.c.text_accent, |s: &mut State| {
                     s.repo_pr_search = rune::TextEdit::default();
-                    s.repo_pr_filter = RepoPrFilter::default();
+                    s.set_repo_pr_filter(RepoPrFilter::default());
                 })
+                .key("repo-pr-clear-filters"),
+            );
+        } else if let Some(error) = history_error {
+            empty = empty
+                .child(
+                    text(format!("Couldn't load the pull-request history. {error}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.retry_repo_pr_history())
+                        .build(k)
+                        .key("repo-pr-history-retry"),
+                );
+        } else if repo_pr_history_can_load(s) {
+            empty = empty.child(repo_pr_history_load_action(s, k));
+        } else if s.repo_pr_filter != RepoPrFilter::default() {
+            empty = empty.child(
+                text_action(
+                    k,
+                    "Show open pull requests",
+                    k.c.text_accent,
+                    |s: &mut State| {
+                        s.set_repo_pr_filter(RepoPrFilter::default());
+                    },
+                )
                 .key("repo-pr-clear-filters"),
             );
         }
@@ -3965,13 +3979,178 @@ fn repo_pr_list_card(
     highlight_filter_matches(card, k, &queries, "filter-hit-repo-pr-queue")
 }
 
-fn pr_section(s: &State, k: &Kit, label: &str, prs: &[&PullRequest], merged: bool) -> El {
+/// Calm empty-state copy for the active filter. Closed states distinguish "nothing loaded yet"
+/// from "nothing left to load" instead of claiming the queue has no pull requests.
+fn repo_pr_empty_text(s: &State) -> String {
+    match s.repo_pr_filter {
+        RepoPrFilter::Open => "No open pull requests for this repository yet.".into(),
+        RepoPrFilter::Merged => {
+            if repo_pr_history_exhausted(s) {
+                "No merged pull requests for this repository.".into()
+            } else {
+                "Merged history has not been loaded yet.".into()
+            }
+        }
+        RepoPrFilter::Abandoned => {
+            if repo_pr_history_exhausted(s) {
+                "No abandoned pull requests for this repository.".into()
+            } else {
+                "Abandoned history has not been loaded yet.".into()
+            }
+        }
+        RepoPrFilter::All => {
+            if repo_pr_history_exhausted(s) {
+                "No pull requests for this repository.".into()
+            } else {
+                "No open pull requests yet. Load the closed history to see merged and abandoned pull requests.".into()
+            }
+        }
+    }
+}
+
+fn repo_pr_history_exhausted(s: &State) -> bool {
+    let statuses = s.repo_pr_filter.history_statuses();
+    !statuses.is_empty()
+        && statuses.iter().all(|status| {
+            s.repo_pr_history
+                .track(*status)
+                .is_some_and(|track| track.exhausted)
+        })
+}
+
+fn repo_pr_history_can_load(s: &State) -> bool {
+    s.repo_pr_filter.history_statuses().iter().any(|status| {
+        s.repo_pr_history.track(*status).is_some_and(|track| {
+            !track.loading && !track.exhausted && !track.loaded && track.error.is_none()
+        })
+    })
+}
+
+fn repo_pr_history_label(s: &State) -> &'static str {
+    match s.repo_pr_filter {
+        RepoPrFilter::Merged => "merged",
+        RepoPrFilter::Abandoned => "abandoned",
+        _ => "closed",
+    }
+}
+
+fn repo_pr_history_loading_row(s: &State, k: &Kit) -> El {
+    row()
+        .key("repo-pr-history-loading")
+        .w_full()
+        .h(34.0)
+        .gap(8.0)
+        .center_y()
+        .child(Spinner::new().size(12.0).build(k))
+        .child(
+            text(format!(
+                "Loading {} pull requests…",
+                repo_pr_history_label(s)
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        )
+}
+
+fn repo_pr_history_load_action(s: &State, k: &Kit) -> El {
+    Button::new(format!("Load {} pull requests", repo_pr_history_label(s)))
+        .variant(ButtonVariant::Outline)
+        .icon(&icons::CLOCK)
+        .control_size(ControlSize::Small)
+        .help("Load the next bounded page of repository pull-request history")
+        .on_press(|s: &mut State| s.load_older_repo_prs())
+        .build(k)
+        .key("repo-pr-history-load")
+}
+
+/// Footer under the loaded queue. It reports a first page that has not started, progress, an end
+/// state or a retry, and only loads from an explicit press.
+fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
+    let statuses = s.repo_pr_filter.history_statuses();
+    if statuses.is_empty() {
+        return None;
+    }
+    let tracks: Vec<&RepoPrHistoryTrack> = statuses
+        .iter()
+        .filter_map(|status| s.repo_pr_history.track(*status))
+        .collect();
+    if tracks.is_empty() {
+        return None;
+    }
+    let loading = tracks.iter().any(|track| track.loading);
+    let error = tracks.iter().find_map(|track| track.error.as_deref());
+    let exhausted = tracks.iter().all(|track| track.exhausted);
+    let capped = tracks.iter().any(|track| track.capped);
+    let mut footer = row()
+        .key("repo-pr-history-footer")
+        .w_full()
+        .h(38.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
+    if loading {
+        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
+            text(format!(
+                "Loading {} pull requests…",
+                repo_pr_history_label(s)
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .key("repo-pr-history-loading"),
+        );
+    } else if let Some(error) = error {
+        footer = footer
+            .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+            .child(
+                text("Couldn't load the pull-request history.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("repo-pr-history-error")
+                    .help(error.to_string()),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.retry_repo_pr_history())
+                    .build(k)
+                    .key("repo-pr-history-retry"),
+            );
+    } else if exhausted {
+        footer = footer.child(
+            text(if capped {
+                "End of loaded history"
+            } else {
+                "End of repository history"
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .key("repo-pr-history-end"),
+        );
+    } else if repo_pr_history_can_load(s) {
+        footer = footer.child(repo_pr_history_load_action(s, k));
+    } else {
+        footer = footer.child(
+            Button::new("Load older pull requests")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CLOCK)
+                .control_size(ControlSize::Small)
+                .help("Load the next bounded page of repository pull-request history")
+                .on_press(|s: &mut State| s.load_older_repo_prs())
+                .build(k)
+                .key("repo-pr-history-load"),
+        );
+    }
+    Some(footer)
+}
+
+fn pr_section(s: &State, k: &Kit, status: RepoPrStatus, prs: &[&PullRequest]) -> El {
     let mut section = col().w_full().gap(2.0);
     section = section.child(
         row()
             .w_full()
             .center_y()
-            .child(section_label(k, label).grow(1.0))
+            .child(section_label(k, repo_pr_section_label(status)).grow(1.0))
             .child(
                 text(prs.len().to_string())
                     .font(k.ty.small)
@@ -3981,7 +4160,15 @@ fn pr_section(s: &State, k: &Kit, label: &str, prs: &[&PullRequest], merged: boo
     for pr in prs {
         let pr = (*pr).clone();
         let selected = s.selected_pr.as_deref() == Some(pr.key().as_str());
-        section = section.child(repo_pr_row(s, k, &pr, selected, merged));
+        section = section.child(repo_pr_row(s, k, &pr, selected, status));
     }
     section
+}
+
+fn repo_pr_section_label(status: RepoPrStatus) -> &'static str {
+    match status {
+        RepoPrStatus::Open => "Open",
+        RepoPrStatus::Merged => "Recently merged",
+        RepoPrStatus::Abandoned => "Abandoned",
+    }
 }
