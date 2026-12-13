@@ -10,7 +10,7 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 
 - **Dashboard** across every selected project: active releases, favourites and your open pull requests.
 - **Pull requests** inbox with review progress, readiness, filters, saved views, following, number lookup, sorting, grouping and lazy merged history.
-- **Repository workspace** with Overview, a lazy read-only file browser, commit history, branch/tag browsing with ahead/behind and a repository-scoped PR queue.
+- **Repository workspace** with Overview, a lazy read-only file browser, code search, inline image previews, commit history, branch/tag browsing with ahead/behind and a repository-scoped PR queue.
 - **Review-first PR detail** with checks, policies, reviewers, comment filters, inline comment editing, multi-line threads, mentions, commits, updates, Jira links and explicit completion, abandon/reactivate, draft and auto-complete actions.
 - **Diff viewer** with unified/split, whole-file/source modes, inline threads, comment filters, multi-line comments, viewed tracking and per-push scopes.
 - **Pipelines** with project/folder grouping, run detail, bounded log search, manual triggering and cancellation.
@@ -20,6 +20,14 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 | Pull requests | Diff viewer |
 | --- | --- |
 | ![Pull request inbox](docs/pull-requests.png) | ![Diff viewer](docs/diff-viewer-comments-1360x860.png) |
+
+| Repository commits | Branch and tag browsing |
+| --- | --- |
+| ![Repository commits](docs/repository-commits-1360x860.png) | ![Branches and tags](docs/repository-branches-1360x860.png) |
+
+| Code search | Image changes |
+| --- | --- |
+| ![Repository code search](docs/repository-code-search-1360x860.png) | ![Image comparison](docs/diff-viewer-image-1360x860.png) |
 
 | Releases | Links routing |
 | --- | --- |
@@ -132,6 +140,8 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 - Review requests assigned to Azure DevOps groups are not expanded; *Awaiting my review* matches individual reviewers.
 - PR writes stay within Azure DevOps pull requests: no work-item transitions, reviewer-group management or separate delete-source-branch action.
 - Azure DevOps has no public blame REST API; file history is the supported substitute.
+- Code search needs the organization's Azure DevOps Search service; when it is unavailable the Files mode explains that and keeps the file-name tree working.
+- Image previews are bounded to one selected image (or the two PR sides) and do not offer zoom/pan or pixel diffs.
 - Jira detection expects uppercase keys such as `PROJ-1234`; search returns at most five issues.
 - Repository Overview is bounded: three recent open PRs, a README preview and the latest cached pipeline run.
 - Updates install on Apple Silicon macOS and 64-bit Windows; both release assets are published.
