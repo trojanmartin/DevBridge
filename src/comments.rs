@@ -259,24 +259,6 @@ impl PrThread {
             })
         })
     }
-
-    /// The newest timestamp Azure DevOps reported for the thread.
-    pub fn activity_date(&self) -> Option<&str> {
-        self.last_updated_date
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                self.published_date
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-            })
-            .or_else(|| {
-                self.comments
-                    .iter()
-                    .filter_map(PrThreadComment::published_date)
-                    .next_back()
-            })
-    }
 }
 
 /// Threads grouped by normalized file path, with general PR threads kept separately.

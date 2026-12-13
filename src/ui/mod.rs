@@ -172,6 +172,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             tx.blur();
             return true;
         }
+        // A thread header's `⋯` or a comment's own `⋯` is inline too. Escape dismisses it before
+        // the diff workspace handles the key, so the first press never leaves the viewer.
+        if !pr_nav_blocked(s) && ev.key == rune::Key::Escape && s.close_comment_menus() {
+            tx.instant();
+            return true;
+        }
         // The diff workspace is not modal: global chords still work. File navigation owns
         // Alt+Up/Down even while the topbar filter or a comment field has focus, and Escape
         // must reach the workspace because the focused field would otherwise consume it.
@@ -1393,6 +1399,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.pr_presets_open && ev.key == rune::Key::Escape {
         s.close_pr_presets();
+        return true;
+    }
+
+    if ev.key == rune::Key::Escape && !pr_nav_blocked(s) && s.close_comment_menus() {
+        tx.instant();
         return true;
     }
 

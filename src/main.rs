@@ -9283,7 +9283,17 @@ mod tests {
             runtime.find("pr-comment-thread-9107").is_none(),
             "the system toggle hides automatic activity again"
         );
-        assert!(runtime.find("pr-comment-jump-9103").is_some());
+        assert!(
+            runtime.find("pr-comment-jump-9103").is_none(),
+            "thread actions stay behind the quiet overflow by default"
+        );
+        assert!(runtime.find("pr-thread-menu-9103").is_some());
+        runtime.update(|_, tx| tx.scroll_into_view("pr-thread-menu-9103"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-thread-menu-9103");
+        assert!(runtime.find("pr-thread-menu-jump-9103").is_some());
+        click(&mut runtime, "pr-thread-menu-9103");
+        assert!(runtime.find("pr-thread-menu-jump-9103").is_none());
         assert!(runtime.find("pr-comments-new").is_some());
         assert!(runtime.find("pr-comments-empty").is_none());
         assert!(
@@ -9332,16 +9342,46 @@ mod tests {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
         runtime.state.backend = None;
         runtime.frame(1.0 / 60.0);
-        for key in [
-            "pr-comment-reply-9106",
-            "pr-comment-resolve-9106",
-            "pr-comment-close-9106",
-            "pr-comment-reply-9103",
-            "pr-comment-reopen-9103",
-            "pr-comment-close-9103",
-            "pr-comment-jump-9103",
+        for (thread_menu, items) in [
+            (
+                "pr-thread-menu-9106",
+                &[
+                    "pr-thread-menu-reply-9106",
+                    "pr-thread-menu-resolve-9106",
+                    "pr-thread-menu-close-9106",
+                ][..],
+            ),
+            (
+                "pr-thread-menu-9103",
+                &[
+                    "pr-thread-menu-reply-9103",
+                    "pr-thread-menu-reopen-9103",
+                    "pr-thread-menu-close-9103",
+                    "pr-thread-menu-jump-9103",
+                ][..],
+            ),
         ] {
-            assert!(runtime.find(key).is_some(), "detail action {key}");
+            assert!(
+                runtime.find(thread_menu).is_some(),
+                "thread menu {thread_menu}"
+            );
+            for item in items.iter().copied() {
+                assert!(
+                    runtime.find(item).is_none(),
+                    "{item} stays hidden until the overflow opens"
+                );
+            }
+            runtime.update(|_, tx| tx.scroll_into_view(thread_menu));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, thread_menu);
+            for item in items.iter().copied() {
+                assert!(runtime.find(item).is_some(), "detail action {item}");
+            }
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "opening a thread action menu starts no request"
+            );
+            click(&mut runtime, thread_menu);
         }
         runtime.update(|s, _| {
             s.start_pr_reply(9_106);
@@ -9375,6 +9415,206 @@ mod tests {
             runtime.state.shared.drain().is_empty(),
             "a missing backend never starts a status request"
         );
+    }
+
+    #[test]
+    fn comment_thread_menus_are_closed_by_default_and_open_explicitly() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            assert!(runtime.find("pr-thread-menu-9103").is_some(), "{size:?}");
+            assert!(
+                runtime.find("pr-thread-menu-jump-9103").is_none(),
+                "{size:?} the thread overflow starts closed"
+            );
+            assert!(
+                runtime.find("pr-comment-menu-edit-9103-91031").is_none(),
+                "{size:?} the own-comment overflow starts closed"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} rendering the menus starts no worker"
+            );
+            runtime.update(|_, tx| tx.scroll_into_view("pr-thread-menu-9103"));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-thread-menu-9103");
+            assert!(
+                runtime.find("pr-thread-menu-reply-9103").is_some(),
+                "{size:?} opening the thread overflow reveals Reply"
+            );
+            assert!(
+                runtime.find("pr-thread-menu-reopen-9103").is_some(),
+                "{size:?} a settled thread offers Reopen"
+            );
+            assert!(
+                runtime.find("pr-thread-menu-jump-9103").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} opening a thread menu starts no worker"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.find("pr-thread-menu-jump-9103").is_none(),
+                "{size:?} Escape closes the thread overflow"
+            );
+
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            assert!(runtime.find("diff-thread-menu-9101").is_some(), "{size:?}");
+            assert!(
+                runtime.find("diff-thread-menu-reply-9101").is_none(),
+                "{size:?} the inline overflow starts closed"
+            );
+            assert!(
+                runtime.find("diff-comment-menu-9101-91012").is_some(),
+                "{size:?} the signed-in author's own reply keeps a quiet overflow"
+            );
+            assert!(
+                runtime.find("diff-comment-menu-edit-9101-91012").is_none(),
+                "{size:?} the comment overflow starts closed"
+            );
+            runtime.update(|_, tx| tx.scroll_into_view("diff-thread-menu-9101"));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "diff-thread-menu-9101");
+            assert!(
+                runtime.find("diff-thread-menu-reply-9101").is_some(),
+                "{size:?} the inline overflow carries Reply"
+            );
+            assert!(
+                runtime.find("diff-thread-menu-resolve-9101").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} opening the inline overflow starts no worker"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.find("diff-thread-menu-reply-9101").is_none(),
+                "{size:?} Escape closes the inline overflow"
+            );
+            assert!(
+                runtime.state.diff_view_open(),
+                "{size:?} Escape only dismisses the menu"
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_overview_threads_build_no_comment_bodies() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            assert!(
+                runtime.find("pr-comment-body-9106-91061").is_some(),
+                "{size:?} expanded threads render their body"
+            );
+            runtime.update(|_, tx| tx.scroll_into_view("pr-thread-collapse-9106"));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-thread-collapse-9106");
+            assert!(
+                runtime.find("pr-comment-thread-9106").is_some(),
+                "{size:?} the header stays"
+            );
+            assert!(
+                runtime.find("pr-thread-collapse-9106").is_some(),
+                "{size:?} the collapse affordance stays"
+            );
+            assert!(
+                runtime.find("pr-comment-thread-collapsed-9106").is_some(),
+                "{size:?} a one-line summary replaces the body"
+            );
+            assert!(
+                runtime.find("pr-comment-body-9106-91061").is_none(),
+                "{size:?} a collapsed thread builds no comment body"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-thread-collapse-9106"),
+                "{size:?} collapsing keeps focus on the header toggle"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} collapsing starts no worker"
+            );
+
+            click(&mut runtime, "pr-thread-collapse-9106");
+            assert!(
+                runtime.find("pr-comment-thread-collapsed-9106").is_none(),
+                "{size:?} expanding removes the summary"
+            );
+            assert!(
+                runtime.find("pr-comment-body-9106-91061").is_some(),
+                "{size:?} expanding mounts the body again"
+            );
+
+            // The signed-in author's own comment threads lose their per-comment overflow too.
+            runtime.update(|_, tx| tx.scroll_into_view("pr-thread-collapse-9103"));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-thread-collapse-9103");
+            assert!(
+                runtime.find("pr-comment-menu-9103-91031").is_none(),
+                "{size:?} collapsed cards build no own-comment menus"
+            );
+            assert!(
+                runtime.find("pr-comment-body-9103-91031").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-comment-thread-collapsed-9103").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn collapsed_inline_threads_build_no_comment_bodies() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            assert!(runtime.find("diff-comment-body-9101-91011").is_some());
+            assert!(runtime.find("diff-comment-body-9101-91012").is_some());
+            runtime.update(|_, tx| tx.scroll_into_view("diff-thread-collapse-9101"));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "diff-thread-collapse-9101");
+            assert!(runtime.find("diff-thread-9101").is_some(), "{size:?}");
+            assert!(
+                runtime.find("diff-thread-collapsed-9101").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("diff-comment-body-9101-91011").is_none(),
+                "{size:?} the first comment body is not built"
+            );
+            assert!(
+                runtime.find("diff-comment-body-9101-91012").is_none(),
+                "{size:?} reply bodies are not built"
+            );
+            assert!(
+                runtime.find("diff-comment-menu-9101-91012").is_none(),
+                "{size:?} own-comment controls are not built"
+            );
+            assert!(
+                runtime.find("diff-thread-menu-9101").is_some(),
+                "{size:?} thread actions stay reachable from the header"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("diff-thread-collapse-9101"),
+                "{size:?} collapsing keeps focus on the header toggle"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} collapsing starts no worker"
+            );
+
+            click(&mut runtime, "diff-thread-collapse-9101");
+            assert!(
+                runtime.find("diff-thread-collapsed-9101").is_none(),
+                "{size:?}"
+            );
+            assert!(runtime.find("diff-comment-body-9101-91011").is_some());
+            assert!(runtime.find("diff-comment-body-9101-91012").is_some());
+        }
     }
 
     #[test]
@@ -13000,7 +13240,9 @@ mod tests {
         );
         click(&mut runtime, "diff-comment-cancel");
 
-        click(&mut runtime, "diff-thread-reply-9101");
+        click(&mut runtime, "diff-thread-menu-9101");
+        assert!(runtime.find("diff-thread-menu-reply-9101").is_some());
+        click(&mut runtime, "diff-thread-menu-reply-9101");
         let composer = runtime
             .state
             .diff_view
@@ -13162,8 +13404,9 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("diff-thread-busy-9101").is_some());
-        assert!(runtime.find("diff-thread-reply-9101").is_none());
-        assert!(runtime.find("diff-thread-resolve-9101").is_none());
+        assert!(runtime.find("diff-thread-menu-9101").is_none());
+        assert!(runtime.find("diff-thread-menu-reply-9101").is_none());
+        assert!(runtime.find("diff-thread-menu-resolve-9101").is_none());
         assert!(
             runtime.state.shared.drain().is_empty(),
             "a busy thread starts no extra request"
@@ -21572,18 +21815,36 @@ mod tests {
     fn own_comments_offer_inline_edit_and_delete_without_requests() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
         assert!(
-            runtime.find("pr-comment-edit-9103-91031").is_some(),
-            "own comment offers Edit"
+            runtime.find("pr-comment-menu-9103-91031").is_some(),
+            "own comment offers a quiet overflow"
         );
-        assert!(runtime.find("pr-comment-delete-9103-91031").is_some());
+        assert_eq!(
+            runtime
+                .elements()
+                .iter()
+                .filter(|element| element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("pr-comment-edit-9103-91031")))
+                .count(),
+            0,
+            "Edit is not a permanent text action"
+        );
         assert!(
-            runtime.find("pr-comment-edit-9106-91061").is_none(),
+            runtime.find("pr-comment-menu-9106-91061").is_none(),
             "another author's comment offers no edit action"
         );
 
-        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-edit-9103-91031"));
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-menu-9103-91031"));
         runtime.frame(1.0 / 60.0);
-        click(&mut runtime, "pr-comment-edit-9103-91031");
+        click(&mut runtime, "pr-comment-menu-9103-91031");
+        settle(&mut runtime);
+        assert!(runtime.find("pr-comment-menu-edit-9103-91031").is_some());
+        assert!(runtime.find("pr-comment-menu-delete-9103-91031").is_some());
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-menu-edit-9103-91031"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-comment-menu-edit-9103-91031");
+        settle(&mut runtime);
         for key in [
             "pr-comment-edit-input-9103-91031",
             "pr-comment-save-9103-91031",
@@ -21598,11 +21859,17 @@ mod tests {
         runtime.update(|_, tx| tx.scroll_into_view("pr-comment-cancel-9103-91031"));
         runtime.frame(1.0 / 60.0);
         click(&mut runtime, "pr-comment-cancel-9103-91031");
+        settle(&mut runtime);
         assert!(runtime.find("pr-comment-edit-input-9103-91031").is_none());
 
-        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-delete-9103-91031"));
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-menu-9103-91031"));
         runtime.frame(1.0 / 60.0);
-        click(&mut runtime, "pr-comment-delete-9103-91031");
+        click(&mut runtime, "pr-comment-menu-9103-91031");
+        settle(&mut runtime);
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-menu-delete-9103-91031"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-comment-menu-delete-9103-91031");
+        settle(&mut runtime);
         assert!(
             runtime
                 .find("pr-comment-delete-confirm-9103-91031")

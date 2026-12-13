@@ -2020,6 +2020,31 @@ pub enum CommentSurface {
     Diff,
 }
 
+/// The one overflow menu open on a comment surface. Thread actions live in the thread header's
+/// `⋯`; own-comment edit/delete live in that comment's quiet `⋯`. Only an explicit press opens
+/// one, and opening either closes the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentMenu {
+    Thread(i64),
+    Comment { thread_id: i64, comment_id: i64 },
+}
+
+impl CommentMenu {
+    pub fn is_thread(self, thread_id: i64) -> bool {
+        matches!(self, CommentMenu::Thread(id) if id == thread_id)
+    }
+
+    pub fn is_comment(self, thread_id: i64, comment_id: i64) -> bool {
+        matches!(
+            self,
+            CommentMenu::Comment {
+                thread_id: menu_thread,
+                comment_id: menu_comment,
+            } if menu_thread == thread_id && menu_comment == comment_id
+        )
+    }
+}
+
 /// The inline editor under one comment card. `delete` marks the confirmation variant, which keeps
 /// no text. `request` makes a stale worker reply harmless.
 #[derive(Clone, Debug)]
@@ -2190,6 +2215,11 @@ pub struct PrComments {
     pub composer: Option<CommentComposer>,
     pub thread_busy: Option<i64>,
     pub thread_error: Option<(i64, String)>,
+    /// The thread header `⋯` or a comment `⋯` menu open on this surface. Local UI state only.
+    pub menu: Option<CommentMenu>,
+    /// Threads the user collapsed to their header and one-line summary. Collapsed cards never
+    /// build comment bodies, per-comment menus or reply metadata.
+    pub collapsed_threads: HashSet<i64>,
     /// The inline editor or delete confirmation for one of the signed-in user's own comments.
     pub comment_edit: Option<CommentEditState>,
     /// The signed-in identity captured when this surface loaded; `None` hides own-comment actions.
@@ -2429,6 +2459,8 @@ pub struct DiffView {
     pub thread_busy: Option<i64>,
     /// The last status-update failure, shown on its thread card until a retry or refresh.
     pub thread_error: Option<(i64, String)>,
+    /// The thread header `⋯` or a comment `⋯` menu open on this surface. Local UI state only.
+    pub menu: Option<CommentMenu>,
     /// The inline editor or delete confirmation for one of the signed-in user's own comments.
     pub comment_edit: Option<CommentEditState>,
     /// The signed-in identity captured when the view opened; `None` hides own-comment actions.
@@ -8668,6 +8700,9 @@ impl State {
     pub fn load_pr_comments(&mut self, pr: &PullRequest, force: bool) {
         let key = pr.key();
         let me_unique = self.signed_in_unique_name().map(str::to_string);
+        if let Some(comments) = self.pr_comments.as_mut() {
+            comments.menu = None;
+        }
         if self
             .pr_comments
             .as_ref()
@@ -10294,10 +10329,23 @@ impl State {
 
     /// Collapse or expand one inline comment thread without changing its Azure DevOps status.
     pub fn toggle_diff_thread_collapsed(&mut self, thread_id: i64) {
-        if let Some(view) = self.diff_view.as_mut()
-            && !view.collapsed_threads.remove(&thread_id)
-        {
-            view.collapsed_threads.insert(thread_id);
+        if let Some(view) = self.diff_view.as_mut() {
+            if !view.collapsed_threads.remove(&thread_id) {
+                view.collapsed_threads.insert(thread_id);
+            }
+            // A collapsed card builds no comment rows, so it cannot also show a comment menu.
+            view.menu = None;
+        }
+    }
+
+    /// Collapse an Overview thread to its header and one-line summary, or expand it again. The
+    /// collapsed card stops building comment bodies and reply metadata.
+    pub fn toggle_pr_thread_collapsed(&mut self, thread_id: i64) {
+        if let Some(comments) = self.pr_comments.as_mut() {
+            if !comments.collapsed_threads.remove(&thread_id) {
+                comments.collapsed_threads.insert(thread_id);
+            }
+            comments.menu = None;
         }
     }
 
@@ -10994,6 +11042,7 @@ impl State {
     /// Open or retarget the composer. A reply and a new thread are different destinations even
     /// when they share a line.
     fn open_diff_composer(&mut self, target: ThreadTarget, reply: Option<ThreadReply>) -> bool {
+        self.close_comment_menu(CommentSurface::Diff);
         let mut blocked = false;
         let mut accepted = false;
         if let Some(view) = self.diff_view.as_mut() {
@@ -11029,6 +11078,7 @@ impl State {
     /// this; refresh and selection paths never do. One mutation runs at a time and its failure
     /// stays attached to the thread card.
     pub fn set_diff_thread_status(&mut self, thread_id: i64, status: ThreadStatus) {
+        self.close_comment_menu(CommentSurface::Diff);
         let Some(view) = self.diff_view.as_ref() else {
             return;
         };
@@ -11122,6 +11172,7 @@ impl State {
     }
 
     fn open_pr_composer(&mut self, target: ThreadTarget, reply: Option<ThreadReply>) -> bool {
+        self.close_comment_menu(CommentSurface::Detail);
         let mut blocked = false;
         let mut accepted = false;
         if let Some(comments) = self.pr_comments.as_mut() {
@@ -11230,6 +11281,7 @@ impl State {
 
     /// Explicit thread status action from the detail card.
     pub fn set_pr_thread_status(&mut self, thread_id: i64, status: ThreadStatus) {
+        self.close_comment_menu(CommentSurface::Detail);
         let Some(comments) = self.pr_comments.as_ref() else {
             return;
         };
@@ -11312,6 +11364,103 @@ impl State {
         }
     }
 
+    /// Toggle the Overview thread header's overflow menu. Pressing the same trigger again closes
+    /// it; opening any menu closes the other surface's menu so at most one is visible.
+    pub fn toggle_pr_thread_menu(&mut self, thread_id: i64) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.menu = None;
+        }
+        if let Some(comments) = self.pr_comments.as_mut() {
+            comments.menu = if comments.menu.is_some_and(|menu| menu.is_thread(thread_id)) {
+                None
+            } else {
+                Some(CommentMenu::Thread(thread_id))
+            };
+        }
+    }
+
+    /// Toggle the Overview quiet `⋯` on one of the signed-in user's own comments.
+    pub fn toggle_pr_comment_menu(&mut self, thread_id: i64, comment_id: i64) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.menu = None;
+        }
+        if let Some(comments) = self.pr_comments.as_mut() {
+            comments.menu = if comments
+                .menu
+                .is_some_and(|menu| menu.is_comment(thread_id, comment_id))
+            {
+                None
+            } else {
+                Some(CommentMenu::Comment {
+                    thread_id,
+                    comment_id,
+                })
+            };
+        }
+    }
+
+    /// The same thread-header overflow, inside the inline diff cards.
+    pub fn toggle_diff_thread_menu(&mut self, thread_id: i64) {
+        if let Some(comments) = self.pr_comments.as_mut() {
+            comments.menu = None;
+        }
+        if let Some(view) = self.diff_view.as_mut() {
+            view.menu = if view.menu.is_some_and(|menu| menu.is_thread(thread_id)) {
+                None
+            } else {
+                Some(CommentMenu::Thread(thread_id))
+            };
+        }
+    }
+
+    /// The same per-comment overflow, inside the inline diff cards.
+    pub fn toggle_diff_comment_menu(&mut self, thread_id: i64, comment_id: i64) {
+        if let Some(comments) = self.pr_comments.as_mut() {
+            comments.menu = None;
+        }
+        if let Some(view) = self.diff_view.as_mut() {
+            view.menu = if view
+                .menu
+                .is_some_and(|menu| menu.is_comment(thread_id, comment_id))
+            {
+                None
+            } else {
+                Some(CommentMenu::Comment {
+                    thread_id,
+                    comment_id,
+                })
+            };
+        }
+    }
+
+    /// Close any open thread or comment overflow menu. Returns true when one was open; Escape
+    /// uses it before leaving the diff so the first press only dismisses the menu.
+    pub fn close_comment_menus(&mut self) -> bool {
+        let mut closed = false;
+        if let Some(comments) = self.pr_comments.as_mut() {
+            closed |= comments.menu.take().is_some();
+        }
+        if let Some(view) = self.diff_view.as_mut() {
+            closed |= view.menu.take().is_some();
+        }
+        closed
+    }
+
+    fn close_comment_menu(&mut self, surface: CommentSurface) {
+        match surface {
+            CommentSurface::Detail => {
+                if let Some(comments) = self.pr_comments.as_mut() {
+                    comments.menu = None;
+                }
+            }
+            CommentSurface::Diff => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    view.menu = None;
+                }
+            }
+        }
+    }
+
     fn comment_surface_edit_mut(
         &mut self,
         surface: CommentSurface,
@@ -11360,6 +11509,7 @@ impl State {
         comment_id: i64,
         delete: bool,
     ) -> bool {
+        self.close_comment_menu(surface);
         if self
             .comment_surface_edit_mut(surface)
             .and_then(|editor| editor.as_ref())

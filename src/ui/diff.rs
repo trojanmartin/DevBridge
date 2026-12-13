@@ -3316,129 +3316,115 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
     let tone = thread_status_tone(thread);
     let thread_id = thread.id;
     let collapsed = view.collapsed_threads.contains(&thread_id);
+    let menu_open = view.menu.is_some_and(|menu| menu.is_thread(thread_id));
+    let busy = view.thread_busy == Some(thread_id);
     let mut card = col()
         .w_full()
         .min_w(0.0)
         .padding(8.0)
         .gap(5.0)
         .radius(k.radius.sm)
-        .fill(if thread.is_active() {
-            k.c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, k.c.border_muted)
+        .border(
+            1.0,
+            if thread.is_active() {
+                k.c.border_muted
+            } else {
+                k.c.border_muted.alpha(0.55)
+            },
+        )
         .key(format!("diff-thread-{}", thread.id))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(badge(k, thread.status_label(), tone))
-                .child(match thread.anchor() {
-                    Some(anchor) if anchor.end_line > anchor.line => badge(
-                        k,
-                        format!("Lines {}–{}", anchor.line, anchor.end_line),
-                        Tone::Info,
-                    ),
-                    _ => el(),
+        .child({
+            let mut header = row().w_full().min_w(0.0).gap(6.0).center_y();
+            if let Some(marker) = super::prs::thread_status_marker(k, thread) {
+                header = header.child(marker);
+            }
+            if thread.is_system() {
+                header = header.child(
+                    selectable_text(k, text("System").font(k.ty.small).color(k.c.text_faint))
+                        .key(format!("diff-thread-system-{}", thread.id)),
+                );
+            } else if let Some(range) = thread_range_label(thread) {
+                header = header.child(selectable_text(
+                    k,
+                    text(range).font(k.ty.small).color(k.c.text_faint),
+                ));
+            }
+            header = header.child(el().grow(1.0));
+            if busy {
+                header = header
+                    .key(format!("diff-thread-busy-{}", thread.id))
+                    .child(Spinner::new().size(11.0).build(k))
+                    .child(text("Updating…").font(k.ty.small).color(k.c.text_faint));
+            } else if !thread.is_system() {
+                header = header.child(diff_thread_menu_trigger(k, thread_id, menu_open));
+            }
+            header = header.child(
+                IconButton::new(if collapsed {
+                    &icons::CHEVRON_RIGHT
+                } else {
+                    &icons::CHEVRON_DOWN
                 })
-                .child(el().grow(1.0))
-                .child(
-                    text(
-                        thread
-                            .activity_date()
-                            .map(relative_time)
-                            .unwrap_or_else(|| "—".into()),
-                    )
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-                )
-                .child(
-                    IconButton::new(if collapsed {
-                        &icons::CHEVRON_RIGHT
-                    } else {
-                        &icons::CHEVRON_DOWN
-                    })
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help(if collapsed {
-                        "Expand this comment"
-                    } else {
-                        "Collapse this comment"
-                    })
-                    .on_press(move |s: &mut State| s.toggle_diff_thread_collapsed(thread_id))
-                    .build(k)
-                    .key(format!("diff-thread-collapse-{}", thread.id)),
-                ),
-        );
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(if collapsed {
+                    "Expand this comment"
+                } else {
+                    "Collapse this comment"
+                })
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.toggle_diff_thread_collapsed(thread_id);
+                    tx.instant();
+                })
+                .build(k)
+                .key(format!("diff-thread-collapse-{}", thread.id)),
+            );
+            header
+        });
+    if menu_open {
+        card = card.child(diff_thread_overflow_menu(k, view, thread));
+    }
     if collapsed {
-        let count = thread.comments.len();
-        let author = thread
-            .comments
-            .last()
-            .map(|comment| comment.author_name())
-            .unwrap_or_else(|| "—".into());
-        return card.child(
-            text(format!(
-                "{count} comment{} · {author}",
-                if count == 1 { "" } else { "s" }
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap_anywhere()
-            .key(format!("diff-thread-collapsed-{}", thread.id)),
-        );
+        // Lazy collapse: the body rows and their controls are never constructed.
+        return card.child(super::prs::thread_collapsed_summary(
+            k,
+            thread,
+            compact,
+            format!("diff-thread-collapsed-{}", thread.id),
+        ));
     }
     let editor = view.comment_edit.as_ref();
-    for comment in &thread.comments {
+    let mut replies: Vec<El> = Vec::new();
+    for (index, comment) in thread.comments.iter().enumerate() {
         let body = comment.body();
         let own = !thread.is_system()
             && !comment.is_deleted
             && comment.authored_by(view.me_unique.as_deref());
         let active_editor = editor.filter(|editor| editor.comment_id == comment.id);
-        let mut meta = row()
-            .w_full()
-            .gap(5.0)
-            .center_y()
-            .child(avatar(k, comment.author_initials(), 18.0, tone))
-            .child(
-                text(comment.author_name())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
-                    .truncate(),
-            )
-            .child(el().grow(1.0));
-        if own && editor.is_none() {
-            let thread_id = thread.id;
-            let comment_id = comment.id;
-            meta = meta
-                .child(
-                    text_action(k, "Edit", k.c.text_muted, move |s: &mut State| {
-                        s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, false);
-                    })
-                    .key(format!("diff-comment-edit-{}-{}", thread.id, comment.id))
-                    .help("Edit your comment"),
-                )
-                .child(
-                    text_action(k, "Delete", k.c.danger.fg, move |s: &mut State| {
-                        s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, true);
-                    })
-                    .key(format!("diff-comment-delete-{}-{}", thread.id, comment.id))
-                    .help("Delete your comment"),
-                );
-        }
-        meta = meta.child(
-            text(
-                comment
-                    .published_date()
-                    .map(relative_time)
-                    .unwrap_or_else(|| "—".into()),
-            )
-            .font(k.ty.small)
-            .color(k.c.text_faint),
+        let comment_menu_open = view
+            .menu
+            .is_some_and(|menu| menu.is_comment(thread.id, comment.id));
+        let mut meta = super::prs::comment_meta_row(
+            k,
+            comment,
+            if index == 0 { 20.0 } else { 18.0 },
+            if thread.is_system() {
+                Tone::Muted
+            } else {
+                tone
+            },
         );
-        let mut comment_body = col().w_full().min_w(0.0).gap(2.0).child(meta);
+        if own && editor.is_none() {
+            meta = meta.child(diff_comment_menu_trigger(
+                k,
+                thread.id,
+                comment.id,
+                comment_menu_open,
+            ));
+        }
+        let mut block = col().w_full().min_w(0.0).gap(2.0).child(meta);
+        if comment_menu_open {
+            block = block.child(diff_comment_overflow_menu(k, thread.id, comment.id));
+        }
         if let Some(editor) = active_editor {
             if editor.delete {
                 let busy = editor.busy;
@@ -3490,7 +3476,7 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                             )),
                     );
                 }
-                comment_body = comment_body.child(confirm);
+                block = block.child(confirm);
             } else {
                 let busy = editor.busy;
                 let thread_id = thread.id;
@@ -3576,16 +3562,34 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                             )),
                     );
                 }
-                comment_body = comment_body.child(edit);
+                block = block.child(edit);
             }
         } else {
-            comment_body = comment_body.child(super::prs::comment_markdown(
+            block = block.child(super::prs::comment_markdown(
                 k,
                 body,
                 format!("diff-comment-body-{}-{}", thread.id, comment.id),
             ));
         }
-        card = card.child(comment_body);
+        if index == 0 {
+            card = card.child(block);
+        } else {
+            replies.push(block);
+        }
+    }
+    if !replies.is_empty() {
+        let mut column = col().w_full().min_w(0.0).gap(8.0).pt(1.0);
+        for reply in replies {
+            column = column.child(reply);
+        }
+        card = card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_stretch()
+                .child(el().w(1.0).fill(k.c.border_muted.alpha(0.7)))
+                .child(col().grow(1.0).min_w(0.0).pl(8.0).child(column)),
+        );
     }
     if !thread.is_system() {
         let composing = view.composer.as_ref().is_some_and(|composer| {
@@ -3594,12 +3598,8 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                 .as_ref()
                 .is_some_and(|reply| reply.thread_id == thread.id)
         });
-        if composing {
-            if let Some(composer) = &view.composer {
-                card = card.child(comment_composer(k, composer, compact));
-            }
-        } else {
-            card = card.child(thread_actions(k, view, thread));
+        if composing && let Some(composer) = &view.composer {
+            card = card.child(comment_composer(k, composer, compact));
         }
         if let Some((thread_id, error)) = &view.thread_error
             && *thread_id == thread.id
@@ -3617,59 +3617,151 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
     card
 }
 
-/// Explicit actions under an existing thread: reply, plus the status change that makes sense for
-/// its current state. They only prepare a draft or start one user-initiated `PATCH`.
-fn thread_actions(k: &Kit, view: &DiffView, thread: &PrThread) -> El {
-    let mut actions = row().w_full().gap(2.0).center_y().pt(1.0);
+/// A multi-line anchor is the one piece of scope the inline card still needs; a single line is
+/// implied by where the card sits.
+fn thread_range_label(thread: &PrThread) -> Option<String> {
+    let anchor = thread.anchor()?;
+    (anchor.end_line > anchor.line).then(|| format!("Lines {}–{}", anchor.line, anchor.end_line))
+}
+
+/// The inline card's one overflow trigger. Reply lives in this menu too, so the card keeps no
+/// permanent action row.
+fn diff_thread_menu_trigger(k: &Kit, thread_id: i64, open: bool) -> El {
+    IconButton::new(&icons::MORE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(open)
+        .help(if open {
+            "Hide thread actions"
+        } else {
+            "Thread actions"
+        })
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            s.toggle_diff_thread_menu(thread_id);
+            tx.instant();
+        })
+        .build(k)
+        .key(format!("diff-thread-menu-{thread_id}"))
+}
+
+fn diff_thread_overflow_menu(k: &Kit, view: &DiffView, thread: &PrThread) -> El {
+    let mut menu = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y()
+        .key(format!("diff-thread-menu-panel-{}", thread.id));
     if view.thread_busy == Some(thread.id) {
-        return actions
-            .key(format!("diff-thread-busy-{}", thread.id))
-            .child(Spinner::new().size(11.0).build(k))
-            .child(
-                text("Updating thread…")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            );
+        return menu;
     }
     if thread.reply_parent().is_some() {
         let thread_id = thread.id;
-        actions = actions.child(
-            text_action(k, "Reply", k.c.icon_accent, move |s: &mut State| {
+        menu = menu.child(
+            text_action_tx(k, "Reply", k.c.text_accent, move |s: &mut State, tx| {
                 s.start_diff_reply(thread_id);
+                tx.instant();
             })
-            .key(format!("diff-thread-reply-{}", thread.id))
+            .key(format!("diff-thread-menu-reply-{}", thread.id))
             .help("Reply to this comment thread"),
         );
     }
     if thread.is_active() {
-        actions = actions
-            .child(thread_status_action(k, thread.id, ThreadStatus::Fixed))
-            .child(thread_status_action(k, thread.id, ThreadStatus::Closed));
+        menu = menu
+            .child(diff_thread_status_menu_action(
+                k,
+                thread.id,
+                ThreadStatus::Fixed,
+            ))
+            .child(diff_thread_status_menu_action(
+                k,
+                thread.id,
+                ThreadStatus::Closed,
+            ));
     } else if thread.status_is("closed") {
-        actions = actions.child(thread_status_action(k, thread.id, ThreadStatus::Active));
+        menu = menu.child(diff_thread_status_menu_action(
+            k,
+            thread.id,
+            ThreadStatus::Active,
+        ));
     } else {
-        actions = actions
-            .child(thread_status_action(k, thread.id, ThreadStatus::Active))
-            .child(thread_status_action(k, thread.id, ThreadStatus::Closed));
+        menu = menu
+            .child(diff_thread_status_menu_action(
+                k,
+                thread.id,
+                ThreadStatus::Active,
+            ))
+            .child(diff_thread_status_menu_action(
+                k,
+                thread.id,
+                ThreadStatus::Closed,
+            ));
     }
-    actions
+    menu.child(el().grow(1.0))
 }
 
-fn thread_status_action(k: &Kit, thread_id: i64, status: ThreadStatus) -> El {
+fn diff_thread_status_menu_action(k: &Kit, thread_id: i64, status: ThreadStatus) -> El {
     let color = match status {
         ThreadStatus::Fixed => k.c.success.fg,
-        ThreadStatus::Active => k.c.icon_accent,
+        ThreadStatus::Active => k.c.text_accent,
         ThreadStatus::Closed => k.c.text_muted,
     };
-    text_action(k, status.action_label(), color, move |s: &mut State| {
+    text_action_tx(k, status.action_label(), color, move |s: &mut State, tx| {
         s.set_diff_thread_status(thread_id, status);
+        tx.instant();
     })
-    .key(format!("diff-thread-{}-{thread_id}", status.action_key()))
+    .key(format!(
+        "diff-thread-menu-{}-{thread_id}",
+        status.action_key()
+    ))
     .help(format!(
         "{} this comment thread on Azure DevOps (status: {})",
         status.action_label(),
         status.as_str()
     ))
+}
+
+fn diff_comment_menu_trigger(k: &Kit, thread_id: i64, comment_id: i64, open: bool) -> El {
+    IconButton::new(&icons::MORE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(open)
+        .help(if open {
+            "Hide comment actions"
+        } else {
+            "Comment actions"
+        })
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            s.toggle_diff_comment_menu(thread_id, comment_id);
+            tx.instant();
+        })
+        .build(k)
+        .key(format!("diff-comment-menu-{thread_id}-{comment_id}"))
+}
+
+fn diff_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y()
+        .key(format!("diff-comment-menu-panel-{thread_id}-{comment_id}"))
+        .child(
+            text_action_tx(k, "Edit", k.c.text_muted, move |s: &mut State, tx| {
+                s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, false);
+                tx.instant();
+            })
+            .key(format!("diff-comment-menu-edit-{thread_id}-{comment_id}"))
+            .help("Edit your comment"),
+        )
+        .child(
+            text_action_tx(k, "Delete", k.c.danger.fg, move |s: &mut State, tx| {
+                s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, true);
+                tx.instant();
+            })
+            .key(format!("diff-comment-menu-delete-{thread_id}-{comment_id}"))
+            .help("Delete your comment"),
+        )
+        .child(el().grow(1.0))
 }
 
 pub(super) fn thread_status_tone(thread: &PrThread) -> Tone {
@@ -3691,42 +3783,42 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
         .min_h(0.0)
         .padding(if compact { 6.0 } else { 10.0 })
         .gap(if compact { 4.0 } else { 6.0 });
-    if !compact {
-        body = body.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(scope_label.clone())
-                        .font(k.ty.small_medium)
-                        .color(k.c.icon_accent)
-                        .truncate()
-                        .help(scope_label),
-                )
-                .child(el().grow(1.0)),
-        );
-        if let Some(reply) = &composer.reply {
-            let mut context = col().w_full().min_w(0.0).gap(1.0);
-            if let Some(author) = &reply.parent_author {
-                context = context.child(
-                    text(format!("Replying to {author}"))
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                );
-            }
-            if let Some(parent_body) = &reply.parent_body {
-                context = context.child(
-                    text(format!("“{parent_body}”"))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            body = body.child(context);
+    // The composer keeps its scope label at every width: it is the one line that says what the
+    // draft will attach to. Only the quoted parent collapses in the compact diff.
+    body = body.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(scope_label.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.icon_accent)
+                    .truncate()
+                    .help(scope_label),
+            )
+            .child(el().grow(1.0)),
+    );
+    if !compact && let Some(reply) = &composer.reply {
+        let mut context = col().w_full().min_w(0.0).gap(1.0);
+        if let Some(author) = &reply.parent_author {
+            context = context.child(
+                text(format!("Replying to {author}"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            );
         }
+        if let Some(parent_body) = &reply.parent_body {
+            context = context.child(
+                text(format!("“{parent_body}”"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        body = body.child(context);
     }
     body = body.child(
         TextArea::new(&composer.text)
