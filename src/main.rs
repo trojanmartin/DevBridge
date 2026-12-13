@@ -247,6 +247,73 @@ mod tests {
         runtime
     }
 
+    /// Render a deterministic scene with an explicit OS text scale, increased contrast and
+    /// appearance. The scale and contrast flags go through the same runtime setters a native
+    /// host uses, so the view reads them exactly as it does live.
+    fn render_a11y(
+        scene: fn(&mut State),
+        size: (f32, f32),
+        system_text_scale: f32,
+        increased_contrast: bool,
+        theme: state::ThemeChoice,
+    ) -> Runtime<State> {
+        let mut state = State::init();
+        scene(&mut state);
+        state.theme = theme;
+        let mut runtime = Runtime::new(state, ui::view, size, Env::new(true, 1.0));
+        runtime.set_system_text_scale(system_text_scale);
+        runtime.set_system_increased_contrast(increased_contrast);
+        runtime.on_key = Some(ui::on_key);
+        runtime.frame(0.0);
+        runtime
+    }
+
+    /// Text that draws outside its own box. Deliberate truncation and line clamps are skipped;
+    /// everything else must fit so a text scale can never clip a label.
+    fn text_fit_problems(runtime: &Runtime<State>) -> Vec<String> {
+        let mut problems = Vec::new();
+        for element in runtime.elements() {
+            if element.exiting || element.truncate {
+                continue;
+            }
+            let Some([width, height]) = element.text_size else {
+                continue;
+            };
+            let inner_width = element.rect[2] - element.inset[0] - element.inset[2];
+            let inner_height = element.rect[3] - element.inset[1] - element.inset[3];
+            let overflows_height = height > inner_height + 1.0;
+            let overflows_width = !element.wrap && width > inner_width + 1.0;
+            if overflows_height || overflows_width {
+                problems.push(format!(
+                    "{:?} role={} text={:?} size=({width:.1},{height:.1}) \
+                     inner=({inner_width:.1},{inner_height:.1}) wrap={} cut={}",
+                    element.key,
+                    element.role,
+                    element.text.as_deref().unwrap_or(""),
+                    element.wrap,
+                    element.text_cut,
+                ));
+            }
+        }
+        problems
+    }
+
+    /// The key surfaces, each rendered at both supported window sizes by the text-scale and
+    /// increased-contrast layout tests.
+    type Scene = fn(&mut State);
+    const A11Y_SCENES: [(&str, Scene); 10] = [
+        ("dashboard", fixtures::dashboard),
+        ("pull-requests-inbox", fixtures::pull_requests_inbox),
+        ("pull-requests", fixtures::pull_requests),
+        ("diff-viewer", fixtures::diff_viewer),
+        ("repository-files", fixtures::repository_files),
+        ("pipelines", fixtures::pipelines),
+        ("releases", fixtures::releases),
+        ("settings", fixtures::settings),
+        ("shortcuts-modal", fixtures::shortcuts),
+        ("update-modal", fixtures::update_prompt),
+    ];
+
     fn update_release(tag: &str) -> updater::Release {
         let version = tag.trim_start_matches(['v', 'V']);
         updater::Release {
@@ -10293,6 +10360,216 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_kits_hold_wcag_text_floors() {
+        fn ratio(foreground: rune::Color, background: rune::Color) -> f32 {
+            let foreground = background.mix(foreground.alpha(1.0), foreground.a);
+            let (a, b) = (foreground.luminance() + 0.05, background.luminance() + 0.05);
+            a.max(b) / a.min(b)
+        }
+
+        for dark in [false, true] {
+            let base = rune_kit::Kit::neutral(dark).legible_text();
+            assert!(
+                base.text_short_of_floor().is_empty(),
+                "default {dark} kit meets 4.5:1 body / 3.0:1 faint text"
+            );
+            let high = base.increased_contrast().legible_text();
+            assert!(high.is_increased_contrast());
+            assert!(
+                high.text_short_of_floor().is_empty(),
+                "increased-contrast {dark} kit meets 7.0:1 body / 4.5:1 faint text"
+            );
+
+            let surface = high.c.bg_base;
+            for (name, before, after) in [
+                ("text_muted", base.c.text_muted, high.c.text_muted),
+                ("text_faint", base.c.text_faint, high.c.text_faint),
+                ("border_muted", base.c.border_muted, high.c.border_muted),
+                ("border_weak", base.c.border_weak, high.c.border_weak),
+                ("border_base", base.c.border_base, high.c.border_base),
+            ] {
+                assert!(
+                    ratio(after, surface) > ratio(before, surface),
+                    "{dark} {name} gains contrast: {} -> {}",
+                    ratio(before, surface),
+                    ratio(after, surface)
+                );
+            }
+
+            // Staying below the base ink preserves the hierarchy instead of flattening it.
+            for kit in [&base, &high] {
+                assert!(ratio(kit.c.text_faint, surface) <= ratio(kit.c.text_base, surface));
+                assert!(ratio(kit.c.text_muted, surface) <= ratio(kit.c.text_base, surface));
+                assert!(ratio(kit.c.text_faint, surface) <= ratio(kit.c.text_muted, surface));
+            }
+        }
+    }
+
+    #[test]
+    fn app_kit_follows_increased_contrast_and_system_text_scale() {
+        let size = (1360.0, 860.0);
+        let base = render_a11y(
+            fixtures::dashboard,
+            size,
+            1.0,
+            false,
+            state::ThemeChoice::Dark,
+        );
+        let high = render_a11y(
+            fixtures::dashboard,
+            size,
+            1.0,
+            true,
+            state::ThemeChoice::Dark,
+        );
+        assert_ne!(
+            element_info(&base, "topbar").border_color,
+            element_info(&high, "topbar").border_color,
+            "Increase Contrast lifts the topbar border"
+        );
+        assert_ne!(
+            element_info(&base, "topbar-context").text_color,
+            element_info(&high, "topbar-context").text_color,
+            "Increase Contrast lifts faint secondary text"
+        );
+
+        // The default Settings choice follows the OS: no state change, only the runtime scale.
+        let scaled = render_a11y(
+            fixtures::dashboard,
+            size,
+            1.25,
+            false,
+            state::ThemeChoice::Dark,
+        );
+        let base_size = element_info(&base, "topbar-title")
+            .text_style
+            .expect("topbar title text style")
+            .size;
+        let scaled_size = element_info(&scaled, "topbar-title")
+            .text_style
+            .expect("scaled topbar title text style")
+            .size;
+        assert!(
+            (scaled_size / base_size - 1.25).abs() < 0.01,
+            "the app kit applies the OS text scale: {base_size} -> {scaled_size}"
+        );
+    }
+
+    #[test]
+    fn every_text_scale_fits_the_key_surfaces_at_both_sizes() {
+        for scale in [1.0, 1.1, 1.25] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for (name, scene) in A11Y_SCENES {
+                    let runtime = render_a11y(scene, size, scale, false, state::ThemeChoice::Dark);
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "{name} clips text at {scale}x {size:?}: {problems:#?}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{name} at {scale}x {size:?} starts no work while rendering"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn increased_contrast_fits_the_key_surfaces_in_both_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for (name, scene) in A11Y_SCENES {
+                    let runtime = render_a11y(scene, size, 1.0, true, theme);
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "{name} clips text with increased contrast ({theme:?}) at {size:?}: \
+                         {problems:#?}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{name} with increased contrast ({theme:?}) at {size:?} starts no work"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_controls_stay_inside_the_window_at_every_text_scale() {
+        for scale in [1.0, 1.1, 1.25] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_a11y(
+                    fixtures::diff_viewer,
+                    size,
+                    scale,
+                    false,
+                    state::ThemeChoice::Dark,
+                );
+                for key in [
+                    "diff-scope-bar",
+                    "diff-file-header",
+                    "diff-view-controls",
+                    "diff-next-unreviewed",
+                    "diff-hide-viewed",
+                    "diff-auto-advance",
+                ] {
+                    let [x, _, width, _] = keyed_rect(&runtime, key);
+                    assert!(
+                        x >= -0.5 && x + width <= size.0 + 0.5,
+                        "{key} escapes the window at {scale}x {size:?}: x={x} width={width}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_text_size_choice_persists_without_starting_work() {
+        let mut runtime = render_sized(fixtures::settings, (1360.0, 860.0));
+        for choice in state::TextScaleChoice::ALL {
+            assert!(
+                runtime
+                    .find(&format!("settings-text-scale-{}", choice.as_str()))
+                    .is_some(),
+                "the Settings appearance card exposes {}",
+                choice.label()
+            );
+        }
+
+        click(&mut runtime, "settings-text-scale-125");
+        assert_eq!(runtime.state.text_scale, state::TextScaleChoice::Percent125);
+        assert_eq!(
+            runtime.state.db.pref("text_scale").unwrap().as_deref(),
+            Some("125"),
+            "the choice survives a restart"
+        );
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "changing text size runs no network or CLI work"
+        );
+
+        // The next frame rebuilds the Kit with the chosen scale.
+        runtime.frame(0.0);
+        let scaled_size = element_info(&runtime, "topbar-title")
+            .text_style
+            .expect("topbar title text style")
+            .size;
+        assert!(
+            (scaled_size / 15.0 - 1.25).abs() < 0.01,
+            "125% grows the topbar title: {scaled_size}"
+        );
+
+        click(&mut runtime, "settings-text-scale-system");
+        assert_eq!(runtime.state.text_scale, state::TextScaleChoice::System);
+        assert_eq!(
+            runtime.state.db.pref("text_scale").unwrap().as_deref(),
+            Some("system")
+        );
+    }
+
+    #[test]
     fn pr_detail_shows_description_merge_actions_and_diff_progress() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
         assert!(runtime.find("pr-detail").is_some());
@@ -16497,6 +16774,14 @@ mod tests {
         assert!(
             runtime.find("settings-cat-releases").is_none(),
             "keyword search filters unrelated categories"
+        );
+
+        runtime.update(|s, _| s.settings_search = rune::TextEdit::new("text size"));
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("settings-cat-general").is_some());
+        assert!(
+            runtime.find("settings-cat-releases").is_none(),
+            "the text-size control is findable under Appearance"
         );
     }
 

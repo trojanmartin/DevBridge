@@ -14,7 +14,8 @@ use crate::deep_links::ConfigState;
 use crate::icons;
 use crate::model::relative_time;
 use crate::state::{
-    DiffContentMode, DiffLayout, SettingsCategory, StartupScreen, State, ThemeChoice, UpdatePhase,
+    DiffContentMode, DiffLayout, SettingsCategory, StartupScreen, State, TextScaleChoice,
+    ThemeChoice, UpdatePhase,
 };
 
 pub fn modal(s: &State, k: &Kit) -> El {
@@ -235,7 +236,30 @@ fn general_settings(s: &State, k: &Kit) -> El {
                     )
                     .child(auto_saved(k)),
             )
-            .child(theme_choices(k, s.theme)),
+            .child(theme_choices(k, s.theme))
+            .child(divider(k))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(card_title(k, "Text size"))
+                            .child(
+                                text("Follow the system text size or choose a fixed percentage. Larger text grows rows and controls instead of clipping them.")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .child(auto_saved(k)),
+            )
+            .child(text_scale_choices(k, s.text_scale)),
     );
     content = content.child(diff_defaults_section(s, k));
 
@@ -523,7 +547,7 @@ fn theme_choices(k: &Kit, current: ThemeChoice) -> El {
 
 fn theme_segment(k: &Kit, choice: ThemeChoice, selected: bool) -> El {
     let base = row()
-        .h(28.0)
+        .h(k.text_size(28.0))
         .px(12.0)
         .center()
         .radius(k.radius.md)
@@ -553,6 +577,48 @@ fn theme_segment(k: &Kit, choice: ThemeChoice, selected: bool) -> El {
         .key(format!("settings-theme-{}", choice.as_str()))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| s.set_theme(choice, tx))
         .help(format!("Use the {} theme", choice.label()))
+}
+
+fn text_scale_choices(k: &Kit, current: TextScaleChoice) -> El {
+    let mut group = segmented(k).key("settings-text-scale");
+    for choice in TextScaleChoice::ALL {
+        group = group.child(text_scale_segment(k, choice, current == choice));
+    }
+    group
+}
+
+fn text_scale_segment(k: &Kit, choice: TextScaleChoice, selected: bool) -> El {
+    let base = row()
+        .h(k.text_size(28.0))
+        .px(12.0)
+        .center()
+        .radius(k.radius.md)
+        .fill(if selected {
+            k.c.bg_base
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .child(
+            text(choice.label())
+                .font(k.ty.ui_medium)
+                .color(if selected {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                }),
+        );
+    k.interactive(base)
+        .key(format!("settings-text-scale-{}", choice.as_str()))
+        .on_press(move |s: &mut State| s.set_text_scale(choice))
+        .help(choice.description())
 }
 
 fn startup_choices(s: &State, k: &Kit) -> El {

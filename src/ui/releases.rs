@@ -443,7 +443,7 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                     .gap(2.0)
                     .child(
                         text(format!("v{}", release.version))
-                            .font(ts(14.0, 600.0, 18.0))
+                            .font(k.text(ts(14.0, 600.0, 18.0)))
                             .color(k.c.text_base)
                             .truncate(),
                     )
@@ -654,7 +654,7 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
     let mut header = card(k).key("release-header").padding(12.0).gap(6.0);
     let mut title_row = row().w_full().gap(7.0).center_y().child(
         text(format!("Platform v{version}"))
-            .font(ts(18.0, 600.0, 24.0))
+            .font(k.text(ts(18.0, 600.0, 24.0)))
             .color(k.c.text_base)
             .grow(1.0)
             .min_w(0.0)

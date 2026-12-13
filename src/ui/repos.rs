@@ -186,7 +186,7 @@ fn overview_stat(k: &Kit, label: &str, value: &str, detail: &str, tone: Tone, ke
         .child(
             text(value.to_string())
                 .key(format!("{key}-value"))
-                .font(ts(16.0, 600.0, 21.0))
+                .font(k.text(ts(16.0, 600.0, 21.0)))
                 .color(tone_fg(k, tone))
                 .max_w(240.0)
                 .truncate()
@@ -2761,7 +2761,7 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
     };
     content = content.child(
         text(subject.to_string())
-            .font(ts(14.0, 600.0, 19.0))
+            .font(k.text(ts(14.0, 600.0, 19.0)))
             .color(k.c.text_base)
             .wrap()
             .key("repo-commit-subject"),

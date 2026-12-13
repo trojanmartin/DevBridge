@@ -60,7 +60,7 @@ fn brand_leading_for(inset: f32, fallback: f32) -> f32 {
 /// open; Reload resets transient UI, re-reads the SQLite cache and clears the recovery latch.
 /// Nothing here fetches, starts a worker, or reads a credential.
 pub fn panic_fallback(s: &State, report: &rune::PanicReport, cx: &mut Cx<State>) -> El {
-    let k = Kit::neutral(s.is_dark(cx));
+    let k = theme_kit(s, cx);
     // Bound the diagnostic so a panicking virtual row with a huge context cannot make the
     // fallback itself expensive to lay out.
     let details: String = report.details().chars().take(400).collect();
@@ -136,9 +136,19 @@ pub fn panic_fallback(s: &State, report: &rune::PanicReport, cx: &mut Cx<State>)
         )
 }
 
+/// Build the app's [`Kit`] for the current window: the OS Increase Contrast setting lifts muted,
+/// faint and border ink, [`Kit::legible_text`] holds every text token to its WCAG floor, and the
+/// text scale follows the OS (clamped to the app's supported 125%) or the Settings choice.
+pub(crate) fn theme_kit(s: &State, cx: &Cx<State>) -> Kit {
+    let mut k = Kit::neutral(s.is_dark(cx));
+    if cx.system_increased_contrast() {
+        k = k.increased_contrast();
+    }
+    k.legible_text().with_text_scale(s.resolved_text_scale(cx))
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = s.is_dark(cx);
-    let k = Kit::neutral(dark);
+    let k = theme_kit(s, cx);
     cx.caption_color(k.c.text_muted);
     let shell_rect = cx.layout("shell");
     let compact = shell_rect.is_some_and(|rect| rect[2] < 1180.0);
@@ -805,7 +815,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
             row().w_full().gap(10.0).center_y().child(copy_text(
                 text(heading.title)
                     .key("topbar-title")
-                    .font(ts(15.0, 600.0, 20.0))
+                    .font(k.text(ts(15.0, 600.0, 20.0)))
                     .color(k.c.text_base)
                     .grow(1.0)
                     .min_w(0.0)

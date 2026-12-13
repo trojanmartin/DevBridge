@@ -77,19 +77,16 @@ pub fn ts(size: f32, weight: f32, line: f32) -> TextStyle {
 }
 
 pub fn headline(k: &Kit) -> TextStyle {
-    let _ = k;
-    ts(28.0, 600.0, 34.0)
+    k.text(ts(28.0, 600.0, 34.0))
 }
 
 pub fn section(k: &Kit) -> TextStyle {
-    let _ = k;
-    ts(10.5, 600.0, 14.0)
+    k.text(ts(10.5, 600.0, 14.0))
 }
 
 /// The title over a sub-page's content (a repository's pull requests, a pipeline run), and modals.
 pub fn subpage(k: &Kit) -> TextStyle {
-    let _ = k;
-    ts(18.0, 600.0, 24.0)
+    k.text(ts(18.0, 600.0, 24.0))
 }
 
 pub fn small(k: &Kit) -> TextStyle {
@@ -97,7 +94,9 @@ pub fn small(k: &Kit) -> TextStyle {
 }
 
 pub fn card_title(k: &Kit, label: &str) -> El {
-    text(label).font(ts(14.0, 600.0, 20.0)).color(k.c.text_base)
+    text(label)
+        .font(k.text(ts(14.0, 600.0, 20.0)))
+        .color(k.c.text_base)
 }
 
 /// The shared container for a row of [`pill_tab`] controls.
@@ -256,7 +255,7 @@ pub fn avatar(k: &Kit, initials: impl AsRef<str>, size: f32, tone: Tone) -> El {
         .fill(tone_fg(k, tone).alpha(0.16))
         .child(
             text(initials.as_ref())
-                .font(ts(size * 0.38, 600.0, size * 0.38 + 2.0))
+                .font(k.text(ts(size * 0.38, 600.0, size * 0.38 + 2.0)))
                 .color(tone_fg(k, tone)),
         )
 }
@@ -793,7 +792,11 @@ pub fn empty_state(
         .gap(10.0)
         .center()
         .child(icon_tile(44.0, i, 22.0, k.c.icon_muted, k.c.layer_02))
-        .child(text(title).font(ts(15.0, 600.0, 20.0)).color(k.c.text_base))
+        .child(
+            text(title)
+                .font(k.text(ts(15.0, 600.0, 20.0)))
+                .color(k.c.text_base),
+        )
         .child(
             text(description)
                 .font(k.ty.ui)
@@ -1391,14 +1394,14 @@ fn initials_from(name: &str) -> String {
 
 pub fn file_badge(k: &Kit, path: &str) -> El {
     let (label, tone) = file_type_label(path);
-    el().w(22.0)
-        .h(18.0)
+    el().w(k.text_size(22.0))
+        .h(k.text_size(18.0))
         .radius(4.0)
         .center()
         .fill(tone_fg(k, tone).alpha(0.14))
         .child(
             text(label)
-                .font(ts(8.0, 700.0, 10.0))
+                .font(k.text(ts(8.0, 700.0, 10.0)))
                 .color(tone_fg(k, tone)),
         )
 }

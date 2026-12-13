@@ -3177,7 +3177,7 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
                         .gap(3.0)
                         .child(
                             text("Reject this pull request?")
-                                .font(ts(18.0, 600.0, 24.0))
+                                .font(k.text(ts(18.0, 600.0, 24.0)))
                                 .color(k.c.text_base),
                         )
                         .child(
@@ -3445,11 +3445,20 @@ fn shortcuts_modal(k: &Kit) -> El {
         rows = rows.child(
             row()
                 .w_full()
-                .h(30.0)
+                .min_h(k.text_size(30.0))
                 .px(8.0)
+                .py(2.0)
+                .gap(12.0)
                 .center_y()
                 .radius(k.radius.sm)
-                .child(text(*label).font(k.ty.ui).color(k.c.text_muted).grow(1.0))
+                .child(
+                    text(*label)
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
                 .child(
                     text(shortcut_label(chord))
                         .font(k.ty.mono)
@@ -3465,7 +3474,9 @@ fn shortcuts_modal(k: &Kit) -> El {
             "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus."
         })
         .font(k.ty.small)
-        .color(k.c.text_faint),
+        .color(k.c.text_faint)
+        .w_full()
+        .wrap(),
     );
     modal_frame(k, "shortcuts-modal", 480.0, content, |s: &mut State| {
         s.shortcuts_open = false

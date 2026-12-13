@@ -319,7 +319,7 @@ fn update_scope_controls(k: &Kit, view: &DiffView, compact: bool, layers: &mut V
         .selected_update
         .map(|update| format!("Update {update}"))
         .unwrap_or_else(|| "All changes".to_string());
-    let mut row_el = row().w_full().gap(8.0).center_y();
+    let mut row_el = row().w_full().gap(8.0).center_y().flex_wrap();
     if !view.iterations.is_empty() || view.selected_update.is_some() {
         row_el = row_el
             .child(
@@ -866,7 +866,7 @@ fn changed_file_row(k: &Kit, view: &DiffView, change: &PrChange, depth: usize) -
                 .fill(tone_fg(k, tone).alpha(if viewed { 0.07 } else { 0.13 }))
                 .child(
                     text(change.label())
-                        .font(ts(10.0, 700.0, 12.0))
+                        .font(k.text(ts(10.0, 700.0, 12.0)))
                         .color(tone_fg(k, tone).alpha(if viewed { 0.55 } else { 1.0 })),
                 ),
         )
@@ -1966,8 +1966,13 @@ fn file_header(
     let can_next = view.diff_file_step_enabled(1);
     let is_image = crate::diff::is_image_path(&change.path);
     let width = pane_width("diff-file-header");
+    // Scaled text needs proportionally more room for the same identity/controls row; fall back
+    // to the existing two-row narrow header rather than let the controls run past the pane edge.
     let narrow = !is_image
-        && (compact || queue_open || width.is_some_and(|width| width < NARROW_HEADER_WIDTH));
+        && (compact
+            || queue_open
+            || k.text_scale() > 1.0
+            || width.is_some_and(|width| width < NARROW_HEADER_WIDTH));
     let icon_controls = !is_image
         && (width.is_some_and(|width| width < COMPACT_CONTROLS_WIDTH)
             || (width.is_none() && queue_open));

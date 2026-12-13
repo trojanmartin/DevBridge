@@ -35,13 +35,13 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
                     .fill(k.c.bg_accent)
                     .child(
                         text("D")
-                            .font(ts(14.0, 700.0, 16.0))
+                            .font(k.text(ts(14.0, 700.0, 16.0)))
                             .color(k.c.text_contrast),
                     ),
             )
             .child(
                 text("DevBridge")
-                    .font(ts(14.0, 600.0, 18.0))
+                    .font(k.text(ts(14.0, 600.0, 18.0)))
                     .color(k.c.text_base),
             )
             .child(el().grow(1.0))
@@ -86,7 +86,7 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
             .child(text(title).font(headline(k)).color(k.c.text_base))
             .child(
                 text(subtitle)
-                    .font(ts(14.0, 400.0, 21.0))
+                    .font(k.text(ts(14.0, 400.0, 21.0)))
                     .color(k.c.text_muted)
                     .max_w(620.0),
             ),
@@ -166,7 +166,7 @@ fn setup_steps(s: &State, k: &Kit) -> El {
                 )
                 .child(
                     text((index + 1).to_string())
-                        .font(ts(12.0, 600.0, 12.0))
+                        .font(k.text(ts(12.0, 600.0, 12.0)))
                         .color(if active {
                             k.c.text_contrast
                         } else {

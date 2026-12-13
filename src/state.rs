@@ -938,7 +938,7 @@ impl PaletteCommand {
             PaletteCommand::Pipelines => "builds runs",
             PaletteCommand::Releases => "versions release tracker jira fix candidate stable gaps",
             PaletteCommand::Settings => {
-                "preferences configuration appearance startup unread jira releasetracker connection links storage about"
+                "preferences configuration appearance text size scale accessibility startup unread jira releasetracker connection links storage about"
             }
             PaletteCommand::RefreshAll => "sync update reload",
             PaletteCommand::AddOrganization => "org connect workspace",
@@ -1134,7 +1134,7 @@ impl SettingsCategory {
 
     pub fn description(self) -> &'static str {
         match self {
-            SettingsCategory::General => "Theme, startup and diffs",
+            SettingsCategory::General => "Theme, text size and diffs",
             SettingsCategory::Connections => "Azure DevOps and Jira",
             SettingsCategory::Releases => "Release evidence",
             SettingsCategory::Links => "Router app links",
@@ -1160,7 +1160,8 @@ impl SettingsCategory {
     pub fn keywords(self) -> &'static str {
         match self {
             SettingsCategory::General => {
-                "appearance theme system light dark startup launch restore last screen dashboard \
+                "appearance theme system light dark text size scale font larger accessibility \
+                 startup launch restore last screen dashboard \
                  notifications unread markers activity badges pull requests display diff diffs \
                  viewer content whole file layout unified split whitespace ignore defaults"
             }
@@ -1277,6 +1278,89 @@ impl ThemeChoice {
             ThemeChoice::Light => ColorScheme::Light,
             ThemeChoice::Dark => ColorScheme::Dark,
         }
+    }
+}
+
+/// How the UI text size follows the OS or an explicit percentage. The app supports up to 125%
+/// because its dense rows and split panes are sized for a 1040x680 minimum window; a larger OS
+/// scale is honoured up to that ceiling so no row or control clips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextScaleChoice {
+    #[default]
+    System,
+    Percent100,
+    Percent110,
+    Percent125,
+}
+
+impl TextScaleChoice {
+    pub const ALL: [TextScaleChoice; 4] = [
+        TextScaleChoice::System,
+        TextScaleChoice::Percent100,
+        TextScaleChoice::Percent110,
+        TextScaleChoice::Percent125,
+    ];
+
+    /// The highest supported scale. OS scales above this are clamped for layout safety.
+    pub const MAX_FACTOR: f32 = 1.25;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextScaleChoice::System => "System",
+            TextScaleChoice::Percent100 => "100%",
+            TextScaleChoice::Percent110 => "110%",
+            TextScaleChoice::Percent125 => "125%",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            TextScaleChoice::System => {
+                "Follow the OS text size, up to 125% so dense rows stay readable."
+            }
+            TextScaleChoice::Percent100 => "Always use the theme's base text size.",
+            TextScaleChoice::Percent110 => "Use 110% text for a little more room.",
+            TextScaleChoice::Percent125 => "Use 125% text, the largest supported size.",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextScaleChoice::System => "system",
+            TextScaleChoice::Percent100 => "100",
+            TextScaleChoice::Percent110 => "110",
+            TextScaleChoice::Percent125 => "125",
+        }
+    }
+
+    pub fn parse(value: &str) -> TextScaleChoice {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "100" => TextScaleChoice::Percent100,
+            "110" => TextScaleChoice::Percent110,
+            "125" => TextScaleChoice::Percent125,
+            _ => TextScaleChoice::System,
+        }
+    }
+
+    /// The explicit factor, or `None` when following the OS scale.
+    pub fn fixed_factor(self) -> Option<f32> {
+        match self {
+            TextScaleChoice::System => None,
+            TextScaleChoice::Percent100 => Some(1.0),
+            TextScaleChoice::Percent110 => Some(1.1),
+            TextScaleChoice::Percent125 => Some(1.25),
+        }
+    }
+
+    /// Resolve the scale applied to the app kit for the current OS scale.
+    pub fn factor(self, system: f32) -> f32 {
+        let system = if system.is_finite() && system > 0.0 {
+            system
+        } else {
+            1.0
+        };
+        self.fixed_factor()
+            .unwrap_or_else(|| system.clamp(1.0, Self::MAX_FACTOR))
     }
 }
 
@@ -3860,6 +3944,8 @@ pub struct State {
     pub favorites: Vec<Favorite>,
     pub recents: Vec<Recent>,
     pub theme: ThemeChoice,
+    /// How text is scaled: follow the OS or a fixed percentage. Remembered across restarts.
+    pub text_scale: TextScaleChoice,
     pub scheme_applied: bool,
     pub sync: SyncState,
     pub shared: Arc<Shared>,
@@ -4364,6 +4450,12 @@ impl State {
             .flatten()
             .map(|v| ThemeChoice::parse(&v))
             .unwrap_or(ThemeChoice::System);
+        let text_scale = db
+            .pref("text_scale")
+            .ok()
+            .flatten()
+            .map(|v| TextScaleChoice::parse(&v))
+            .unwrap_or(TextScaleChoice::System);
         let startup_screen = db
             .pref("startup_screen")
             .ok()
@@ -4557,6 +4649,7 @@ impl State {
             favorites,
             recents,
             theme,
+            text_scale,
             scheme_applied: false,
             sync: SyncState {
                 last_synced,
@@ -5345,6 +5438,22 @@ impl State {
         self.theme = theme;
         let _ = self.db.set_pref("theme", self.theme.as_str());
         tx.set_color_scheme(self.theme.scheme());
+    }
+
+    /// The text scale the app kit should be built with. The OS scale is only read here; no
+    /// preference is written and no work starts during render.
+    pub fn resolved_text_scale(&self, cx: &Cx<State>) -> f32 {
+        self.text_scale.factor(cx.system_text_scale())
+    }
+
+    /// Persist an explicit text-size choice. Following the OS stays the default; choosing a
+    /// percentage only changes the app's next render.
+    pub fn set_text_scale(&mut self, choice: TextScaleChoice) {
+        if self.text_scale == choice {
+            return;
+        }
+        self.text_scale = choice;
+        let _ = self.db.set_pref("text_scale", choice.as_str());
     }
 
     pub fn set_startup_screen(&mut self, choice: StartupScreen) {
@@ -30640,6 +30749,48 @@ parameters:
                 .as_ref()
                 .and_then(|view| view.composer.as_ref())
                 .is_some_and(|composer| !composer.mention.open && composer.mention.due.is_none())
+        );
+    }
+
+    #[test]
+    fn text_scale_choice_maps_system_and_fixed_percentages() {
+        assert_eq!(TextScaleChoice::System.factor(1.0), 1.0);
+        assert_eq!(TextScaleChoice::System.factor(1.1), 1.1);
+        assert_eq!(TextScaleChoice::System.factor(1.25), 1.25);
+        assert_eq!(
+            TextScaleChoice::System.factor(2.0),
+            TextScaleChoice::MAX_FACTOR,
+            "OS scales above the supported ceiling are clamped for layout safety"
+        );
+        assert_eq!(TextScaleChoice::System.factor(0.8), 1.0);
+        assert_eq!(TextScaleChoice::System.factor(f32::NAN), 1.0);
+        assert_eq!(TextScaleChoice::Percent100.factor(1.25), 1.0);
+        assert_eq!(TextScaleChoice::Percent110.factor(1.25), 1.1);
+        assert_eq!(TextScaleChoice::Percent125.factor(0.9), 1.25);
+
+        for choice in TextScaleChoice::ALL {
+            assert_eq!(TextScaleChoice::parse(choice.as_str()), choice);
+        }
+        assert_eq!(
+            TextScaleChoice::parse("unknown"),
+            TextScaleChoice::System,
+            "an unknown stored value falls back to following the OS"
+        );
+    }
+
+    #[test]
+    fn text_scale_preference_is_stored_for_restart() {
+        let mut state = State::init();
+        assert_eq!(state.text_scale, TextScaleChoice::System);
+
+        state.set_text_scale(TextScaleChoice::Percent110);
+        assert_eq!(state.text_scale, TextScaleChoice::Percent110);
+        assert_eq!(state.db.pref("text_scale").unwrap().as_deref(), Some("110"));
+
+        state.set_text_scale(TextScaleChoice::System);
+        assert_eq!(
+            state.db.pref("text_scale").unwrap().as_deref(),
+            Some("system")
         );
     }
 
