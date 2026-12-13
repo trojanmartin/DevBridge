@@ -6973,18 +6973,16 @@ mod tests {
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(
-            !runtime.state.sidebar_project_rects.is_empty(),
-            "sidebar rows should report layout for pointer-target tracking"
-        );
 
-        // Projects start Platform, Web, Mobile. Move Mobile after Platform.
+        // Projects start Platform, Web, Mobile. Move Mobile after Platform by dropping it in
+        // Platform's lower half (the whole block is the sortable row, so its midpoint decides
+        // before/after).
         let (from_x, from_y) = runtime
             .find("sidebar-project-grip-proj-mobile")
             .expect("Mobile grip");
         let (to_x, to_y) = runtime
-            .find("sidebar-project-toggle-proj-platform")
-            .expect("Platform header");
+            .find("repo-nav-repo-shared")
+            .expect("Platform's last repository row");
         runtime.pointer_down(from_x, from_y);
         runtime.pointer_move(to_x, to_y);
         runtime.pointer_up(to_x, to_y);
@@ -7068,6 +7066,195 @@ mod tests {
                 .get("https://dev.azure.com/contoso|Platform")
                 .expect("Platform order"),
             &["Catalog", "Shared", "GatewayApi"]
+        );
+    }
+
+    #[test]
+    fn sidebar_drag_with_continuous_motion_commits_and_keeps_every_row_mounted() {
+        let mut runtime = render(fixtures::repositories);
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (from_x, from_y) = runtime
+            .find("sidebar-repo-grip-repo-shared")
+            .expect("Shared grip");
+        let rect = keyed_rect(&runtime, "repo-nav-repo-gateway");
+        let (to_x, to_y) = (rect[0] + rect[2] / 2.0, rect[1] + 4.0);
+        runtime.pointer_down(from_x, from_y);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            runtime.pointer_move(from_x + (to_x - from_x) * t, from_y + (to_y - from_y) * t);
+            runtime.frame(1.0 / 60.0);
+        }
+        runtime.pointer_up(to_x, to_y);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let names: Vec<String> = runtime
+            .state
+            .sidebar_repos("https://dev.azure.com/contoso", "Platform")
+            .iter()
+            .map(|repo| repo.name.clone())
+            .collect();
+        assert_eq!(names, ["Catalog", "Shared", "GatewayApi"]);
+        for repo in ["repo-catalog", "repo-gateway", "repo-shared"] {
+            assert!(
+                runtime.find(&format!("repo-nav-{repo}")).is_some(),
+                "{repo} stays mounted after the drop"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_reorder_under_a_filter_persists_without_losing_rows() {
+        let mut runtime = render(fixtures::repositories);
+        runtime.update(|state, _| {
+            // Matches GatewayApi and Shared, never Platform, so Catalog is filtered out.
+            state.sidebar_filter = rune::TextEdit::new("e");
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("repo-nav-repo-gateway").is_some());
+        assert!(runtime.find("repo-nav-repo-shared").is_some());
+        assert!(
+            runtime.find("repo-nav-repo-catalog").is_none(),
+            "the filter hides Catalog from the tree"
+        );
+        let persisted_before = runtime
+            .state
+            .db
+            .pref("sidebar_repo_order")
+            .expect("pref read");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("sidebar_repo_order")
+                .expect("pref read"),
+            persisted_before,
+            "rendering the filtered tree never rewrites the persisted order"
+        );
+
+        // Drag Shared above GatewayApi while only those two rows are visible.
+        let (from_x, from_y) = runtime
+            .find("sidebar-repo-grip-repo-shared")
+            .expect("Shared grip");
+        // Drop in GatewayApi's upper half so the landing gap is before it.
+        let rect = keyed_rect(&runtime, "repo-nav-repo-gateway");
+        let (to_x, to_y) = (rect[0] + rect[2] / 2.0, rect[1] + 4.0);
+        runtime.pointer_down(from_x, from_y);
+        runtime.pointer_move(to_x, to_y);
+        runtime.pointer_up(to_x, to_y);
+        runtime.frame(1.0 / 60.0);
+
+        // The hidden repository keeps its reversed position behind the visible pair.
+        runtime.update(|state, _| state.sidebar_filter = rune::TextEdit::default());
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let names: Vec<String> = runtime
+            .state
+            .sidebar_repos("https://dev.azure.com/contoso", "Platform")
+            .iter()
+            .map(|repo| repo.name.clone())
+            .collect();
+        assert_eq!(names, ["Catalog", "Shared", "GatewayApi"]);
+        let rows = keyed_prefix_elements(&runtime, "repo-nav-");
+        let mut keys: Vec<String> = rows.iter().filter_map(|row| row.key.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(
+            keys.len(),
+            rows.len(),
+            "no row is duplicated by the filtered reorder"
+        );
+        for repo in &names {
+            let key = format!(
+                "repo-nav-{}",
+                runtime
+                    .state
+                    .sidebar_repos("https://dev.azure.com/contoso", "Platform")
+                    .iter()
+                    .find(|candidate| &candidate.name == repo)
+                    .expect("repository")
+                    .id
+            );
+            assert_eq!(
+                keys.iter().filter(|candidate| *candidate == &key).count(),
+                1,
+                "{repo} shows exactly once"
+            );
+        }
+
+        let payload = runtime
+            .state
+            .db
+            .pref("sidebar_repo_order")
+            .expect("pref read")
+            .expect("repo order pref");
+        let order: std::collections::HashMap<String, Vec<String>> =
+            serde_json::from_str(&payload).expect("repo order JSON");
+        assert_eq!(
+            order
+                .get("https://dev.azure.com/contoso|Platform")
+                .expect("Platform order"),
+            &["Catalog", "Shared", "GatewayApi"]
+        );
+    }
+
+    #[test]
+    fn sidebar_project_reorder_survives_the_pinned_facet() {
+        let mut runtime = render(fixtures::repositories);
+        // Pin one repository in each of two projects so the Pinned facet shows both blocks and
+        // hides Web (which has no pinned row).
+        // Catalog is pinned by the fixture; pin MobileApp so Platform and Mobile both show.
+        runtime.update(|state, _| {
+            state.toggle_favorite(
+                "repo",
+                "https://dev.azure.com/fabrikam",
+                "Mobile",
+                "repo-mobile-app",
+                "MobileApp",
+            );
+            state.sidebar_pinned_only = true;
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("repo-nav-repo-catalog").is_some());
+        assert!(runtime.find("repo-nav-repo-mobile-app").is_some());
+        assert_eq!(
+            keyed_prefix_elements(&runtime, "sidebar-project-toggle-").len(),
+            3,
+            "each project with a pinned repository keeps its block"
+        );
+
+        // Drag Mobile above Platform by dropping in Platform's upper edge band.
+        let (from_x, from_y) = runtime
+            .find("sidebar-project-grip-proj-mobile")
+            .expect("Mobile grip");
+        let rect = keyed_rect(&runtime, "sidebar-project-toggle-proj-platform");
+        let (to_x, to_y) = (rect[0] + rect[2] / 2.0, rect[1] + 4.0);
+        runtime.pointer_down(from_x, from_y);
+        runtime.pointer_move(to_x, to_y);
+        runtime.pointer_up(to_x, to_y);
+        runtime.frame(1.0 / 60.0);
+
+        let projects: Vec<String> = runtime
+            .state
+            .sidebar_projects()
+            .iter()
+            .map(|project| project.name.clone())
+            .collect();
+        assert_eq!(projects, ["Mobile", "Platform", "Web"]);
+        assert_eq!(
+            keyed_prefix_elements(&runtime, "sidebar-project-toggle-").len(),
+            3,
+            "the facet still shows each matching project exactly once"
         );
     }
 
@@ -19514,7 +19701,7 @@ mod tests {
         }
 
         let mut repos = render(fixtures::onboarding_repositories);
-        click(&mut repos, "setup-repo-Platform-Catalog");
+        click(&mut repos, "setup-repo-Platform-Catalog/leading/checkbox");
         let platform = repos
             .state
             .setup_repos
@@ -19530,6 +19717,136 @@ mod tests {
                 .iter()
                 .all(|group| group.chosen.len() == group.repos.len()),
             "Select all checks every repository"
+        );
+    }
+
+    #[test]
+    fn setup_repository_tree_is_tri_state_keyboard_driven_and_fits_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::onboarding_repositories, size);
+            assert!(runtime.find("setup-repo-tree").is_some(), "{size:?}");
+            assert!(
+                runtime.find("setup-repo-Platform-Catalog").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.find("setup-project-Platform").is_some(), "{size:?}");
+            assert!(
+                runtime.find("setup-repo-Web-Storefront").is_some(),
+                "{size:?}"
+            );
+            let card = keyed_rect(&runtime, "setup-repositories");
+            let tree = keyed_rect(&runtime, "setup-repo-tree");
+            assert!(
+                tree[0] >= card[0] && tree[0] + tree[2] <= card[0] + card[2],
+                "{size:?}: the repository tree stays inside its card: {tree:?} in {card:?}"
+            );
+            assert!(
+                card[0] >= 0.0 && card[0] + card[2] <= size.0,
+                "{size:?}: the card does not overflow the window: {card:?}"
+            );
+            assert_eq!(
+                runtime.state.setup_repos_seq, 0,
+                "{size:?}: rendering the chooser never starts a repository read"
+            );
+        }
+
+        let mut runtime = render(fixtures::onboarding_repositories);
+        // Collapsing the project branch unmounts its repository leaves.
+        click(&mut runtime, "setup-project-Platform");
+        assert!(
+            !runtime
+                .state
+                .setup_repo_tree
+                .is_expanded("setup-project-Platform"),
+            "clicking a branch collapses it"
+        );
+        assert!(runtime.find("setup-repo-Platform-Catalog").is_none());
+        click(&mut runtime, "setup-project-Platform");
+        assert!(
+            runtime
+                .state
+                .setup_repo_tree
+                .is_expanded("setup-project-Platform")
+        );
+
+        // Space on the focused project row toggles the whole group.
+        runtime.update(|_, tx| tx.focus("setup-repo-tree", false));
+        runtime.frame(1.0 / 60.0);
+        press(&mut runtime, plain_key(rune::Key::Home));
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert!(
+            runtime
+                .state
+                .setup_repos
+                .iter()
+                .find(|group| group.project == "Platform")
+                .is_some_and(|group| group.chosen.is_empty()),
+            "Space clears the whole project while its branch owns the cursor"
+        );
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert!(
+            runtime
+                .state
+                .setup_repos
+                .iter()
+                .find(|group| group.project == "Platform")
+                .is_some_and(|group| group.chosen.len() == group.repos.len()),
+            "Space again checks every repository below it"
+        );
+
+        // Arrow keys then Space reach the repository leaves, and a partly chosen project
+        // reports an indeterminate checkbox with an updated count.
+        press(&mut runtime, plain_key(rune::Key::Down));
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert_eq!(
+            runtime.state.setup_tree_checked("setup-project-Platform"),
+            None,
+            "two of three checked reads as mixed"
+        );
+        assert!(text_in_keyed_row(
+            &runtime,
+            "2 of 3",
+            "setup-project-Platform"
+        ));
+        press(&mut runtime, plain_key(rune::Key::Down));
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        let chosen: Vec<&str> = runtime
+            .state
+            .setup_repos
+            .iter()
+            .find(|group| group.project == "Platform")
+            .map(|group| group.chosen.iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("Platform repositories");
+        assert_eq!(
+            chosen,
+            ["Shared"],
+            "Down reached GatewayApi and Space cleared it"
+        );
+
+        // The leading checkbox toggles the same state.
+        click(&mut runtime, "setup-repo-Platform-Catalog/leading/checkbox");
+        assert_eq!(
+            runtime.state.setup_tree_checked("setup-project-Platform"),
+            None
+        );
+        let chosen: Vec<&str> = runtime
+            .state
+            .setup_repos
+            .iter()
+            .find(|group| group.project == "Platform")
+            .map(|group| group.chosen.iter().map(String::as_str).collect::<Vec<_>>())
+            .expect("Platform repositories");
+        assert_eq!(chosen.len(), 2, "the checkbox check adds Catalog back");
+
+        // The global actions keep working on the tree's selection.
+        click(&mut runtime, "setup-repos-none");
+        assert!(
+            runtime
+                .state
+                .setup_repos
+                .iter()
+                .all(|group| group.chosen.is_empty()),
+            "Clear unchecks every repository"
         );
     }
 

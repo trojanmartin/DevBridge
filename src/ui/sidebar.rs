@@ -7,7 +7,10 @@
 use std::rc::Rc;
 
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Placement, ScrollBar, popover};
+use rune_kit::{
+    ControlSize, IconButton, IconButtonVariant, Kit, Placement, ScrollBar, SortableHitPolicy,
+    SortableItem, SortableKeyboardMode, SortableList, SortableMove, popover, watch_scroll_viewport,
+};
 
 use super::brand_leading;
 use super::components::*;
@@ -16,13 +19,21 @@ use super::shortcut_label;
 use crate::icons;
 use crate::model::{Project, Repo, relative_time};
 use crate::state::{
-    SIDEBAR_RAIL_WIDTH, SIDEBAR_SPLITTER_WIDTH, Screen, SidebarDrag, SidebarMenu, SidebarSplitDrag,
-    State,
+    SIDEBAR_RAIL_WIDTH, SIDEBAR_SPLITTER_WIDTH, Screen, SidebarMenu, SidebarSplitDrag, State,
+    sidebar_repo_list_key,
 };
 
 /// Sidebar row actions get a 24-point target; the shared 20-point inline target is a little
 /// small for the three controls that share a repository row.
 const SIDEBAR_ACTION_TARGET: f32 = 24.0;
+
+/// The sidebar's scroll viewport. Both sortable lists report into it so edge auto-scroll keeps
+/// working while a project block or one of its repositories is dragged.
+const SIDEBAR_SCROLL_KEY: &str = "sidebar-repo-scroll";
+
+/// The outer, project-block list. Repositories are a second list inside each project block, so a
+/// repository can never be dragged into another project.
+const SIDEBAR_PROJECTS_LIST: &str = "sidebar-projects";
 
 /// The expanded sidebar.
 pub(crate) fn view(s: &State, cx: &rune::Cx<State>, k: &Kit) -> El {
@@ -146,9 +157,8 @@ fn tree(s: &State, k: &Kit) -> El {
     body = body.child(repositories_header(s, k, &views));
     if views.is_empty() {
         body = body.child(repositories_empty(s, k));
-    }
-    for view in &views {
-        body = body.child(project_block(s, k, view));
+    } else {
+        body = body.child(project_list(s, k, &views));
     }
     if s.sidebar_pinned_only {
         body = body.child(pinned_pipelines(s, k));
@@ -159,7 +169,8 @@ fn tree(s: &State, k: &Kit) -> El {
         &[s.sidebar_filter.text.as_str()],
         "filter-hit-sidebar",
     );
-    col()
+    let mut scroll = col()
+        .key(SIDEBAR_SCROLL_KEY)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -168,8 +179,45 @@ fn tree(s: &State, k: &Kit) -> El {
             focus_list(body, "Repositories")
                 .key("sidebar-repo-list")
                 .role("tree"),
-        )
-        .scroll_bar(k)
+        );
+    // Both sortable lists live inside this app-owned viewport: wire it once per list so a drag
+    // near the edge scrolls the tree it belongs to.
+    scroll = watch_scroll_viewport(scroll, SIDEBAR_PROJECTS_LIST);
+    for view in &views {
+        scroll = watch_scroll_viewport(scroll, &sidebar_repo_list_key(&view.project.key()));
+    }
+    scroll.scroll_bar(k)
+}
+
+/// The project blocks as one sortable list: dragging a block by its grip reorders projects and
+/// carries every repository with it. A tall block's midpoint decides before/after, so an edge
+/// band keeps reordering past a block with several repositories forgiving.
+fn project_list(s: &State, k: &Kit, views: &[crate::state::SidebarProjectView<'_>]) -> El {
+    let state = s
+        .sidebar_project_sort
+        .clone()
+        .hit_policy(SortableHitPolicy::EdgeBand(20.0));
+    let kit = Rc::new(k.clone());
+    let items: Vec<SortableItem> = views
+        .iter()
+        .map(|view| project_item(s, k, &kit, view))
+        .collect();
+    // Keyboard reordering stays with the sidebar's roving-focus tree (`ui::on_key` owns the
+    // arrows, Home/End and Space, and Alt+Up/Down calls `sidebar_reorder_focused`). A focusable
+    // sortable handle would become an extra stop inside that group and break its arrow walk, so
+    // the list contributes pointer drags, auto-scroll and its drop announcements only.
+    SortableList::new(SIDEBAR_PROJECTS_LIST)
+        .label("Repositories by project")
+        .tree(true)
+        .gap(6.0)
+        .scroll_viewport_key(SIDEBAR_SCROLL_KEY)
+        .keyboard_mode(SortableKeyboardMode::Disabled)
+        .state(&state, |s: &mut State| &mut s.sidebar_project_sort)
+        .on_move(|s: &mut State, mv: SortableMove| {
+            s.move_sidebar_project_to(&mv.item_id, mv.to_index);
+        })
+        .items(items)
+        .build(k)
 }
 
 fn repositories_header(s: &State, k: &Kit, views: &[crate::state::SidebarProjectView<'_>]) -> El {
@@ -292,21 +340,58 @@ fn repositories_empty(s: &State, k: &Kit) -> El {
         })
 }
 
-fn project_block(s: &State, k: &Kit, view: &crate::state::SidebarProjectView<'_>) -> El {
+/// The drag (and keyboard reorder) handle shared by both sortable lists. `SortableHandle::bind`
+/// preserves this key and attaches pointer capture and reordering actions to the grip alone, so
+/// pressing a row still opens it.
+fn drag_grip(k: &Kit, key: String, help: &str) -> El {
+    el().size(INLINE_TARGET, INLINE_TARGET)
+        .center()
+        .radius(k.radius.sm)
+        .key(key)
+        .group_opacity(0.0, 1.0)
+        .cursor(Cursor::Grab)
+        .help(help)
+        .child(icon(&icons::GRIP, 12.0).color(k.c.icon_faint))
+}
+
+/// Everything one project header needs after `State` was read, so the sortable handle closure can
+/// own it while the repository list (built eagerly) stays outside the drag wrapper.
+struct ProjectBlock {
+    id: String,
+    key: String,
+    name: String,
+    org_url: String,
+    project_name: String,
+    collapsed: bool,
+    filter_active: bool,
+    error: Option<String>,
+    help: String,
+    repo_count: usize,
+}
+
+struct RepoRow {
+    id: String,
+    name: String,
+    org_url: String,
+    project: String,
+    selected: bool,
+    open_prs: usize,
+    favourite: bool,
+    help: String,
+    pr_help: String,
+}
+
+fn project_item(
+    s: &State,
+    k: &Kit,
+    kit: &Rc<Kit>,
+    view: &crate::state::SidebarProjectView<'_>,
+) -> SortableItem {
     let project = view.project;
-    let snapshot = s.snapshot(&project.org_url, &project.name);
-    let project_key = project.key();
-    let project_id = project.id.clone();
+    let key = project.key();
     let collapsed = view.collapsed;
-    let (dragging, drop_target) = match &s.sidebar_drag {
-        Some(SidebarDrag::Project { key, over, .. }) => (
-            key == &project_key,
-            over.as_deref() == Some(project_key.as_str()) && key != &project_key,
-        ),
-        _ => (false, false),
-    };
-    let project_error = snapshot.and_then(|snap| snap.errors.first().cloned());
-    let project_help = match (snapshot, &project_error) {
+    let snapshot = s.snapshot(&project.org_url, &project.name);
+    let project_help = match (snapshot, snapshot.and_then(|snap| snap.errors.first())) {
         (Some(snap), Some(error)) => {
             format!(
                 "Last synced {} · {}",
@@ -317,29 +402,95 @@ fn project_block(s: &State, k: &Kit, view: &crate::state::SidebarProjectView<'_>
         (Some(snap), None) => format!("Last synced {}", relative_time(&snap.fetched_at)),
         (None, _) => "Not synced yet".into(),
     };
-    let header_help = format!(
-        "{} · {} · {} · {} repositories",
-        project.org_name,
-        project.name,
-        project_help,
-        view.repos.len()
-    );
-    let refresh_org = project.org_url.clone();
-    let refresh_project = project.name.clone();
-    let menu_project_id = project_id.clone();
-    let section_key = project_key.clone();
-    let header_layout_key = project_key.clone();
-    let grip_key = project_key.clone();
-    let toggle_key = project_key.clone();
+    let block = ProjectBlock {
+        help: format!(
+            "{} · {} · {} · {} repositories",
+            project.org_name,
+            project.name,
+            project_help,
+            view.repos.len()
+        ),
+        id: project.id.clone(),
+        key: key.clone(),
+        name: project.name.clone(),
+        org_url: project.org_url.clone(),
+        project_name: project.name.clone(),
+        collapsed,
+        filter_active: s.sidebar_filter_active(),
+        error: snapshot.and_then(|snap| snap.errors.first().cloned()),
+        repo_count: view.repos.len(),
+    };
 
-    let mut block = col()
-        .w_full()
-        .pt(6.0)
-        .on_layout_tx(move |s: &mut State, rect, tx: &mut Tx| {
-            s.set_sidebar_project_rect(&section_key, rect);
-            tx.live_only();
-        });
+    let body = if collapsed {
+        None
+    } else if view.repos.is_empty() {
+        Some(empty_repos(k, snapshot.is_some()))
+    } else {
+        let list_key = sidebar_repo_list_key(&key);
+        let repos = s
+            .sidebar_repo_sort
+            .get(&list_key)
+            .cloned()
+            .unwrap_or_default();
+        let access_key = list_key.clone();
+        let move_key = key.clone();
+        let items: Vec<SortableItem> = view
+            .repos
+            .iter()
+            .map(|repo| repo_item(s, kit, repo))
+            .collect();
+        Some(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .ml(16.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+                .child(
+                    // One list per project is what keeps a repository drag inside its project,
+                    // matching the persisted per-project order. The row keyboard path is the
+                    // sidebar's own walk (see `project_list`).
+                    SortableList::new(list_key)
+                        .gap(0.0)
+                        .scroll_viewport_key(SIDEBAR_SCROLL_KEY)
+                        .keyboard_mode(SortableKeyboardMode::Disabled)
+                        .state(&repos, move |s: &mut State| {
+                            s.sidebar_repo_sort.entry(access_key.clone()).or_default()
+                        })
+                        .on_move(move |s: &mut State, mv: SortableMove| {
+                            s.move_sidebar_repo_to(&move_key, &mv.item_id, mv.to_index);
+                        })
+                        .items(items)
+                        .build(k),
+                ),
+        )
+    };
 
+    let kit = Rc::clone(kit);
+    SortableItem::with_handle(key, format!("{} project", block.name), move |handle| {
+        let grip = handle.bind(drag_grip(
+            &kit,
+            format!("sidebar-project-grip-{}", block.id),
+            "Drag to reorder project",
+        ));
+        project_block(&kit, &block, grip, body)
+    })
+}
+
+fn empty_repos(k: &Kit, synced: bool) -> El {
+    row().w_full().pl(24.0).pr(8.0).py(3.0).child(
+        text(if synced {
+            "No repositories selected"
+        } else {
+            "Not synced yet"
+        })
+        .font(k.ty.small)
+        .color(k.c.text_faint)
+        .grow(1.0)
+        .wrap(),
+    )
+}
+
+fn project_block(k: &Kit, block: &ProjectBlock, grip: El, body: Option<El>) -> El {
     let mut header = row()
         .w_full()
         .h(30.0)
@@ -349,38 +500,11 @@ fn project_block(s: &State, k: &Kit, view: &crate::state::SidebarProjectView<'_>
         .center_y()
         .radius(k.radius.sm)
         .hover_group_focus()
-        .fill(if drop_target {
-            drop_target_fill(k)
-        } else {
-            Color::TRANSPARENT
-        })
-        .opacity(if dragging { 0.55 } else { 1.0 })
-        .on_layout_tx(move |s: &mut State, rect, tx: &mut Tx| {
-            s.set_sidebar_project_header_rect(&header_layout_key, rect);
-            tx.live_only();
-        })
-        .child(
-            k.interactive(
-                el().size(INLINE_TARGET, INLINE_TARGET)
-                    .center()
-                    .radius(k.radius.sm),
-            )
-            .key(format!("sidebar-project-grip-{project_id}"))
-            .group_opacity(0.0, 1.0)
-            .cursor(if dragging {
-                Cursor::Grabbing
-            } else {
-                Cursor::Grab
-            })
-            .help("Drag to reorder project")
-            .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
-                drag_sidebar_project(s, &grip_key, d)
-            })
-            .child(icon(&icons::GRIP, 12.0).color(k.c.icon_faint)),
-        )
+        .fill(Color::TRANSPARENT)
+        .child(grip)
         .child(
             icon(
-                if collapsed {
+                if block.collapsed {
                     &icons::CHEVRON_RIGHT
                 } else {
                     &icons::CHEVRON_DOWN
@@ -391,28 +515,31 @@ fn project_block(s: &State, k: &Kit, view: &crate::state::SidebarProjectView<'_>
         )
         .child(icon(&icons::REPO, 13.0).color(k.c.icon_faint))
         .child(
-            text(project.name.clone())
+            text(block.name.clone())
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .grow(1.0)
                 .truncate()
-                .help(header_help),
+                .help(block.help.clone()),
         );
-    if collapsed {
+    if block.collapsed {
         header = header.child(
-            text(view.repos.len().to_string())
-                .key(format!("sidebar-project-count-{project_id}"))
+            text(block.repo_count.to_string())
+                .key(format!("sidebar-project-count-{}", block.id))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .help(format!(
                     "{} repositories selected for sync",
-                    view.repos.len()
+                    block.repo_count
                 )),
         );
     }
-    if let Some(error) = &project_error {
+    if let Some(error) = &block.error {
         header = header.child(dot(k, Tone::Danger, 6.0).help(error.clone()));
     }
+    let refresh_org = block.org_url.clone();
+    let refresh_project = block.project_name.clone();
+    let menu_project_id = block.id.clone();
     header = header
         .child(
             action_icon(
@@ -424,7 +551,7 @@ fn project_block(s: &State, k: &Kit, view: &crate::state::SidebarProjectView<'_>
                 "Refresh this project",
                 move |s: &mut State| s.refresh_project(&refresh_org, &refresh_project),
             )
-            .key(format!("sidebar-project-refresh-{project_id}"))
+            .key(format!("sidebar-project-refresh-{}", block.id))
             .group_opacity(0.0, 1.0),
         )
         .child(
@@ -442,62 +569,32 @@ fn project_block(s: &State, k: &Kit, view: &crate::state::SidebarProjectView<'_>
                     }
                 },
             )
-            .key(format!("sidebar-project-more-{project_id}"))
+            .key(format!("sidebar-project-more-{}", block.id))
             .group_opacity(0.0, 1.0),
         );
 
     let mut interactive = k.interactive(header);
-    if !s.sidebar_filter_active() {
+    if !block.filter_active {
+        let toggle_key = block.key.clone();
         interactive = interactive.on_press(move |s: &mut State| {
             s.toggle_sidebar_project(&toggle_key);
         });
     }
     let header = interactive
-        .key(format!("sidebar-project-toggle-{project_id}"))
+        .key(format!("sidebar-project-toggle-{}", block.id))
         .role("treeitem")
-        .label(format!("{} project", project.name))
+        .label(format!("{} project", block.name))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring();
-    block = block.child(header);
-
-    if collapsed {
-        return block;
+    let mut el = col().w_full().child(header);
+    if let Some(body) = body {
+        el = el.child(body);
     }
-
-    if view.repos.is_empty() {
-        block = block.child(
-            row().w_full().pl(24.0).pr(8.0).py(3.0).child(
-                text(if snapshot.is_some() {
-                    "No repositories selected"
-                } else {
-                    "Not synced yet"
-                })
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .grow(1.0)
-                .wrap(),
-            ),
-        );
-        return block;
-    }
-
-    let mut repos = col()
-        .w_full()
-        .min_w(0.0)
-        .ml(16.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
-    for repo in &view.repos {
-        repos = repos.child(repo_row(s, k, project, repo));
-    }
-    block.child(repos)
+    el
 }
 
-fn repo_row(s: &State, k: &Kit, project: &Project, repo: &Repo) -> El {
-    let selected = s.screen == Screen::Repositories
-        && s.selected_repo
-            .as_deref()
-            .is_some_and(|key| State::repo_key_matches(key, repo));
+fn repo_item(s: &State, kit: &Rc<Kit>, repo: &Repo) -> SortableItem {
     let snapshot = s.snapshot(&repo.org_url, &repo.project);
     let open_prs = snapshot.map_or(0, |snapshot| snapshot.open_prs_for_repo(&repo.name));
     let latest = snapshot.and_then(|snapshot| snapshot.latest_run_for_repo(&repo.name));
@@ -505,39 +602,40 @@ fn repo_row(s: &State, k: &Kit, project: &Project, repo: &Repo) -> El {
         Some(run) => format!("{} · {}", run.pipeline_name, run_label(run)),
         None => format!("{} · {} · no runs", repo.project, repo.default_branch),
     };
-    let favourite = s.is_favorite("repo", &repo.org_url, &repo.project, &repo.id);
-    let repo_id = repo.id.clone();
-    let repo_name = repo.name.clone();
-    let project_key = project.key();
-    let (dragging, drop_target) = match &s.sidebar_drag {
-        Some(SidebarDrag::Repo {
-            project: drag_project,
-            name,
-            over,
-            ..
-        }) => (
-            drag_project == &project_key && name == &repo_name,
-            drag_project == &project_key
-                && over.as_deref() == Some(repo_name.as_str())
-                && name != &repo_name,
+    let selected = s.screen == Screen::Repositories
+        && s.selected_repo
+            .as_deref()
+            .is_some_and(|key| State::repo_key_matches(key, repo));
+    let row = RepoRow {
+        id: repo.id.clone(),
+        name: repo.name.clone(),
+        org_url: repo.org_url.clone(),
+        project: repo.project.clone(),
+        selected,
+        open_prs,
+        favourite: s.is_favorite("repo", &repo.org_url, &repo.project, &repo.id),
+        help,
+        pr_help: format!(
+            "{open_prs} open pull request{}",
+            if open_prs == 1 { "" } else { "s" }
         ),
-        _ => (false, false),
     };
-    let layout_project = project_key.clone();
-    let layout_repo = repo_name.clone();
-    let grip_project = project.key();
-    let grip_repo = repo_name.clone();
-    let open_id = repo_id.clone();
-    let menu_id = repo_id.clone();
-    let favourite_org = repo.org_url.clone();
-    let favourite_project = repo.project.clone();
-    let favourite_id = repo.id.clone();
-    let favourite_name = repo.name.clone();
-    let pr_help = format!(
-        "{open_prs} open pull request{}",
-        if open_prs == 1 { "" } else { "s" }
-    );
+    let kit = Rc::clone(kit);
+    SortableItem::with_handle(
+        row.name.clone(),
+        format!("{} repository", row.name),
+        move |handle| {
+            let grip = handle.bind(drag_grip(
+                &kit,
+                format!("sidebar-repo-grip-{}", row.id),
+                "Drag to reorder repository",
+            ));
+            repo_row_el(&kit, &row, grip)
+        },
+    )
+}
 
+fn repo_row_el(k: &Kit, data: &RepoRow, grip: El) -> El {
     let mut body = row()
         .w_full()
         .h(26.0)
@@ -547,46 +645,21 @@ fn repo_row(s: &State, k: &Kit, project: &Project, repo: &Repo) -> El {
         .center_y()
         .radius(k.radius.sm)
         .hover_group_focus()
-        .fill(if drop_target {
-            drop_target_fill(k)
-        } else if selected {
+        .fill(if data.selected {
             selection_fill(k)
         } else {
             Color::TRANSPARENT
         })
-        .opacity(if dragging { 0.55 } else { 1.0 })
-        .on_layout_tx(move |s: &mut State, rect, tx: &mut Tx| {
-            s.set_sidebar_repo_rect(&layout_project, &layout_repo, rect);
-            tx.live_only();
-        })
-        .child(
-            k.interactive(
-                el().size(INLINE_TARGET, INLINE_TARGET)
-                    .center()
-                    .radius(k.radius.sm),
-            )
-            .key(format!("sidebar-repo-grip-{repo_id}"))
-            .group_opacity(0.0, 1.0)
-            .cursor(if dragging {
-                Cursor::Grabbing
-            } else {
-                Cursor::Grab
-            })
-            .help("Drag to reorder repository")
-            .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
-                drag_sidebar_repo(s, &grip_project, &grip_repo, d)
-            })
-            .child(icon(&icons::GRIP, 12.0).color(k.c.icon_faint)),
-        )
-        .child(icon(&icons::REPO, 13.0).color(if selected {
+        .child(grip)
+        .child(icon(&icons::REPO, 13.0).color(if data.selected {
             k.c.icon_accent
         } else {
             k.c.icon_faint
         }))
         .child(
-            text(repo.name.clone())
+            text(data.name.clone())
                 .font(k.ty.ui)
-                .color(if selected {
+                .color(if data.selected {
                     k.c.text_base
                 } else {
                     k.c.text_muted
@@ -598,15 +671,24 @@ fn repo_row(s: &State, k: &Kit, project: &Project, repo: &Repo) -> El {
             row()
                 .w(20.0)
                 .justify_end()
-                .help(pr_help)
-                .child(if open_prs > 0 {
-                    text(open_prs.to_string())
+                .help(data.pr_help.clone())
+                .child(if data.open_prs > 0 {
+                    text(data.open_prs.to_string())
                         .font(k.ty.small)
                         .color(k.c.text_accent)
                 } else {
                     el()
                 }),
-        )
+        );
+
+    let favourite = data.favourite;
+    let favourite_org = data.org_url.clone();
+    let favourite_project = data.project.clone();
+    let favourite_id = data.id.clone();
+    let favourite_name = data.name.clone();
+    let menu_id = data.id.clone();
+    let open_id = data.id.clone();
+    body = body
         .child(
             action_icon(
                 k,
@@ -633,7 +715,7 @@ fn repo_row(s: &State, k: &Kit, project: &Project, repo: &Repo) -> El {
                     );
                 },
             )
-            .key(format!("sidebar-repo-favourite-{repo_id}"))
+            .key(format!("sidebar-repo-favourite-{}", data.id))
             .group_opacity(if favourite { 1.0 } else { 0.0 }, 1.0),
         )
         .child(
@@ -651,19 +733,19 @@ fn repo_row(s: &State, k: &Kit, project: &Project, repo: &Repo) -> El {
                     }
                 },
             )
-            .key(format!("sidebar-repo-more-{repo_id}"))
+            .key(format!("sidebar-repo-more-{}", data.id))
             .group_opacity(0.0, 1.0),
         );
 
     // Keep the hit target on the whole row while the nested actions stop at their own handlers.
-    body = body.key(format!("repo-nav-{repo_id}"));
+    let body = body.key(format!("repo-nav-{}", data.id));
     k.interactive(body)
         .role("treeitem")
-        .label(format!("{} repository", repo.name))
+        .label(format!("{} repository", data.name))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
-        .help(help)
+        .help(data.help.clone())
         .on_press(move |s: &mut State| {
             if let Some(repo) = s.sidebar_repo_for_id(&open_id).cloned() {
                 s.open_sidebar_repo(&repo);
@@ -1723,161 +1805,4 @@ fn action_icon_tx<S: 'static>(
             false
         }
     })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Pointer reordering. Section and row rectangles are reported by layout callbacks above; these
-// helpers turn the dragged window point into the project or repository drop target.
-
-fn rect_contains(rect: &[f32; 4], point: [f32; 2]) -> bool {
-    point[0] >= rect[0]
-        && point[0] <= rect[0] + rect[2]
-        && point[1] >= rect[1]
-        && point[1] <= rect[1] + rect[3]
-}
-
-fn project_drop_target(s: &State, point: [f32; 2]) -> Option<(String, bool)> {
-    s.sidebar_project_rects.iter().find_map(|(key, rect)| {
-        if !s.selected.contains(key) || !rect_contains(rect, point) {
-            return None;
-        }
-        let after = s
-            .sidebar_project_header_rects
-            .get(key)
-            .is_none_or(|header| point[1] >= header[1] + header[3] * 0.5);
-        Some((key.clone(), after))
-    })
-}
-
-fn repo_drop_target(s: &State, project_key: &str, point: [f32; 2]) -> Option<(String, bool)> {
-    let (org_url, project) = project_key.rsplit_once('|')?;
-    let rects = s.sidebar_repo_rects.get(project_key)?;
-    rects.iter().find_map(|(name, rect)| {
-        if !s.is_repo_synced(org_url, project, name) || !rect_contains(rect, point) {
-            return None;
-        }
-        Some((name.clone(), point[1] >= rect[1] + rect[3] * 0.5))
-    })
-}
-
-fn update_sidebar_drag_target(s: &mut State, point: [f32; 2]) {
-    let Some(drag) = s.sidebar_drag.clone() else {
-        return;
-    };
-    let target = match &drag {
-        SidebarDrag::Project { .. } => project_drop_target(s, point),
-        SidebarDrag::Repo { project, .. } => repo_drop_target(s, project, point),
-    };
-    let (over, after) = match target {
-        Some((key, after)) => (Some(key), after),
-        None => (None, false),
-    };
-    match &mut s.sidebar_drag {
-        Some(SidebarDrag::Project {
-            over: current_over,
-            after: current_after,
-            ..
-        })
-        | Some(SidebarDrag::Repo {
-            over: current_over,
-            after: current_after,
-            ..
-        }) => {
-            *current_over = over;
-            *current_after = after;
-        }
-        None => {}
-    }
-}
-
-fn begin_sidebar_project_drag(s: &mut State, key: &str, point: [f32; 2]) {
-    s.sidebar_drag = Some(SidebarDrag::Project {
-        key: key.to_string(),
-        over: None,
-        after: false,
-    });
-    update_sidebar_drag_target(s, point);
-}
-
-fn begin_sidebar_repo_drag(s: &mut State, project: &str, name: &str, point: [f32; 2]) {
-    s.sidebar_drag = Some(SidebarDrag::Repo {
-        project: project.to_string(),
-        name: name.to_string(),
-        over: None,
-        after: false,
-    });
-    update_sidebar_drag_target(s, point);
-}
-
-fn finish_sidebar_drag(s: &mut State, cancelled: bool) {
-    let Some(drag) = s.sidebar_drag.take() else {
-        return;
-    };
-    if cancelled {
-        return;
-    }
-    match drag {
-        SidebarDrag::Project {
-            key,
-            over: Some(target),
-            after,
-        } => {
-            s.move_project(&key, &target, after);
-        }
-        SidebarDrag::Repo {
-            project,
-            name,
-            over: Some(target),
-            after,
-        } => {
-            if let Some((org_url, project)) = project.rsplit_once('|') {
-                s.move_repo(org_url, project, &name, &target, after);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn drag_sidebar_project(s: &mut State, key: &str, d: &mut Drag) {
-    match d.phase {
-        Phase::Down => begin_sidebar_project_drag(s, key, d.window_point()),
-        Phase::Move => {
-            if !matches!(
-                &s.sidebar_drag,
-                Some(SidebarDrag::Project { key: active, .. }) if active == key
-            ) {
-                begin_sidebar_project_drag(s, key, d.window_point());
-            } else {
-                update_sidebar_drag_target(s, d.window_point());
-            }
-        }
-        Phase::Up => {
-            update_sidebar_drag_target(s, d.window_point());
-            finish_sidebar_drag(s, d.cancelled());
-        }
-    }
-}
-
-fn drag_sidebar_repo(s: &mut State, project: &str, name: &str, d: &mut Drag) {
-    match d.phase {
-        Phase::Down => begin_sidebar_repo_drag(s, project, name, d.window_point()),
-        Phase::Move => {
-            if !matches!(
-                &s.sidebar_drag,
-                Some(SidebarDrag::Repo {
-                    project: active_project,
-                    name: active_name,
-                    ..
-                }) if active_project == project && active_name == name
-            ) {
-                begin_sidebar_repo_drag(s, project, name, d.window_point());
-            } else {
-                update_sidebar_drag_target(s, d.window_point());
-            }
-        }
-        Phase::Up => {
-            update_sidebar_drag_target(s, d.window_point());
-            finish_sidebar_drag(s, d.cancelled());
-        }
-    }
 }

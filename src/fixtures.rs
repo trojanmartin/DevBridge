@@ -2781,6 +2781,7 @@ pub fn onboarding(s: &mut State) {
     s.screen = Screen::Setup;
     s.setup_step = SetupStep::SignIn;
     s.setup_repos.clear();
+    s.setup_repo_tree = rune_kit::TreeModel::new().key("setup-repo-tree");
     s.setup_repos_loading = false;
     s.setup_repos_error = None;
     s.setup_repos_seq = 0;
@@ -2893,17 +2894,19 @@ pub fn onboarding_repositories(s: &mut State) {
             ],
         ),
     ];
-    s.setup_repos = groups
-        .into_iter()
-        .map(|(project, repos)| {
-            let chosen = repos.iter().map(|repo| repo.name.clone()).collect();
-            SetupRepoGroup {
-                project: project.into(),
-                repos,
-                chosen,
-            }
-        })
-        .collect();
+    s.set_setup_repo_groups(
+        groups
+            .into_iter()
+            .map(|(project, repos)| {
+                let chosen = repos.iter().map(|repo| repo.name.clone()).collect();
+                SetupRepoGroup {
+                    project: project.into(),
+                    repos,
+                    chosen,
+                }
+            })
+            .collect(),
+    );
     s.setup_repos_loading = false;
     s.setup_repos_error = None;
 }

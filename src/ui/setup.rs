@@ -4,7 +4,7 @@
 use rune::{Cx, El, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Field, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, TextInput,
+    Spinner, TextInput, Tree, TreeItem, TreeStyle,
 };
 
 use super::components::*;
@@ -961,79 +961,51 @@ fn repositories_card(s: &State, k: &Kit) -> El {
                 ),
         );
 
-        for (index, group) in s.setup_repos.iter().enumerate() {
-            let project_all = group.project.clone();
-            let project_none = group.project.clone();
-            card = card.child(divider(k));
-            card = card.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(group.project.clone())
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base)
-                            .grow(1.0),
+        // One tree for every project: the project rows are branches with a tri-state checkbox,
+        // the repositories are leaves. Space toggles the focused row, Up/Down/Left/Right and
+        // Home/End navigate, and Return or a click on a branch expands it.
+        let mut style = TreeStyle::from_kit(k);
+        style.row_height = 30.0;
+        style.indent = 16.0;
+        style.guides = false;
+        let height =
+            (s.setup_repo_tree.visible_len() as f32 * style.row_height + 10.0).clamp(120.0, 360.0);
+        let kit = k.clone();
+        card = card.child(
+            Tree::new(
+                |s: &State| &s.setup_repo_tree,
+                |s: &mut State| &mut s.setup_repo_tree,
+                |node: &crate::state::SetupRepoNode| node.label(),
+            )
+            .name("Repositories to sync")
+            .style(style)
+            .row(move |node, _| match node {
+                crate::state::SetupRepoNode::Project {
+                    name,
+                    chosen,
+                    total,
+                    ..
+                } => TreeItem::new(name.clone())
+                    .icon(&icons::FOLDER)
+                    .badge(format!("{chosen} of {total}")),
+                crate::state::SetupRepoNode::Repo { name, branch, .. } => {
+                    TreeItem::new(name.clone()).icon(&icons::REPO).trailing(
+                        text(branch.clone())
+                            .font(kit.ty.small)
+                            .color(kit.c.text_faint)
+                            .max_w(160.0)
+                            .truncate()
+                            .mr(6.0),
                     )
-                    .child(
-                        text(format!("{} of {}", group.chosen.len(), group.repos.len()))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
-                    )
-                    .child(
-                        text_action(k, "All", k.c.text_accent, move |s: &mut State| {
-                            s.set_setup_project_repos(&project_all, true)
-                        })
-                        .key(format!("setup-repos-project-all-{index}")),
-                    )
-                    .child(
-                        text_action(k, "None", k.c.text_faint, move |s: &mut State| {
-                            s.set_setup_project_repos(&project_none, false)
-                        })
-                        .key(format!("setup-repos-project-none-{index}")),
-                    ),
-            );
-
-            if group.repos.is_empty() {
-                card = card.child(
-                    text("No repositories in this project.")
-                        .font(small(k))
-                        .color(k.c.text_faint)
-                        .padding(10.0),
-                );
-                continue;
-            }
-
-            let mut list = col().w_full().gap(2.0);
-            for repo in &group.repos {
-                let selected = group.chosen.contains(&repo.name);
-                let project = group.project.clone();
-                let name = repo.name.clone();
-                list = list.child(repo_option(k, repo, selected, move |s: &mut State| {
-                    s.toggle_setup_repo(&project, &name)
-                }));
-            }
-            card = card.child(
-                el().w_full()
-                    .h(project_list_height(group.repos.len()))
-                    .child(
-                        col()
-                            .w_full()
-                            .h_full()
-                            .scroll(rune::ScrollSpec::default())
-                            .scroll_edge_fade(18.0)
-                            .child(list)
-                            .scroll_bar_styled(
-                                rune_kit::ScrollBarStyle::from_kit(k)
-                                    .always_visible()
-                                    .thumb(k.c.text_faint)
-                                    .thumb_hover(k.c.text_muted)
-                                    .track(k.c.layer_02),
-                            ),
-                    ),
-            );
-        }
+                }
+            })
+            .checkboxes(
+                |s: &State, id| s.setup_tree_checked(id),
+                |s: &mut State, id, on, _| s.set_setup_tree_checked(id, on),
+            )
+            .build(s, k)
+            .h(height),
+        );
     }
 
     card

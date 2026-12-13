@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rune::{ClipboardContent, ColorScheme, CopyError, Cx, LiveRegion, TextEdit, Tx, Waker};
-use rune_kit::{ComboboxState, CopyButton, CopyButtonState};
+use rune_kit::{
+    ComboboxState, CopyButton, CopyButtonState, SortableHitPolicy, SortableState, TreeModel,
+};
 
 use crate::ado_link::AdoPrLink;
 use crate::az::{Az, normalize_org};
@@ -67,6 +69,12 @@ const SIDEBAR_REPO_ORDER_PREF: &str = "sidebar_repo_order";
 const COLLAPSED_SIDEBAR_PROJECTS_PREF: &str = "collapsed_sidebar_projects";
 const SIDEBAR_WIDTH_PREF: &str = "sidebar_width";
 const SIDEBAR_COLLAPSED_PREF: &str = "sidebar_collapsed";
+
+/// The `SortableList` key of one project's repository list. It is also the state key that keeps
+/// each list's drag machine separate, so a drag in one project can never target another's rows.
+pub(crate) fn sidebar_repo_list_key(project_key: &str) -> String {
+    format!("sidebar-repos-{project_key}")
+}
 
 /// The expanded sidebar width, its drag limits and the icon-rail width used while collapsed.
 /// The limits keep enough content width at the 1040x680 minimum window.
@@ -1384,6 +1392,45 @@ pub struct SetupRepoGroup {
     pub project: String,
     pub repos: Vec<Repo>,
     pub chosen: HashSet<String>,
+}
+
+/// One row of the onboarding repository chooser's tree: a project branch that owns the
+/// repositories fetched for it, or one repository leaf.
+#[derive(Clone, Debug)]
+pub enum SetupRepoNode {
+    Project {
+        project: String,
+        name: String,
+        chosen: usize,
+        total: usize,
+    },
+    Repo {
+        project: String,
+        name: String,
+        branch: String,
+    },
+}
+
+impl SetupRepoNode {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Project { name, .. } | Self::Repo { name, .. } => name,
+        }
+    }
+
+    fn project(&self) -> &str {
+        match self {
+            Self::Project { project, .. } | Self::Repo { project, .. } => project,
+        }
+    }
+}
+
+pub(crate) fn setup_project_node_id(project: &str) -> String {
+    format!("setup-project-{project}")
+}
+
+pub(crate) fn setup_repo_node_id(project: &str, repo: &str) -> String {
+    format!("setup-repo-{project}-{repo}")
 }
 
 /// The one-time welcome shown after onboarding's repository step. It reuses the Jira and
@@ -3681,23 +3728,6 @@ impl Shared {
     }
 }
 
-/// A sidebar drag in flight. The pointer target is tracked from captured row rectangles so the
-/// drop works even while the pointer is captured by the grip that started the gesture.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SidebarDrag {
-    Project {
-        key: String,
-        over: Option<String>,
-        after: bool,
-    },
-    Repo {
-        project: String,
-        name: String,
-        over: Option<String>,
-        after: bool,
-    },
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RepoPrSplitDrag {
     pub start_x: f32,
@@ -3950,10 +3980,10 @@ pub struct State {
     pub workspace_menu: bool,
     /// The collapsed rail's repository jump list. Transient.
     pub sidebar_rail_repos: bool,
-    pub(crate) sidebar_drag: Option<SidebarDrag>,
-    pub(crate) sidebar_project_rects: HashMap<String, [f32; 4]>,
-    pub(crate) sidebar_project_header_rects: HashMap<String, [f32; 4]>,
-    pub(crate) sidebar_repo_rects: HashMap<String, HashMap<String, [f32; 4]>>,
+    /// The outer `SortableList` state for project blocks. Repositories keep one state each in
+    /// `sidebar_repo_sort`, keyed by `sidebar_repo_list_key`.
+    pub(crate) sidebar_project_sort: SortableState,
+    pub(crate) sidebar_repo_sort: HashMap<String, SortableState>,
     pub selected_pipeline: Option<String>,
     /// The run row selected in the Pipelines run list. The definition pane highlights it when it
     /// is among the five most recent runs; opening the run detail is a separate explicit action.
@@ -3984,6 +4014,9 @@ pub struct State {
     pub org_form: OrgForm,
     pub setup_step: SetupStep,
     pub setup_repos: Vec<SetupRepoGroup>,
+    /// The chooser's tree: one branch per project with its repositories as leaves. Rebuilt only
+    /// when the fetched groups change; checkbox state and counts are read from `setup_repos`.
+    pub setup_repo_tree: TreeModel<SetupRepoNode>,
     pub setup_repos_loading: bool,
     pub setup_repos_error: Option<String>,
     /// Monotonic token so a slow onboarding repository read cannot overwrite a newer one.
@@ -4597,10 +4630,9 @@ impl State {
             sidebar_menu: None,
             workspace_menu: false,
             sidebar_rail_repos: false,
-            sidebar_drag: None,
-            sidebar_project_rects: HashMap::new(),
-            sidebar_project_header_rects: HashMap::new(),
-            sidebar_repo_rects: HashMap::new(),
+            sidebar_project_sort: SortableState::default()
+                .hit_policy(SortableHitPolicy::EdgeBand(20.0)),
+            sidebar_repo_sort: HashMap::new(),
             selected_pipeline: None,
             selected_pipeline_run: None,
             pipeline_filter: TextEdit::default(),
@@ -4619,6 +4651,7 @@ impl State {
             org_form: OrgForm::reset(),
             setup_step: SetupStep::SignIn,
             setup_repos: Vec::new(),
+            setup_repo_tree: TreeModel::new().key("setup-repo-tree"),
             setup_repos_loading: false,
             setup_repos_error: None,
             setup_repos_seq: 0,
@@ -5760,6 +5793,29 @@ impl State {
         self.sidebar_project_order = order;
         self.save_sidebar_project_order();
         true
+    }
+
+    /// Applies a `SortableList` commit for the project-block list: `key` is the dragged project and
+    /// `to` the post-removal destination index in the visible project list. The neighbouring
+    /// project supplies the before/after anchor, so projects hidden by a filter keep their place.
+    pub fn move_sidebar_project_to(&mut self, key: &str, to: usize) -> bool {
+        let keys: Vec<String> = self
+            .sidebar_view()
+            .iter()
+            .map(|view| view.project.key())
+            .collect();
+        if !keys.iter().any(|candidate| candidate == key) {
+            return false;
+        }
+        let mut remaining: Vec<String> = keys.into_iter().filter(|k| k != key).collect();
+        let (target, after) = match remaining.get(to).cloned() {
+            Some(target) => (target, false),
+            None => match remaining.pop() {
+                Some(target) => (target, true),
+                None => return false,
+            },
+        };
+        self.move_project(key, &target, after)
     }
 
     pub fn is_sidebar_project_collapsed(&self, project_key: &str) -> bool {
@@ -14952,6 +15008,7 @@ impl State {
         self.org_form = OrgForm::reset();
         self.setup_step = SetupStep::SignIn;
         self.setup_repos.clear();
+        self.setup_repo_tree = TreeModel::new().key("setup-repo-tree");
         self.setup_repos_loading = false;
         self.setup_repos_error = None;
         self.toast(
@@ -15071,6 +15128,7 @@ impl State {
         self.setup_step = SetupStep::Repositories;
         self.setup_repos_error = None;
         self.setup_repos.clear();
+        self.setup_repo_tree = TreeModel::new().key("setup-repo-tree");
         let Some(backend) = self.backend.clone() else {
             self.setup_repos_loading = false;
             self.setup_repos_error = Some(
@@ -15129,19 +15187,101 @@ impl State {
         self.setup_repos_seq = self.setup_repos_seq.wrapping_add(1);
         self.setup_repos_loading = false;
         self.setup_repos.clear();
+        self.setup_repo_tree = TreeModel::new().key("setup-repo-tree");
         self.setup_repos_error = None;
     }
 
-    pub fn toggle_setup_repo(&mut self, project: &str, repo_name: &str) {
+    /// Replaces the fetched repository groups and rebuilds the chooser tree around them. Callers
+    /// that only toggle a checkbox must not use this: the tree keeps its expansion and cursor.
+    pub fn set_setup_repo_groups(&mut self, groups: Vec<SetupRepoGroup>) {
+        self.setup_repos = groups;
+        self.rebuild_setup_repo_tree();
+    }
+
+    fn rebuild_setup_repo_tree(&mut self) {
+        let mut tree = TreeModel::new().key("setup-repo-tree");
+        for group in &self.setup_repos {
+            let project_id = setup_project_node_id(&group.project);
+            tree.insert_branch(
+                None,
+                project_id.clone(),
+                SetupRepoNode::Project {
+                    project: group.project.clone(),
+                    name: group.project.clone(),
+                    chosen: group.chosen.len(),
+                    total: group.repos.len(),
+                },
+            );
+            for repo in &group.repos {
+                tree.insert(
+                    Some(&project_id),
+                    setup_repo_node_id(&group.project, &repo.name),
+                    SetupRepoNode::Repo {
+                        project: group.project.clone(),
+                        name: repo.name.clone(),
+                        branch: if repo.default_branch.is_empty() {
+                            "No default branch".into()
+                        } else {
+                            repo.default_branch.clone()
+                        },
+                    },
+                );
+            }
+        }
+        tree.expand_all();
+        self.setup_repo_tree = tree;
+    }
+
+    /// The chooser's checkbox state for a row: `Some(true)` when every repository is chosen,
+    /// `Some(false)` when none is, and `None` (indeterminate) for a partly chosen project.
+    pub fn setup_tree_checked(&self, id: &str) -> Option<bool> {
+        let node = self.setup_repo_tree.get(id)?;
+        let group = self
+            .setup_repos
+            .iter()
+            .find(|group| group.project == node.project())?;
+        match node {
+            SetupRepoNode::Project { .. } => {
+                if group.chosen.is_empty() || group.repos.is_empty() {
+                    Some(false)
+                } else if group.chosen.len() >= group.repos.len() {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            SetupRepoNode::Repo { name, .. } => Some(group.chosen.contains(name)),
+        }
+    }
+
+    /// Applies a tree checkbox toggle: a project sets every repository below it, a repository
+    /// toggles itself. Selection only; the tree structure is untouched.
+    pub fn set_setup_tree_checked(&mut self, id: &str, on: bool) {
+        match self.setup_repo_tree.get(id).cloned() {
+            Some(SetupRepoNode::Project { project, .. }) => {
+                self.set_setup_project_repos(&project, on)
+            }
+            Some(SetupRepoNode::Repo { project, name, .. }) => {
+                self.set_setup_repo_checked(&project, &name, on)
+            }
+            None => {}
+        }
+    }
+
+    fn set_setup_repo_checked(&mut self, project: &str, repo_name: &str, on: bool) {
         if let Some(group) = self
             .setup_repos
             .iter_mut()
             .find(|group| group.project == project)
-            && !group.chosen.remove(repo_name)
         {
-            group.chosen.insert(repo_name.to_string());
+            if on {
+                group.chosen.insert(repo_name.to_string());
+            } else {
+                group.chosen.remove(repo_name);
+            }
         }
         self.setup_repos_error = None;
+        self.sync_setup_repo_counts();
     }
 
     pub fn set_setup_project_repos(&mut self, project: &str, all: bool) {
@@ -15157,6 +15297,34 @@ impl State {
             };
         }
         self.setup_repos_error = None;
+        self.sync_setup_repo_counts();
+    }
+
+    /// Refreshes the project rows' "n of m" counts after a checkbox change without rebuilding
+    /// the tree, so expansion, the cursor and filter state survive every toggle.
+    fn sync_setup_repo_counts(&mut self) {
+        let counts: Vec<(String, usize, usize)> = self
+            .setup_repos
+            .iter()
+            .map(|group| {
+                (
+                    setup_project_node_id(&group.project),
+                    group.chosen.len(),
+                    group.repos.len(),
+                )
+            })
+            .collect();
+        for (id, chosen, total) in counts {
+            if let Some(SetupRepoNode::Project {
+                chosen: node_chosen,
+                total: node_total,
+                ..
+            }) = self.setup_repo_tree.get_mut(&id)
+            {
+                *node_chosen = chosen;
+                *node_total = total;
+            }
+        }
     }
 
     pub fn set_all_setup_repos(&mut self, all: bool) {
@@ -15168,6 +15336,7 @@ impl State {
             };
         }
         self.setup_repos_error = None;
+        self.sync_setup_repo_counts();
     }
 
     pub fn finish_setup(&mut self) {
@@ -15494,35 +15663,30 @@ impl State {
         true
     }
 
-    pub(crate) fn set_sidebar_project_rect(&mut self, key: &str, rect: [f32; 4]) {
-        if self.sidebar_project_rects.get(key).copied() != Some(rect) {
-            self.sidebar_project_rects.insert(key.to_string(), rect);
-        }
-    }
-
-    pub(crate) fn set_sidebar_project_header_rect(&mut self, key: &str, rect: [f32; 4]) {
-        if self.sidebar_project_header_rects.get(key).copied() != Some(rect) {
-            self.sidebar_project_header_rects
-                .insert(key.to_string(), rect);
-        }
-    }
-
-    pub(crate) fn set_sidebar_repo_rect(
-        &mut self,
-        project_key: &str,
-        repo_name: &str,
-        rect: [f32; 4],
-    ) {
-        if let Some(rects) = self.sidebar_repo_rects.get_mut(project_key) {
-            if rects.get(repo_name).copied() != Some(rect) {
-                rects.insert(repo_name.to_string(), rect);
-            }
-        } else {
-            self.sidebar_repo_rects.insert(
-                project_key.to_string(),
-                HashMap::from([(repo_name.to_string(), rect)]),
-            );
-        }
+    /// Applies a `SortableList` commit for one project's repository list: `name` is the dragged
+    /// repository, `to` the post-removal destination index in the visible (filtered) list. The
+    /// insertion point is expressed relative to the visible neighbour so hidden repositories keep
+    /// their order, and the result is persisted through `move_repo`.
+    pub fn move_sidebar_repo_to(&mut self, project_key: &str, name: &str, to: usize) -> bool {
+        let view = self.sidebar_view();
+        let Some(view) = view.iter().find(|view| view.project.key() == project_key) else {
+            return false;
+        };
+        let org_url = view.project.org_url.clone();
+        let project = view.project.name.clone();
+        let mut names: Vec<String> = view.repos.iter().map(|repo| repo.name.clone()).collect();
+        let Some(from) = names.iter().position(|candidate| candidate == name) else {
+            return false;
+        };
+        names.remove(from);
+        let (target, after) = match names.get(to) {
+            Some(target) => (target.clone(), false),
+            None => match names.last() {
+                Some(target) => (target.clone(), true),
+                None => return false,
+            },
+        };
+        self.move_repo(&org_url, &project, name, &target, after)
     }
 
     pub fn set_repo_synced(
@@ -18422,21 +18586,25 @@ impl State {
                 match result {
                     Ok(groups) => {
                         self.setup_repos_error = None;
-                        self.setup_repos = groups
-                            .into_iter()
-                            .map(|(project, repos)| {
-                                let chosen = repos.iter().map(|repo| repo.name.clone()).collect();
-                                SetupRepoGroup {
-                                    project,
-                                    repos,
-                                    chosen,
-                                }
-                            })
-                            .collect();
+                        self.set_setup_repo_groups(
+                            groups
+                                .into_iter()
+                                .map(|(project, repos)| {
+                                    let chosen =
+                                        repos.iter().map(|repo| repo.name.clone()).collect();
+                                    SetupRepoGroup {
+                                        project,
+                                        repos,
+                                        chosen,
+                                    }
+                                })
+                                .collect(),
+                        );
                     }
                     Err(error) => {
                         self.setup_repos_error = Some(error);
                         self.setup_repos.clear();
+                        self.setup_repo_tree = TreeModel::new().key("setup-repo-tree");
                     }
                 }
                 true
@@ -21845,12 +22013,26 @@ mod tests {
         assert_eq!(state.setup_repos.len(), 1);
         assert!(state.setup_repos[0].chosen.contains("Catalog"));
 
-        state.toggle_setup_repo("Platform", "Catalog");
+        // The chooser tree mirrors the fetched groups: one project branch, one repository leaf.
+        let project_id = setup_project_node_id("Platform");
+        let repo_id = setup_repo_node_id("Platform", "Catalog");
+        assert!(state.setup_repo_tree.contains(&project_id));
+        assert!(state.setup_repo_tree.contains(&repo_id));
+        assert!(state.setup_repo_tree.is_expanded(&project_id));
+        assert_eq!(state.setup_tree_checked(&project_id), Some(true));
+
+        state.set_setup_tree_checked(&repo_id, false);
         assert!(state.setup_repos[0].chosen.is_empty());
-        state.set_setup_project_repos("Platform", true);
+        assert_eq!(state.setup_tree_checked(&repo_id), Some(false));
+        assert_eq!(state.setup_tree_checked(&project_id), Some(false));
+
+        state.set_setup_tree_checked(&project_id, true);
         assert!(state.setup_repos[0].chosen.contains("Catalog"));
+        assert_eq!(state.setup_tree_checked(&project_id), Some(true));
+
         state.set_all_setup_repos(false);
         assert!(state.setup_repos[0].chosen.is_empty());
+        assert_eq!(state.setup_tree_checked(&project_id), Some(false));
     }
 
     fn org() -> Org {
