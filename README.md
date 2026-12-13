@@ -9,10 +9,10 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 ## Features
 
 - **Dashboard** across every selected project: active releases, favourites and your open pull requests.
-- **Pull requests** inbox with review progress, readiness, filters, sorting, grouping and lazy merged history.
-- **Repository workspace** with Overview, a lazy read-only file browser and a repository-scoped PR queue.
-- **Review-first PR detail** with checks, policies, reviewers, comments, commits, updates, Jira links and explicit completion, abandon, draft and auto-complete actions.
-- **Diff viewer** with unified/split, whole-file/source modes, inline threads, viewed tracking and per-push scopes.
+- **Pull requests** inbox with review progress, readiness, filters, saved views, following, number lookup, sorting, grouping and lazy merged history.
+- **Repository workspace** with Overview, a lazy read-only file browser, commit history, branch/tag browsing with ahead/behind and a repository-scoped PR queue.
+- **Review-first PR detail** with checks, policies, reviewers, comment filters, inline comment editing, multi-line threads, mentions, commits, updates, Jira links and explicit completion, abandon/reactivate, draft and auto-complete actions.
+- **Diff viewer** with unified/split, whole-file/source modes, inline threads, comment filters, multi-line comments, viewed tracking and per-push scopes.
 - **Pipelines** with project/folder grouping, run detail, bounded log search, manual triggering and cancellation.
 - **Platform releases** from ReleaseTracker, including service evidence and Jira issue pairings.
 - **Desktop extras**: command palette, keyboard-first navigation, themes, session restore and in-app updates.
@@ -125,12 +125,13 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 
 ## Keyboard
 
-`⌘K` command palette · `⌘1`–`⌘4` main screens · `⌘L` open Azure DevOps link · `⌘,` settings · `⌘B` sidebar · `J`/`K` + `Enter` move/open pull requests · `A` approve · `M` row actions · `⌘⇧/` shortcut sheet. On Windows/Linux use `Ctrl`/`Alt`.
+`⌘K` command palette · `⌘1`–`⌘4` main screens · `⌘L` open Azure DevOps link · `⌘,` settings · `⌘B` sidebar · `⌘⇧O`/`⌘⇧F`/`⌘⇧K`/`⌘⇧B`/`⌘⇧P` repository Overview/Files/Commits/Branches/Pull requests · `J`/`K` + `Enter` move/open pull requests · `A` approve · `M` row actions · `⌘⇧/` shortcut sheet. On Windows/Linux use `Ctrl`/`Alt`.
 
 ## Known limitations
 
 - Review requests assigned to Azure DevOps groups are not expanded; *Awaiting my review* matches individual reviewers.
 - PR writes stay within Azure DevOps pull requests: no work-item transitions, reviewer-group management or separate delete-source-branch action.
+- Azure DevOps has no public blame REST API; file history is the supported substitute.
 - Jira detection expects uppercase keys such as `PROJ-1234`; search returns at most five issues.
 - Repository Overview is bounded: three recent open PRs, a README preview and the latest cached pipeline run.
 - Updates install on Apple Silicon macOS and 64-bit Windows; both release assets are published.
