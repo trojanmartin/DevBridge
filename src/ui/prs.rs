@@ -598,28 +598,52 @@ fn pr_following_chip(s: &State, k: &Kit) -> El {
     .on_press(|s: &mut State| s.toggle_pr_followed_filter())
 }
 
-/// The **Views** trigger beside Sort and Group. It opens the saved-presets popover in place, so
-/// the filter area keeps its single row.
+/// The **Views** trigger beside the filter chips. It stays in the chip row so saved views never
+/// add a permanent labelled field of their own, and opens the presets popover in place.
 fn pr_views_trigger(s: &State, k: &Kit) -> El {
+    let active = s.pr_presets_open;
     let label = if s.pr_presets.is_empty() {
         "Views".to_string()
     } else {
-        format!("Views ({})", s.pr_presets.len())
+        format!("Views {}", s.pr_presets.len())
     };
-    col()
-        .key("pr-preset-trigger-field")
-        .gap(4.0)
-        .child(section_label(k, "Views").key("pr-preset-trigger-label"))
-        .child(
-            Button::new(label)
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::STAR)
-                .control_size(ControlSize::Small)
-                .help("Save the current filters as a named view, or apply a saved one")
-                .on_press(|s: &mut State| s.toggle_pr_presets())
-                .build(k)
-                .key("pr-preset-trigger"),
-        )
+    let fg = if active {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    };
+    k.interactive(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .gap(6.0)
+            .center()
+            .radius(13.0)
+            .border(
+                1.0,
+                if active {
+                    k.c.border_active
+                } else {
+                    k.c.border_base
+                },
+            )
+            .fill(if active {
+                k.c.bg_accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icon(&icons::STAR, 11.0).color(fg))
+            .child(
+                text(label)
+                    .font(k.ty.small_medium)
+                    .color(fg)
+                    .key("pr-preset-trigger-label"),
+            ),
+    )
+    .key("pr-preset-trigger")
+    .label("Saved views")
+    .help("Save the current filters, sort and grouping, or apply a saved view")
+    .on_press(|s: &mut State| s.toggle_pr_presets())
 }
 
 fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
@@ -1112,20 +1136,11 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             },
             layers,
         ));
-        filters = filters.child(pr_views_trigger(s, k));
-        page = page.child(filters);
-
-        let mut chip_row = row()
-            .key("pr-filter-summary")
-            .w_full()
-            .gap(if compact { 10.0 } else { 12.0 })
-            .center_y()
-            .flex_wrap()
-            .child(pr_following_chip(s, k));
+        let mut trailing: Vec<El> = Vec::new();
         let mut active = s.pr_followed_only;
         if s.pr_project.is_some() {
             active = true;
-            chip_row = chip_row.child(pr_filter_chip(
+            trailing.push(pr_filter_chip(
                 k,
                 "pr-filter-chip-project".into(),
                 format!("Project · {selected_project_label}"),
@@ -1138,7 +1153,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         }
         if let Some(repo) = &s.pr_repo {
             active = true;
-            chip_row = chip_row.child(pr_filter_chip(
+            trailing.push(pr_filter_chip(
                 k,
                 "pr-filter-chip-repo".into(),
                 format!("Repository · {repo}"),
@@ -1151,7 +1166,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         }
         if s.pr_author.is_some() {
             active = true;
-            chip_row = chip_row.child(pr_filter_chip(
+            trailing.push(pr_filter_chip(
                 k,
                 "pr-filter-chip-author".into(),
                 format!("Author · {selected_author_display}"),
@@ -1163,7 +1178,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             ));
         }
         if active {
-            chip_row = chip_row.child(
+            trailing.push(
                 text_action(k, "Clear all", k.c.text_accent, |s: &mut State| {
                     s.clear_pr_inbox_filters();
                 })
@@ -1171,7 +1186,32 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 .help("Clear the project, repository, author and Following filters"),
             );
         }
-        page = page.child(chip_row);
+
+        if compact {
+            // At the minimum width the filter controls need two rows anyway, so the Views and
+            // Following chips join the Sort/Group row instead of taking a third row of their own.
+            filters = filters
+                .child(pr_views_trigger(s, k).mt(22.0))
+                .child(pr_following_chip(s, k).mt(22.0));
+            for chip in trailing {
+                filters = filters.child(chip.mt(22.0));
+            }
+            page = page.child(filters);
+        } else {
+            page = page.child(filters);
+            let mut chip_row = row()
+                .key("pr-filter-summary")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .child(pr_views_trigger(s, k))
+                .child(pr_following_chip(s, k));
+            for chip in trailing {
+                chip_row = chip_row.child(chip);
+            }
+            page = page.child(chip_row);
+        }
     }
 
     if prs.is_empty()
