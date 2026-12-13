@@ -17,7 +17,7 @@ use crate::explorer::{
 };
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
-use crate::state::{PrActivityKind, RepoMode, RepoPrFilter, RepoPrSplitDrag, State};
+use crate::state::{PrActivityKind, RepoFilesView, RepoMode, RepoPrFilter, RepoPrSplitDrag, State};
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
     let projects = s.scoped_projects();
@@ -73,8 +73,6 @@ fn detail(
 ) -> El {
     let content = match s.repo_mode {
         RepoMode::Files => repo_files_card(s, k, repo, compact, viewport_height),
-        RepoMode::Commits => repo_commits_card(s, k, repo, compact, viewport_height),
-        RepoMode::Branches => repo_branches_card(s, k, repo, compact, viewport_height),
         RepoMode::PullRequests => {
             let snapshot = s.snapshot(&repo.org_url, &repo.project);
             let open: Vec<&PullRequest> = snapshot
@@ -528,26 +526,77 @@ fn repo_overview_prs(s: &State, k: &Kit, repo: &Repo) -> El {
     card
 }
 
-/// The file browser fills the window below the topbar. The extra points cover the Files toolbar,
-/// page padding, gaps and bottom padding; the card is omitted from the shell's page scroller so
-/// its tree and preview can own the wheel.
+/// The Files workspace fills the window below the topbar. The extra points cover the Browse/
+/// History/Refs switch, the toolbar, page padding and gaps; the card is omitted from the shell's
+/// page scroller so its tree and preview can own the wheel.
 fn repo_files_height(viewport_height: f32) -> f32 {
-    const CHROME_ABOVE_AND_BELOW: f32 = 232.0;
+    const CHROME_ABOVE_AND_BELOW: f32 = 268.0;
     (viewport_height - CHROME_ABOVE_AND_BELOW).clamp(240.0, 760.0)
 }
 
+/// The Files workspace. One card routes to the existing Browse/History/Refs renderers; its first
+/// row is the quiet sub-switch, never a second full-width tab strip. Each sub-view keeps its own
+/// card key so the tree, commit list and ref table stay addressable.
 fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
+    let view = s.repo_files_view;
+    let key = match view {
+        RepoFilesView::Browse => "repo-explorer",
+        RepoFilesView::History => "repo-commits",
+        RepoFilesView::Refs => "repo-branches",
+    };
+    let body = match view {
+        RepoFilesView::Browse => repo_files_browse(s, k, repo, compact, viewport_height),
+        RepoFilesView::History => repo_history(s, k, repo, compact, viewport_height),
+        RepoFilesView::Refs => repo_refs(s, k, repo, compact, viewport_height),
+    };
+    padded_card(k)
+        .w_full()
+        .gap(10.0)
+        .key(key)
+        .child(files_view_switch(k, view))
+        .child(body)
+}
+
+/// The Files sub-navigation. It reuses the shared segmented control, sits at the top-left of the
+/// card, and is never a fourth topbar mode. The control stays intrinsically sized so it reads as
+/// a quiet switch rather than a second full-width tab row. Stable keys stay at both sizes.
+fn files_view_switch(k: &Kit, view: RepoFilesView) -> El {
+    let mut group = segmented_compact(k).key("repo-files-views");
+    for option in RepoFilesView::ALL {
+        group = group.child(
+            segment_button(
+                k,
+                option.label(),
+                view == option,
+                option.key(),
+                move |s: &mut State| {
+                    s.set_repo_files_view(option);
+                },
+            )
+            .help(format!(
+                "{} ({})",
+                option.help(),
+                super::shortcut_label(option.shortcut())
+            )),
+        );
+    }
+    row().w_full().child(group)
+}
+
+/// The Browse body: the ref picker, the one search field, the file tree (or code results) and the
+/// read-only preview. Everything below the toolbar is unchanged master-detail content.
+fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
     let explorer = s.repo_explorer(repo);
     let code_search = s.repo_code_search(repo);
-    let mut card = padded_card(k).w_full().gap(10.0).key("repo-explorer");
+    let mut body = col().w_full().gap(10.0);
 
     let Some(explorer) = explorer else {
-        return card.child(loading_state(k, "Loading repository files…"));
+        return body.child(loading_state(k, "Loading repository files…"));
     };
 
-    card = card.child(repo_files_toolbar(k, repo, explorer, code_search, compact));
+    body = body.child(repo_files_toolbar(k, repo, explorer, code_search, compact));
     if explorer.picker_open {
-        card = card.child(repo_ref_picker(
+        body = body.child(repo_ref_picker(
             s,
             k,
             repo,
@@ -565,7 +614,7 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
         Some(state) => explorer_code_results(k, repo, state),
         None => explorer_tree(k, repo, explorer),
     };
-    card.child(
+    body.child(
         row()
             .w_full()
             .h(height)
@@ -575,9 +624,9 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
     )
 }
 
-/// The Files-mode toolbar owns the branch/tag picker, the Files/Code toggle, the active search
-/// field, the visible count and the refresh action. It replaces the old repository tab row; the
-/// tree (or code results) and preview keep the master-detail layout below it.
+/// The Files-mode toolbar owns the branch/tag picker, the one search field, the visible count and
+/// the refresh action. The search field carries its own `Names`/`Code` scope, so there is no
+/// second segmented control beside it.
 fn repo_files_toolbar(
     k: &Kit,
     repo: &Repo,
@@ -586,49 +635,50 @@ fn repo_files_toolbar(
     compact: bool,
 ) -> El {
     let code_mode = code_search.is_some_and(|state| state.mode == RepoCodeSearchMode::Code);
-    let query = explorer.search.text.trim().to_ascii_lowercase();
-    let tree = explorer.visible_rows_matching(&query);
-    let count = tree.rows.iter().filter(|row| row.selectable()).count();
     let mut bar = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .key("repo-files-toolbar")
-        .child(repo_files_mode_toggle(k, repo, code_mode))
         .child(explorer_ref_trigger(k, repo, explorer, compact));
+    let scope = repo_search_scope_button(k, code_mode, compact);
     if let Some(code) = code_search.filter(|_| code_mode) {
         let edit_key = repo.key();
         let action_key = repo.key();
-        let query_repo = repo.clone();
-        bar = bar.child(
-            el().grow(1.0).min_w(100.0).child(
-                TextInput::new(&code.query)
-                    .label("Search code")
-                    .placeholder("Search code…")
-                    .leading_icon(&icons::SEARCH)
-                    .clear_button()
-                    .width(None)
-                    .height(28.0)
-                    .on_edit(move |s: &mut State| {
-                        &mut s
-                            .repo_code_search
-                            .entry(edit_key.clone())
-                            .or_default()
-                            .query
-                    })
-                    .on_change(move |s: &mut State, _: &mut rune::Tx| {
-                        // Typing only arms the debounce; the worker starts from `poll`.
-                        s.update_repo_code_search(&query_repo);
-                    })
-                    .on_action(move |s: &mut State, _: &mut rune::Tx| {
-                        if let Some(state) = s.repo_code_search.get_mut(&action_key) {
-                            state.clear_query();
-                        }
-                    })
-                    .build(k)
-                    .key("repo-code-search-input"),
-            ),
-        );
+        let change_repo = repo.clone();
+        let field = TextInput::new(&code.query)
+            .label("Search code")
+            .placeholder("Search code…")
+            .clear_button()
+            .width(None)
+            .height(26.0)
+            .plain()
+            .on_edit(move |s: &mut State| {
+                &mut s
+                    .repo_code_search
+                    .entry(edit_key.clone())
+                    .or_default()
+                    .query
+            })
+            .on_change(move |s: &mut State, _: &mut rune::Tx| {
+                // Typing only arms the debounce; the worker starts from `poll`.
+                s.update_repo_code_search(&change_repo);
+            })
+            .on_action(move |s: &mut State, _: &mut rune::Tx| {
+                if let Some(state) = s.repo_code_search.get_mut(&action_key) {
+                    state.clear_query();
+                }
+            })
+            .build(k)
+            .key("repo-code-search-input");
+        bar = bar.child(repo_search_field(
+            k,
+            Some(scope),
+            field,
+            "repo-code-search-input",
+            "Search file contents at the current ref · Names searches file names instead"
+                .to_string(),
+        ));
         bar = bar.child(
             text(format!(
                 "{} {}",
@@ -649,29 +699,39 @@ fn repo_files_toolbar(
             bar = bar.child(Spinner::new().size(11.0).build(k));
         }
     } else {
+        let query = explorer.search.text.trim().to_ascii_lowercase();
+        let tree = explorer.visible_rows_matching(&query);
+        let count = tree.rows.iter().filter(|row| row.selectable()).count();
         let repo_key = repo.key();
         let search_repo = repo.clone();
-        bar = bar.child(
-            el().grow(1.0).min_w(100.0).child(
-                TextInput::new(&explorer.search)
-                    .label("Search files")
-                    .placeholder("Search files…")
-                    .leading_icon(&icons::SEARCH)
-                    .clear_button()
-                    .width(None)
-                    .height(28.0)
-                    .on_edit(move |s: &mut State| {
-                        &mut s.repo_explorer.entry(repo_key.clone()).or_default().search
-                    })
-                    .on_change(move |s: &mut State, _: &mut rune::Tx| {
-                        // Typing is an explicit user action; the walk itself runs through worker
-                        // requests and the poll path, never during render.
-                        s.update_repo_explorer_search(&search_repo);
-                    })
-                    .build(k)
-                    .key("repo-explorer-search"),
-            ),
-        );
+        let field = TextInput::new(&explorer.search)
+            .label("Search files")
+            .placeholder("Search file names…")
+            .clear_button()
+            .width(None)
+            .height(26.0)
+            .plain()
+            .on_edit(move |s: &mut State| {
+                &mut s.repo_explorer.entry(repo_key.clone()).or_default().search
+            })
+            .on_change(move |s: &mut State, _: &mut rune::Tx| {
+                // Typing is an explicit user action; the walk itself runs through worker
+                // requests and the poll path, never during render.
+                s.update_repo_explorer_search(&search_repo);
+            })
+            .on_action({
+                let repo = repo.clone();
+                move |s: &mut State, _: &mut rune::Tx| s.clear_repo_explorer_search(&repo)
+            })
+            .build(k)
+            .key("repo-explorer-search");
+        bar = bar.child(repo_search_field(
+            k,
+            Some(scope),
+            field,
+            "repo-explorer-search",
+            "Filter the file tree by name · Code searches file contents instead".to_string(),
+        ));
         bar = bar.child(
             text(format!(
                 "{count} {}",
@@ -701,37 +761,68 @@ fn repo_files_toolbar(
     )
 }
 
-/// The compact `Files / Code` segmented toggle beside the search field. Both segments keep stable
-/// keys and their labels fit at the 1040 minimum without truncation.
-fn repo_files_mode_toggle(k: &Kit, repo: &Repo, code_mode: bool) -> El {
-    let files_repo = repo.clone();
-    let code_repo = repo.clone();
-    segmented_compact(k)
-        .key("repo-files-mode-toggle")
-        .child(
-            segment_button(
-                k,
-                RepoCodeSearchMode::Files.label(),
-                !code_mode,
-                "repo-files-mode-files",
-                move |s: &mut State| {
-                    s.set_repo_files_mode(&files_repo, RepoCodeSearchMode::Files);
-                },
-            )
-            .help("Filter the file tree by name"),
-        )
-        .child(
-            segment_button(
-                k,
-                RepoCodeSearchMode::Code.label(),
-                code_mode,
-                "repo-files-mode-code",
-                move |s: &mut State| {
-                    s.set_repo_files_mode(&code_repo, RepoCodeSearchMode::Code);
-                },
-            )
-            .help("Search file contents with Azure DevOps code search"),
-        )
+/// The one search field shared by Browse, History and Refs. The scope control (Browse only) sits
+/// inside the leading edge after the search icon and a hairline divider, so the field reads as a
+/// single control rather than another switch beside it.
+fn repo_search_field(k: &Kit, scope: Option<El>, field: El, focus_key: &str, help: String) -> El {
+    let focus = focus_key.to_string();
+    let mut frame = row()
+        .grow(1.0)
+        .min_w(110.0)
+        .h(28.0)
+        .pl(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .cursor(Cursor::Text)
+        .help(help)
+        .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| tx.focus(&focus, false))
+        .child(icon(&icons::SEARCH, 13.0).color(k.c.icon_faint));
+    if let Some(scope) = scope {
+        frame = frame
+            .child(scope)
+            .child(el().w(1.0).h(15.0).fill(k.c.border_base));
+    }
+    // Wrap the field so its `w_full` resolves against the space left after the icon, scope and
+    // divider instead of overflowing the frame.
+    frame.child(el().grow(1.0).min_w(0.0).child(field))
+}
+
+/// The in-field `Names`/`Code` scope button. The active scope is always readable; at the 1040
+/// minimum it collapses to its glyph and keeps the menu and keys.
+fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool) -> El {
+    let glyph = if code_mode {
+        &icons::CODE
+    } else {
+        &icons::FILE
+    };
+    let label = if code_mode { "Code" } else { "Names" };
+    let detail = if code_mode {
+        "search file contents"
+    } else {
+        "match file and folder names"
+    };
+    let mut button = row()
+        .h(20.0)
+        .px(3.0)
+        .gap(3.0)
+        .center()
+        .radius(k.radius.sm)
+        .child(icon(glyph, 11.0).color(k.c.icon_muted));
+    if !compact {
+        button = button.child(text(label).font(k.ty.small_medium).color(k.c.text_muted));
+    }
+    button = button.child(icon(&icons::CHEVRON_DOWN, 9.0).color(k.c.icon_faint));
+    k.interactive(button)
+        .key("repo-search-scope")
+        .label(format!("Search scope: {label}"))
+        .help(format!("Search scope: {label} · {detail}"))
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+        .on_press(|s: &mut State| s.toggle_repo_search_scope())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,7 +831,7 @@ enum RefPickTarget {
     Commits,
 }
 
-/// The inline branch/tag trigger shared by Files and Commits. Only the open state and the
+/// The inline branch/tag trigger shared by Browse and History. Only the open state and the
 /// toggle action differ; both read the same branch/tag caches.
 fn repo_ref_trigger(
     k: &Kit,
@@ -2183,21 +2274,21 @@ fn code_preview(
     )
 }
 
-/// The commits mode fills the window below the topbar like Files. The extra points cover the
-/// mode toolbar, page padding and gaps; compact layouts stack the list above the detail.
-fn repo_commits_height(viewport_height: f32) -> f32 {
-    const CHROME_ABOVE_AND_BELOW: f32 = 232.0;
+/// The History sub-view uses the Files pane height. Compact layouts stack the list above the
+/// detail; wide layouts keep yesterday's list + detail split.
+fn repo_history_height(viewport_height: f32) -> f32 {
+    const CHROME_ABOVE_AND_BELOW: f32 = 268.0;
     (viewport_height - CHROME_ABOVE_AND_BELOW).clamp(260.0, 760.0)
 }
 
-fn repo_commits_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
-    let mut card = padded_card(k).w_full().gap(10.0).key("repo-commits");
+fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
+    let mut body = col().w_full().gap(10.0);
     let Some(state) = s.repo_commits(repo) else {
-        return card.child(loading_state(k, "Loading commit history…"));
+        return body.child(loading_state(k, "Loading commit history…"));
     };
-    card = card.child(repo_commits_toolbar(k, repo, state, compact));
+    body = body.child(repo_commits_toolbar(k, repo, state, compact));
     if state.picker_open {
-        card = card.child(repo_ref_picker(
+        body = body.child(repo_ref_picker(
             s,
             k,
             repo,
@@ -2206,16 +2297,16 @@ fn repo_commits_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
             RefPickTarget::Commits,
         ));
     }
-    let height = repo_commits_height(viewport_height);
+    let height = repo_history_height(viewport_height);
     let list = repo_commits_list(k, repo, state);
     let detail = repo_commit_detail(k, repo, state);
     if compact {
         // Stacked master-detail: the list keeps a readable window and the detail gets enough
         // room for its message and changed files; the page scroller reveals the rest.
-        card.child(list.w_full().h(300.0))
+        body.child(list.w_full().h(300.0))
             .child(detail.w_full().h((height + 140.0).max(430.0)))
     } else {
-        card.child(
+        body.child(
             row()
                 .w_full()
                 .h(height)
@@ -2233,7 +2324,6 @@ fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact:
         .gap(8.0)
         .center_y()
         .key("repo-commits-toolbar")
-        .child(section_label(k, "Commits"))
         .child(commits_ref_trigger(k, repo, state, compact));
     if let Some(path) = state.path_filter.clone() {
         let chip_row = row()
@@ -2267,22 +2357,28 @@ fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact:
             );
         bar = bar.child(chip_row.key("repo-commits-path-filter"));
     }
-    bar = bar.child(
-        el().grow(1.0).min_w(80.0).child(
-            TextInput::new(&state.filter)
-                .label("Filter commits")
-                .placeholder("Filter commits…")
-                .leading_icon(&icons::SEARCH)
-                .clear_button()
-                .width(None)
-                .height(28.0)
-                .on_edit(move |s: &mut State| {
-                    &mut s.repo_commits.entry(repo_key.clone()).or_default().filter
-                })
-                .build(k)
-                .key("repo-commits-search"),
-        ),
-    );
+    let clear_repo = repo.clone();
+    bar = bar.child(repo_search_field(
+        k,
+        None,
+        TextInput::new(&state.filter)
+            .label("Filter commits")
+            .placeholder("Filter commits…")
+            .clear_button()
+            .width(None)
+            .height(26.0)
+            .plain()
+            .on_edit(move |s: &mut State| {
+                &mut s.repo_commits.entry(repo_key.clone()).or_default().filter
+            })
+            .on_action(move |s: &mut State, _: &mut rune::Tx| {
+                s.clear_repo_commits_filter(&clear_repo);
+            })
+            .build(k)
+            .key("repo-commits-search"),
+        "repo-commits-search",
+        "Filter the loaded commits by message or author".to_string(),
+    ));
     if state.loading {
         bar = bar.child(
             Spinner::new()
@@ -2951,43 +3047,17 @@ fn commit_file_preview(
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
-fn repo_branches_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
-    let mut card = padded_card(k).w_full().gap(10.0).key("repo-branches");
+/// The Refs sub-view: the existing branches/tags table, full width, with the tabs, filter and
+/// actions in one toolbar. The ref picker is deliberately absent here because it would repeat
+/// the rows below it.
+fn repo_refs(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
+    let mut body = col().w_full().gap(10.0);
     let Some(state) = s.repo_branch_list(repo) else {
-        return card.child(loading_state(k, "Loading branches and tags…"));
+        return body.child(loading_state(k, "Loading branches and tags…"));
     };
-    card = card.child(repo_branches_header(k, repo, state, compact));
-    card = card.child(
-        TextInput::new(&state.search)
-            .label("Filter branches and tags")
-            .placeholder(if state.tab == RepoBranchesTab::Tags {
-                "Filter tags…"
-            } else {
-                "Filter branches…"
-            })
-            .leading_icon(&icons::SEARCH)
-            .clear_button()
-            .width(None)
-            .height(30.0)
-            .on_edit({
-                let repo = repo.clone();
-                move |s: &mut State| {
-                    &mut s
-                        .repo_branch_lists
-                        .entry(crate::state::branch_key(
-                            &repo.org_url,
-                            &repo.project,
-                            &repo.name,
-                        ))
-                        .or_default()
-                        .search
-                }
-            })
-            .build(k)
-            .key("repo-branches-search"),
-    );
-    let height = repo_commits_height(viewport_height);
-    card.child(
+    body = body.child(repo_branches_toolbar(k, repo, state, compact));
+    let height = repo_history_height(viewport_height);
+    body.child(
         col()
             .w_full()
             .h(height)
@@ -3000,7 +3070,7 @@ fn repo_branches_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_h
     )
 }
 
-fn repo_branches_header(k: &Kit, repo: &Repo, state: &RepoBranchesState, compact: bool) -> El {
+fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compact: bool) -> El {
     let mut toggle = segmented_compact(k).key("repo-branches-tabs");
     for tab in RepoBranchesTab::ALL {
         let count = match tab {
@@ -3024,14 +3094,47 @@ fn repo_branches_header(k: &Kit, repo: &Repo, state: &RepoBranchesState, compact
         ));
     }
     let loading = state.loading || state.tags_loading;
+    let edit_repo = repo.clone();
+    let clear_repo = repo.clone();
     row()
         .w_full()
         .gap(8.0)
         .center_y()
         .key("repo-branches-toolbar")
-        .child(section_label(k, "Branches and tags"))
         .child(toggle)
-        .child(el().grow(1.0))
+        .child(repo_search_field(
+            k,
+            None,
+            TextInput::new(&state.search)
+                .label("Filter branches and tags")
+                .placeholder(if state.tab == RepoBranchesTab::Tags {
+                    "Filter tags…"
+                } else {
+                    "Filter branches…"
+                })
+                .clear_button()
+                .width(None)
+                .height(26.0)
+                .plain()
+                .on_edit(move |s: &mut State| {
+                    &mut s
+                        .repo_branch_lists
+                        .entry(crate::state::branch_key(
+                            &edit_repo.org_url,
+                            &edit_repo.project,
+                            &edit_repo.name,
+                        ))
+                        .or_default()
+                        .search
+                })
+                .on_action(move |s: &mut State, _: &mut rune::Tx| {
+                    s.clear_repo_branch_search(&clear_repo);
+                })
+                .build(k)
+                .key("repo-branches-search"),
+            "repo-branches-search",
+            "Filter the loaded branches or tags by name".to_string(),
+        ))
         .child(if loading {
             Spinner::new()
                 .size(11.0)

@@ -13,7 +13,9 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use crate::find::{FindHit, FindHits};
 use crate::icons;
 use crate::model::Repo;
-use crate::state::{DiffContentMode, DiffListMode, DiffView, RepoMode, Screen, State};
+use crate::state::{
+    DiffContentMode, DiffListMode, DiffView, RepoFilesView, RepoMode, Screen, State,
+};
 
 /// The repository preview's only scroll viewport.
 pub(crate) const REPO_SCOPE: &str = "repo-explorer-preview-scroll";
@@ -40,6 +42,7 @@ pub(crate) fn target(s: &State) -> Option<Target> {
     }
     if s.screen == Screen::Repositories
         && s.repo_mode == RepoMode::Files
+        && s.repo_files_view == RepoFilesView::Browse
         && let Some(repo) = s.selected_repo_ref()
         && let Some(explorer) = s.repo_explorer(repo)
         && let Some(selected) = explorer.selected.as_deref()
@@ -108,6 +111,7 @@ pub(crate) fn close_open(s: &mut State, tx: &mut Tx) -> bool {
     }
     if s.screen == Screen::Repositories
         && s.repo_mode == RepoMode::Files
+        && s.repo_files_view == RepoFilesView::Browse
         && let Some(key) = s.selected_repo_ref().map(|repo| repo.key())
         && let Some(explorer) = s.repo_explorer.get_mut(&key)
         && explorer.find.open

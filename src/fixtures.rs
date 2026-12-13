@@ -34,9 +34,10 @@ use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, DashboardChecks, DiffContentMode, DiffImagePreview,
     DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode, DiffStats, DiffView, MergeForm,
     OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrTab, PrUpdatesState,
-    PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoMode, RepoOverviewState,
-    RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State,
-    SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
+    RepoOverviewState, RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup,
+    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
+    WelcomeState,
 };
 use crate::updater;
 
@@ -1855,6 +1856,7 @@ pub(crate) fn fixture_image_bytes(encoded: &str) -> Vec<u8> {
 pub fn repository_files(s: &mut State) {
     repositories(s);
     s.repo_mode = RepoMode::Files;
+    s.repo_files_view = RepoFilesView::Browse;
     let Some(repo) = s.selected_repo_ref().cloned() else {
         return;
     };
@@ -1974,6 +1976,7 @@ pub fn repository_files(s: &mut State) {
 pub fn repository_code_search(s: &mut State) {
     repository_files(s);
     s.repo_mode = RepoMode::Files;
+    s.repo_files_view = RepoFilesView::Browse;
     let Some(repo) = s.selected_repo_ref().cloned() else {
         return;
     };
@@ -2026,6 +2029,7 @@ pub fn repository_code_search(s: &mut State) {
 pub fn repository_image(s: &mut State) {
     repository_files(s);
     s.repo_mode = RepoMode::Files;
+    s.repo_files_view = RepoFilesView::Browse;
     let Some(repo) = s.selected_repo_ref().cloned() else {
         return;
     };
@@ -2050,7 +2054,8 @@ pub fn repository_image(s: &mut State) {
 
 pub fn repository_commits(s: &mut State) {
     repositories(s);
-    s.repo_mode = RepoMode::Commits;
+    s.repo_mode = RepoMode::Files;
+    s.repo_files_view = RepoFilesView::History;
     let Some(repo) = s.selected_repo_ref().cloned() else {
         return;
     };
@@ -2188,7 +2193,8 @@ fn change(path: &str, change_type: &str, is_folder: bool) -> RepoCommitChange {
 /// that must truncate rather than overflow at the 1040x680 minimum.
 pub fn repository_branches(s: &mut State) {
     repositories(s);
-    s.repo_mode = RepoMode::Branches;
+    s.repo_mode = RepoMode::Files;
+    s.repo_files_view = RepoFilesView::Refs;
     let Some(repo) = s.selected_repo_ref().cloned() else {
         return;
     };

@@ -27,7 +27,7 @@ use rune_kit::{
 
 use crate::icons;
 use crate::model::Favorite;
-use crate::state::{FocusTarget, PrTab, RepoMode, Screen, State, sync_label};
+use crate::state::{FocusTarget, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label};
 use components::*;
 
 /// The app's topbar doubles as the drawn Windows titlebar; both must use the same height.
@@ -200,6 +200,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             && !pr_nav_blocked(s)
             && s.screen == Screen::Repositories
             && s.repo_mode == RepoMode::Files
+            && s.repo_files_view != RepoFilesView::Browse
+            && let Some(repo) = s.selected_repo_ref().cloned()
+        {
+            // History/Refs dismiss their transient picker or filter first, then return to
+            // Browse. The sub-view switch keeps the current ref and its data.
+            match s.repo_files_view {
+                RepoFilesView::History => s.escape_repo_history(&repo),
+                RepoFilesView::Refs => s.escape_repo_refs(&repo),
+                RepoFilesView::Browse => {}
+            }
+            tx.blur();
+            return true;
+        }
+        if ev.key == rune::Key::Escape
+            && !pr_nav_blocked(s)
+            && s.screen == Screen::Repositories
+            && s.repo_mode == RepoMode::Files
+            && s.repo_files_view == RepoFilesView::Browse
             && let Some(repo) = s.selected_repo_ref().cloned()
             && s.close_repo_explorer_picker(&repo)
         {
@@ -210,6 +228,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             && !pr_nav_blocked(s)
             && s.screen == Screen::Repositories
             && s.repo_mode == RepoMode::Files
+            && s.repo_files_view == RepoFilesView::Browse
             && let Some(repo) = s.selected_repo_ref().cloned()
             && s.clear_repo_code_search(&repo)
         {
@@ -227,36 +246,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             && !pr_nav_blocked(s)
             && s.screen == Screen::Repositories
             && s.repo_mode == RepoMode::Files
+            && s.repo_files_view == RepoFilesView::Browse
             && let Some(repo) = s.selected_repo_ref().cloned()
             && s.repo_explorer(&repo)
                 .is_some_and(|explorer| !explorer.search.text.is_empty())
         {
             s.clear_repo_explorer_search(&repo);
-            tx.blur();
-            return true;
-        }
-        if ev.key == rune::Key::Escape
-            && !pr_nav_blocked(s)
-            && s.screen == Screen::Repositories
-            && s.repo_mode == RepoMode::Commits
-            && let Some(repo) = s.selected_repo_ref().cloned()
-        {
-            if s.close_repo_commits_picker(&repo) {
-                tx.blur();
-                return true;
-            }
-            if s.clear_repo_commits_filter(&repo) {
-                tx.blur();
-                return true;
-            }
-        }
-        if ev.key == rune::Key::Escape
-            && !pr_nav_blocked(s)
-            && s.screen == Screen::Repositories
-            && s.repo_mode == RepoMode::Branches
-            && let Some(repo) = s.selected_repo_ref().cloned()
-            && s.clear_repo_branch_search(&repo)
-        {
             tx.blur();
             return true;
         }
@@ -305,11 +300,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             && s.selected_repo.is_some()
             && s.selected_pr.is_none()
         {
+            // ⌘⇧F/K/B open the Files sub-views; ⌘⇧O/P switch the topbar mode. The sub-view keys
+            // never change the topbar mode on their own, so the sheet can name all three.
+            for (chord, view) in [
+                (&REPO_FILES, RepoFilesView::Browse),
+                (&REPO_COMMITS, RepoFilesView::History),
+                (&REPO_BRANCHES, RepoFilesView::Refs),
+            ] {
+                if chord.matches_tx(ev, tx) {
+                    s.set_repo_files_view(view);
+                    return true;
+                }
+            }
             for (chord, mode) in [
                 (&REPO_OVERVIEW, RepoMode::Overview),
-                (&REPO_FILES, RepoMode::Files),
-                (&REPO_COMMITS, RepoMode::Commits),
-                (&REPO_BRANCHES, RepoMode::Branches),
                 (&REPO_PULL_REQUESTS, RepoMode::PullRequests),
             ] {
                 if chord.matches_tx(ev, tx) {
@@ -824,8 +828,6 @@ fn repo_mode_icon(mode: RepoMode) -> &'static rune::Icon {
         RepoMode::Files => &icons::FOLDER,
         RepoMode::PullRequests => &icons::PULL_REQUEST,
         RepoMode::Overview => &icons::OVERVIEW,
-        RepoMode::Commits => &icons::CLOCK,
-        RepoMode::Branches => &icons::BRANCH,
     }
 }
 
@@ -903,11 +905,7 @@ fn topbar_search_available(s: &State) -> bool {
                 return false;
             }
             if s.screen == Screen::Repositories
-                && (s.selected_repo.is_none()
-                    || matches!(
-                        s.repo_mode,
-                        RepoMode::Files | RepoMode::Commits | RepoMode::Branches
-                    ))
+                && (s.selected_repo.is_none() || s.repo_mode == RepoMode::Files)
             {
                 return false;
             }
@@ -1088,9 +1086,9 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("mod+3", "Pipelines"),
     ("mod+4", "Platform releases"),
     ("mod+shift+o", "Repository overview"),
-    ("mod+shift+f", "Repository files"),
-    ("mod+shift+k", "Repository commits"),
-    ("mod+shift+b", "Repository branches and tags"),
+    ("mod+shift+f", "Repository files (Browse)"),
+    ("mod+shift+k", "Repository file history"),
+    ("mod+shift+b", "Repository branches and tags (Refs)"),
     ("mod+shift+p", "Repository pull requests"),
     ("mod+[", "Back"),
     ("mod+]", "Forward"),
@@ -1363,6 +1361,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // The Files search-scope menu is a small modal popover: it owns Escape and swallows other
+    // keys until it closes, like the repository overflow.
+    if s.repo_search_scope_open {
+        if ev.key == rune::Key::Escape {
+            s.close_repo_search_scope();
+        }
+        return true;
+    }
+
     if s.sidebar_menu.is_some() {
         if ev.key == rune::Key::Escape {
             s.close_sidebar_menu();
@@ -1435,12 +1442,31 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // History and Refs dismiss their transient picker or filter first, then return to Browse.
+    // The sub-view switch is a location, so Back restores the deeper view.
+    if ev.key == rune::Key::Escape
+        && !pr_nav_blocked(s)
+        && s.screen == Screen::Repositories
+        && s.repo_mode == RepoMode::Files
+        && s.repo_files_view != RepoFilesView::Browse
+        && let Some(repo) = s.selected_repo_ref().cloned()
+    {
+        match s.repo_files_view {
+            RepoFilesView::History => s.escape_repo_history(&repo),
+            RepoFilesView::Refs => s.escape_repo_refs(&repo),
+            RepoFilesView::Browse => {}
+        }
+        tx.blur();
+        return true;
+    }
+
     // With no element focused, the element preview chain never runs, so Code mode claims Escape
     // here too: clear the query, then leave Code on the next press.
     if ev.key == rune::Key::Escape
         && !pr_nav_blocked(s)
         && s.screen == Screen::Repositories
         && s.repo_mode == RepoMode::Files
+        && s.repo_files_view == RepoFilesView::Browse
         && let Some(repo) = s.selected_repo_ref().cloned()
         && s.clear_repo_code_search(&repo)
     {
@@ -1659,6 +1685,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         .is_some_and(|state| state.mode == crate::explorer::RepoCodeSearchMode::Code);
     if s.screen == Screen::Repositories
         && s.repo_mode == RepoMode::Files
+        && s.repo_files_view == RepoFilesView::Browse
         && !files_code_mode
         && (tx.focused().is_none() || tree_row_focused)
         && ev.mods == rune::Mods::default()
@@ -1689,7 +1716,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && key != "repo-commit-open"
     });
     if s.screen == Screen::Repositories
-        && s.repo_mode == RepoMode::Commits
+        && s.repo_mode == RepoMode::Files
+        && s.repo_files_view == RepoFilesView::History
         && s.selected_pr.is_none()
         && (tx.focused().is_none() || commit_row_focused)
         && ev.mods == rune::Mods::default()
@@ -1833,11 +1861,18 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.screen == Screen::Repositories && s.selected_repo.is_some() && s.selected_pr.is_none() {
+        for (chord, view) in [
+            (&REPO_FILES, RepoFilesView::Browse),
+            (&REPO_COMMITS, RepoFilesView::History),
+            (&REPO_BRANCHES, RepoFilesView::Refs),
+        ] {
+            if chord.matches_tx(ev, tx) {
+                s.set_repo_files_view(view);
+                return true;
+            }
+        }
         for (chord, mode) in [
             (&REPO_OVERVIEW, RepoMode::Overview),
-            (&REPO_FILES, RepoMode::Files),
-            (&REPO_COMMITS, RepoMode::Commits),
-            (&REPO_BRANCHES, RepoMode::Branches),
             (&REPO_PULL_REQUESTS, RepoMode::PullRequests),
         ] {
             if chord.matches_tx(ev, tx) {

@@ -170,44 +170,35 @@ pub enum Screen {
 }
 
 /// The repository detail's topbar mode. A repository workspace has one content surface at a time;
-/// the mode switch replaces the old in-content Files/Pull requests tab row and adds Overview.
+/// the topbar switch replaces the old in-content tab row. Commits and branches are sub-views of
+/// Files (see [`RepoFilesView`]), so the topbar keeps exactly three peer modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoMode {
+    /// Older sessions stored the command history and refs as topbar modes; both are Files now.
+    #[serde(alias = "commits", alias = "branches")]
     Files,
     PullRequests,
     #[default]
     Overview,
-    Commits,
-    Branches,
 }
 
 impl RepoMode {
-    pub const ALL: [RepoMode; 5] = [
-        RepoMode::Overview,
-        RepoMode::Files,
-        RepoMode::Commits,
-        RepoMode::Branches,
-        RepoMode::PullRequests,
-    ];
+    pub const ALL: [RepoMode; 3] = [RepoMode::Overview, RepoMode::Files, RepoMode::PullRequests];
 
     pub fn label(self) -> &'static str {
         match self {
             RepoMode::Files => "Files",
             RepoMode::PullRequests => "Pull requests",
             RepoMode::Overview => "Overview",
-            RepoMode::Commits => "Commits",
-            RepoMode::Branches => "Branches",
         }
     }
 
     pub fn help(self) -> &'static str {
         match self {
-            RepoMode::Files => "Browse repository files, branches and tags",
+            RepoMode::Files => "Browse files, commit history, branches and tags",
             RepoMode::PullRequests => "Show the repository pull-request queue",
             RepoMode::Overview => "Repository README, open pull requests and pipeline status",
-            RepoMode::Commits => "Browse the commit history at a branch, tag or file",
-            RepoMode::Branches => "Browse branches and tags with ahead/behind",
         }
     }
 
@@ -217,8 +208,6 @@ impl RepoMode {
             RepoMode::Files => "mod+shift+f",
             RepoMode::PullRequests => "mod+shift+p",
             RepoMode::Overview => "mod+shift+o",
-            RepoMode::Commits => "mod+shift+k",
-            RepoMode::Branches => "mod+shift+b",
         }
     }
 
@@ -227,8 +216,59 @@ impl RepoMode {
             RepoMode::Files => "repo-mode-files",
             RepoMode::PullRequests => "repo-mode-prs",
             RepoMode::Overview => "repo-mode-overview",
-            RepoMode::Commits => "repo-mode-commits",
-            RepoMode::Branches => "repo-mode-branches",
+        }
+    }
+}
+
+/// The Files workspace's quiet sub-navigation. Browse keeps the file tree and preview, History
+/// the commit list and detail, and Refs the full-width branch/tag table. It is a routing choice
+/// inside Files, not a fourth topbar mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoFilesView {
+    #[default]
+    Browse,
+    History,
+    Refs,
+}
+
+impl RepoFilesView {
+    pub const ALL: [RepoFilesView; 3] = [
+        RepoFilesView::Browse,
+        RepoFilesView::History,
+        RepoFilesView::Refs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoFilesView::Browse => "Browse",
+            RepoFilesView::History => "History",
+            RepoFilesView::Refs => "Refs",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            RepoFilesView::Browse => "Browse the file tree and read a file preview",
+            RepoFilesView::History => "Browse the commit history at the current branch or tag",
+            RepoFilesView::Refs => "Browse branches and tags with ahead/behind",
+        }
+    }
+
+    /// The chord that opens this Files sub-view while a repository workspace is open.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            RepoFilesView::Browse => "mod+shift+f",
+            RepoFilesView::History => "mod+shift+k",
+            RepoFilesView::Refs => "mod+shift+b",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RepoFilesView::Browse => "repo-files-view-browse",
+            RepoFilesView::History => "repo-files-view-history",
+            RepoFilesView::Refs => "repo-files-view-refs",
         }
     }
 }
@@ -867,6 +907,7 @@ struct Location {
     pr_tab: Option<PrTab>,
     selected_release: Option<String>,
     repo_mode: RepoMode,
+    repo_files_view: RepoFilesView,
     pr_view: PrView,
     pr_repo: Option<String>,
     pr_author: Option<String>,
@@ -905,6 +946,10 @@ struct UiSession {
     repo_pr_list: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo_mode: Option<RepoMode>,
+    /// Sessions written before the Files sub-navigation existed have no value here and load
+    /// Browse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo_files_view: Option<RepoFilesView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expanded_orgs: Option<Vec<String>>,
 }
@@ -3486,6 +3531,11 @@ pub struct State {
     pub repo_branch_lists: HashMap<String, RepoBranchesState>,
     /// The repository detail's current topbar mode: Overview, Files or Pull requests.
     pub repo_mode: RepoMode,
+    /// The active Files sub-view (Browse/History/Refs). It survives repository switches and is
+    /// part of the session and browser history.
+    pub repo_files_view: RepoFilesView,
+    /// The in-field search scope menu (`Names`/`Code`). Transient.
+    pub repo_search_scope_open: bool,
     /// Bounded read-only Overview data, keyed by `Repo::key()`. Memory only.
     pub repo_overview: HashMap<String, RepoOverviewState>,
     /// The topbar `⋯` repository actions popover. Transient.
@@ -4130,6 +4180,8 @@ impl State {
             repo_code_search: HashMap::new(),
             repo_branch_lists: HashMap::new(),
             repo_mode: RepoMode::Overview,
+            repo_files_view: RepoFilesView::Browse,
+            repo_search_scope_open: false,
             repo_overview: HashMap::new(),
             repo_actions_menu: false,
             repo_pr_filter: RepoPrFilter::Open,
@@ -4357,6 +4409,7 @@ impl State {
             selected_release: self.selected_release.clone(),
             repo_pr_list: None,
             repo_mode: Some(self.repo_mode),
+            repo_files_view: Some(self.repo_files_view),
             expanded_orgs: Some(expanded),
         }
     }
@@ -4407,6 +4460,8 @@ impl State {
             Some(false) => RepoMode::Files,
             None => RepoMode::Overview,
         });
+        // Older payloads predate the Files sub-views; they open Browse.
+        self.repo_files_view = session.repo_files_view.unwrap_or_default();
         if self.release_detail.as_ref().is_some_and(|detail| {
             session.selected_release.as_deref() != Some(detail.version.as_str())
         }) {
@@ -4489,6 +4544,7 @@ impl State {
             pr_tab: self.selected_pr.as_ref().map(|_| self.pr_tab.normalized()),
             selected_release: self.selected_release.clone(),
             repo_mode: self.repo_mode,
+            repo_files_view: self.repo_files_view,
             pr_view: self.pr_view,
             pr_repo: self.pr_repo.clone(),
             pr_author: self.pr_author.clone(),
@@ -4727,6 +4783,7 @@ impl State {
         self.selected_pipeline = selected_pipeline;
         self.selected_pipeline_run = None;
         self.repo_mode = location.repo_mode;
+        self.repo_files_view = location.repo_files_view;
         self.pr_view = location.pr_view;
         self.pr_repo = location.pr_repo.clone();
         self.pr_author = location.pr_author.clone();
@@ -4795,8 +4852,6 @@ impl State {
                 RepoMode::Files => self.show_repo_files(),
                 RepoMode::PullRequests => self.show_repo_pull_requests(),
                 RepoMode::Overview => self.show_repo_overview(),
-                RepoMode::Commits => self.show_repo_commits(),
-                RepoMode::Branches => self.show_repo_branches(),
             }
         }
         self.request_current_context_focus();
@@ -6243,6 +6298,16 @@ impl State {
 
     pub fn close_repo_actions_menu(&mut self) {
         self.repo_actions_menu = false;
+    }
+
+    /// Open or close the in-field Files search scope menu (`Names` / `Code`). The menu only
+    /// changes which of the two existing queries the field shows; it never fetches.
+    pub fn toggle_repo_search_scope(&mut self) {
+        self.repo_search_scope_open = !self.repo_search_scope_open;
+    }
+
+    pub fn close_repo_search_scope(&mut self) {
+        self.repo_search_scope_open = false;
     }
 
     /// Review progress for a PR, either from the currently open view or remembered after it
@@ -7771,6 +7836,7 @@ impl State {
         self.selected_repo = None;
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.selected_pr = None;
@@ -7792,6 +7858,7 @@ impl State {
         self.selected_repo = None;
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.selected_pr = None;
@@ -7841,6 +7908,7 @@ impl State {
             || self.pr_action_menu.is_some()
             || self.pr_row_menu.is_some()
             || self.repo_actions_menu
+            || self.repo_search_scope_open
             || self.workspace_menu
             || self.sidebar_rail_repos
             || self.sidebar_menu.is_some()
@@ -12256,6 +12324,7 @@ impl State {
         };
         self.pr_action_menu = None;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.merge_form = None;
@@ -13182,6 +13251,7 @@ impl State {
         self.selected_repo = None;
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.run_view = None;
@@ -13985,6 +14055,7 @@ impl State {
         self.selected_repo = None;
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.selected_pr = None;
@@ -14287,6 +14358,7 @@ impl State {
                 self.selected_repo = None;
                 self.repo_mode = RepoMode::Overview;
                 self.repo_actions_menu = false;
+                self.repo_search_scope_open = false;
                 self.selected_pr = None;
                 self.pr_detail = None;
             }
@@ -14332,6 +14404,7 @@ impl State {
             self.selected_repo = None;
             self.repo_mode = RepoMode::Overview;
             self.repo_actions_menu = false;
+            self.repo_search_scope_open = false;
         }
         if self
             .selected_pr
@@ -14452,6 +14525,7 @@ impl State {
         }
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         self.selected_pr = None;
         self.pr_detail = None;
         // Commit history and branch stats belong to the repository that was open. Dropping the
@@ -14501,6 +14575,7 @@ impl State {
     /// there is no second repository tab row. Transient popovers close first.
     pub fn set_repo_mode(&mut self, mode: RepoMode) {
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         if self.repo_mode == mode {
             return;
         }
@@ -14511,8 +14586,24 @@ impl State {
             RepoMode::Files => self.show_repo_files(),
             RepoMode::PullRequests => self.show_repo_pull_requests(),
             RepoMode::Overview => self.show_repo_overview(),
-            RepoMode::Commits => self.show_repo_commits(),
-            RepoMode::Branches => self.show_repo_branches(),
+        }
+    }
+
+    /// Switch the Files sub-view. Browse keeps the current ref and tree; History and Refs use the
+    /// same explicit load paths their old topbar modes did. The switch is a location, so Back and
+    /// Forward restore it.
+    pub fn set_repo_files_view(&mut self, view: RepoFilesView) {
+        self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
+        if self.repo_mode == RepoMode::Files && self.repo_files_view == view {
+            return;
+        }
+        self.begin_navigation(false);
+        self.repo_files_view = view;
+        match view {
+            RepoFilesView::Browse => self.show_repo_files(),
+            RepoFilesView::History => self.show_repo_history(),
+            RepoFilesView::Refs => self.show_repo_refs(),
         }
     }
 
@@ -14521,6 +14612,7 @@ impl State {
     pub fn show_repo_pull_requests(&mut self) {
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         if let Some(repo_key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&repo_key)
         {
@@ -14530,7 +14622,8 @@ impl State {
         }
     }
 
-    /// Show the repository file browser and resume any saved search against the loaded tree.
+    /// Show the Files workspace and resume whatever sub-view was last active. Browse only resumes
+    /// the saved tree search; History and Refs enter through their existing explicit loads.
     pub fn show_repo_files(&mut self) {
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
@@ -14541,8 +14634,15 @@ impl State {
         }
         self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
-        if let Some(repo) = self.selected_repo_ref().cloned() {
-            self.update_repo_explorer_search(&repo);
+        self.repo_search_scope_open = false;
+        match self.repo_files_view {
+            RepoFilesView::Browse => {
+                if let Some(repo) = self.selected_repo_ref().cloned() {
+                    self.update_repo_explorer_search(&repo);
+                }
+            }
+            RepoFilesView::History => self.show_repo_history(),
+            RepoFilesView::Refs => self.show_repo_refs(),
         }
     }
 
@@ -14555,7 +14655,7 @@ impl State {
         {
             self.select_repo_explorer_ref(&repo, RepoRefKind::Branch, repo.default_branch.trim());
         }
-        self.set_repo_mode(RepoMode::Files);
+        self.set_repo_files_view(RepoFilesView::Browse);
     }
 
     /// Show the bounded README/recent-commit Overview. The load is a state action; render only
@@ -14563,6 +14663,7 @@ impl State {
     pub fn show_repo_overview(&mut self) {
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         if let Some(repo_key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&repo_key)
         {
@@ -14586,12 +14687,14 @@ impl State {
         self.pr_detail = None;
         self.repo_mode = RepoMode::Overview;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
     }
 
     /// Open a pull request inside the repository workspace rather than navigating globally.
     pub fn open_repo_pr(&mut self, pr: &PullRequest) {
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         if pr.is_merged() && !self.repo_pr_filter.includes(true) {
             // The open-only default would hide a merged PR the user explicitly opened from the
             // repository overview; widen the queue so the selected row stays visible.
@@ -14856,7 +14959,7 @@ impl State {
         self.load_repo_tags(repo);
         self.ensure_repo_explorer(repo);
         self.load_repo_explorer_dir(repo, "/");
-        if self.repo_mode == RepoMode::Files {
+        if self.repo_mode == RepoMode::Files && self.repo_files_view == RepoFilesView::Browse {
             self.update_repo_explorer_search(repo);
         }
     }
@@ -15522,7 +15625,10 @@ impl State {
 
     /// Consume a debounce deadline. Poll-only: render never starts a search.
     fn poll_repo_code_search(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if self.screen != Screen::Repositories || self.repo_mode != RepoMode::Files {
+        if self.screen != Screen::Repositories
+            || self.repo_mode != RepoMode::Files
+            || self.repo_files_view != RepoFilesView::Browse
+        {
             return false;
         }
         let Some(repo) = self.selected_repo_ref().cloned() else {
@@ -15603,11 +15709,13 @@ impl State {
         state
     }
 
-    /// Show the repository's commit history. Entering the mode is the explicit trigger for the
-    /// first bounded page; returning to an already loaded page does not refetch.
-    pub fn show_repo_commits(&mut self) {
-        self.repo_mode = RepoMode::Commits;
+    /// Show the file history sub-view. Entering it is the explicit trigger for the first bounded
+    /// page; returning to an already loaded page does not refetch.
+    pub fn show_repo_history(&mut self) {
+        self.repo_mode = RepoMode::Files;
+        self.repo_files_view = RepoFilesView::History;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
         {
@@ -15758,8 +15866,29 @@ impl State {
         true
     }
 
-    /// Open one file's history: the explicit Files → Commits handoff. The commits mode keeps the
-    /// current ref and narrows the list with `searchCriteria.itemPath`.
+    /// Escape inside Files → History: dismiss the ref picker or the commit filter first, then
+    /// return to Browse. Always consumed while History owns the surface.
+    pub fn escape_repo_history(&mut self, repo: &crate::model::Repo) {
+        if self.close_repo_commits_picker(repo) {
+            return;
+        }
+        if self.clear_repo_commits_filter(repo) {
+            return;
+        }
+        self.set_repo_files_view(RepoFilesView::Browse);
+    }
+
+    /// Escape inside Files → Refs: clear the ref filter first, then return to Browse.
+    pub fn escape_repo_refs(&mut self, repo: &crate::model::Repo) {
+        if self.clear_repo_branch_search(repo) {
+            return;
+        }
+        self.set_repo_files_view(RepoFilesView::Browse);
+    }
+
+    /// Open one file's history: the explicit Files → History handoff. History keeps the current
+    /// ref and narrows the list with `searchCriteria.itemPath`; the newest commit takes the
+    /// cursor once the first page arrives.
     pub fn show_repo_file_history(&mut self, repo: &crate::model::Repo, path: &str) {
         let reference = self.repo_commits_reference(repo);
         let state = self.ensure_repo_commits(repo);
@@ -15767,8 +15896,13 @@ impl State {
             state.set_reference(reference);
         }
         state.set_path_filter(Some(path));
-        let already_open = self.repo_mode == RepoMode::Commits;
-        self.set_repo_mode(RepoMode::Commits);
+        state.select_first = true;
+        if let Some(id) = state.commits.first().map(|commit| commit.id.clone()) {
+            state.select(&id);
+        }
+        let already_open =
+            self.repo_mode == RepoMode::Files && self.repo_files_view == RepoFilesView::History;
+        self.set_repo_files_view(RepoFilesView::History);
         if already_open {
             self.load_repo_commits(repo, false);
         }
@@ -15954,9 +16088,13 @@ impl State {
 
     /// Show branches and tags. Entering the mode loads the names lazily and starts one bounded
     /// ahead/behind batch; it never walks the whole branch list.
-    pub fn show_repo_branches(&mut self) {
-        self.repo_mode = RepoMode::Branches;
+    /// Show the refs sub-view. Entering it loads the names lazily and starts one bounded
+    /// ahead/behind batch; it never walks the whole branch list.
+    pub fn show_repo_refs(&mut self) {
+        self.repo_mode = RepoMode::Files;
+        self.repo_files_view = RepoFilesView::Refs;
         self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
         {
@@ -16094,16 +16232,16 @@ impl State {
     }
 
     /// Browse the Files browser at a branch. This is the same path as the inline ref picker:
-    /// set the reference (clearing tree caches) and load the root, then land in Files.
+    /// set the reference (clearing tree caches), load the root, then land in Browse.
     pub fn browse_repo_branch(&mut self, repo: &crate::model::Repo, name: &str) {
         self.select_repo_explorer_ref(repo, RepoRefKind::Branch, name);
-        self.set_repo_mode(RepoMode::Files);
+        self.set_repo_files_view(RepoFilesView::Browse);
     }
 
     /// Browse the Files browser at a tag, sharing the ref picker's path.
     pub fn browse_repo_tag(&mut self, repo: &crate::model::Repo, name: &str) {
         self.select_repo_explorer_ref(repo, RepoRefKind::Tag, name);
-        self.set_repo_mode(RepoMode::Files);
+        self.set_repo_files_view(RepoFilesView::Browse);
     }
 
     pub fn select_pipeline(&mut self, pipeline: &Pipeline) {
@@ -18749,7 +18887,8 @@ impl State {
                 }
                 if let Some(repo) = self.repo_for_branch_key(&key) {
                     self.sync_repo_branch_list(&repo);
-                    if self.repo_mode == RepoMode::Branches
+                    if self.repo_mode == RepoMode::Files
+                        && self.repo_files_view == RepoFilesView::Refs
                         && self
                             .selected_repo_ref()
                             .is_some_and(|selected| Self::repo_branch_key(selected) == key)
@@ -21890,6 +22029,7 @@ mod tests {
             selected_release: Some("2.9.0".into()),
             repo_pr_list: None,
             repo_mode: Some(RepoMode::PullRequests),
+            repo_files_view: None,
             expanded_orgs: Some(vec![org().url]),
         };
         let json = serde_json::to_string(&session).expect("session json");
@@ -21913,6 +22053,78 @@ mod tests {
         assert_eq!(partial.pr_view, Some(PrView::Merged));
         assert_eq!(partial.selected_pr, None);
         assert!(serde_json::from_str::<UiSession>(r#"{"screen":"galaxy"}"#).is_err());
+    }
+
+    #[test]
+    fn files_sub_view_round_trips_and_old_sessions_load_browse() {
+        let mut state = State::init();
+        seed(&mut state);
+        assert_eq!(state.repo_files_view, RepoFilesView::Browse);
+        state.repo_files_view = RepoFilesView::History;
+        let session = state.ui_session();
+        assert_eq!(session.repo_files_view, Some(RepoFilesView::History));
+        let json = serde_json::to_string(&session).expect("session json");
+        assert!(json.contains("\"repo_files_view\":\"history\""));
+        assert_eq!(serde_json::from_str::<UiSession>(&json).unwrap(), session);
+
+        // Older payloads have no sub-view and predate it with the old topbar modes.
+        let old: UiSession =
+            serde_json::from_str(r#"{"screen":"repositories","repo_mode":"commits"}"#).unwrap();
+        assert_eq!(old.repo_mode, Some(RepoMode::Files));
+        assert_eq!(old.repo_files_view, None);
+        let old_branches: UiSession = serde_json::from_str(r#"{"repo_mode":"branches"}"#).unwrap();
+        assert_eq!(old_branches.repo_mode, Some(RepoMode::Files));
+        assert_eq!(old_branches.repo_files_view, None);
+
+        state.restore_session(UiSession {
+            screen: Some(Screen::Repositories),
+            repo_mode: Some(RepoMode::Files),
+            ..UiSession::default()
+        });
+        assert_eq!(state.repo_files_view, RepoFilesView::Browse);
+
+        state.repo_files_view = RepoFilesView::Refs;
+        state.restore_session(UiSession {
+            screen: Some(Screen::Repositories),
+            repo_mode: Some(RepoMode::Files),
+            repo_files_view: Some(RepoFilesView::Refs),
+            ..UiSession::default()
+        });
+        assert_eq!(state.repo_files_view, RepoFilesView::Refs);
+    }
+
+    #[test]
+    fn restoring_files_history_keeps_the_sub_view_and_loads_on_entry() {
+        let mut state = State::init();
+        seed(&mut state);
+        let repo = state
+            .snapshot(&org().url, "Platform")
+            .expect("seeded snapshot")
+            .repos[0]
+            .clone();
+        state.restore_session(UiSession {
+            screen: Some(Screen::Repositories),
+            selected_repo: Some(repo.key()),
+            repo_mode: Some(RepoMode::Files),
+            repo_files_view: Some(RepoFilesView::History),
+            ..UiSession::default()
+        });
+        assert_eq!(state.repo_mode, RepoMode::Files);
+        assert_eq!(state.repo_files_view, RepoFilesView::History);
+        assert!(
+            state.repo_commits(&repo).is_none(),
+            "restoring a location only restores the route; it starts no work"
+        );
+        // Entering Files again resumes the restored History sub-view through the existing load.
+        state.show_repo_files();
+        assert_eq!(state.repo_files_view, RepoFilesView::History);
+        let commits = state
+            .repo_commits(&repo)
+            .expect("entering History uses the existing commit load path");
+        assert!(
+            commits.error.is_some(),
+            "no backend reports the failure without leaving the sub-view"
+        );
     }
 
     #[test]
@@ -21944,6 +22156,7 @@ mod tests {
             selected_release: Some("2.9.0".into()),
             repo_pr_list: None,
             repo_mode: Some(RepoMode::PullRequests),
+            repo_files_view: None,
             expanded_orgs: Some(vec![org.url.clone(), "https://dev.azure.com/gone".into()]),
         };
         let kept = validate_session(valid, &orgs, &projects, &selected, &snapshots);
@@ -27446,7 +27659,7 @@ parameters:
     }
 
     #[test]
-    fn file_history_hands_the_path_and_ref_to_commits_mode() {
+    fn file_history_hands_the_path_and_ref_to_history_view() {
         let mut state = State::init();
         crate::fixtures::repositories(&mut state);
         state.backend = None;
@@ -27458,7 +27671,8 @@ parameters:
         );
 
         state.show_repo_file_history(&repo, "/src/main.rs");
-        assert_eq!(state.repo_mode, RepoMode::Commits);
+        assert_eq!(state.repo_mode, RepoMode::Files);
+        assert_eq!(state.repo_files_view, RepoFilesView::History);
         let commits = state.repo_commits(&repo).expect("commits state");
         assert_eq!(
             commits.reference,
@@ -27484,10 +27698,12 @@ parameters:
         state.backend = None;
         let repo = explorer_repo();
         state.selected_repo = Some(repo.key());
-        state.repo_mode = RepoMode::Branches;
+        state.repo_mode = RepoMode::Files;
+        state.repo_files_view = RepoFilesView::Refs;
 
         state.browse_repo_branch(&repo, "release/2.4");
         assert_eq!(state.repo_mode, RepoMode::Files);
+        assert_eq!(state.repo_files_view, RepoFilesView::Browse);
         let explorer = state.repo_explorer(&repo).expect("explorer");
         assert_eq!(
             explorer.reference,
@@ -27500,9 +27716,10 @@ parameters:
             "the root is (re)loaded through the same path as the ref picker"
         );
 
-        state.repo_mode = RepoMode::Branches;
+        state.repo_files_view = RepoFilesView::Refs;
         state.browse_repo_tag(&repo, "v2.4.0");
         assert_eq!(state.repo_mode, RepoMode::Files);
+        assert_eq!(state.repo_files_view, RepoFilesView::Browse);
         assert_eq!(
             state.repo_explorer(&repo).expect("explorer").reference,
             Some(RepoRef::new(RepoRefKind::Tag, "v2.4.0"))

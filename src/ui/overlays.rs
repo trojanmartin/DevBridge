@@ -12,13 +12,20 @@ use super::shortcut_label;
 use crate::icons;
 use crate::model::{MergeStrategy, project_web_url, relative_time};
 use crate::state::{PrActionKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase};
-
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
         out.push(shortcuts_modal(k));
     }
     if s.repo_actions_menu && s.screen == Screen::Repositories && s.selected_repo_ref().is_some() {
         out.push(repo_actions_menu(s, k));
+    }
+    if s.repo_search_scope_open
+        && s.screen == Screen::Repositories
+        && s.repo_mode == crate::state::RepoMode::Files
+        && s.repo_files_view == crate::state::RepoFilesView::Browse
+        && s.selected_repo_ref().is_some()
+    {
+        out.push(repo_search_scope_menu(s, k));
     }
     if s.trigger.is_some() {
         out.push(trigger_modal(s, k));
@@ -1540,6 +1547,101 @@ fn repo_actions_menu(s: &State, k: &Kit) -> El {
             .modal(true, |s: &mut State| s.close_repo_actions_menu()),
         "repo-actions-menu-toggle",
         Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// The Files search-scope menu: two options with a one-line description and a checkmark for the
+/// active scope. Choosing one only swaps the visible query and results; it never fetches.
+fn repo_search_scope_menu(s: &State, k: &Kit) -> El {
+    use crate::explorer::RepoCodeSearchMode;
+
+    let Some(repo) = s.selected_repo_ref() else {
+        return el();
+    };
+    let active = s
+        .repo_code_search(repo)
+        .map(|state| state.mode)
+        .unwrap_or_default();
+    let mut rows = col().w_full().gap(1.0);
+    for (mode, detail) in [
+        (RepoCodeSearchMode::Files, "Match file and folder names"),
+        (RepoCodeSearchMode::Code, "Search file contents"),
+    ] {
+        let selected = active == mode;
+        let pick_repo = repo.clone();
+        let item = row()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .child(
+                icon(
+                    if selected {
+                        &icons::CHECK
+                    } else {
+                        &icons::FILE
+                    },
+                    12.0,
+                )
+                .color(if selected {
+                    k.c.icon_accent
+                } else {
+                    k.c.icon_faint
+                }),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(mode.label())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(text(detail).font(k.ty.small).color(k.c.text_faint)),
+            )
+            .key(format!(
+                "repo-search-scope-{}",
+                mode.label().to_ascii_lowercase()
+            ))
+            .help(detail);
+        rows = rows.child(
+            k.interactive(item)
+                .focusable(true)
+                .focus_fill(k.c.hover)
+                .no_focus_ring()
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.set_repo_files_mode(&pick_repo, mode);
+                    s.close_repo_search_scope();
+                    tx.focus(
+                        if mode == RepoCodeSearchMode::Code {
+                            "repo-code-search-input"
+                        } else {
+                            "repo-explorer-search"
+                        },
+                        false,
+                    );
+                }),
+        );
+    }
+    let body = col()
+        .key("repo-search-scope-menu")
+        .w(250.0)
+        .padding(6.0)
+        .gap(2.0)
+        .role("menu")
+        .label("Search scope")
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_repo_search_scope()),
+        "repo-search-scope",
+        Placement::BottomStart,
         6.0,
     )
 }

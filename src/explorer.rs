@@ -266,6 +266,9 @@ pub struct RepoCommitsState {
     /// Inline ref picker, borrowed from the explorer's branch/tag cache.
     pub picker_open: bool,
     pub picker_filter: TextEdit,
+    /// Set by the Files → History handoff so the newest row takes the cursor once the first page
+    /// arrives. It never loads a detail.
+    pub select_first: bool,
 }
 
 impl RepoCommitsState {
@@ -307,6 +310,7 @@ impl RepoCommitsState {
         self.selected = None;
         self.detail = None;
         self.detail_seq = self.detail_seq.wrapping_add(1);
+        self.select_first = false;
     }
 
     /// Reserve the page at `skip`. Returns the generation to carry in the worker message.
@@ -351,6 +355,12 @@ impl RepoCommitsState {
                 }
                 self.next_skip = skip.saturating_add(returned);
                 self.exhausted = returned < COMMITS_PAGE_SIZE || self.commits.len() >= MAX_COMMITS;
+                if skip == 0 && self.select_first {
+                    self.select_first = false;
+                    if let Some(id) = self.commits.first().map(|commit| commit.id.clone()) {
+                        self.select(&id);
+                    }
+                }
             }
             Err(error) => {
                 self.error = Some(error);
@@ -692,9 +702,9 @@ impl RepoBranchesState {
     }
 }
 
-/// The repository Files toolbar's two search modes. `Files` filters the loaded tree by name and
+/// The repository Files search field's two scopes. `Names` filters the loaded tree by name and
 /// keeps the existing behaviour; `Code` asks Azure DevOps Search for file contents and replaces
-/// the tree pane with the result list.
+/// the tree pane with the result list. The scope never duplicates the topbar `Files` mode name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RepoCodeSearchMode {
     #[default]
@@ -705,7 +715,7 @@ pub enum RepoCodeSearchMode {
 impl RepoCodeSearchMode {
     pub fn label(self) -> &'static str {
         match self {
-            RepoCodeSearchMode::Files => "Files",
+            RepoCodeSearchMode::Files => "Names",
             RepoCodeSearchMode::Code => "Code",
         }
     }

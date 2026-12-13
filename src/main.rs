@@ -3106,6 +3106,14 @@ mod tests {
                 "the shortcut sheet advertises {mode:?}"
             );
         }
+        for view in state::RepoFilesView::ALL {
+            assert!(
+                ui::SHORTCUTS
+                    .iter()
+                    .any(|(chord, _)| *chord == view.shortcut()),
+                "the shortcut sheet advertises the Files {view:?} sub-view"
+            );
+        }
     }
 
     #[test]
@@ -16268,21 +16276,19 @@ mod tests {
             );
             let overview = keyed_rect(&runtime, "repo-mode-overview");
             let files = keyed_rect(&runtime, "repo-mode-files");
-            let commits = keyed_rect(&runtime, "repo-mode-commits");
-            let branches = keyed_rect(&runtime, "repo-mode-branches");
             let pull_requests = keyed_rect(&runtime, "repo-mode-prs");
             assert!(
-                overview[0] < files[0]
-                    && files[0] < commits[0]
-                    && commits[0] < branches[0]
-                    && branches[0] < pull_requests[0],
-                "modes read Overview, Files, Commits, Branches, Pull requests at {size:?}"
+                overview[0] < files[0] && files[0] < pull_requests[0],
+                "the topbar has exactly Overview, Files, Pull requests at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-mode-commits").is_none()
+                    && runtime.find("repo-mode-branches").is_none(),
+                "Commits and Branches are Files sub-views, not topbar modes at {size:?}"
             );
             let gaps = [
                 files[0] - (overview[0] + overview[2]),
-                commits[0] - (files[0] + files[2]),
-                branches[0] - (commits[0] + commits[2]),
-                pull_requests[0] - (branches[0] + branches[2]),
+                pull_requests[0] - (files[0] + files[2]),
             ];
             assert!(
                 gaps.iter().all(|gap| (gap - gaps[0]).abs() <= 1.0),
@@ -16295,8 +16301,8 @@ mod tests {
             );
             if compact {
                 assert!(
-                    switch[2] < 170.0,
-                    "the mode switch is icon-only/compact at {size:?}: {switch:?}"
+                    switch[2] < 130.0,
+                    "the three-mode switch is icon-only/compact at {size:?}: {switch:?}"
                 );
                 assert!(
                     !text_in_keyed_row(&runtime, "Overview", "repo-mode-overview"),
@@ -16304,7 +16310,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    switch[2] > 180.0,
+                    switch[2] > 200.0,
                     "the wide mode switch keeps readable labels at {size:?}: {switch:?}"
                 );
                 assert!(
@@ -16316,8 +16322,6 @@ mod tests {
                 "topbar-title",
                 "repo-mode-switch",
                 "repo-mode-files",
-                "repo-mode-commits",
-                "repo-mode-branches",
                 "repo-mode-prs",
                 "repo-mode-overview",
                 "repo-new-pr",
@@ -16362,10 +16366,188 @@ mod tests {
     }
 
     #[test]
-    fn repository_commits_mode_renders_at_both_sizes() {
+    fn repository_files_scenes_open_their_sub_view_at_both_sizes() {
+        for (name, scene, view, key) in [
+            (
+                "repository-files",
+                fixtures::repository_files as fn(&mut State),
+                state::RepoFilesView::Browse,
+                "repo-explorer",
+            ),
+            (
+                "repository-code-search",
+                fixtures::repository_code_search,
+                state::RepoFilesView::Browse,
+                "repo-explorer",
+            ),
+            (
+                "repository-image",
+                fixtures::repository_image,
+                state::RepoFilesView::Browse,
+                "repo-explorer",
+            ),
+            (
+                "repository-commits",
+                fixtures::repository_commits,
+                state::RepoFilesView::History,
+                "repo-commits",
+            ),
+            (
+                "repository-branches",
+                fixtures::repository_branches,
+                state::RepoFilesView::Refs,
+                "repo-branches",
+            ),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized(scene, size);
+                assert_eq!(runtime.state.screen, Screen::Repositories, "{name}");
+                assert_eq!(runtime.state.repo_mode, state::RepoMode::Files, "{name}");
+                assert_eq!(
+                    runtime.state.repo_files_view, view,
+                    "{name} opens Files → {view:?} at {size:?}"
+                );
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{name} renders its {key} card at {size:?}"
+                );
+                assert!(
+                    runtime.find("repo-files-views").is_some(),
+                    "{name} keeps the Files sub-switch at {size:?}"
+                );
+                assert!(
+                    runtime.find("repo-mode-switch").is_some(),
+                    "{name} keeps the three-mode topbar switch at {size:?}"
+                );
+                let card = keyed_rect(&runtime, key);
+                assert!(
+                    card[0] >= 0.0 && card[0] + card[2] <= size.0 + 1.0,
+                    "{name} never overflows horizontally at {size:?}: {card:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_files_sub_switch_routes_browse_history_and_refs() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let compact = size.0 <= 1040.0;
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+            for key in [
+                "repo-files-views",
+                "repo-files-view-browse",
+                "repo-files-view-history",
+                "repo-files-view-refs",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "the Files sub-switch renders {key} at {size:?}"
+                );
+            }
+            let browse_card = keyed_rect(&runtime, "repo-explorer");
+            let switch = keyed_rect(&runtime, "repo-files-views");
+            let browse = keyed_rect(&runtime, "repo-files-view-browse");
+            let history = keyed_rect(&runtime, "repo-files-view-history");
+            let refs = keyed_rect(&runtime, "repo-files-view-refs");
+            assert!(
+                browse[0] < history[0] && history[0] < refs[0],
+                "the sub-switch reads Browse, History, Refs at {size:?}"
+            );
+            assert!(
+                switch[0] >= browse_card[0] - 1.0
+                    && switch[0] + switch[2] <= browse_card[0] + browse_card[2] + 1.0
+                    && switch[1] >= browse_card[1] - 1.0,
+                "the sub-switch sits inside the Files card at {size:?}: {switch:?} vs {browse_card:?}"
+            );
+
+            click(&mut runtime, "repo-files-view-history");
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
+            assert!(runtime.find("repo-commits").is_some());
+            assert!(runtime.find("repo-files-views").is_some());
+            assert!(runtime.find("repo-explorer").is_none());
+            let history_card = keyed_rect(&runtime, "repo-commits");
+            assert!(
+                (history_card[1] - browse_card[1]).abs() <= 1.0
+                    && (history_card[2] - browse_card[2]).abs() <= 1.0,
+                "switching to History keeps the card top and width at {size:?}: {history_card:?} vs {browse_card:?}"
+            );
+            if !compact {
+                assert!(
+                    (history_card[1] + history_card[3] - (browse_card[1] + browse_card[3])).abs()
+                        <= 1.0,
+                    "the wide History card shares the Files frame height at {size:?}: {history_card:?} vs {browse_card:?}"
+                );
+            }
+
+            click(&mut runtime, "repo-files-view-refs");
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
+            assert!(runtime.find("repo-branches").is_some());
+            assert!(runtime.find("repo-branches-toolbar").is_some());
+            assert!(runtime.find("repo-branches-search").is_some());
+            assert!(
+                runtime.find("repo-explorer-ref-toggle").is_none(),
+                "Refs hides the circular ref picker at {size:?}"
+            );
+            let refs_card = keyed_rect(&runtime, "repo-branches");
+            assert!(
+                (refs_card[1] + refs_card[3] - (browse_card[1] + browse_card[3])).abs() <= 1.0,
+                "Refs keeps the same card height at {size:?}: {refs_card:?} vs {browse_card:?}"
+            );
+            assert!(
+                refs_card[2] <= size.0 - refs_card[0] + 1.0,
+                "the Refs table stays inside the window at {size:?}: {refs_card:?}"
+            );
+
+            click(&mut runtime, "repo-files-view-browse");
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+            assert!(runtime.find("repo-explorer").is_some());
+            assert!(runtime.find("repo-explorer-tree").is_some());
+        }
+    }
+
+    #[test]
+    fn repository_files_sub_switch_escape_returns_to_browse() {
+        let mut runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
+        // The ref filter owns the first Escape; the next one leaves Refs.
+        runtime.update(|state, _| {
+            if let Some(state) = state.repo_branch_lists.values_mut().next() {
+                state.search = rune::TextEdit::new("feature");
+            }
+        });
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+        assert!(runtime.find("repo-explorer").is_some());
+
+        let mut runtime = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
+        runtime.update(|state, _| {
+            if let Some(state) = state.repo_commits.values_mut().next() {
+                state.filter = rune::TextEdit::new("search");
+            }
+        });
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+        assert!(runtime.find("repo-explorer").is_some());
+    }
+
+    #[test]
+    fn repository_history_view_renders_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::repository_commits, size);
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Commits);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+            assert_eq!(
+                runtime.state.repo_files_view,
+                state::RepoFilesView::History,
+                "the commits scene opens Files → History at {size:?}"
+            );
             assert!(runtime.find("repo-detail-tabs").is_none());
             for key in [
                 "repo-commits",
@@ -16505,11 +16687,12 @@ mod tests {
     }
 
     #[test]
-    fn repository_file_history_action_hands_off_to_commits_mode() {
+    fn repository_file_history_action_hands_off_to_history_view() {
         let mut runtime = render_sized(fixtures::repository_files, (1360.0, 860.0));
         assert!(runtime.find("repo-file-history").is_some());
         click(&mut runtime, "repo-file-history");
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Commits);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
         let repo = runtime.state.selected_repo_ref().expect("repo").clone();
         let commits = runtime.state.repo_commits(&repo).expect("commits state");
         assert_eq!(
@@ -16537,10 +16720,15 @@ mod tests {
     }
 
     #[test]
-    fn repository_branches_mode_renders_search_tabs_and_stats_at_both_sizes() {
+    fn repository_refs_view_renders_search_tabs_and_stats_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_branches, size);
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Branches);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+            assert_eq!(
+                runtime.state.repo_files_view,
+                state::RepoFilesView::Refs,
+                "the branches scene opens Files → Refs at {size:?}"
+            );
             assert!(runtime.find("repo-detail-tabs").is_none());
             for key in [
                 "repo-branches",
@@ -16610,14 +16798,19 @@ mod tests {
     }
 
     #[test]
-    fn repository_commit_and_branch_shortcuts_switch_modes() {
+    fn repository_commit_and_branch_shortcuts_open_the_files_sub_views() {
         let mut runtime = render_sized(fixtures::repositories, (1360.0, 860.0));
         press(&mut runtime, command_shift_key('k'));
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Commits);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
         assert!(runtime.find("repo-commits").is_some());
         press(&mut runtime, command_shift_key('b'));
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Branches);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
         assert!(runtime.find("repo-branches").is_some());
+        press(&mut runtime, command_shift_key('f'));
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
         press(&mut runtime, command_shift_key('o'));
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
     }
@@ -16908,6 +17101,7 @@ mod tests {
             for key in [
                 "repo-explorer-ref-toggle",
                 "repo-explorer-search",
+                "repo-search-scope",
                 "repo-explorer-count",
                 "repo-explorer-refresh",
             ] {
@@ -16933,7 +17127,7 @@ mod tests {
     }
 
     #[test]
-    fn repository_code_search_renders_the_toggle_and_results_at_both_sizes() {
+    fn repository_code_search_renders_the_scope_and_results_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::repository_code_search, size);
             let repo = runtime.state.selected_repo_ref().expect("repo").clone();
@@ -16952,9 +17146,7 @@ mod tests {
             let card = keyed_rect(&runtime, "repo-explorer");
             let results = keyed_rect(&runtime, "repo-code-results");
             for key in [
-                "repo-files-mode-toggle",
-                "repo-files-mode-files",
-                "repo-files-mode-code",
+                "repo-search-scope",
                 "repo-code-search-input",
                 "repo-code-count",
                 "repo-explorer-refresh",
@@ -16994,14 +17186,53 @@ mod tests {
                 "the list owns its own viewport at {size:?}"
             );
             assert!(runtime.find("repo-code-search-input").is_some());
+            // The scope lives inside the field and reads `Code` when the wide field has room.
+            if size.0 > 1040.0 {
+                assert!(
+                    text_in_keyed_row(&runtime, "Code", "repo-search-scope"),
+                    "the active scope stays readable at {size:?}"
+                );
+            }
+            assert!(
+                runtime.find("repo-files-mode-toggle").is_none(),
+                "the standalone Files/Code toggle is gone at {size:?}"
+            );
         }
     }
 
     #[test]
-    fn repository_code_search_toggle_keeps_the_cached_list_and_starts_nothing() {
+    fn repository_search_scope_menu_swaps_queries_without_starting_work() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_code_search, size);
+            click(&mut runtime, "repo-search-scope");
+            let menu = keyed_rect(&runtime, "repo-search-scope-menu");
+            let trigger = keyed_rect(&runtime, "repo-search-scope");
+            assert!(
+                menu[0] >= 0.0 && menu[0] + menu[2] <= size.0 && menu[1] + menu[3] <= size.1,
+                "the scope menu stays inside the window at {size:?}: {menu:?}"
+            );
+            assert!(
+                menu[1] >= trigger[1] + trigger[3] - 1.0,
+                "the scope menu drops below its trigger at {size:?}: {menu:?} vs {trigger:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("repo-search-scope-menu").is_none());
+        }
+
         let mut runtime = render(fixtures::repository_code_search);
         let repo = runtime.state.selected_repo_ref().expect("repo").clone();
-        click(&mut runtime, "repo-files-mode-files");
+        click(&mut runtime, "repo-search-scope");
+        assert!(runtime.find("repo-search-scope-menu").is_some());
+        assert!(runtime.find("repo-search-scope-names").is_some());
+        assert!(runtime.find("repo-search-scope-code").is_some());
+        assert_eq!(
+            runtime.state.repo_files_view,
+            state::RepoFilesView::Browse,
+            "the scope menu belongs to the Browse search"
+        );
+
+        click(&mut runtime, "repo-search-scope-names");
+        assert!(runtime.find("repo-search-scope-menu").is_none());
         assert_eq!(
             runtime.state.repo_code_search(&repo).expect("code").mode,
             crate::explorer::RepoCodeSearchMode::Files
@@ -17012,8 +17243,19 @@ mod tests {
             runtime.find("repo-explorer-search").is_some(),
             "the tree-name search is back"
         );
+        assert_eq!(
+            runtime
+                .state
+                .repo_code_search(&repo)
+                .expect("code")
+                .query
+                .text,
+            "health",
+            "the code query survives the scope swap"
+        );
 
-        click(&mut runtime, "repo-files-mode-code");
+        click(&mut runtime, "repo-search-scope");
+        click(&mut runtime, "repo-search-scope-code");
         assert!(
             runtime
                 .find("repo-code-match-/src/Catalog.Api/Startup.cs")
@@ -17022,7 +17264,17 @@ mod tests {
         );
         assert!(
             runtime.state.shared.drain().is_empty(),
-            "a mode toggle never starts a worker"
+            "a scope change never starts a worker"
+        );
+
+        // Escape dismisses the menu without touching the active scope.
+        click(&mut runtime, "repo-search-scope");
+        assert!(runtime.find("repo-search-scope-menu").is_some());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.find("repo-search-scope-menu").is_none());
+        assert_eq!(
+            runtime.state.repo_code_search(&repo).expect("code").mode,
+            crate::explorer::RepoCodeSearchMode::Code
         );
     }
 
@@ -21221,7 +21473,8 @@ mod tests {
         runtime.use_clipboard(&clipboard);
 
         click(&mut runtime, "repo-branch-copy-feature/catalog-cache");
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Branches);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
         assert_eq!(
             clipboard
                 .text()
@@ -21232,6 +21485,11 @@ mod tests {
 
         click(&mut runtime, "repo-branch-feature/catalog-cache");
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(
+            runtime.state.repo_files_view,
+            state::RepoFilesView::Browse,
+            "pressing a ref row sets it and returns to Browse"
+        );
         let repo = runtime.state.selected_repo_ref().expect("repo").clone();
         assert_eq!(
             runtime
