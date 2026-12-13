@@ -124,10 +124,6 @@ icon!(
     r#"<path d="M7 7h10.17l-2.59-2.59L16 3l5 5-5 5-1.41-1.41L17.17 9H7V7zm10 10H6.83l2.59 2.59L8 21l-5-5 5-5 1.41 1.41L6.83 15H17v2z"/>"#
 );
 icon!(
-    OVERVIEW,
-    r#"<path d="M3 4h18v2H3V4zm0 4h12v2H3V8zm0 4h18v2H3v-2zm0 4h12v2H3v-2z"/>"#
-);
-icon!(
     ARROW_UP,
     r#"<path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/>"#
 );

@@ -410,14 +410,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     return true;
                 }
             }
-            for (chord, mode) in [
-                (&REPO_OVERVIEW, RepoMode::Overview),
-                (&REPO_PULL_REQUESTS, RepoMode::PullRequests),
-            ] {
-                if chord.matches_tx(ev, tx) {
-                    s.set_repo_mode(mode);
-                    return true;
-                }
+            if REPO_PULL_REQUESTS.matches_tx(ev, tx) {
+                s.set_repo_mode(RepoMode::PullRequests);
+                return true;
             }
         }
         if !pr_nav_blocked(s) && ADO_LINK.matches_tx(ev, tx) {
@@ -925,12 +920,11 @@ fn repo_mode_icon(mode: RepoMode) -> &'static rune::Icon {
     match mode {
         RepoMode::Files => &icons::FOLDER,
         RepoMode::PullRequests => &icons::PULL_REQUEST,
-        RepoMode::Overview => &icons::OVERVIEW,
     }
 }
 
-/// The compact segmented Overview / Files / Pull requests switch. At the minimum window size it
-/// collapses to icon-only segments so the repository name and actions keep their room.
+/// The compact segmented Files / Pull requests switch. At the minimum window size it collapses
+/// to icon-only segments so the repository name and actions keep their room.
 fn repo_mode_switch(s: &State, k: &Kit, compact: bool) -> El {
     let mut group = segmented_compact(k).key("repo-mode-switch");
     for mode in RepoMode::ALL {
@@ -986,12 +980,10 @@ fn repo_mode_switch(s: &State, k: &Kit, compact: bool) -> El {
     group
 }
 
-/// Whether the topbar currently renders a search field. The repository Overview has its own
-/// PR queue/search surfaces and no page-wide filter, so it hides the shared field. The same goes
-/// for an open pull request, the repository Files browser (its own tree filter and in-file find),
-/// a repository landing state with nothing to filter, an open pipeline run (its own log search)
-/// and Settings (its own search). The diff workspace only shows it in Source mode, where it
-/// searches the tree.
+/// Whether the topbar currently renders a search field. The repository Files browser has its own
+/// tree filter and in-file find, so it hides the shared field, as do an open pull request, an
+/// open pipeline run (its own log search) and Settings (its own search). The diff workspace only
+/// shows it in Source mode, where it searches the tree.
 fn topbar_search_available(s: &State) -> bool {
     if s.screen == Screen::Setup || s.settings_open {
         return false;
@@ -999,7 +991,7 @@ fn topbar_search_available(s: &State) -> bool {
     match &s.diff_view {
         Some(view) => view.list_mode == crate::state::DiffListMode::Source && view.source.is_some(),
         None => {
-            if s.selected_pr.is_some() || repository_overview_active(s) {
+            if s.selected_pr.is_some() {
                 return false;
             }
             if s.screen == Screen::Repositories
@@ -1013,15 +1005,6 @@ fn topbar_search_available(s: &State) -> bool {
             true
         }
     }
-}
-
-/// The repository workspace is showing its read-only Overview (not the file browser, the PR
-/// queue or an opened pull request).
-fn repository_overview_active(s: &State) -> bool {
-    s.screen == Screen::Repositories
-        && s.selected_repo_ref().is_some()
-        && s.selected_pr.is_none()
-        && s.repo_mode == RepoMode::Overview
 }
 
 /// While the diff is open the topbar only hosts the Source browser's search. The changed-file
@@ -1183,7 +1166,6 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("mod+2", "Pull requests"),
     ("mod+3", "Pipelines"),
     ("mod+4", "Platform releases"),
-    ("mod+shift+o", "Repository overview"),
     ("mod+shift+f", "Repository files (Browse)"),
     ("mod+shift+k", "Repository file history"),
     ("mod+shift+b", "Repository branches and tags (Refs)"),
@@ -1248,8 +1230,6 @@ static SIDEBAR_TOGGLE: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+b").expect("valid chord"));
 static NAV_BACK: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+[").expect("valid chord"));
 static NAV_FORWARD: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+]").expect("valid chord"));
-static REPO_OVERVIEW: LazyLock<Chord> =
-    LazyLock::new(|| Chord::parse("mod+shift+o").expect("valid chord"));
 static REPO_FILES: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+shift+f").expect("valid chord"));
 static REPO_COMMITS: LazyLock<Chord> =
@@ -1982,14 +1962,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
         }
-        for (chord, mode) in [
-            (&REPO_OVERVIEW, RepoMode::Overview),
-            (&REPO_PULL_REQUESTS, RepoMode::PullRequests),
-        ] {
-            if chord.matches_tx(ev, tx) {
-                s.set_repo_mode(mode);
-                return true;
-            }
+        if REPO_PULL_REQUESTS.matches_tx(ev, tx) {
+            s.set_repo_mode(RepoMode::PullRequests);
+            return true;
         }
     }
     for (i, chord) in NAV.iter().enumerate() {

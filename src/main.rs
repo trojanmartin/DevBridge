@@ -48,14 +48,6 @@ fn main() {
             ("setup-tips", fixtures::setup_tips),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
-            (
-                "repository-overview-empty",
-                fixtures::repository_overview_empty,
-            ),
-            (
-                "repository-overview-error",
-                fixtures::repository_overview_error,
-            ),
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
@@ -1518,13 +1510,15 @@ mod tests {
     }
 
     #[test]
-    fn repository_overview_render_starts_no_network_work() {
+    fn repository_readme_landing_render_starts_no_network_work() {
         let runtime = render(fixtures::repositories);
-        assert!(runtime.find("repo-overview-readme").is_some());
-        assert!(runtime.find("repo-overview-readme-body").is_some());
+        assert!(runtime.find("repo-readme").is_some());
+        assert!(runtime.find("repo-readme-body").is_some());
+        let repo = runtime.state.selected_repo_ref().expect("selected repo");
+        let explorer = runtime.state.repo_explorer(repo).expect("fixture explorer");
         assert!(
-            runtime.state.repo_explorer.is_empty(),
-            "render never starts the file/tree workers"
+            explorer.selected.is_none(),
+            "Browse lands on the README preview, not a file"
         );
         assert!(
             runtime.state.shared.drain().is_empty(),
@@ -1708,14 +1702,6 @@ mod tests {
             ("setup-tips", fixtures::setup_tips),
             ("sidebar-collapsed", fixtures::sidebar_collapsed),
             ("repositories", fixtures::repositories),
-            (
-                "repository-overview-empty",
-                fixtures::repository_overview_empty,
-            ),
-            (
-                "repository-overview-error",
-                fixtures::repository_overview_error,
-            ),
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
@@ -1818,7 +1804,7 @@ mod tests {
             assert!(
                 runtime.find("search").is_some()
                     || runtime.find("diff-file-search").is_some()
-                    || runtime.find("repo-overview").is_some()
+                    || runtime.find("repo-readme").is_some()
                     || runtime.find("repo-explorer").is_some()
                     || runtime.find("repo-commits").is_some()
                     || runtime.find("repo-branches").is_some()
@@ -2353,7 +2339,7 @@ mod tests {
         );
         assert!(runtime.state.selected_repo.is_none());
         assert!(runtime.state.selected_pr.is_none());
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         assert!(runtime.find("screen-dashboard").is_some());
     }
 
@@ -3153,7 +3139,7 @@ mod tests {
         } else {
             assert!(
                 runtime.find("repo-mode-switch").is_some(),
-                "the topbar carries the Overview/Files/Pull requests switch"
+                "the topbar carries the Files/Pull requests switch"
             );
         }
     }
@@ -3162,7 +3148,7 @@ mod tests {
     fn repository_mode_shortcuts_work_and_are_navigable() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repositories, size);
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             let ev = command_shift_key('f');
             assert!(
                 rune::Chord::parse("mod+shift+f")
@@ -3178,28 +3164,30 @@ mod tests {
             );
             press(&mut runtime, command_shift_key('p'));
             assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            // The retired Overview chord is no longer bound and leaves the mode alone.
             press(&mut runtime, command_shift_key('o'));
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
 
             press(&mut runtime, command_key('['));
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             press(&mut runtime, command_key(']'));
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            press(&mut runtime, command_shift_key('f'));
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         }
 
         // Typing in the Files search must not swallow Back; the window-level chord wins before
         // the focused field.
         let mut runtime = render_sized(fixtures::repository_files, (1040.0, 680.0));
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
-        press(&mut runtime, command_shift_key('o'));
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
+        press(&mut runtime, command_shift_key('p'));
         press(&mut runtime, command_shift_key('f'));
         click(&mut runtime, "repo-explorer-search");
         type_text(&mut runtime, "main");
         press(&mut runtime, command_key('['));
         assert_eq!(
             runtime.state.repo_mode,
-            state::RepoMode::Overview,
+            state::RepoMode::PullRequests,
             "Back works while the file search field owns focus"
         );
 
@@ -3211,6 +3199,12 @@ mod tests {
                 "the shortcut sheet advertises {mode:?}"
             );
         }
+        assert!(
+            !ui::SHORTCUTS
+                .iter()
+                .any(|(chord, _)| *chord == "mod+shift+o"),
+            "the removed Overview chord is not advertised"
+        );
         for view in state::RepoFilesView::ALL {
             assert!(
                 ui::SHORTCUTS
@@ -4824,22 +4818,35 @@ mod tests {
     }
 
     #[test]
-    fn repository_navigation_focuses_the_overview_then_switches_to_pull_requests() {
+    fn repository_navigation_focuses_files_then_switches_to_pull_requests() {
         let mut runtime = render(fixtures::dashboard);
-        runtime.update(|state, _| state.set_screen(Screen::Repositories));
+        let repo = runtime
+            .state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .find(|repo| repo.name == "Catalog")
+            .cloned()
+            .expect("fixture repository");
+        runtime.update(|state, _| state.open_sidebar_repo(&repo));
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
 
         assert_eq!(
             runtime.state.repo_mode,
-            state::RepoMode::Overview,
-            "opening a repository starts on the Overview"
+            state::RepoMode::Files,
+            "opening a repository starts on Files"
+        );
+        assert_eq!(
+            runtime.state.repo_files_view,
+            state::RepoFilesView::Browse,
+            "opening a repository starts on Browse"
         );
         assert_eq!(
             runtime.presented_focus_key(),
-            Some("repo-overview-readme-refresh"),
-            "opening a repository focuses the Overview README actions"
+            Some("input"),
+            "opening a repository focuses the Browse search field"
         );
         assert!(runtime.find("repo-mode-switch").is_some());
 
@@ -6937,7 +6944,7 @@ mod tests {
                 "content starts after the sidebar and splitter at width {width}: {:?}",
                 topbar
             );
-            for key in ["repo-overview", "sidebar-splitter", "sidebar-repo-list"] {
+            for key in ["repo-explorer", "sidebar-splitter", "sidebar-repo-list"] {
                 let rect = keyed_rect(&runtime, key);
                 assert!(
                     rect[0] >= 0.0 && rect[0] + rect[2] <= 1040.0,
@@ -6997,11 +7004,7 @@ mod tests {
                 fixtures::dashboard as fn(&mut State),
                 "screen-dashboard",
             ),
-            (
-                "repositories",
-                fixtures::repositories,
-                "repo-overview-readme",
-            ),
+            ("repositories", fixtures::repositories, "repo-readme"),
             ("pull-requests", fixtures::pull_requests_inbox, "screen-prs"),
             (
                 "pipelines",
@@ -7019,7 +7022,7 @@ mod tests {
                 if key == "search" && name == "repositories" {
                     assert!(
                         runtime.find(key).is_none(),
-                        "the repository Overview hides the page filter"
+                        "the repository Files browser hides the page filter"
                     );
                     continue;
                 }
@@ -18223,25 +18226,17 @@ mod tests {
                 (switch_center - topbar_center).abs() <= 1.0,
                 "the repository mode switch is centred at {size:?}: {switch_center} vs {topbar_center}"
             );
-            let overview = keyed_rect(&runtime, "repo-mode-overview");
             let files = keyed_rect(&runtime, "repo-mode-files");
             let pull_requests = keyed_rect(&runtime, "repo-mode-prs");
             assert!(
-                overview[0] < files[0] && files[0] < pull_requests[0],
-                "the topbar has exactly Overview, Files, Pull requests at {size:?}"
+                files[0] < pull_requests[0],
+                "the topbar has exactly Files and Pull requests at {size:?}"
             );
             assert!(
-                runtime.find("repo-mode-commits").is_none()
+                runtime.find("repo-mode-overview").is_none()
+                    && runtime.find("repo-mode-commits").is_none()
                     && runtime.find("repo-mode-branches").is_none(),
-                "Commits and Branches are Files sub-views, not topbar modes at {size:?}"
-            );
-            let gaps = [
-                files[0] - (overview[0] + overview[2]),
-                pull_requests[0] - (files[0] + files[2]),
-            ];
-            assert!(
-                gaps.iter().all(|gap| (gap - gaps[0]).abs() <= 1.0),
-                "mode spacing is consistent at {size:?}: {gaps:?}"
+                "Overview is gone and Commits/Branches are Files sub-views, not topbar modes at {size:?}"
             );
             let title = keyed_rect(&runtime, "topbar-title");
             assert!(
@@ -18250,20 +18245,20 @@ mod tests {
             );
             if compact {
                 assert!(
-                    switch[2] < 130.0,
-                    "the three-mode switch is icon-only/compact at {size:?}: {switch:?}"
+                    switch[2] < 110.0,
+                    "the two-mode switch is icon-only/compact at {size:?}: {switch:?}"
                 );
                 assert!(
-                    !text_in_keyed_row(&runtime, "Overview", "repo-mode-overview"),
+                    !text_in_keyed_row(&runtime, "Files", "repo-mode-files"),
                     "compact segments do not spend room on labels at {size:?}"
                 );
             } else {
                 assert!(
-                    switch[2] > 200.0,
+                    switch[2] > 130.0,
                     "the wide mode switch keeps readable labels at {size:?}: {switch:?}"
                 );
                 assert!(
-                    text_in_keyed_row(&runtime, "Overview", "repo-mode-overview"),
+                    text_in_keyed_row(&runtime, "Files", "repo-mode-files"),
                     "the wide segments label every mode at {size:?}"
                 );
             }
@@ -18272,7 +18267,6 @@ mod tests {
                 "repo-mode-switch",
                 "repo-mode-files",
                 "repo-mode-prs",
-                "repo-mode-overview",
                 "repo-new-pr",
                 "repo-actions-menu-toggle",
             ] {
@@ -18303,13 +18297,8 @@ mod tests {
             assert!(runtime.find("repo-pr-list").is_some());
             assert!(runtime.find("repo-detail-tabs").is_none());
 
-            click(&mut runtime, "repo-mode-overview");
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
-            assert!(runtime.find("repo-overview-readme-body").is_some());
-            assert!(
-                runtime.find("search").is_none(),
-                "the Overview hides the page filter again at {size:?}"
-            );
+            click(&mut runtime, "repo-mode-files");
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             assert!(runtime.find("repo-detail-tabs").is_none());
         }
     }
@@ -18562,6 +18551,14 @@ mod tests {
                 runtime.find("search").is_none(),
                 "commits mode hides the page filter at {size:?}"
             );
+            let switch = keyed_rect(&runtime, "repo-files-views");
+            let refresh = keyed_rect(&runtime, "repo-commits-refresh");
+            let toolbar = keyed_rect(&runtime, "repo-commits-toolbar");
+            assert!(
+                (refresh[1] - switch[1]).abs() <= 4.0
+                    && refresh[1] + refresh[3] <= toolbar[1] + 1.0,
+                "History refresh lives on the sub-view row above the search at {size:?}: {refresh:?} vs {switch:?}/{toolbar:?}"
+            );
             assert!(
                 runtime.find("repo-commits-end").is_some(),
                 "the bounded fixture history reports its end at {size:?}"
@@ -18742,6 +18739,14 @@ mod tests {
                 runtime.find("search").is_none(),
                 "branches mode hides the page filter at {size:?}"
             );
+            let switch = keyed_rect(&runtime, "repo-files-views");
+            let refresh = keyed_rect(&runtime, "repo-branches-refresh");
+            let toolbar = keyed_rect(&runtime, "repo-branches-toolbar");
+            assert!(
+                (refresh[1] - switch[1]).abs() <= 4.0
+                    && refresh[1] + refresh[3] <= toolbar[1] + 1.0,
+                "Refs refresh lives on the sub-view row above the search at {size:?}: {refresh:?} vs {switch:?}/{toolbar:?}"
+            );
             assert!(text_in_keyed_row(&runtime, "default", "repo-branch-main"));
 
             let card = keyed_rect(&runtime, "repo-branches");
@@ -18806,8 +18811,10 @@ mod tests {
         press(&mut runtime, command_shift_key('f'));
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+        // The retired Overview chord does nothing.
         press(&mut runtime, command_shift_key('o'));
-        assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
     }
 
     #[test]
@@ -18821,7 +18828,6 @@ mod tests {
         for key in [
             "topbar-title",
             "repo-mode-switch",
-            "repo-mode-overview",
             "repo-mode-files",
             "repo-mode-prs",
             "repo-new-pr",
@@ -18908,54 +18914,36 @@ mod tests {
     }
 
     #[test]
-    fn repository_overview_renders_content_loading_empty_and_error() {
+    fn repository_readme_landing_renders_content_loading_empty_and_error() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::repositories, size);
-            for key in [
-                "repo-overview-default-branch",
-                "repo-overview-latest-run-value",
-                "repo-overview-readme",
-                "repo-overview-readme-body",
-                "repo-overview-prs",
-                "repo-overview-pr-31915",
-                "repo-overview-readiness-31915",
-                "repo-overview-prs-queue",
-            ] {
+            let runtime = render_sized(fixtures::repositories, size);
+            for key in ["repo-explorer-preview", "repo-readme", "repo-readme-body"] {
                 assert!(
                     runtime.find(key).is_some(),
-                    "Overview content renders {key} at {size:?}"
+                    "the README landing renders {key} at {size:?}"
                 );
             }
-            for text in ["#31915", "Marta Kovač", "Mergeable"] {
-                assert!(
-                    text_in_keyed_row(&runtime, text, "repo-overview-pr-31915"),
-                    "the Open pull requests card shows {text} at {size:?}"
-                );
-            }
+            let repo = runtime.state.selected_repo_ref().expect("selected repo");
+            assert!(
+                runtime
+                    .state
+                    .repo_explorer(repo)
+                    .is_some_and(|explorer| explorer.selected.is_none()),
+                "the landing state has no selected file or folder at {size:?}"
+            );
             assert!(
                 runtime.find("search").is_none(),
-                "the repository Overview has no page-wide filter at {size:?}"
+                "the Files browser has no page-wide filter at {size:?}"
             );
-
-            let (x, y) = runtime
-                .find("repo-overview-pr-31915")
-                .expect("Overview open pull request");
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                runtime.state.repo_mode,
-                state::RepoMode::PullRequests,
-                "clicking an Overview pull request opens the repository PR detail at {size:?}"
+            assert!(
+                runtime.find("repo-mode-overview").is_none(),
+                "the removed Overview mode has no topbar control at {size:?}"
             );
-            assert!(runtime.state.selected_pr.is_some());
-            assert!(runtime.find("pr-detail").is_some());
         }
 
         let mut loading_state = State::init();
         fixtures::repositories(&mut loading_state);
-        loading_state.repo_overview.clear();
-        loading_state.sync.in_flight = 1;
+        loading_state.repo_readme.clear();
         let mut loading = Runtime::new(
             loading_state,
             ui::view,
@@ -18964,125 +18952,109 @@ mod tests {
         );
         loading.on_key = Some(ui::on_key);
         loading.frame(0.0);
-        assert!(loading.find("repo-overview-readme-loading").is_some());
-        assert!(
-            loading.find("repo-overview-prs-syncing").is_some(),
-            "the cached PR card shows that a snapshot refresh is in flight"
-        );
+        assert!(loading.find("repo-readme-loading").is_some());
         assert!(
             loading.state.shared.drain().is_empty(),
             "render shows the loading state without starting a worker"
         );
 
-        let empty = render_sized(fixtures::repository_overview_empty, (1040.0, 680.0));
-        assert!(empty.find("repo-overview-readme-empty").is_some());
-        assert!(empty.find("repo-overview-prs-empty").is_some());
-        assert!(
-            empty.find("repo-overview-prs-queue").is_some(),
-            "the queue stays reachable when there are no open pull requests"
-        );
+        let empty = render_sized(fixtures::repository_readme_empty, (1040.0, 680.0));
+        assert!(empty.find("repo-readme-empty").is_some());
+        assert!(empty.find("repo-readme-body").is_none());
 
-        let error = render_sized(fixtures::repository_overview_error, (1040.0, 680.0));
-        assert!(error.find("repo-overview-readme-error").is_some());
-        assert!(error.find("repo-overview-readme-retry").is_some());
+        let error = render_sized(fixtures::repository_readme_error, (1040.0, 680.0));
+        assert!(error.find("repo-readme-error").is_some());
+        assert!(error.find("repo-readme-retry").is_some());
     }
 
     #[test]
-    fn repository_overview_cards_open_pipeline_and_default_branch_files() {
+    fn repository_readme_landing_yields_to_selection_and_returns() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repositories, size);
-            click(&mut runtime, "repo-overview-latest-run");
+            assert!(runtime.find("repo-readme-body").is_some(), "{size:?}");
+
+            click(&mut runtime, "repo-explorer-folder-/docs");
             assert_eq!(
-                runtime.state.screen,
-                Screen::Pipelines,
-                "the latest pipeline card opens Pipelines at {size:?}"
+                runtime
+                    .state
+                    .repo_explorer(runtime.state.selected_repo_ref().expect("repo"))
+                    .and_then(|explorer| explorer.selected.as_deref()),
+                Some("/docs"),
+                "selecting a folder replaces the README landing at {size:?}"
             );
             assert!(
-                runtime.state.run_view.is_some(),
-                "the latest pipeline card opens its run at {size:?}"
+                runtime.find("repo-readme-body").is_none(),
+                "the README leaves the preview when a folder is selected at {size:?}"
             );
             assert!(
-                runtime.state.selected_pipeline_run.is_some(),
-                "the latest pipeline card selects the run at {size:?}"
+                runtime.find("repo-readme-open").is_some(),
+                "the preview header offers a way back to the README at {size:?}"
             );
 
-            let mut runtime = render_sized(fixtures::repositories, size);
-            let repo = runtime.state.selected_repo_ref().cloned().expect("repo");
-            runtime
-                .state
-                .ensure_repo_explorer(&repo)
-                .set_reference(Some(crate::explorer::RepoRef::new(
-                    crate::explorer::RepoRefKind::Branch,
-                    "release/old",
-                )));
-            click(&mut runtime, "repo-overview-default-branch");
-            assert_eq!(
-                runtime.state.repo_mode,
-                state::RepoMode::Files,
-                "the default branch card opens Files at {size:?}"
+            click(&mut runtime, "repo-readme-open");
+            assert!(
+                runtime.find("repo-readme-body").is_some(),
+                "the README action restores the landing preview at {size:?}"
             );
-            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
             assert_eq!(
-                explorer
-                    .reference
-                    .as_ref()
-                    .map(|reference| (reference.kind, reference.name.as_str())),
-                Some((
-                    crate::explorer::RepoRefKind::Branch,
-                    repo.default_branch.as_str()
-                )),
-                "the default branch card ignores the previously browsed ref at {size:?}"
+                runtime
+                    .state
+                    .repo_explorer(runtime.state.selected_repo_ref().expect("repo"))
+                    .and_then(|explorer| explorer.selected.as_deref()),
+                None,
+                "the README action clears the selected row at {size:?}"
             );
-            assert!(runtime.find("repo-explorer").is_some(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "returning to the README starts no worker at {size:?}"
+            );
         }
     }
 
     #[test]
-    fn repository_overview_stacks_pull_requests_above_the_readme() {
+    fn repository_readme_fills_the_preview_pane() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::repositories, size);
-            let page = keyed_rect(&runtime, "repo-overview");
-            let prs = keyed_rect(&runtime, "repo-overview-prs");
-            let readme = keyed_rect(&runtime, "repo-overview-readme");
-            let readme_body = keyed_rect(&runtime, "repo-overview-readme-body");
-
-            for (key, rect) in [
-                ("repo-overview-prs", prs),
-                ("repo-overview-readme", readme),
-                ("repo-overview-readme-body", readme_body),
-            ] {
-                assert!(
-                    rect[0] >= page[0] - 1.0
-                        && rect[0] + rect[2] <= page[0] + page[2] + 1.0
-                        && rect[0] >= 0.0
-                        && rect[0] + rect[2] <= size.0,
-                    "{key} stays inside the Overview column at {size:?}: {rect:?} vs {page:?}"
-                );
-            }
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let tree = keyed_rect(&runtime, "repo-explorer-tree");
+            let preview = keyed_rect(&runtime, "repo-explorer-preview");
+            let readme = keyed_rect(&runtime, "repo-readme");
+            let body = keyed_rect(&runtime, "repo-readme-body");
 
             assert!(
-                (prs[0] - readme[0]).abs() <= 1.0,
-                "the two sections share one column at {size:?}: {prs:?} vs {readme:?}"
+                tree[0] < preview[0],
+                "the tree sits left of the README preview at {size:?}: {tree:?} vs {preview:?}"
             );
             assert!(
-                (prs[2] - readme[2]).abs() <= 1.0,
-                "the stacked sections have one width at {size:?}: {prs:?} vs {readme:?}"
+                (tree[3] - preview[3]).abs() <= 1.0,
+                "tree and preview share one row at {size:?}: {tree:?} vs {preview:?}"
             );
             assert!(
-                (prs[2] - page[2]).abs() <= 1.0 && (readme[2] - page[2]).abs() <= 1.0,
-                "both sections fill the Overview column at {size:?}: {prs:?}/{readme:?} vs {page:?}"
+                readme[0] >= preview[0] - 1.0
+                    && readme[0] + readme[2] <= preview[0] + preview[2] + 1.0
+                    && readme[1] >= preview[1] - 1.0
+                    && readme[1] + readme[3] <= preview[1] + preview[3] + 1.0,
+                "the README header stays inside the preview pane at {size:?}: {readme:?} vs {preview:?}"
             );
             assert!(
-                prs[1] + prs[3] <= readme[1] + 1.0,
-                "Open pull requests sits above the README at {size:?}: {prs:?} vs {readme:?}"
+                body[0] >= preview[0] - 1.0 && body[0] + body[2] <= preview[0] + preview[2] + 1.0,
+                "README prose stays inside the preview width at {size:?}: {body:?} vs {preview:?}"
             );
             assert!(
-                page[2] <= 841.0,
-                "the column stays at a readable width instead of stretching across a wide window at {size:?}: {page:?}"
+                (readme[2] - preview[2]).abs() <= 1.0,
+                "the README header fills the preview width at {size:?}: {readme:?} vs {preview:?}"
             );
             assert!(
-                readme_body[2] <= readme[2] - 31.0,
-                "README prose respects the card padding instead of overflowing it at {size:?}: {readme_body:?} vs {readme:?}"
+                body[2] > 100.0 && body[3] > 40.0,
+                "README prose keeps a readable size at {size:?}: {body:?}"
+            );
+            assert!(
+                body[0] + body[2] <= preview[0] + preview[2],
+                "README prose respects the preview padding at {size:?}: {body:?} vs {preview:?}"
+            );
+            assert!(
+                preview[0] >= card[0] && preview[0] + preview[2] <= card[0] + card[2] + 1.0,
+                "the preview stays inside the Files card at {size:?}: {preview:?} vs {card:?}"
             );
         }
     }
@@ -19097,8 +19069,6 @@ mod tests {
                 "repo-explorer-ref-toggle",
                 "repo-explorer-search",
                 "repo-search-scope",
-                "repo-explorer-count",
-                "repo-explorer-refresh",
             ] {
                 let rect = keyed_rect(&runtime, key);
                 assert!(
@@ -19110,6 +19080,23 @@ mod tests {
                 );
             }
             assert!(
+                runtime.find("repo-explorer-count").is_none(),
+                "the search row no longer duplicates the visible item count at {size:?}"
+            );
+            let switch = keyed_rect(&runtime, "repo-files-views");
+            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
+            assert!(
+                refresh[0] >= card[0]
+                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
+                    && refresh[1] >= card[1] - 1.0
+                    && refresh[1] + refresh[3] <= tree[1],
+                "Browse refresh stays above the tree at {size:?}: {refresh:?} vs {tree:?}"
+            );
+            assert!(
+                (refresh[1] - switch[1]).abs() <= 4.0,
+                "Browse refresh shares the sub-view row at {size:?}: {refresh:?} vs {switch:?}"
+            );
+            assert!(
                 runtime.find("repo-detail-tabs").is_none(),
                 "the picker no longer lives in a repository tab row at {size:?}"
             );
@@ -19118,6 +19105,106 @@ mod tests {
             assert!(runtime.find("repo-explorer-ref-picker").is_some());
             press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(runtime.find("repo-explorer-ref-picker").is_none());
+        }
+    }
+
+    #[test]
+    fn repository_source_bar_fits_the_card_with_a_long_branch_and_both_scopes() {
+        let long_branch = "feature/proj-41851-catalog-pricing-and-availability-rewrite";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Names scope: the shared source bar keeps the ref and search inside the card with no
+            // wrapped row. The item count and refresh are gone from this row.
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            runtime.update(|state, _| {
+                state.select_repo_explorer_ref(
+                    &repo,
+                    crate::explorer::RepoRefKind::Branch,
+                    long_branch,
+                )
+            });
+            runtime.frame(0.0);
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let tree = keyed_rect(&runtime, "repo-explorer-tree");
+            let bar = keyed_rect(&runtime, "repo-files-source-bar");
+            let ref_rect = keyed_rect(&runtime, "repo-explorer-ref-toggle");
+            let search = keyed_rect(&runtime, "repo-explorer-search");
+            assert!(
+                ref_rect[0] >= bar[0] - 1.0
+                    && ref_rect[0] + ref_rect[2] <= search[0] + 1.0
+                    && search[0] + search[2] <= bar[0] + bar[2] + 1.0,
+                "ref and search share one source bar at {size:?}: {ref_rect:?}/{search:?} vs {bar:?}"
+            );
+            assert!(
+                (ref_rect[1] - search[1]).abs() <= 2.0,
+                "the source bar stays one row with a long branch at {size:?}: {ref_rect:?}/{search:?}"
+            );
+            assert!(
+                search[2] >= 120.0,
+                "the search keeps a real minimum width at {size:?}: {search:?}"
+            );
+            for (key, rect) in [("source bar", bar), ("ref", ref_rect), ("search", search)] {
+                assert!(
+                    rect[0] >= card[0] - 1.0
+                        && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                        && rect[1] >= card[1] - 1.0
+                        && rect[1] + rect[3] <= tree[1] + 1.0,
+                    "{key} stays inside the toolbar above the tree at {size:?}: {rect:?} vs {card:?}/{tree:?}"
+                );
+            }
+            assert!(
+                runtime.find("repo-explorer-count").is_none(),
+                "the search row has no item count at {size:?}"
+            );
+            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
+            assert!(
+                refresh[0] >= card[0] - 1.0
+                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
+                    && refresh[1] >= card[1] - 1.0
+                    && refresh[1] + refresh[3] <= bar[1] + 1.0,
+                "refresh stays on the control row above the source bar at {size:?}: {refresh:?} vs {bar:?}"
+            );
+
+            // Code scope: the same source bar carries the code search without its old count.
+            let mut runtime = render_sized(fixtures::repository_code_search, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            runtime.update(|state, _| {
+                state.select_repo_explorer_ref(
+                    &repo,
+                    crate::explorer::RepoRefKind::Branch,
+                    long_branch,
+                )
+            });
+            runtime.frame(0.0);
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let results = keyed_rect(&runtime, "repo-code-results");
+            let bar = keyed_rect(&runtime, "repo-files-source-bar");
+            let search = keyed_rect(&runtime, "repo-code-search-input");
+            assert!(
+                search[0] >= bar[0] - 1.0 && search[0] + search[2] <= bar[0] + bar[2] + 1.0,
+                "the code search sits inside the shared source bar at {size:?}: {search:?} vs {bar:?}"
+            );
+            for (key, rect) in [("source bar", bar), ("code search", search)] {
+                assert!(
+                    rect[0] >= card[0] - 1.0
+                        && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                        && rect[1] >= card[1] - 1.0
+                        && rect[1] + rect[3] <= results[1] + 1.0,
+                    "{key} stays inside the toolbar above the results at {size:?}: {rect:?} vs {card:?}/{results:?}"
+                );
+            }
+            assert!(
+                runtime.find("repo-code-count").is_none(),
+                "the code search row has no result count at {size:?}"
+            );
+            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
+            assert!(
+                refresh[0] >= card[0] - 1.0
+                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
+                    && refresh[1] >= card[1] - 1.0
+                    && refresh[1] + refresh[3] <= bar[1] + 1.0,
+                "refresh stays on the control row above the source bar at {size:?}: {refresh:?} vs {bar:?}"
+            );
         }
     }
 
@@ -19140,12 +19227,7 @@ mod tests {
 
             let card = keyed_rect(&runtime, "repo-explorer");
             let results = keyed_rect(&runtime, "repo-code-results");
-            for key in [
-                "repo-search-scope",
-                "repo-code-search-input",
-                "repo-code-count",
-                "repo-explorer-refresh",
-            ] {
+            for key in ["repo-search-scope", "repo-code-search-input"] {
                 let rect = keyed_rect(&runtime, key);
                 assert!(
                     rect[0] >= card[0] - 1.0
@@ -19155,6 +19237,18 @@ mod tests {
                     "{key} belongs to the Files toolbar above the results at {size:?}: {rect:?} vs {card:?}/{results:?}"
                 );
             }
+            assert!(
+                runtime.find("repo-code-count").is_none(),
+                "the search row no longer duplicates the code result count at {size:?}"
+            );
+            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
+            assert!(
+                refresh[0] >= card[0] - 1.0
+                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
+                    && refresh[1] >= card[1] - 1.0
+                    && refresh[1] + refresh[3] <= results[1] + 1.0,
+                "refresh stays above the code results at {size:?}: {refresh:?} vs {results:?}"
+            );
             assert!(
                 results[0] >= card[0] - 1.0 && results[0] + results[2] <= card[0] + card[2] + 1.0,
                 "the results pane fits the card at {size:?}: {results:?} vs {card:?}"
@@ -23346,8 +23440,8 @@ PROJ-41851 / #31915 / @Marta Kovač. PROJ-99999 stays plain."
                     },
                 );
                 if let Some(repo) = state.selected_repo_ref().cloned()
-                    && let Some(overview) = state.repo_overview.get_mut(&repo.key())
-                    && let Some(readme) = overview.readme.as_mut()
+                    && let Some(readme_state) = state.repo_readme.get_mut(&repo.key())
+                    && let Some(readme) = readme_state.readme.as_mut()
                 {
                     readme.content = "# Catalog\n\nDocs: [runbook](https://example.com/readme). \
 Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
@@ -23355,7 +23449,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 }
             });
             settle(&mut runtime);
-            let body = "repo-overview-readme-body";
+            let body = "repo-readme-body";
             assert!(runtime.find(body).is_some(), "{size:?}");
             assert_eq!(
                 keyed_prefix_elements(&runtime, &format!("{body}-jira-PROJ-41851")).len(),

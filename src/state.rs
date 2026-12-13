@@ -94,11 +94,11 @@ const PR_FILTER_PRESETS_PREF: &str = "pr_filter_presets";
 const PIPELINE_RECENT_RUN_SECS: i64 = 24 * 60 * 60;
 /// Cached branch lists are a fetched detail, not workspace state, so they live in the cache table.
 const BRANCH_CACHE_TTL_SECS: i64 = 600;
-/// The repository Overview reuses its in-memory README for this long before a background
+/// The repository README reuses its in-memory result for this long before a background
 /// revalidation. The data is read-only and bounded; stale values stay visible while loading.
-const REPO_OVERVIEW_TTL: Duration = Duration::from_secs(300);
-/// At most this many repository Overview READMEs are retained, evicting the least recently loaded.
-const REPO_OVERVIEW_CACHE: usize = 24;
+const REPO_README_TTL: Duration = Duration::from_secs(300);
+/// At most this many repository READMEs are retained, evicting the least recently loaded.
+const REPO_README_CACHE: usize = 24;
 /// ReleaseTracker list rows are cheap but not free; refresh them in the background after this.
 const RELEASE_LIST_TTL_SECS: i64 = 120;
 /// Release detail gathers delivery evidence on the server, so keep it longer.
@@ -182,34 +182,34 @@ pub enum Screen {
 
 /// The repository detail's topbar mode. A repository workspace has one content surface at a time;
 /// the topbar switch replaces the old in-content tab row. Commits and branches are sub-views of
-/// Files (see [`RepoFilesView`]), so the topbar keeps exactly three peer modes.
+/// Files (see [`RepoFilesView`]), so the topbar keeps exactly two peer modes.
+///
+/// Files is the default: selecting a repository opens its Browse workspace with the repository
+/// README as the landing preview. Older sessions stored separate Overview, Commits and Branches
+/// topbar modes; all of them now deserialize to Files (with Browse restoring the sub-view).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoMode {
-    /// Older sessions stored the command history and refs as topbar modes; both are Files now.
-    #[serde(alias = "commits", alias = "branches")]
+    #[default]
+    #[serde(alias = "overview", alias = "commits", alias = "branches")]
     Files,
     PullRequests,
-    #[default]
-    Overview,
 }
 
 impl RepoMode {
-    pub const ALL: [RepoMode; 3] = [RepoMode::Overview, RepoMode::Files, RepoMode::PullRequests];
+    pub const ALL: [RepoMode; 2] = [RepoMode::Files, RepoMode::PullRequests];
 
     pub fn label(self) -> &'static str {
         match self {
             RepoMode::Files => "Files",
             RepoMode::PullRequests => "Pull requests",
-            RepoMode::Overview => "Overview",
         }
     }
 
     pub fn help(self) -> &'static str {
         match self {
-            RepoMode::Files => "Browse files, commit history, branches and tags",
+            RepoMode::Files => "Browse files, README, commit history, branches and tags",
             RepoMode::PullRequests => "Show the repository pull-request queue",
-            RepoMode::Overview => "Repository README, open pull requests and pipeline status",
         }
     }
 
@@ -218,7 +218,6 @@ impl RepoMode {
         match self {
             RepoMode::Files => "mod+shift+f",
             RepoMode::PullRequests => "mod+shift+p",
-            RepoMode::Overview => "mod+shift+o",
         }
     }
 
@@ -226,7 +225,6 @@ impl RepoMode {
         match self {
             RepoMode::Files => "repo-mode-files",
             RepoMode::PullRequests => "repo-mode-prs",
-            RepoMode::Overview => "repo-mode-overview",
         }
     }
 }
@@ -2531,11 +2529,11 @@ pub struct PrComments {
     pub me_unique: Option<String>,
 }
 
-/// The repository Overview's bounded, read-only README result. It is loaded by an explicit
-/// repository action or the poll fallback, never by render. Stale data stays visible while a
-/// refresh runs; the open pull-request list is read from the cached snapshot instead.
+/// The repository README's bounded, read-only result. Browse renders it as the landing preview
+/// when no file or folder is selected. It is loaded by repository/mode actions or the poll
+/// fallback, never by render. Stale data stays visible while a refresh runs.
 #[derive(Clone, Debug, Default)]
-pub struct RepoOverviewState {
+pub struct RepoReadmeState {
     pub key: String,
     pub request: u64,
     pub loading: bool,
@@ -2544,7 +2542,7 @@ pub struct RepoOverviewState {
     pub loaded_at: Option<Instant>,
 }
 
-impl RepoOverviewState {
+impl RepoReadmeState {
     fn fresh(&self, ttl: Duration) -> bool {
         self.loaded_at.is_some_and(|loaded| loaded.elapsed() < ttl)
     }
@@ -3701,7 +3699,7 @@ pub enum Msg {
         key: String,
         result: Result<Vec<String>, String>,
     },
-    RepoOverview {
+    RepoReadme {
         key: String,
         request: u64,
         readme: Result<Option<RepoReadme>, String>,
@@ -4028,15 +4026,15 @@ pub struct State {
     /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
     /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
     pub repo_branch_lists: HashMap<String, RepoBranchesState>,
-    /// The repository detail's current topbar mode: Overview, Files or Pull requests.
+    /// The repository detail's current topbar mode: Files or Pull requests.
     pub repo_mode: RepoMode,
     /// The active Files sub-view (Browse/History/Refs). It survives repository switches and is
     /// part of the session and browser history.
     pub repo_files_view: RepoFilesView,
     /// The in-field search scope menu (`Names`/`Code`). Transient.
     pub repo_search_scope_open: bool,
-    /// Bounded read-only Overview data, keyed by `Repo::key()`. Memory only.
-    pub repo_overview: HashMap<String, RepoOverviewState>,
+    /// Bounded read-only README data for the Browse landing preview, keyed by `Repo::key()`.
+    pub repo_readme: HashMap<String, RepoReadmeState>,
     /// The topbar `⋯` repository actions popover. Transient.
     pub repo_actions_menu: bool,
     pub repo_pr_filter: RepoPrFilter,
@@ -4223,7 +4221,7 @@ pub struct State {
     pr_create_seq: u64,
     pr_create_reviewer_seq: u64,
     pr_create_template_seq: u64,
-    repo_overview_seq: u64,
+    repo_readme_seq: u64,
     pr_reviewer_lookup_seq: u64,
     pr_reviewer_change_seq: u64,
     /// The URL currently in the Settings text field.
@@ -4705,10 +4703,10 @@ impl State {
             repo_commits: HashMap::new(),
             repo_code_search: HashMap::new(),
             repo_branch_lists: HashMap::new(),
-            repo_mode: RepoMode::Overview,
+            repo_mode: RepoMode::Files,
             repo_files_view: RepoFilesView::Browse,
             repo_search_scope_open: false,
-            repo_overview: HashMap::new(),
+            repo_readme: HashMap::new(),
             repo_actions_menu: false,
             repo_pr_filter: RepoPrFilter::Open,
             repo_pr_history: RepoPrHistory::default(),
@@ -4835,7 +4833,7 @@ impl State {
             pr_create_seq: 0,
             pr_create_reviewer_seq: 0,
             pr_create_template_seq: 0,
-            repo_overview_seq: 0,
+            repo_readme_seq: 0,
             pr_reviewer_lookup_seq: 0,
             pr_reviewer_change_seq: 0,
             release_tracker_url: TextEdit::new(release_tracker_url),
@@ -4997,7 +4995,7 @@ impl State {
         self.repo_mode = session.repo_mode.unwrap_or(match session.repo_pr_list {
             Some(true) => RepoMode::PullRequests,
             Some(false) => RepoMode::Files,
-            None => RepoMode::Overview,
+            None => RepoMode::Files,
         });
         // Older payloads predate the Files sub-views; they open Browse.
         self.repo_files_view = session.repo_files_view.unwrap_or_default();
@@ -5381,8 +5379,9 @@ impl State {
                 self.load_release_detail(&version, false);
             }
         }
-        // Restoring a repository location also resumes that mode's read: the README/PR cards for
-        // Overview, the saved search walk for Files. The mode setters never record history.
+        // Restoring a repository location also resumes that mode's read: the README and saved
+        // search walk for Files, the queue for Pull requests. The mode setters never record
+        // history.
         if self.screen == Screen::Repositories
             && self.selected_repo.is_some()
             && self.selected_pr.is_none()
@@ -5390,7 +5389,6 @@ impl State {
             match self.repo_mode {
                 RepoMode::Files => self.show_repo_files(),
                 RepoMode::PullRequests => self.show_repo_pull_requests(),
-                RepoMode::Overview => self.show_repo_overview(),
             }
         }
         self.request_current_context_focus();
@@ -8842,7 +8840,7 @@ impl State {
         self.pipeline_project = None;
         self.selected_repo = None;
         self.reset_repo_pr_history();
-        self.repo_mode = RepoMode::Overview;
+        self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
@@ -8865,7 +8863,7 @@ impl State {
         self.pipeline_project = None;
         self.selected_repo = None;
         self.reset_repo_pr_history();
-        self.repo_mode = RepoMode::Overview;
+        self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
@@ -14627,7 +14625,7 @@ impl State {
         self.repo_commits.clear();
         self.repo_code_search.clear();
         self.repo_branch_lists.clear();
-        self.repo_overview.clear();
+        self.repo_readme.clear();
         self.expanded_projects.clear();
         self.jira_issues.clear();
         self.jira_loading.clear();
@@ -14642,7 +14640,7 @@ impl State {
         self.selected_pr = None;
         self.selected_repo = None;
         self.reset_repo_pr_history();
-        self.repo_mode = RepoMode::Overview;
+        self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
@@ -15637,7 +15635,7 @@ impl State {
             .retain(|key, _| !key.starts_with(&format!("{org_url}|")));
         self.repo_explorer
             .retain(|key, _| !key.starts_with(&format!("{org_url}|")));
-        self.repo_overview
+        self.repo_readme
             .retain(|key, _| !key.starts_with(&format!("{org_url}|")));
         self.favorites.retain(|f| f.org_url != org_url);
         self.recents.retain(|r| r.org_url != org_url);
@@ -15645,7 +15643,7 @@ impl State {
             .retain(|key, _| !key.starts_with(&format!("{org_url}|")));
         self.selected_repo = None;
         self.reset_repo_pr_history();
-        self.repo_mode = RepoMode::Overview;
+        self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
@@ -15703,10 +15701,11 @@ impl State {
         } else {
             self.refresh_all();
             if self.screen == Screen::Repositories
-                && self.repo_mode == RepoMode::Overview
+                && self.repo_mode == RepoMode::Files
+                && self.repo_files_view == RepoFilesView::Browse
                 && self.selected_pr.is_none()
             {
-                self.reload_repo_overview();
+                self.reload_repo_readme();
             }
         }
     }
@@ -15947,12 +15946,12 @@ impl State {
                 .map(|id| format!("{org_url}|{project}|{id}"));
             if let Some(repo_key) = &repo_key {
                 self.repo_explorer.remove(repo_key);
-                self.repo_overview.remove(repo_key);
+                self.repo_readme.remove(repo_key);
                 self.repo_code_search.remove(repo_key);
             }
             if self.selected_repo.as_deref() == repo_key.as_deref() {
                 self.selected_repo = None;
-                self.repo_mode = RepoMode::Overview;
+                self.repo_mode = RepoMode::Files;
                 self.repo_actions_menu = false;
                 self.repo_search_scope_open = false;
                 self.selected_pr = None;
@@ -15990,15 +15989,14 @@ impl State {
         let prefix = format!("{org_url}|{project}|");
         self.repo_explorer
             .retain(|key, _| !key.starts_with(&prefix));
-        self.repo_overview
-            .retain(|key, _| !key.starts_with(&prefix));
+        self.repo_readme.retain(|key, _| !key.starts_with(&prefix));
         if self
             .selected_repo
             .as_deref()
             .is_some_and(|key| key.starts_with(&prefix))
         {
             self.selected_repo = None;
-            self.repo_mode = RepoMode::Overview;
+            self.repo_mode = RepoMode::Files;
             self.repo_actions_menu = false;
             self.repo_search_scope_open = false;
         }
@@ -16119,7 +16117,8 @@ impl State {
             state.cancel_search();
             state.find.reset();
         }
-        self.repo_mode = RepoMode::Overview;
+        self.repo_mode = RepoMode::Files;
+        self.repo_files_view = RepoFilesView::Browse;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.selected_pr = None;
@@ -16134,7 +16133,7 @@ impl State {
         self.selected_repo = Some(key);
         self.touch_recent("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
         self.load_repo_explorer(repo);
-        self.load_repo_overview(repo, false);
+        self.load_repo_readme(repo, false);
         self.request_focus(FocusTarget::RepositoryDetail);
     }
 
@@ -16177,7 +16176,6 @@ impl State {
         match mode {
             RepoMode::Files => self.show_repo_files(),
             RepoMode::PullRequests => self.show_repo_pull_requests(),
-            RepoMode::Overview => self.show_repo_overview(),
         }
     }
 
@@ -16215,7 +16213,8 @@ impl State {
     }
 
     /// Show the Files workspace and resume whatever sub-view was last active. Browse only resumes
-    /// the saved tree search; History and Refs enter through their existing explicit loads.
+    /// the saved tree search; History and Refs enter through their existing explicit loads. The
+    /// repository README loads on Browse entry so the landing preview is ready.
     pub fn show_repo_files(&mut self) {
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
@@ -16231,6 +16230,7 @@ impl State {
             RepoFilesView::Browse => {
                 if let Some(repo) = self.selected_repo_ref().cloned() {
                     self.update_repo_explorer_search(&repo);
+                    self.load_repo_readme(&repo, false);
                 }
             }
             RepoFilesView::History => self.show_repo_history(),
@@ -16238,32 +16238,18 @@ impl State {
         }
     }
 
-    /// Open Files at the repository's default branch, ignoring whichever ref the explorer was
-    /// browsing last. Used by the Overview's default-branch card so the link has a predictable
-    /// destination.
-    pub fn show_repo_default_branch_files(&mut self) {
-        if let Some(repo) = self.selected_repo_ref().cloned()
-            && !repo.default_branch.trim().is_empty()
-        {
-            self.select_repo_explorer_ref(&repo, RepoRefKind::Branch, repo.default_branch.trim());
+    /// Clear the selected tree row so Browse shows the repository README landing preview again.
+    /// The tree, expanded folders and cached files stay exactly as they were.
+    pub fn show_repo_readme_preview(&mut self) {
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return;
+        };
+        if let Some(state) = self.repo_explorer.get_mut(&repo.key()) {
+            state.selected = None;
+            state.find.reset();
+            state.clear_image();
         }
-        self.set_repo_files_view(RepoFilesView::Browse);
-    }
-
-    /// Show the bounded README/recent-commit Overview. The load is a state action; render only
-    /// reads the cached result (or its loading/empty/error state).
-    pub fn show_repo_overview(&mut self) {
-        self.repo_mode = RepoMode::Overview;
-        self.repo_actions_menu = false;
-        self.repo_search_scope_open = false;
-        if let Some(repo_key) = self.selected_repo.clone()
-            && let Some(state) = self.repo_explorer.get_mut(&repo_key)
-        {
-            state.cancel_search();
-        }
-        if let Some(repo) = self.selected_repo_ref().cloned() {
-            self.load_repo_overview(&repo, false);
-        }
+        self.load_repo_readme(&repo, false);
     }
 
     /// Leave repository detail and return to the repository list.
@@ -16277,7 +16263,7 @@ impl State {
         self.selected_repo = None;
         self.selected_pr = None;
         self.pr_detail = None;
-        self.repo_mode = RepoMode::Overview;
+        self.repo_mode = RepoMode::Files;
         self.reset_repo_pr_history();
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
@@ -16302,13 +16288,6 @@ impl State {
         }
         self.select_pr(pr);
         self.request_focus(FocusTarget::RepoPrDetail);
-    }
-
-    /// Open a cached pipeline run from another screen (the repository Overview) in the Pipelines
-    /// workspace. The run detail still loads through the normal worker path.
-    pub fn open_pipeline_run(&mut self, run: &PipelineRun) {
-        self.set_screen(Screen::Pipelines);
-        self.select_run(run);
     }
 
     pub fn load_repo_tags(&mut self, repo: &crate::model::Repo) {
@@ -16448,44 +16427,43 @@ impl State {
             .ok();
     }
 
-    /// The cached repository Overview, if it has been started. Rendering only reads this.
-    pub fn repo_overview(&self, repo: &crate::model::Repo) -> Option<&RepoOverviewState> {
-        self.repo_overview.get(&repo.key())
+    /// The cached repository README, if it has been started. Rendering only reads this.
+    pub fn repo_readme(&self, repo: &crate::model::Repo) -> Option<&RepoReadmeState> {
+        self.repo_readme.get(&repo.key())
     }
 
-    /// Load the repository Overview README variant from the default branch. Fresh data is reused;
-    /// stale data stays visible while a background refresh runs. This is called from
-    /// selection/mode actions and the poll fallback, never from render.
-    pub fn load_repo_overview(&mut self, repo: &crate::model::Repo, force: bool) {
+    /// Load the repository README variant from the default branch. Fresh data is reused; stale
+    /// data stays visible while a background refresh runs. This is called from selection/mode
+    /// actions and the poll fallback, never from render.
+    pub fn load_repo_readme(&mut self, repo: &crate::model::Repo, force: bool) {
         let key = repo.key();
-        if let Some(existing) = self.repo_overview.get(&key) {
+        if let Some(existing) = self.repo_readme.get(&key) {
             if existing.loading && !force {
                 return;
             }
-            if !force && existing.fresh(REPO_OVERVIEW_TTL) {
+            if !force && existing.fresh(REPO_README_TTL) {
                 return;
             }
         }
-        let previous = self.repo_overview.get(&key).cloned().unwrap_or_default();
+        let previous = self.repo_readme.get(&key).cloned().unwrap_or_default();
         let readme = previous.readme;
         let loaded_at = previous.loaded_at;
-        self.repo_overview_seq = self.repo_overview_seq.wrapping_add(1).max(1);
-        let request = self.repo_overview_seq;
-        if self.repo_overview.len() >= REPO_OVERVIEW_CACHE && !self.repo_overview.contains_key(&key)
-        {
+        self.repo_readme_seq = self.repo_readme_seq.wrapping_add(1).max(1);
+        let request = self.repo_readme_seq;
+        if self.repo_readme.len() >= REPO_README_CACHE && !self.repo_readme.contains_key(&key) {
             // Keep the map bounded across a long session. Evict the least recently loaded entry.
             let evict = self
-                .repo_overview
+                .repo_readme
                 .iter()
                 .min_by_key(|(_, state)| state.loaded_at)
                 .map(|(key, _)| key.clone());
             if let Some(evict) = evict {
-                self.repo_overview.remove(&evict);
+                self.repo_readme.remove(&evict);
             }
         }
-        self.repo_overview.insert(
+        self.repo_readme.insert(
             key.clone(),
-            RepoOverviewState {
+            RepoReadmeState {
                 key: key.clone(),
                 request,
                 loading: true,
@@ -16495,7 +16473,7 @@ impl State {
             },
         );
         let Some(backend) = self.backend.clone() else {
-            let state = self.repo_overview.entry(key).or_default();
+            let state = self.repo_readme.entry(key).or_default();
             state.loading = false;
             state.readme_error = Some("No Azure DevOps provider is available.".into());
             state.loaded_at = Some(Instant::now());
@@ -16510,12 +16488,12 @@ impl State {
         let shared = Arc::clone(&self.shared);
         let worker_key = key.clone();
         thread::Builder::new()
-            .name("devbridge-repo-overview".into())
+            .name("devbridge-repo-readme".into())
             .spawn(move || {
                 let readme = backend
                     .repo_readme(&org_url, &project, &repository, &default_branch)
                     .map_err(|err| err.message());
-                shared.post(Msg::RepoOverview {
+                shared.post(Msg::RepoReadme {
                     key: worker_key,
                     request,
                     readme,
@@ -16524,10 +16502,10 @@ impl State {
             .ok();
     }
 
-    /// Explicit reload from the Overview card or the overflow menu.
-    pub fn reload_repo_overview(&mut self) {
+    /// Explicit reload from the README landing preview or the overflow menu.
+    pub fn reload_repo_readme(&mut self) {
         if let Some(repo) = self.selected_repo_ref().cloned() {
-            self.load_repo_overview(&repo, true);
+            self.load_repo_readme(&repo, true);
         }
     }
 
@@ -16561,6 +16539,7 @@ impl State {
         self.load_repo_explorer_dir(repo, "/");
         if self.repo_mode == RepoMode::Files && self.repo_files_view == RepoFilesView::Browse {
             self.update_repo_explorer_search(repo);
+            self.load_repo_readme(repo, false);
         }
     }
 
@@ -20615,13 +20594,13 @@ impl State {
                 }
                 true
             }
-            Msg::RepoOverview {
+            Msg::RepoReadme {
                 key,
                 request,
                 readme,
             } => {
                 let Some(state) = self
-                    .repo_overview
+                    .repo_readme
                     .get_mut(&key)
                     .filter(|state| state.key == key && state.request == request)
                 else {
@@ -21500,13 +21479,15 @@ impl State {
                     self.load_repo_explorer(&repo);
                     loaded = true;
                 }
-                if self.repo_mode == RepoMode::Overview
+                if self.repo_mode == RepoMode::Files
+                    && self.repo_files_view == RepoFilesView::Browse
                     && self.selected_pr.is_none()
-                    && self.repo_overview.get(&key).is_none_or(|overview| {
-                        !overview.loading && !overview.fresh(REPO_OVERVIEW_TTL)
-                    })
+                    && self
+                        .repo_readme
+                        .get(&key)
+                        .is_none_or(|readme| !readme.loading && !readme.fresh(REPO_README_TTL))
                 {
-                    self.load_repo_overview(&repo, false);
+                    self.load_repo_readme(&repo, false);
                     loaded = true;
                 }
                 changed |= loaded;
@@ -21644,7 +21625,7 @@ fn validate_session(
         session.selected_repo = None;
     }
     if session.selected_repo.is_none() {
-        session.repo_mode = Some(RepoMode::Overview);
+        session.repo_mode = Some(RepoMode::Files);
         session.repo_pr_list = None;
     }
 
@@ -22988,6 +22969,44 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_repository_opens_files_browse_and_starts_the_readme() {
+        let mut state = State::init();
+        state.backend = None;
+        seed(&mut state);
+        let repo = state
+            .snapshot(&org().url, "Platform")
+            .expect("snapshot")
+            .repos
+            .first()
+            .cloned()
+            .expect("fixture repo");
+        state.repo_mode = RepoMode::PullRequests;
+        state.repo_files_view = RepoFilesView::History;
+
+        state.select_repo(&repo);
+
+        assert_eq!(state.repo_mode, RepoMode::Files);
+        assert_eq!(
+            state.repo_files_view,
+            RepoFilesView::Browse,
+            "opening a repository lands on Browse"
+        );
+        assert_eq!(state.selected_repo.as_deref(), Some(repo.key().as_str()));
+        assert!(
+            state
+                .repo_explorer(&repo)
+                .is_some_and(|explorer| explorer.selected.is_none()),
+            "the landing state has no selected row"
+        );
+        let readme = state.repo_readme(&repo).expect("README state");
+        assert!(
+            readme.readme_error.is_some(),
+            "the load is an explicit action; a missing provider reports without a worker"
+        );
+        assert!(!readme.loading);
+    }
+
+    #[test]
     fn repository_explorer_switching_repository_cancels_the_search_walk() {
         let mut state = State::init();
         state.backend = None;
@@ -23420,7 +23439,7 @@ mod tests {
         state.go_back();
         assert_eq!(state.screen, Screen::Dashboard);
         assert!(state.selected_pr.is_none());
-        assert_eq!(state.repo_mode, RepoMode::Overview);
+        assert_eq!(state.repo_mode, RepoMode::Files);
 
         let mut missing = State::init();
         crate::fixtures::dashboard(&mut missing);
@@ -23884,7 +23903,7 @@ mod tests {
             .repos[0]
             .clone();
 
-        // A removed/unknown topbar mode and sub-view degrade to Overview/Browse; everything else
+        // A removed/unknown topbar mode and sub-view degrade to Files/Browse; everything else
         // in the payload still loads.
         let payload = format!(
             r#"{{"screen":"repositories","selected_repo":"{}","repo_mode":"timeline","repo_files_view":"blame","pr_view":"review"}}"#,
@@ -23896,7 +23915,7 @@ mod tests {
         state.restore_session(unknown);
         assert_eq!(state.screen, Screen::Repositories);
         assert_eq!(state.selected_repo.as_deref(), Some(repo.key().as_str()));
-        assert_eq!(state.repo_mode, RepoMode::Overview);
+        assert_eq!(state.repo_mode, RepoMode::Files);
         assert_eq!(state.repo_files_view, RepoFilesView::Browse);
         assert_eq!(
             state.pr_view,
@@ -23912,6 +23931,10 @@ mod tests {
         let aliases: UiSession =
             serde_json::from_str(r#"{"repo_mode":"branches"}"#).expect("old mode");
         assert_eq!(aliases.repo_mode, Some(RepoMode::Files));
+        let old_overview: UiSession =
+            serde_json::from_str(r#"{"repo_mode":"overview"}"#).expect("old overview mode");
+        assert_eq!(old_overview.repo_mode, Some(RepoMode::Files));
+        assert_eq!(old_overview.repo_files_view, None);
         let known: UiSession =
             serde_json::from_str(r#"{"repo_mode":"files","repo_files_view":"history"}"#)
                 .expect("known values");
@@ -24393,20 +24416,20 @@ mod tests {
     }
 
     #[test]
-    fn repository_overview_applies_matching_readme() {
+    fn repository_readme_applies_matching_result() {
         let mut state = State::init();
         let repo = snapshot().repos[0].clone();
         let key = repo.key();
-        state.repo_overview.insert(
+        state.repo_readme.insert(
             key.clone(),
-            RepoOverviewState {
+            RepoReadmeState {
                 key: key.clone(),
                 request: 7,
                 loading: true,
-                ..RepoOverviewState::default()
+                ..RepoReadmeState::default()
             },
         );
-        assert!(state.apply(Msg::RepoOverview {
+        assert!(state.apply(Msg::RepoReadme {
             key: key.clone(),
             request: 7,
             readme: Ok(Some(RepoReadme {
@@ -24415,23 +24438,23 @@ mod tests {
                 truncated: false,
             })),
         }));
-        let overview = state.repo_overview.get(&key).expect("overview cache");
-        assert!(!overview.loading);
+        let readme = state.repo_readme.get(&key).expect("readme cache");
+        assert!(!readme.loading);
         assert_eq!(
-            overview.readme.as_ref().map(|readme| readme.path.as_str()),
+            readme.readme.as_ref().map(|readme| readme.path.as_str()),
             Some("/README.md")
         );
-        assert!(overview.readme_error.is_none());
-        assert!(overview.loaded_at.is_some());
+        assert!(readme.readme_error.is_none());
+        assert!(readme.loaded_at.is_some());
 
         // A stale reply from the previous request cannot replace the fresh result.
-        assert!(!state.apply(Msg::RepoOverview {
+        assert!(!state.apply(Msg::RepoReadme {
             key,
             request: 6,
             readme: Err("stale README failure".into()),
         }));
-        let overview = state.repo_overview.values().next().expect("overview cache");
-        assert!(overview.readme_error.is_none());
+        let readme = state.repo_readme.values().next().expect("readme cache");
+        assert!(readme.readme_error.is_none());
     }
 
     #[test]

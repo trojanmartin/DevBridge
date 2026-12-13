@@ -77,441 +77,10 @@ fn detail(
     let content = match s.repo_mode {
         RepoMode::Files => repo_files_card(s, k, repo, compact, viewport_height),
         RepoMode::PullRequests => repo_pr_workspace(s, k, repo, compact, layers),
-        RepoMode::Overview => repo_overview(s, k, repo, compact),
     };
     // The topbar owns the repository identity, mode switch and actions. There is deliberately no
     // second repository header row here; an opened PR keeps its own persistent shell tabs.
     col().w_full().gap(12.0).child(content)
-}
-
-/// Keep the single Overview column at a readable width on wide windows. The window minimum is
-/// narrower, so compact layouts still fill the available content width.
-const OVERVIEW_MAX_WIDTH: f32 = 840.0;
-
-/// The repository Overview: bounded README, cached open pull requests and the repository facts.
-/// The content sections form one vertical column at every width, with the open pull requests
-/// first and the README below. Every value here is a read of state; loading only starts from
-/// selection/mode actions or the poll fallback.
-fn repo_overview(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
-    col().w_full().items_center().child(
-        col()
-            .w_full()
-            .max_w(OVERVIEW_MAX_WIDTH)
-            .gap(12.0)
-            .key("repo-overview")
-            .child(repo_overview_stats(s, k, repo, compact))
-            .child(repo_overview_prs(s, k, repo))
-            .child(repo_overview_readme(s, k, repo)),
-    )
-}
-
-fn repo_overview_stats(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
-    let snapshot = s.snapshot(&repo.org_url, &repo.project);
-    let latest = snapshot.and_then(|snapshot| snapshot.latest_run_for_repo(&repo.name));
-    let branch = if repo.default_branch.trim().is_empty() {
-        "—".to_string()
-    } else {
-        repo.default_branch.clone()
-    };
-    let mut stats = row().w_full().gap(10.0).items_start();
-    if repo.default_branch.trim().is_empty() {
-        stats = stats.child(overview_stat(
-            k,
-            "Default branch",
-            &branch,
-            "No default branch cached",
-            Tone::Muted,
-            "repo-overview-default-branch",
-        ));
-    } else {
-        let detail = format!("Browse files on {branch}");
-        stats = stats.child(overview_stat_action(
-            k,
-            "Default branch",
-            &branch,
-            &detail,
-            Tone::Muted,
-            "repo-overview-default-branch",
-            "Browse files at the default branch",
-            |s: &mut State| s.show_repo_default_branch_files(),
-        ));
-    }
-    if let Some(run) = latest {
-        let (label, tone) = overview_run_state(run);
-        let when = run
-            .finish_time
-            .as_deref()
-            .or(run.start_time.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(run.queue_time.as_str());
-        let detail = format!(
-            "{} · #{} · {}",
-            run.pipeline_name,
-            run.build_number,
-            relative_time(when)
-        );
-        let target = run.clone();
-        stats = stats.child(overview_stat_action(
-            k,
-            "Latest pipeline",
-            label,
-            &detail,
-            tone,
-            "repo-overview-latest-run",
-            "Open this run in Pipelines",
-            move |s: &mut State| s.open_pipeline_run(&target),
-        ));
-    } else {
-        stats = stats.child(overview_stat(
-            k,
-            "Latest pipeline",
-            "No runs",
-            "No recent run for this repository",
-            Tone::Muted,
-            "repo-overview-latest-run",
-        ));
-    }
-    if compact { stats.flex_wrap() } else { stats }
-}
-
-fn overview_stat(k: &Kit, label: &str, value: &str, detail: &str, tone: Tone, key: &str) -> El {
-    card(k)
-        .key(key)
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(3.0)
-        .child(section_label(k, label))
-        .child(
-            text(value.to_string())
-                .key(format!("{key}-value"))
-                .font(k.text(ts(16.0, 600.0, 21.0)))
-                .color(tone_fg(k, tone))
-                .max_w(240.0)
-                .truncate()
-                .help(value.to_string()),
-        )
-        .child(
-            text(detail.to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .truncate()
-                .help(detail.to_string()),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn overview_stat_action(
-    k: &Kit,
-    label: &str,
-    value: &str,
-    detail: &str,
-    tone: Tone,
-    key: &str,
-    help: &str,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    k.interactive(
-        overview_stat(k, label, value, detail, tone, key)
-            .focusable(true)
-            .focus_fill(k.c.hover)
-            .no_focus_ring(),
-    )
-    .help(help)
-    .on_press(on_press)
-}
-
-fn overview_run_state(run: &crate::model::PipelineRun) -> (&'static str, Tone) {
-    if run.running() {
-        ("Running", Tone::Info)
-    } else if run.failed() {
-        ("Failed", Tone::Danger)
-    } else if run.succeeded() {
-        ("Succeeded", Tone::Success)
-    } else if run.result.trim().is_empty() {
-        ("Queued", Tone::Muted)
-    } else {
-        ("Completed", Tone::Muted)
-    }
-}
-
-fn repo_overview_readme(s: &State, k: &Kit, repo: &Repo) -> El {
-    let overview = s.repo_overview(repo);
-    let loading = overview.is_some_and(|overview| overview.loading);
-    let error = overview.and_then(|overview| overview.readme_error.as_deref());
-    let readme = overview.and_then(|overview| overview.readme.as_ref());
-    let found_none =
-        overview.is_some_and(|overview| !overview.loading && overview.readme.is_none());
-    let mut card = padded_card(k)
-        .w_full()
-        .gap(10.0)
-        .key("repo-overview-readme");
-    let mut header = row()
-        .w_full()
-        .gap(7.0)
-        .center_y()
-        .child(section_label(k, "README"))
-        .child(
-            text(repo.default_branch.clone())
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .max_w(160.0)
-                .truncate(),
-        );
-    if let Some(readme) = readme {
-        header = header.child(badge(k, readme.path.clone(), Tone::Muted));
-    }
-    if loading {
-        header = header.child(Spinner::new().size(11.0).build(k));
-    }
-    header = header.child(el().grow(1.0)).child(
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reload the repository README")
-            .on_press(|s: &mut State| s.reload_repo_overview())
-            .build(k)
-            .key("repo-overview-readme-refresh"),
-    );
-    card = card.child(header);
-
-    if overview.is_none() || (loading && readme.is_none()) {
-        return card.child(
-            row()
-                .key("repo-overview-readme-loading")
-                .gap(8.0)
-                .center_y()
-                .padding(8.0)
-                .child(Spinner::new().size(13.0).build(k))
-                .child(
-                    text("Finding the README at the default branch…")
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted),
-                ),
-        );
-    }
-    if let Some(error) = error {
-        card = card.child(
-            banner(
-                k,
-                Tone::Warning,
-                "README could not be loaded",
-                error,
-                Some(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.reload_repo_overview())
-                        .build(k)
-                        .key("repo-overview-readme-retry"),
-                ),
-            )
-            .key("repo-overview-readme-error"),
-        );
-    }
-    let Some(readme) = readme else {
-        if found_none && error.is_none() {
-            card = card.child(
-                compact_notice(
-                    k,
-                    "No README found",
-                    "Add README.md (or a README variant) at the default branch to see it here.",
-                )
-                .key("repo-overview-readme-empty"),
-            );
-        }
-        return card;
-    };
-    if readme.truncated {
-        card = card.child(
-            banner(
-                k,
-                Tone::Info,
-                "README preview truncated",
-                "Only the first part of a very large README is rendered.",
-                None,
-            )
-            .key("repo-overview-readme-truncated"),
-        );
-    }
-    let links = s.prose_links_for_repo(repo);
-    card.child(prose_selection(
-        crate::prose::styled(
-            k,
-            readme.content.clone(),
-            &links,
-            "repo-overview-readme-body",
-        )
-        .selectable(true)
-        .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
-            open_external(tx, url);
-        })
-        .build(k)
-        .w_full()
-        .key("repo-overview-readme-body"),
-    ))
-}
-
-fn repo_overview_prs(s: &State, k: &Kit, repo: &Repo) -> El {
-    let snapshot = s.snapshot(&repo.org_url, &repo.project);
-    let loading = snapshot.is_none() && s.sync.in_flight > 0;
-    let mut prs: Vec<&PullRequest> = snapshot
-        .map(|snapshot| {
-            snapshot
-                .prs_open
-                .iter()
-                .filter(|pr| pr.repo == repo.name)
-                .collect()
-        })
-        .unwrap_or_default();
-    prs.sort_by(|a, b| {
-        b.updated
-            .cmp(&a.updated)
-            .then_with(|| b.created.cmp(&a.created))
-    });
-    let mut card = padded_card(k).w_full().gap(8.0).key("repo-overview-prs");
-    let mut header = row()
-        .w_full()
-        .gap(7.0)
-        .center_y()
-        .child(section_label(k, "Open pull requests"))
-        .child(badge(k, prs.len().to_string(), Tone::Accent));
-    if s.sync.in_flight > 0 {
-        header = header.child(
-            Spinner::new()
-                .size(11.0)
-                .build(k)
-                .key("repo-overview-prs-syncing"),
-        );
-    }
-    header = header.child(el().grow(1.0)).child(
-        text_action(k, "View queue", k.c.text_accent, |s: &mut State| {
-            s.set_repo_mode(crate::state::RepoMode::PullRequests)
-        })
-        .key("repo-overview-prs-queue"),
-    );
-    card = card.child(header);
-
-    if loading {
-        return card.child(
-            row()
-                .key("repo-overview-prs-loading")
-                .gap(8.0)
-                .center_y()
-                .padding(8.0)
-                .child(Spinner::new().size(13.0).build(k))
-                .child(
-                    text("Loading cached pull requests…")
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted),
-                ),
-        );
-    }
-    if prs.is_empty() {
-        return card.child(
-            row()
-                .w_full()
-                .padding(8.0)
-                .gap(7.0)
-                .center_y()
-                .key("repo-overview-prs-empty")
-                .child(icon(&icons::PULL_REQUEST, 13.0).color(k.c.icon_faint))
-                .child(
-                    text("No open pull requests")
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted),
-                ),
-        );
-    }
-
-    let mut list = col().w_full().gap(0.0);
-    for pr in prs.iter().take(3) {
-        let readiness = super::prs::pr_readiness(s, pr);
-        let show_readiness = readiness.label != "Unknown";
-        let updated = if pr.updated.trim().is_empty() {
-            pr.created.as_str()
-        } else {
-            pr.updated.as_str()
-        };
-        let mut title_row = row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(icon(&icons::PULL_REQUEST, 13.0).color(tone_fg(k, readiness.tone)))
-            .child(
-                text(format!("#{}", pr.id))
-                    .font(k.ty.mono)
-                    .color(k.c.text_faint),
-            )
-            .child(text("·").font(k.ty.ui).color(k.c.text_faint))
-            .child(
-                text(pr.title.clone())
-                    .font(k.ty.ui)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate()
-                    .help(pr.title.clone()),
-            );
-        if show_readiness {
-            title_row = title_row.child(
-                badge(k, readiness.label.clone(), readiness.tone)
-                    .key(format!("repo-overview-readiness-{}", pr.id))
-                    .help(readiness.help.clone()),
-            );
-        }
-        let row = col()
-            .w_full()
-            .gap(2.0)
-            .py(7.0)
-            .px(5.0)
-            .radius(k.radius.sm)
-            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(title_row)
-            .child(
-                row()
-                    .w_full()
-                    .gap(5.0)
-                    .center_y()
-                    .child(
-                        text(pr.author.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .max_w(150.0)
-                            .truncate(),
-                    )
-                    .child(text("·").font(k.ty.small).color(k.c.text_faint))
-                    .child(
-                        text(format!("updated {}", relative_time(updated)))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .help(updated.to_string()),
-                    ),
-            );
-        let target = (*pr).clone();
-        list = list.child(
-            k.interactive(row)
-                .key(format!("repo-overview-pr-{}", pr.id))
-                .help("Open this pull request in the repository workspace")
-                .on_press(move |s: &mut State| s.open_repo_pr(&target))
-                .focusable(true)
-                .focus_fill(k.c.hover)
-                .no_focus_ring(),
-        );
-    }
-    card = card.child(list);
-    if prs.len() > 3 {
-        card = card.child(
-            text(format!(
-                "Showing 3 of {} open pull requests. View the queue for all.",
-                prs.len()
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_faint),
-        );
-    }
-    card
 }
 
 /// The Files workspace fills the window below the topbar. The extra points cover the Browse/
@@ -537,18 +106,50 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
         RepoFilesView::History => repo_history(s, k, repo, compact, viewport_height),
         RepoFilesView::Refs => repo_refs(s, k, repo, compact, viewport_height),
     };
+    let refresh = match view {
+        RepoFilesView::Browse => {
+            let refresh_repo = repo.clone();
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Reload the repository tree")
+                .on_press(move |s: &mut State| s.refresh_repo_explorer(&refresh_repo))
+                .build(k)
+                .key("repo-explorer-refresh")
+        }
+        RepoFilesView::History => {
+            let refresh_repo = repo.clone();
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Reload this commit history")
+                .on_press(move |s: &mut State| s.refresh_repo_commits(&refresh_repo))
+                .build(k)
+                .key("repo-commits-refresh")
+        }
+        RepoFilesView::Refs => {
+            let refresh_repo = repo.clone();
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Reload branches, tags and ahead/behind")
+                .on_press(move |s: &mut State| s.refresh_repo_branches(&refresh_repo))
+                .build(k)
+                .key("repo-branches-refresh")
+        }
+    };
     padded_card(k)
         .w_full()
         .gap(10.0)
         .key(key)
-        .child(files_view_switch(k, view))
+        .child(files_view_switch(k, view, Some(refresh)))
         .child(body)
 }
 
 /// The Files sub-navigation. It reuses the shared segmented control, sits at the top-left of the
-/// card, and is never a fourth topbar mode. The control stays intrinsically sized so it reads as
-/// a quiet switch rather than a second full-width tab row. Stable keys stay at both sizes.
-fn files_view_switch(k: &Kit, view: RepoFilesView) -> El {
+/// card, and is never a fourth topbar mode. The active sub-view's refresh action lives on this row;
+/// the search row below is reserved for the ref picker and search. Stable keys stay at both sizes.
+fn files_view_switch(k: &Kit, view: RepoFilesView, refresh: Option<El>) -> El {
     let mut group = segmented_compact(k).key("repo-files-views");
     for option in RepoFilesView::ALL {
         group = group.child(
@@ -568,7 +169,11 @@ fn files_view_switch(k: &Kit, view: RepoFilesView) -> El {
             )),
         );
     }
-    row().w_full().child(group)
+    let mut line = row().w_full().center_y().child(group).child(el().grow(1.0));
+    if let Some(refresh) = refresh {
+        line = line.child(refresh);
+    }
+    line
 }
 
 /// The Browse body: the ref picker, the one search field, the file tree (or code results) and the
@@ -608,13 +213,13 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
             .h(height)
             .items_stretch()
             .child(left.w(tree_width))
-            .child(explorer_preview(k, repo, explorer).grow(1.0).min_w(0.0)),
+            .child(explorer_preview(s, k, repo, explorer).grow(1.0).min_w(0.0)),
     )
 }
 
-/// The Files-mode toolbar owns the branch/tag picker, the one search field, the visible count and
-/// the refresh action. The search field carries its own `Names`/`Code` scope, so there is no
-/// second segmented control beside it.
+/// The Files-mode toolbar owns the branch/tag picker and the one search field. The search field
+/// carries its own `Names`/`Code` scope, so there is no second segmented control beside it. The
+/// refresh action lives on the sub-view row above, keeping this row to the ref and the search.
 fn repo_files_toolbar(
     k: &Kit,
     repo: &Repo,
@@ -623,12 +228,16 @@ fn repo_files_toolbar(
     compact: bool,
 ) -> El {
     let code_mode = code_search.is_some_and(|state| state.mode == RepoCodeSearchMode::Code);
-    let mut bar = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .key("repo-files-toolbar")
-        .child(explorer_ref_trigger(k, repo, explorer, compact));
+    let mut bar = row().w_full().gap(8.0).center_y().key("repo-files-toolbar");
+    // One source bar owns the ref picker and the search field. The group takes the remaining
+    // width and the search keeps a real minimum, so a long branch name truncates instead of
+    // pushing the search, count or refresh past the card's inner edge.
+    let mut group = repo_source_bar(k)
+        .grow(1.0)
+        .min_w(0.0)
+        .key("repo-files-source-bar")
+        .child(explorer_ref_trigger(k, repo, explorer, compact))
+        .child(repo_source_divider(k));
     let scope = repo_search_scope_button(k, code_mode, compact);
     if let Some(code) = code_search.filter(|_| code_mode) {
         let edit_key = repo.key();
@@ -659,37 +268,20 @@ fn repo_files_toolbar(
             })
             .build(k)
             .key("repo-code-search-input");
-        bar = bar.child(repo_search_field(
+        group = group.child(repo_search_field(
             k,
             Some(scope),
             field,
             "repo-code-search-input",
             "Search file contents at the current ref · Names searches file names instead"
                 .to_string(),
+            true,
         ));
-        bar = bar.child(
-            text(format!(
-                "{} {}",
-                code.results.len(),
-                if code.results.len() == 1 {
-                    "file"
-                } else {
-                    "files"
-                }
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .max_w(90.0)
-            .truncate()
-            .key("repo-code-count"),
-        );
+        bar = bar.child(group);
         if code.loading || code.due.is_some() {
             bar = bar.child(Spinner::new().size(11.0).build(k));
         }
     } else {
-        let query = explorer.search.text.trim().to_ascii_lowercase();
-        let tree = explorer.visible_rows_matching(&query);
-        let count = tree.rows.iter().filter(|row| row.selectable()).count();
         let repo_key = repo.key();
         let search_repo = repo.clone();
         let field = TextInput::new(&explorer.search)
@@ -713,57 +305,49 @@ fn repo_files_toolbar(
             })
             .build(k)
             .key("repo-explorer-search");
-        bar = bar.child(repo_search_field(
+        group = group.child(repo_search_field(
             k,
             Some(scope),
             field,
             "repo-explorer-search",
             "Filter the file tree by name · Code searches file contents instead".to_string(),
+            true,
         ));
-        bar = bar.child(
-            text(format!(
-                "{count} {}",
-                if count == 1 { "item" } else { "items" }
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .max_w(90.0)
-            .truncate()
-            .key("repo-explorer-count"),
-        );
+        bar = bar.child(group);
         if explorer.root().is_some_and(|root| root.loading) || explorer.search_is_searching() {
             bar = bar.child(Spinner::new().size(11.0).build(k));
         }
     }
-    bar.child(
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reload the repository tree")
-            .on_press({
-                let repo = repo.clone();
-                move |s: &mut State| s.refresh_repo_explorer(&repo)
-            })
-            .build(k)
-            .key("repo-explorer-refresh"),
-    )
+    bar
 }
 
 /// The one search field shared by Browse, History and Refs. The scope control (Browse only) sits
 /// inside the leading edge after the search icon and a hairline divider, so the field reads as a
-/// single control rather than another switch beside it.
-fn repo_search_field(k: &Kit, scope: Option<El>, field: El, focus_key: &str, help: String) -> El {
+/// single control. `grouped` drops the outer border and fill because the caller already draws one
+/// shared source-bar frame around the ref picker and the field.
+fn repo_search_field(
+    k: &Kit,
+    scope: Option<El>,
+    field: El,
+    focus_key: &str,
+    help: String,
+    grouped: bool,
+) -> El {
     let focus = focus_key.to_string();
     let mut frame = row()
         .grow(1.0)
-        .min_w(110.0)
-        .h(28.0)
+        .min_w(if grouped { 150.0 } else { 110.0 })
+        .h(26.0)
         .pl(8.0)
         .gap(6.0)
-        .center_y()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
+        .center_y();
+    if !grouped {
+        frame = frame
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+    }
+    frame = frame
         .cursor(Cursor::Text)
         .help(help)
         .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.focus(&focus, false))
@@ -776,6 +360,25 @@ fn repo_search_field(k: &Kit, scope: Option<El>, field: El, focus_key: &str, hel
     // Wrap the field so its `w_full` resolves against the space left after the icon, scope and
     // divider instead of overflowing the frame.
     frame.child(el().grow(1.0).min_w(0.0).child(field))
+}
+
+/// One shared source-bar frame for the ref picker and search field. It keeps a single outer
+/// border and radius so the two controls read as one row instead of two floating pills, and it
+/// grows/shrinks as a unit so the search keeps a real minimum width at 1040x680.
+fn repo_source_bar(k: &Kit) -> El {
+    row()
+        .h(28.0)
+        .padding(1.0)
+        .gap(0.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+}
+
+/// The hairline between the ref picker and the search field inside the shared source bar.
+fn repo_source_divider(k: &Kit) -> El {
+    el().w(1.0).h(16.0).fill(k.c.border_base)
 }
 
 /// The in-field `Names`/`Code` scope button. The active scope is always readable; at the 1040
@@ -819,29 +422,42 @@ enum RefPickTarget {
     Commits,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RefTriggerStyle {
+    compact: bool,
+    grouped: bool,
+}
+
 /// The inline branch/tag trigger shared by Browse and History. Only the open state and the
-/// toggle action differ; both read the same branch/tag caches.
+/// toggle action differ; both read the same branch/tag caches. `style.grouped` drops its own
+/// frame so it can sit inside the shared [`repo_source_bar`] with the search field.
 fn repo_ref_trigger(
     k: &Kit,
     repo: &Repo,
     reference: Option<&RepoRef>,
     picker_open: bool,
-    compact: bool,
+    style: RefTriggerStyle,
     key: &str,
     toggle: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    let RefTriggerStyle { compact, grouped } = style;
     let default_branch = repo.default_branch.as_str();
     let is_default = reference.is_some_and(|reference| {
         reference.kind == RepoRefKind::Branch && reference.name == default_branch
     });
     let mut trigger = row()
         .h(26.0)
-        .px(8.0)
+        .px(if grouped { 7.0 } else { 8.0 })
         .gap(6.0)
-        .center()
-        .radius(k.radius.md)
-        .border(1.0, k.c.border_base)
-        .fill(k.c.layer_01);
+        .center();
+    if grouped {
+        trigger = trigger.shrink().min_w(0.0);
+    } else {
+        trigger = trigger
+            .radius(k.radius.md)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_01);
+    }
     trigger = match reference {
         Some(reference) => trigger
             .child(
@@ -859,8 +475,15 @@ fn repo_ref_trigger(
                 text(reference.name.clone())
                     .font(k.ty.small_medium)
                     .color(k.c.text_base)
-                    .max_w(if compact { 128.0 } else { 210.0 })
-                    .truncate(),
+                    .max_w(if grouped {
+                        if compact { 96.0 } else { 180.0 }
+                    } else if compact {
+                        128.0
+                    } else {
+                        210.0
+                    })
+                    .truncate()
+                    .help(reference.name.clone()),
             )
             .child(
                 text(reference.kind.label())
@@ -872,7 +495,8 @@ fn repo_ref_trigger(
             .child(
                 text("Choose a branch or tag")
                     .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .truncate(),
             ),
     };
     if is_default {
@@ -904,7 +528,10 @@ fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, comp
         &trigger_repo,
         explorer.reference.as_ref(),
         explorer.picker_open,
-        compact,
+        RefTriggerStyle {
+            compact,
+            grouped: true,
+        },
         "repo-explorer-ref-toggle",
         move |s: &mut State, tx: &mut rune::Tx| {
             if s.toggle_repo_explorer_picker(&toggle_repo) {
@@ -924,7 +551,10 @@ fn commits_ref_trigger(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact: 
         &trigger_repo,
         state.reference.as_ref(),
         state.picker_open,
-        compact,
+        RefTriggerStyle {
+            compact,
+            grouped: true,
+        },
         "repo-commits-ref-toggle",
         move |s: &mut State, tx: &mut rune::Tx| {
             if s.toggle_repo_commits_picker(&toggle_repo) {
@@ -1881,24 +1511,154 @@ fn explorer_tree_row(k: &Kit, repo: &Repo, item: &ExplorerRow, selected: bool) -
         .no_focus_ring()
 }
 
-fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
-    let Some(selected) = explorer.selected.as_deref() else {
-        return col()
-            .key("repo-explorer-preview")
+/// The Browse landing preview: the repository README at the default branch, rendered in the same
+/// right-hand pane a selected file uses. Selecting a file or folder replaces it; the preview
+/// header's `README` action clears the selection to return here. Loading starts from repository
+/// and mode actions (or the poll fallback), never from render.
+fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
+    let readme_state = s.repo_readme(repo);
+    let loading = readme_state.is_some_and(|state| state.loading);
+    let error = readme_state.and_then(|state| state.readme_error.as_deref());
+    let readme = readme_state.and_then(|state| state.readme.as_ref());
+    let found_none = readme_state.is_some_and(|state| {
+        !state.loading && state.readme.is_none() && state.readme_error.is_none()
+    });
+
+    let branch = if repo.default_branch.trim().is_empty() {
+        "No default branch"
+    } else {
+        repo.default_branch.trim()
+    };
+    let mut header = row()
+        .w_full()
+        .min_h(36.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(7.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .key("repo-readme")
+        .child(section_label(k, "README"))
+        .child(
+            text(branch.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .max_w(140.0)
+                .truncate()
+                .help(branch.to_string()),
+        );
+    if let Some(readme) = readme {
+        header = header.child(badge(k, readme.path.clone(), Tone::Muted));
+    }
+    if loading {
+        header = header.child(Spinner::new().size(11.0).build(k));
+    }
+    header = header.child(el().grow(1.0)).child(
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Reload the repository README")
+            .on_press(|s: &mut State| s.reload_repo_readme())
+            .build(k)
+            .key("repo-readme-refresh"),
+    );
+
+    let body = if readme_state.is_none() || (loading && readme.is_none()) {
+        row()
             .w_full()
-            .h_full()
-            .min_h(0.0)
-            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+            .key("repo-readme-loading")
+            .gap(8.0)
+            .center_y()
+            .padding(16.0)
+            .child(Spinner::new().size(13.0).build(k))
             .child(
-                empty_state(
+                text("Finding the README at the default branch…")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            )
+    } else if let Some(error) = error {
+        col().w_full().gap(8.0).padding(14.0).child(
+            banner(
+                k,
+                Tone::Warning,
+                "README could not be loaded",
+                error,
+                Some(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.reload_repo_readme())
+                        .build(k)
+                        .key("repo-readme-retry"),
+                ),
+            )
+            .key("repo-readme-error"),
+        )
+    } else if let Some(readme) = readme {
+        let mut content = col().w_full().gap(10.0).padding(18.0);
+        if readme.truncated {
+            content = content.child(
+                banner(
                     k,
-                    &icons::FILE,
-                    "Select a file",
-                    "Folders expand a level at a time. File content is fetched only when you select it.",
+                    Tone::Info,
+                    "README preview truncated",
+                    "Only the first part of a very large README is rendered.",
                     None,
                 )
-                .key("repo-explorer-preview-empty"),
+                .key("repo-readme-truncated"),
             );
+        }
+        let links = s.prose_links_for_repo(repo);
+        content
+            .child(prose_selection(
+                crate::prose::styled(k, readme.content.clone(), &links, "repo-readme-body")
+                    .selectable(true)
+                    .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
+                        open_external(tx, url);
+                    })
+                    .build(k)
+                    .w_full()
+                    .key("repo-readme-body"),
+            ))
+            .key("repo-readme-scroll")
+    } else if found_none {
+        compact_notice(
+            k,
+            "No README found",
+            "Add README.md (or a README variant) at the default branch to see it here.",
+        )
+        .key("repo-readme-empty")
+    } else {
+        compact_notice(
+            k,
+            "No README loaded",
+            "Reload to read the repository README at the default branch.",
+        )
+        .key("repo-readme-empty")
+    };
+
+    col()
+        .key("repo-explorer-preview")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(12.0)
+                .child(body)
+                .scroll_bar(k),
+        )
+}
+
+fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+    let Some(selected) = explorer.selected.as_deref() else {
+        return repo_readme_preview(s, k, repo);
     };
 
     let entry = explorer.entry(selected);
@@ -1966,6 +1726,17 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
         );
     }
     header = header.child(meta);
+    header = header.child(
+        text_action(k, "README", k.c.text_muted, |s: &mut State| {
+            s.show_repo_readme_preview()
+        })
+        .key("repo-readme-open")
+        .help("Show the repository README at the default branch")
+        .focusable(true)
+        .press_on_return()
+        .focus_fill(k.c.hover)
+        .no_focus_ring(),
+    );
     if !is_folder {
         header = header.child(
             text_action(k, "History", k.c.text_accent, {
@@ -2313,8 +2084,7 @@ fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact:
         .w_full()
         .gap(8.0)
         .center_y()
-        .key("repo-commits-toolbar")
-        .child(commits_ref_trigger(k, repo, state, compact));
+        .key("repo-commits-toolbar");
     if let Some(path) = state.path_filter.clone() {
         let chip_row = row()
             .h(26.0)
@@ -2348,47 +2118,43 @@ fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact:
         bar = bar.child(chip_row.key("repo-commits-path-filter"));
     }
     let clear_repo = repo.clone();
-    bar = bar.child(repo_search_field(
-        k,
-        None,
-        TextInput::new(&state.filter)
-            .label("Filter commits")
-            .placeholder("Filter commits…")
-            .clear_button()
-            .width(None)
-            .height(26.0)
-            .plain()
-            .on_edit(move |s: &mut State| {
-                &mut s.repo_commits.entry(repo_key.clone()).or_default().filter
-            })
-            .on_action(move |s: &mut State, _: &mut rune::Tx| {
-                s.clear_repo_commits_filter(&clear_repo);
-            })
-            .build(k)
-            .key("repo-commits-search"),
-        "repo-commits-search",
-        "Filter the loaded commits by message or author".to_string(),
-    ));
+    let mut group = repo_source_bar(k)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(commits_ref_trigger(k, repo, state, compact))
+        .child(repo_source_divider(k))
+        .child(repo_search_field(
+            k,
+            None,
+            TextInput::new(&state.filter)
+                .label("Filter commits")
+                .placeholder("Filter commits…")
+                .clear_button()
+                .width(None)
+                .height(26.0)
+                .plain()
+                .on_edit(move |s: &mut State| {
+                    &mut s.repo_commits.entry(repo_key.clone()).or_default().filter
+                })
+                .on_action(move |s: &mut State, _: &mut rune::Tx| {
+                    s.clear_repo_commits_filter(&clear_repo);
+                })
+                .build(k)
+                .key("repo-commits-search"),
+            "repo-commits-search",
+            "Filter the loaded commits by message or author".to_string(),
+            true,
+        ));
     if state.loading {
-        bar = bar.child(
+        group = group.child(
             Spinner::new()
                 .size(11.0)
                 .build(k)
                 .key("repo-commits-spinner"),
         );
     }
-    bar.child(
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reload this commit history")
-            .on_press({
-                let repo = repo.clone();
-                move |s: &mut State| s.refresh_repo_commits(&repo)
-            })
-            .build(k)
-            .key("repo-commits-refresh"),
-    )
+    bar = bar.child(group);
+    bar
 }
 
 fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
@@ -3090,12 +2856,12 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
     let loading = state.loading || state.tags_loading;
     let edit_repo = repo.clone();
     let clear_repo = repo.clone();
-    row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .key("repo-branches-toolbar")
+    let mut group = repo_source_bar(k)
+        .grow(1.0)
+        .min_w(0.0)
+        .key("repo-branches-source-bar")
         .child(toggle)
+        .child(repo_source_divider(k))
         .child(repo_search_field(
             k,
             None,
@@ -3128,27 +2894,23 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
                 .key("repo-branches-search"),
             "repo-branches-search",
             "Filter the loaded branches or tags by name".to_string(),
-        ))
-        .child(if loading {
+            true,
+        ));
+    if loading {
+        group = group.child(
             Spinner::new()
                 .size(11.0)
                 .build(k)
-                .key("repo-branches-spinner")
-        } else {
-            el()
-        })
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload branches, tags and ahead/behind")
-                .on_press({
-                    let repo = repo.clone();
-                    move |s: &mut State| s.refresh_repo_branches(&repo)
-                })
-                .build(k)
-                .key("repo-branches-refresh"),
-        )
+                .key("repo-branches-spinner"),
+        );
+    }
+    row()
+        .w_full()
+        .h(28.0)
+        .gap(8.0)
+        .center_y()
+        .key("repo-branches-toolbar")
+        .child(group)
 }
 
 fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Option<El> {

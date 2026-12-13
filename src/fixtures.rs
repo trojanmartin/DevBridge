@@ -35,7 +35,7 @@ use crate::state::{
     DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode, DiffStats, DiffView, MergeForm,
     OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrTab, PrUpdatesState,
     PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
-    RepoOverviewState, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoTagState, RunLog,
+    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState, RunLog,
     RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
     TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
 };
@@ -1778,18 +1778,44 @@ pub fn sidebar_collapsed(s: &mut State) {
 pub fn repositories(s: &mut State) {
     install(s);
     s.screen = Screen::Repositories;
-    s.repo_mode = RepoMode::Overview;
+    s.repo_mode = RepoMode::Files;
+    s.repo_files_view = RepoFilesView::Browse;
     if let Some(repo) = repos().into_iter().find(|r| r.name == "Catalog") {
         s.selected_repo = Some(repo.key());
-        install_repo_overview(s, &repo);
+        install_repo_root(s, &repo);
+        install_repo_readme(s, &repo);
     }
 }
 
-/// The Overview is preloaded in fixtures so rendering never starts a worker.
-fn install_repo_overview(s: &mut State, repo: &Repo) {
-    s.repo_overview.insert(
+/// A loaded repository root with no selected row. Browse then lands on the README preview.
+fn install_repo_root(s: &mut State, repo: &Repo) {
+    let mut explorer = RepoExplorerState::new(Some(RepoRef::new(
+        RepoRefKind::Branch,
+        repo.default_branch.clone(),
+    )));
+    explorer.apply_tree_page(
+        "/",
+        RepoTreePage {
+            entries: vec![
+                tree_entry("/.github", true, None),
+                tree_entry("/assets", true, None),
+                tree_entry("/docs", true, None),
+                tree_entry("/src", true, None),
+                tree_entry("/README.md", false, Some(2_148)),
+                tree_entry("/azure-pipelines.yml", false, Some(1_284)),
+                tree_entry("/Catalog.sln", false, Some(3_902)),
+            ],
+            truncated: false,
+        },
+    );
+    s.repo_explorer.insert(repo.key(), explorer);
+}
+
+/// The README is preloaded in fixtures so rendering never starts a worker.
+fn install_repo_readme(s: &mut State, repo: &Repo) {
+    s.repo_readme.insert(
         repo.key(),
-        RepoOverviewState {
+        RepoReadmeState {
             key: repo.key(),
             request: 1,
             loading: false,
@@ -1814,8 +1840,9 @@ fn install_repo_overview(s: &mut State, repo: &Repo) {
     );
 }
 
-/// Overview with no README and no open pull requests: both cards show their empty states.
-pub fn repository_overview_empty(s: &mut State) {
+/// Browse landing with no README and no open pull requests: the preview shows the empty state.
+#[cfg(test)]
+pub fn repository_readme_empty(s: &mut State) {
     repositories(s);
     if let Some(repo) = s.selected_repo_ref().cloned() {
         if let Some(snapshot) = s
@@ -1824,9 +1851,9 @@ pub fn repository_overview_empty(s: &mut State) {
         {
             snapshot.prs_open.retain(|pr| pr.repo != repo.name);
         }
-        s.repo_overview.insert(
+        s.repo_readme.insert(
             repo.key(),
-            RepoOverviewState {
+            RepoReadmeState {
                 key: repo.key(),
                 request: 1,
                 loading: false,
@@ -1838,13 +1865,14 @@ pub fn repository_overview_empty(s: &mut State) {
     }
 }
 
-/// Overview with a README failure, for the error card and retry action.
-pub fn repository_overview_error(s: &mut State) {
+/// Browse landing with a README failure, for the error state and retry action.
+#[cfg(test)]
+pub fn repository_readme_error(s: &mut State) {
     repositories(s);
     if let Some(repo) = s.selected_repo_ref().cloned() {
-        s.repo_overview.insert(
+        s.repo_readme.insert(
             repo.key(),
-            RepoOverviewState {
+            RepoReadmeState {
                 key: repo.key(),
                 request: 1,
                 loading: false,
@@ -4124,7 +4152,7 @@ pub fn pr_detail(s: &mut State) {
     s.screen = Screen::Repositories;
     if let Some(repo) = repos().into_iter().find(|repo| repo.name == "Catalog") {
         s.selected_repo = Some(repo.key());
-        install_repo_overview(s, &repo);
+        install_repo_readme(s, &repo);
     }
     s.repo_mode = RepoMode::PullRequests;
     if let Some(pr) = catalog_pr() {
