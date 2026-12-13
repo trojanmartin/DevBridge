@@ -179,3 +179,19 @@ icon!(
     COPY,
     r#"<path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/>"#
 );
+icon!(
+    WRAP,
+    r#"<path d="M4 19h6v-2H4v2zM20 5H4v2h16V5zm-3 6H4v2h13.25c1.1 0 2 .9 2 2s-.9 2-2 2H15v-2l-3 3 3 3v-2h2c2.21 0 4-1.79 4-4s-1.79-4-4-4z"/>"#
+);
+icon!(
+    DIFF,
+    r#"<path d="M3 4h18v2H3V4zm0 5h10v2H3V9zm0 5h18v2H3v-2zm0 5h10v2H3v-2z"/>"#
+);
+icon!(
+    DIFF_UNIFIED,
+    r#"<path d="M4 4h16v2H4V4zm0 5h16v2H4V9zm0 5h16v2H4v-2zm0 5h16v2H4v-2z"/>"#
+);
+icon!(
+    DIFF_SPLIT,
+    r#"<path d="M3 4h8v16H3V4zm10 0h8v16h-8V4zM5 6v2h4V6H5zm10 0v2h4V6h-4zM5 10v2h4v-2H5zm10 0v2h4v-2h-4zM5 14v2h4v-2H5zm10 0v2h4v-2h-4z"/>"#
+);

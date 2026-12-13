@@ -985,9 +985,72 @@ pub fn source_text_lines_with_annotations(
     source: &str,
     show_gutter: bool,
     key_prefix: &str,
+    mark: impl FnMut(u32) -> Option<SourceLineMark>,
+    annotation: impl FnMut(u32) -> Option<El>,
+    find: Option<&SourceFind<'_>>,
+) -> (El, bool) {
+    source_text_lines_with_layout(
+        k,
+        path,
+        source,
+        show_gutter,
+        key_prefix,
+        mark,
+        annotation,
+        find,
+        SourceRowLayout::default(),
+    )
+}
+
+/// How shared source rows lay out. The repository explorer and source previews wrap; the diff
+/// viewer's whole-file mode follows its per-view Wrap toggle and lays unwrapped lines out at their
+/// natural width inside a horizontal scroll viewport.
+#[derive(Clone, Debug)]
+pub struct SourceRowLayout {
+    pub wrap: bool,
+    /// The pane width from the scroll viewport, so inline cards stay readable when code is wide.
+    pub viewport: Option<f32>,
+    /// Natural width of the widest unwrapped line, including the gutter.
+    pub content: f32,
+    /// Paint-only word highlights by 1-based line number, for the whole-file view's paired
+    /// changed lines. Find hits are painted after these, so a match always wins.
+    pub highlights: Option<Rc<HashMap<u32, Vec<TextHighlight>>>>,
+}
+
+impl Default for SourceRowLayout {
+    fn default() -> Self {
+        SourceRowLayout {
+            wrap: true,
+            viewport: None,
+            content: 0.0,
+            highlights: None,
+        }
+    }
+}
+
+/// A solid colour that paints `tint` over `base`. Sticky gutters and unwrapped rows need an
+/// opaque fill because a translucent tint would let code scroll through the gutter.
+pub(crate) fn opaque_over(base: Color, tint: Color) -> Color {
+    if tint.a <= 0.0 {
+        base
+    } else {
+        base.mix(tint, tint.a.clamp(0.0, 1.0)).alpha(1.0)
+    }
+}
+
+/// [`source_text_lines_with_annotations`] with an explicit layout. Callers that wrap keep the
+/// shared default; the diff's whole-file view passes the viewer's Wrap state.
+#[allow(clippy::too_many_arguments)]
+pub fn source_text_lines_with_layout(
+    k: &Kit,
+    path: &str,
+    source: &str,
+    show_gutter: bool,
+    key_prefix: &str,
     mut mark: impl FnMut(u32) -> Option<SourceLineMark>,
     mut annotation: impl FnMut(u32) -> Option<El>,
     find: Option<&SourceFind<'_>>,
+    layout: SourceRowLayout,
 ) -> (El, bool) {
     let (preview, truncated) = crate::explorer::preview_slice(source);
     let highlighted = Highlighter::builtin().highlight(lang_for_path(path), preview);
@@ -999,11 +1062,15 @@ pub fn source_text_lines_with_annotations(
     // draws a zero-width space so it still has a selectable range; the group's copy closure
     // turns that sentinel back into an empty line.
     let mut lines = col()
-        .w_full()
         .gap(0.0)
         .py(6.0)
         .selection_group(true)
         .selection_copy(|selection| copy_with_blank_lines(selection.text()));
+    lines = if layout.wrap {
+        lines.w_full()
+    } else {
+        lines.min_w(layout.content)
+    };
     let mut offset = 0usize;
     let mut span_cursor = 0usize;
     for (index, raw) in preview.split_inclusive('\n').enumerate() {
@@ -1019,13 +1086,15 @@ pub fn source_text_lines_with_annotations(
             display.push_str(EMPTY_SOURCE_LINE);
         }
         let line_no = index as u32 + 1;
-        let mut line_row = row().w_full().min_h(18.0).items_start().px(4.0).child(
+        let mut gutter = row().min_h(18.0).items_start().child(
             text(line_no.to_string())
                 .font(k.ty.mono)
                 .color(k.c.text_faint)
                 .w(42.0)
                 .pr(8.0),
         );
+        let mut row_fill = Color::TRANSPARENT;
+        let mut gutter_glyph = None;
         if show_gutter {
             let mark = mark(line_no);
             let (glyph, color) = match mark {
@@ -1034,26 +1103,62 @@ pub fn source_text_lines_with_annotations(
                 None => ("", k.c.text_faint),
             };
             if mark.is_some() {
-                line_row = line_row
-                    .fill(color.alpha(0.09))
-                    .key(format!("{key_prefix}{line_no}"));
+                row_fill = color.alpha(0.09);
             }
-            line_row = line_row.child(text(glyph).font(k.ty.mono).color(color).w(14.0));
+            gutter_glyph = Some((glyph, color));
+        }
+        if let Some((glyph, color)) = gutter_glyph {
+            gutter = gutter.child(text(glyph).font(k.ty.mono).color(color).w(14.0));
+        }
+        if !layout.wrap {
+            gutter = gutter
+                .fill(opaque_over(k.c.bg_base, row_fill))
+                .sticky_left(0.0);
+        }
+        let mut line_row = row().min_h(18.0).items_start().px(4.0);
+        line_row = if layout.wrap {
+            line_row.w_full()
+        } else {
+            line_row.w(layout.content)
+        };
+        if row_fill.a > 0.0 {
+            line_row = line_row
+                .fill(row_fill)
+                .key(format!("{key_prefix}{line_no}"));
         }
         let mut code = rich(display, line_spans)
             .font(k.ty.mono)
             .color(k.c.text_base)
-            .wrap_anywhere()
-            .grow(1.0)
             .selectable(true)
             .selection_color(k.selection());
+        code = if layout.wrap {
+            code.wrap_anywhere().grow(1.0)
+        } else {
+            code.nowrap()
+        };
+        if let Some(highlights) = layout
+            .highlights
+            .as_ref()
+            .and_then(|highlights| highlights.get(&line_no))
+        {
+            code = code.text_highlights(highlights.iter().cloned());
+        }
         if let Some(find) = find
             && let Some(hits) = find.hits.get(&index)
         {
+            // Painted after the whole-file word highlights, so a find match wins.
             code = code.text_highlights(find_highlights(k, hits, find.active, find.key_prefix));
         }
-        lines = lines.child(line_row.child(code));
+        lines = lines.child(line_row.child(gutter).child(code));
         if let Some(extra) = annotation(line_no) {
+            let extra = if !layout.wrap {
+                match layout.viewport {
+                    Some(width) => extra.w(width).sticky_left(0.0),
+                    None => extra,
+                }
+            } else {
+                extra
+            };
             lines = lines.child(extra);
         }
     }

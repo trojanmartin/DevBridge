@@ -28,6 +28,9 @@ pub const MAX_CHANGED_TREE_ROWS: usize = 800;
 /// Coloured marker segments on a diff's scrollbar change map. Very large diffs bucket nearby
 /// runs together so this stays a render cap, not another copy of the changed-line list.
 pub const MAX_CHANGE_MAP_MARKERS: usize = 48;
+/// Intraline emphasis runs stored per line. Paired lines merge adjacent changed tokens, so this
+/// only bites on deliberately noisy lines; it keeps the cached diff bounded.
+pub const MAX_INTRALINE_SPANS: usize = 48;
 
 /// Which commit a whole-file preview reads. The source side is the new file at the PR source
 /// commit; the base side is the old file at the target commit.
@@ -465,6 +468,14 @@ pub enum DiffLineKind {
     Hunk,
 }
 
+/// One UTF-8 byte range of an added or removed line whose tokens differ from its paired line.
+/// Ranges are offsets into [`DiffLine::text`] and always sit on character boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
 /// One rendered unified-diff row. Hunk rows carry the `@@` header in `text` and no line numbers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
@@ -472,6 +483,10 @@ pub struct DiffLine {
     pub old_no: Option<u32>,
     pub new_no: Option<u32>,
     pub text: String,
+    /// Word-level changes against this line's paired line in the same removed/added block.
+    /// Empty for context, hunk and unpaired rows, and for pure additions or deletions.
+    #[serde(default)]
+    pub intraline: Vec<DiffSpan>,
 }
 
 impl DiffLine {
@@ -547,6 +562,8 @@ pub(crate) fn ignore_whitespace_lines(lines: &[DiffLine]) -> Vec<DiffLine> {
                                 old_no: old.old_no,
                                 new_no: new.new_no,
                                 text: new.text.clone(),
+                                // Presentation-only collapse: the pair now reads as context.
+                                intraline: Vec::new(),
                             });
                         }
                         _ => {
@@ -996,6 +1013,7 @@ pub fn build_file_diff(change: &PrChange, old: FileContent, new: FileContent) ->
                     old_no: change.old_index().map(|index| index as u32 + 1),
                     new_no: change.new_index().map(|index| index as u32 + 1),
                     text,
+                    intraline: Vec::new(),
                 });
                 visible += 1;
             }
@@ -1010,6 +1028,7 @@ pub fn build_file_diff(change: &PrChange, old: FileContent, new: FileContent) ->
             thousands(MAX_DIFF_LINES)
         ));
     }
+    apply_intraline_spans(&mut diff.lines);
     diff
 }
 
@@ -1021,6 +1040,96 @@ fn clip_line(line: &str) -> String {
     let mut out: String = expanded.chars().take(MAX_LINE_CHARS).collect();
     out.push('…');
     out
+}
+
+/// Word-level changed ranges for one paired removed/added line, as `(old, new)` byte spans.
+/// Tokens come from [`TextDiff::from_words`], so whitespace runs keep their place and a changed
+/// word is emphasised whole instead of character by character. Ranges never include a
+/// whitespace-only token: highlighting blank space paints nothing useful.
+pub fn intraline_spans(old: &str, new: &str) -> (Vec<DiffSpan>, Vec<DiffSpan>) {
+    let diff = TextDiff::from_words(old, new);
+    let mut old_spans = Vec::new();
+    let mut new_spans = Vec::new();
+    let (mut old_at, mut new_at) = (0usize, 0usize);
+    for change in diff.iter_all_changes() {
+        let value = change.value();
+        match change.tag() {
+            ChangeTag::Equal => {
+                old_at += value.len();
+                new_at += value.len();
+            }
+            ChangeTag::Delete => {
+                let end = old_at + value.len();
+                push_intraline_span(&mut old_spans, old_at, end, old);
+                old_at = end;
+            }
+            ChangeTag::Insert => {
+                let end = new_at + value.len();
+                push_intraline_span(&mut new_spans, new_at, end, new);
+                new_at = end;
+            }
+        }
+    }
+    (old_spans, new_spans)
+}
+
+fn push_intraline_span(spans: &mut Vec<DiffSpan>, start: usize, end: usize, text: &str) {
+    if start >= end {
+        return;
+    }
+    let Some(token) = text.get(start..end) else {
+        return;
+    };
+    if token.trim().is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.end as usize >= start
+    {
+        last.end = last.end.max(end as u32);
+        return;
+    }
+    if spans.len() < MAX_INTRALINE_SPANS {
+        spans.push(DiffSpan {
+            start: start as u32,
+            end: end as u32,
+        });
+    }
+}
+
+/// Pair removed and added rows inside every contiguous change block by index, up to the shorter
+/// side, and store the word-level changed ranges on both rows. Extra lines on the longer side keep
+/// only the line-level tint: pairing a 2-line rewrite with a 40-line paste would invent changes.
+/// Pure removals and pure additions therefore never get intraline spans. This runs once when the
+/// [`FileDiff`] is built, over the already clipped rows, so render never diffs text.
+pub fn apply_intraline_spans(lines: &mut [DiffLine]) {
+    let mut index = 0usize;
+    while index < lines.len() {
+        if lines[index].kind != DiffLineKind::Removed {
+            index += 1;
+            continue;
+        }
+        let removed_start = index;
+        while index < lines.len() && lines[index].kind == DiffLineKind::Removed {
+            index += 1;
+        }
+        let removed_end = index;
+        let added_start = index;
+        while index < lines.len() && lines[index].kind == DiffLineKind::Added {
+            index += 1;
+        }
+        let added_end = index;
+        let pairs = (removed_end - removed_start).min(added_end - added_start);
+        if pairs == 0 {
+            continue;
+        }
+        let (removed, rest) = lines[removed_start..].split_at_mut(removed_end - removed_start);
+        for pair in 0..pairs {
+            let (old_spans, new_spans) = intraline_spans(&removed[pair].text, &rest[pair].text);
+            removed[pair].intraline = old_spans;
+            rest[pair].intraline = new_spans;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1078,6 +1187,208 @@ mod tests {
         assert_eq!(context.new_no, Some(3));
         assert_eq!(diff.old_line_count, 3);
         assert_eq!(diff.new_line_count, 4);
+    }
+
+    #[test]
+    fn intraline_pairs_changed_words_inside_an_edit_block() {
+        let diff = build_file_diff(
+            &change("/src/app.rs", "edit", None),
+            FileContent::text("let total = old_count + 1;\n"),
+            FileContent::text("let total = new_count + 1;\n"),
+        );
+        let removed = diff
+            .lines
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Removed)
+            .expect("removed line");
+        let added = diff
+            .lines
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Added)
+            .expect("added line");
+        assert_eq!(removed.intraline.len(), 1);
+        assert_eq!(added.intraline.len(), 1);
+        let old_span = removed.intraline[0];
+        let new_span = added.intraline[0];
+        assert_eq!(
+            &removed.text[old_span.start as usize..old_span.end as usize],
+            "old_count"
+        );
+        assert_eq!(
+            &added.text[new_span.start as usize..new_span.end as usize],
+            "new_count"
+        );
+        assert_eq!(removed.text, "let total = old_count + 1;");
+        assert!(
+            diff.lines
+                .iter()
+                .filter(|line| line.kind == DiffLineKind::Context)
+                .all(|line| line.intraline.is_empty()),
+            "unchanged context rows never carry word spans"
+        );
+    }
+
+    #[test]
+    fn intraline_pairs_multiline_blocks_by_index() {
+        let diff = build_file_diff(
+            &change("/src/app.rs", "edit", None),
+            FileContent::text("alpha one\nbeta two\n"),
+            FileContent::text("alpha ONE\nbeta TWO\n"),
+        );
+        let removed: Vec<&DiffLine> = diff
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Removed)
+            .collect();
+        let added: Vec<&DiffLine> = diff
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .collect();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(added.len(), 2);
+        for (old, new) in removed.iter().zip(added.iter()) {
+            assert_eq!(old.intraline.len(), 1, "{}", old.text);
+            assert_eq!(new.intraline.len(), 1, "{}", new.text);
+            assert_eq!(
+                &old.text[old.intraline[0].start as usize..old.intraline[0].end as usize],
+                old.text.split_once(' ').expect("old word").1
+            );
+            assert_eq!(
+                &new.text[new.intraline[0].start as usize..new.intraline[0].end as usize],
+                new.text.split_once(' ').expect("new word").1
+            );
+        }
+    }
+
+    #[test]
+    fn intraline_leaves_extra_lines_on_the_longer_side_plain() {
+        let diff = build_file_diff(
+            &change("/src/app.rs", "edit", None),
+            FileContent::text("keep old\n"),
+            FileContent::text("keep new\nextra one\nextra two\n"),
+        );
+        let removed: Vec<&DiffLine> = diff
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Removed)
+            .collect();
+        let added: Vec<&DiffLine> = diff
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(added.len(), 3);
+        assert_eq!(removed[0].intraline.len(), 1);
+        assert_eq!(added[0].intraline.len(), 1, "first pair is emphasised");
+        assert!(
+            added[1].intraline.is_empty() && added[2].intraline.is_empty(),
+            "extra added lines keep only the line-level tint"
+        );
+    }
+
+    #[test]
+    fn intraline_is_absent_for_pure_additions_and_deletions() {
+        let added = build_file_diff(
+            &change("/new.txt", "add", None),
+            FileContent::empty(),
+            FileContent::text("alpha\nbeta\n"),
+        );
+        assert!(added.lines.iter().all(|line| line.intraline.is_empty()));
+
+        let deleted = build_file_diff(
+            &change("/old.txt", "delete", Some("/old.txt")),
+            FileContent::text("alpha\nbeta\n"),
+            FileContent::empty(),
+        );
+        assert!(deleted.lines.iter().all(|line| line.intraline.is_empty()));
+    }
+
+    #[test]
+    fn intraline_spans_stay_on_utf8_boundaries() {
+        let diff = build_file_diff(
+            &change("/src/i18n.rs", "edit", None),
+            FileContent::text("const GRÜSSE = \"héllo wörld 你好\";\n"),
+            FileContent::text("const GRÜSSE = \"héllo wérld 您好\";\n"),
+        );
+        let changed: Vec<&DiffLine> = diff
+            .lines
+            .iter()
+            .filter(|line| !line.intraline.is_empty())
+            .collect();
+        assert_eq!(changed.len(), 2, "both paired sides carry spans");
+        for line in changed {
+            for span in &line.intraline {
+                assert!(
+                    line.text.is_char_boundary(span.start as usize)
+                        && line.text.is_char_boundary(span.end as usize),
+                    "{}: {span:?}",
+                    line.text
+                );
+                assert!(
+                    !line.text[span.start as usize..span.end as usize]
+                        .trim()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intraline_is_absent_when_only_whitespace_changes() {
+        let diff = build_file_diff(
+            &change("/src/app.rs", "edit", None),
+            FileContent::text("let  value = 1;\n"),
+            FileContent::text("let value = 1;\n"),
+        );
+        assert!(diff.lines.iter().all(|line| line.intraline.is_empty()));
+    }
+
+    #[test]
+    fn ignoring_whitespace_keeps_spans_on_the_remaining_pairs() {
+        let lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_no: Some(1),
+                text: "let a = 1;".into(),
+                intraline: vec![DiffSpan { start: 8, end: 9 }],
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(1),
+                text: "let a = 2;".into(),
+                intraline: vec![DiffSpan { start: 8, end: 9 }],
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Removed,
+                old_no: Some(2),
+                text: "let b = 1;".into(),
+                intraline: vec![DiffSpan { start: 8, end: 9 }],
+                ..DiffLine::default()
+            },
+            DiffLine {
+                kind: DiffLineKind::Added,
+                new_no: Some(2),
+                text: "let  b = 1;".into(),
+                intraline: vec![DiffSpan { start: 9, end: 10 }],
+                ..DiffLine::default()
+            },
+        ];
+        let ignored = ignore_whitespace_lines(&lines);
+        assert_eq!(
+            ignored.len(),
+            3,
+            "only the whitespace-only pair becomes context"
+        );
+        assert_eq!(ignored[0].kind, DiffLineKind::Removed);
+        assert_eq!(ignored[0].intraline.len(), 1);
+        assert_eq!(ignored[1].kind, DiffLineKind::Added);
+        assert_eq!(ignored[1].intraline.len(), 1);
+        assert_eq!(ignored[2].kind, DiffLineKind::Context);
+        assert!(ignored[2].intraline.is_empty());
     }
 
     #[test]
