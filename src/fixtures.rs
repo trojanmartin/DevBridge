@@ -14,7 +14,10 @@ use crate::deep_links::{ConfigState, DeepLinkStatus};
 use crate::diff::{
     DiffLine, DiffLineKind, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrIteration,
 };
-use crate::explorer::{RepoExplorerState, RepoRef, RepoRefKind, RepoTreeEntry, RepoTreePage};
+use crate::explorer::{
+    BranchStats, RepoBranchesState, RepoBranchesTab, RepoCommit, RepoCommitChange,
+    RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind, RepoTreeEntry, RepoTreePage,
+};
 use crate::jira::{JiraIssue, JiraProjectMetadata};
 use crate::model::RepoTag;
 use crate::model::{
@@ -1939,6 +1942,244 @@ pub fn repository_files(s: &mut State) {
 }
 
 /// Repository detail with the explicit New pull request form filled from cached branches.
+/// The Catalog repository's commit history with a selected commit and its changed files. The
+/// state is populated directly so rendering never has to call Azure DevOps.
+pub fn repository_commits(s: &mut State) {
+    repositories(s);
+    s.repo_mode = RepoMode::Commits;
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let commits = vec![
+        commit(
+            "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a",
+            "Bound the catalog search page size\n\nLarge result sets are now sliced client-side before they reach the grid, so a slow query cannot stall the UI.",
+            "Mara Jensen",
+            "mara@contoso.example",
+            38,
+            &["4c1d9a2e5b7f0c8d6a3e1b9f7c5d2a4e6b8c0f1d"],
+        ),
+        commit(
+            "4c1d9a2e5b7f0c8d6a3e1b9f7c5d2a4e6b8c0f1d",
+            "Cache price snapshots per storefront",
+            "Ivo Petrov",
+            "ivo@contoso.example",
+            190,
+            &["6b0e8f4a2c9d1e7b5a3f0c8d6e4b2a1f9c7d5e3b"],
+        ),
+        commit(
+            "6b0e8f4a2c9d1e7b5a3f0c8d6e4b2a1f9c7d5e3b",
+            "Rename availability service and update callers",
+            "Priya Raman",
+            "priya@contoso.example",
+            420,
+            &["a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5"],
+        ),
+        commit(
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5",
+            "Add health checks for the catalog API",
+            "Mara Jensen",
+            "mara@contoso.example",
+            1_510,
+            &["d4c3b2a1f0e9d8c7b6a59483726150493a2b1c0d"],
+        ),
+        commit(
+            "d4c3b2a1f0e9d8c7b6a59483726150493a2b1c0d",
+            "Split pricing rules out of the product model",
+            "Tomas Lind",
+            "tomas@contoso.example",
+            3_120,
+            &["0f1e2d3c4b5a69788796a5b4c3d2e1f001122334"],
+        ),
+        commit(
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f001122334",
+            "Document the Aspire local run",
+            "Priya Raman",
+            "priya@contoso.example",
+            5_040,
+            &["5566778899aabbccddeeff001122334455667788"],
+        ),
+        commit(
+            "5566778899aabbccddeeff001122334455667788",
+            "Use the Platform approval gate in the pipeline",
+            "Ivo Petrov",
+            "ivo@contoso.example",
+            9_260,
+            &["99aabbccddeeff00112233445566778899aabbcc"],
+        ),
+    ];
+    let selected = commits[0].id.clone();
+    let detail = crate::explorer::RepoCommitDetailState {
+        id: selected.clone(),
+        request: 1,
+        commit: Some(commits[0].clone()),
+        changes: vec![
+            change(
+                "/src/Catalog.Api/Controllers/SearchController.cs",
+                "edit",
+                false,
+            ),
+            change("/src/Catalog.Core/Search/ISearchIndex.cs", "add", false),
+            change("/src/Catalog.Core/Search/SearchPage.cs", "add", false),
+            change(
+                "/src/Catalog.Core/Products/ProductService.cs",
+                "edit",
+                false,
+            ),
+            change("/docs/architecture.md", "edit", false),
+        ],
+        loading: false,
+        loaded: true,
+        ..crate::explorer::RepoCommitDetailState::default()
+    };
+    let state = RepoCommitsState {
+        reference: Some(RepoRef::new(
+            RepoRefKind::Branch,
+            repo.default_branch.clone(),
+        )),
+        commits: commits.clone(),
+        loaded: true,
+        next_skip: commits.len(),
+        exhausted: true,
+        requested_skip: 0,
+        request: 1,
+        detail_seq: 1,
+        selected: Some(selected),
+        detail: Some(detail),
+        ..RepoCommitsState::default()
+    };
+    s.repo_commits.insert(repo.key(), state);
+}
+
+fn commit(
+    id: &str,
+    message: &str,
+    author: &str,
+    email: &str,
+    minutes: i64,
+    parents: &[&str],
+) -> RepoCommit {
+    RepoCommit {
+        id: id.into(),
+        message: message.into(),
+        author_name: author.into(),
+        author_email: email.into(),
+        authored: ago(minutes),
+        committed: ago(minutes.saturating_sub(2)),
+        parents: parents.iter().map(|parent| parent.to_string()).collect(),
+        remote_url: None,
+    }
+}
+
+fn change(path: &str, change_type: &str, is_folder: bool) -> RepoCommitChange {
+    RepoCommitChange {
+        path: path.into(),
+        original_path: None,
+        change_type: change_type.into(),
+        is_folder,
+    }
+}
+
+/// Branches and tags with realistic ahead/behind stats, a default branch and a long branch name
+/// that must truncate rather than overflow at the 1040x680 minimum.
+pub fn repository_branches(s: &mut State) {
+    repositories(s);
+    s.repo_mode = RepoMode::Branches;
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let names = vec![
+        "main".to_string(),
+        "feature/catalog-cache".to_string(),
+        "fix/price-rounding".to_string(),
+        "release/2.4".to_string(),
+        "spike/search".to_string(),
+        "user/trojan/ado-links".to_string(),
+        "user/mara/availability-refactor-with-a-very-long-branch-name".to_string(),
+    ];
+    let mut stats = std::collections::HashMap::new();
+    for (index, name) in names.iter().take(5).enumerate() {
+        stats.insert(
+            name.clone(),
+            BranchStats {
+                name: name.clone(),
+                commit: format!("{:08x}", 0x9f2c4e1a_u32.wrapping_sub(index as u32 * 0x1111)),
+                author: [
+                    "Mara Jensen",
+                    "Ivo Petrov",
+                    "Priya Raman",
+                    "Tomas Lind",
+                    "Mara Jensen",
+                ][index]
+                    .into(),
+                authored: ago(38 + index as i64 * 300),
+                comment: [
+                    "Bound the catalog search page size",
+                    "Cache price snapshots per storefront",
+                    "Rename availability service and update callers",
+                    "Add health checks for the catalog API",
+                    "Split pricing rules out of the product model",
+                ][index]
+                    .into(),
+                ahead: [0, 3, 1, 12, 0][index],
+                behind: [0, 6, 2, 24, 0][index],
+                is_base_version: index == 0,
+            },
+        );
+    }
+    let mut tags = vec![
+        RepoTag {
+            name: "v2.4.0".into(),
+            commit: "9f2c4e1a".into(),
+        },
+        RepoTag {
+            name: "v2.4.0-beta.2".into(),
+            commit: "4c1d9a2e".into(),
+        },
+        RepoTag {
+            name: "v2.3.1".into(),
+            commit: "6b0e8f4a".into(),
+        },
+        RepoTag {
+            name: "v2.3.0".into(),
+            commit: "a1b2c3d4".into(),
+        },
+    ];
+    sort_tags_newest_first(&mut tags);
+    s.repo_branches.insert(
+        crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
+        BranchState {
+            branches: names.clone(),
+            loading: false,
+            error: None,
+        },
+    );
+    s.repo_tags.insert(
+        repo.key(),
+        RepoTagState {
+            tags: tags.clone(),
+            loading: false,
+            error: None,
+        },
+    );
+    let state = RepoBranchesState {
+        tab: RepoBranchesTab::Branches,
+        branches: names,
+        tags,
+        loaded: true,
+        tags_loaded: true,
+        request: 1,
+        stats: stats.clone(),
+        stats_cursor: stats.len(),
+        stats_target: stats.len(),
+        ..RepoBranchesState::default()
+    };
+    s.repo_branch_lists.insert(
+        crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
+        state,
+    );
+}
+
 pub fn pr_create(s: &mut State) {
     repositories(s);
     s.repo_mode = RepoMode::PullRequests;

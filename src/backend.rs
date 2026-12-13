@@ -4,10 +4,10 @@
 //! used by [`AzRest`] to mint a short-lived OAuth bearer token. A saved personal access token is
 //! the alternate credential.
 
-use crate::az_rest::{AzRest, AzRestError};
+use crate::az_rest::{AzRest, AzRestError, RepoCommitsRequest};
 use crate::comments::{self, PrThread, ThreadStatus, ThreadTarget};
 use crate::diff::{FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration};
-use crate::explorer::{RepoRefKind, RepoTreePage};
+use crate::explorer::{BranchStats, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage};
 use crate::model::{
     IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy, Project, PullRequest,
     Repo, RepoTag, Reviewer, RunDetail, Snapshot,
@@ -173,6 +173,51 @@ impl Backend {
         repository: &str,
     ) -> Result<Vec<String>, AzRestError> {
         self.rest.branches(org_url, project, repository)
+    }
+
+    /// One bounded commits page at a ref, optionally narrowed to one file path.
+    pub fn repo_commits(
+        &self,
+        request: RepoCommitsRequest<'_>,
+    ) -> Result<Vec<RepoCommit>, AzRestError> {
+        self.rest.repo_commits(request)
+    }
+
+    /// One commit's full message, author/committer and parents.
+    pub fn repo_commit(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        commit_id: &str,
+    ) -> Result<RepoCommit, AzRestError> {
+        self.rest
+            .repo_commit(org_url, project, repository, commit_id)
+    }
+
+    /// One commit's changed files, bounded before they reach the UI.
+    pub fn repo_commit_changes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        commit_id: &str,
+    ) -> Result<(Vec<RepoCommitChange>, bool), AzRestError> {
+        self.rest
+            .repo_commit_changes(org_url, project, repository, commit_id)
+    }
+
+    /// Ahead/behind for one branch, compared with the default branch.
+    pub fn branch_stats(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        branch: &str,
+        base: Option<&str>,
+    ) -> Result<BranchStats, AzRestError> {
+        self.rest
+            .branch_stats(org_url, project, repository, branch, base)
     }
 
     /// The README variant at the repository's default branch, capped for rendering.

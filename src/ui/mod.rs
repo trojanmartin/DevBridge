@@ -218,6 +218,31 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             tx.blur();
             return true;
         }
+        if ev.key == rune::Key::Escape
+            && !pr_nav_blocked(s)
+            && s.screen == Screen::Repositories
+            && s.repo_mode == RepoMode::Commits
+            && let Some(repo) = s.selected_repo_ref().cloned()
+        {
+            if s.close_repo_commits_picker(&repo) {
+                tx.blur();
+                return true;
+            }
+            if s.clear_repo_commits_filter(&repo) {
+                tx.blur();
+                return true;
+            }
+        }
+        if ev.key == rune::Key::Escape
+            && !pr_nav_blocked(s)
+            && s.screen == Screen::Repositories
+            && s.repo_mode == RepoMode::Branches
+            && let Some(repo) = s.selected_repo_ref().cloned()
+            && s.clear_repo_branch_search(&repo)
+        {
+            tx.blur();
+            return true;
+        }
         // The sidebar filter consumes Escape as text input; clear it first and blur only once it
         // is already empty, matching the page filter and run-log search.
         if ev.key == rune::Key::Escape
@@ -266,6 +291,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             for (chord, mode) in [
                 (&REPO_OVERVIEW, RepoMode::Overview),
                 (&REPO_FILES, RepoMode::Files),
+                (&REPO_COMMITS, RepoMode::Commits),
+                (&REPO_BRANCHES, RepoMode::Branches),
                 (&REPO_PULL_REQUESTS, RepoMode::PullRequests),
             ] {
                 if chord.matches_tx(ev, tx) {
@@ -780,6 +807,8 @@ fn repo_mode_icon(mode: RepoMode) -> &'static rune::Icon {
         RepoMode::Files => &icons::FOLDER,
         RepoMode::PullRequests => &icons::PULL_REQUEST,
         RepoMode::Overview => &icons::OVERVIEW,
+        RepoMode::Commits => &icons::CLOCK,
+        RepoMode::Branches => &icons::BRANCH,
     }
 }
 
@@ -857,7 +886,11 @@ fn topbar_search_available(s: &State) -> bool {
                 return false;
             }
             if s.screen == Screen::Repositories
-                && (s.selected_repo.is_none() || s.repo_mode == RepoMode::Files)
+                && (s.selected_repo.is_none()
+                    || matches!(
+                        s.repo_mode,
+                        RepoMode::Files | RepoMode::Commits | RepoMode::Branches
+                    ))
             {
                 return false;
             }
@@ -1039,6 +1072,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("mod+4", "Platform releases"),
     ("mod+shift+o", "Repository overview"),
     ("mod+shift+f", "Repository files"),
+    ("mod+shift+k", "Repository commits"),
+    ("mod+shift+b", "Repository branches and tags"),
     ("mod+shift+p", "Repository pull requests"),
     ("mod+[", "Back"),
     ("mod+]", "Forward"),
@@ -1103,6 +1138,10 @@ static REPO_OVERVIEW: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+shift+o").expect("valid chord"));
 static REPO_FILES: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+shift+f").expect("valid chord"));
+static REPO_COMMITS: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+shift+k").expect("valid chord"));
+static REPO_BRANCHES: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+shift+b").expect("valid chord"));
 static REPO_PULL_REQUESTS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+shift+p").expect("valid chord"));
 static PR_PREV: LazyLock<Chord> = LazyLock::new(|| Chord::parse("alt+up").expect("valid chord"));
@@ -1605,6 +1644,34 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    // Commit rows own Up/Down/Enter while the list (or nothing) has focus. Moving the cursor is
+    // free; Enter loads the selected commit's detail.
+    let commit_row_focused = tx.focused().is_some_and(|key| {
+        key.starts_with("repo-commit-")
+            && !key.starts_with("repo-commit-detail")
+            && !key.starts_with("repo-commit-file-")
+            && !key.starts_with("repo-commit-parent-")
+            && key != "repo-commit-copy"
+            && key != "repo-commit-open"
+    });
+    if s.screen == Screen::Repositories
+        && s.repo_mode == RepoMode::Commits
+        && s.selected_pr.is_none()
+        && (tx.focused().is_none() || commit_row_focused)
+        && ev.mods == rune::Mods::default()
+        && let Some(repo) = s.selected_repo_ref().cloned()
+    {
+        let handled = match ev.key {
+            rune::Key::Up => s.move_repo_commit_selection(&repo, -1),
+            rune::Key::Down => s.move_repo_commit_selection(&repo, 1),
+            rune::Key::Enter => s.activate_repo_commit_selection(&repo),
+            _ => false,
+        };
+        if handled {
+            return true;
+        }
+    }
+
     // The sidebar tree owns arrows, Enter/Space and type-to-filter while one of its rows has
     // focus. Alt+Up/Down reorders the focused project or repository through the same state
     // helpers the pointer drags use.
@@ -1735,6 +1802,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         for (chord, mode) in [
             (&REPO_OVERVIEW, RepoMode::Overview),
             (&REPO_FILES, RepoMode::Files),
+            (&REPO_COMMITS, RepoMode::Commits),
+            (&REPO_BRANCHES, RepoMode::Branches),
             (&REPO_PULL_REQUESTS, RepoMode::PullRequests),
         ] {
             if chord.matches_tx(ev, tx) {

@@ -109,7 +109,7 @@ pub struct RepoReadme {
 /// Compare tag names as versions when possible, ignoring a leading `v` and a prerelease suffix.
 /// Azure DevOps' refs endpoint does not return tag creation dates, so version order is the most
 /// reliable "newest first" order available.
-fn tag_version(name: &str) -> Option<Vec<u64>> {
+pub fn tag_version(name: &str) -> Option<Vec<u64>> {
     let name = name.trim();
     let name = name
         .strip_prefix('v')
@@ -121,7 +121,7 @@ fn tag_version(name: &str) -> Option<Vec<u64>> {
         .collect()
 }
 
-fn compare_tag_names(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn compare_tag_names(a: &str, b: &str) -> std::cmp::Ordering {
     match (tag_version(a), tag_version(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
         _ => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
@@ -971,6 +971,34 @@ pub fn repo_web_url(org_url: &str, project: &str, repo: &str) -> String {
     )
 }
 
+/// The Azure DevOps web page for one commit in a repository.
+pub fn repo_commit_web_url(org_url: &str, project: &str, repo: &str, commit: &str) -> String {
+    format!(
+        "{}/commit/{}",
+        repo_web_url(org_url, project, repo),
+        encode_component(commit)
+    )
+}
+
+/// The Azure DevOps web page for one file at a ref. `version` is the ref name or commit id; the
+/// prefix follows Azure DevOps' convention: `GB` branch, `GT` tag, `GC` commit.
+pub fn repo_item_web_url(
+    org_url: &str,
+    project: &str,
+    repo: &str,
+    path: &str,
+    version_prefix: &str,
+    version: &str,
+) -> String {
+    format!(
+        "{}?path={}&version={}{}",
+        repo_web_url(org_url, project, repo),
+        encode_component(path),
+        version_prefix,
+        encode_component(version)
+    )
+}
+
 pub fn project_web_url(org_url: &str, project: &str) -> String {
     format!(
         "{}/{}",
@@ -1263,5 +1291,29 @@ mod tests {
         pr.status = "active".into();
         pr.last_merge_source_commit.clear();
         assert!(pr.complete_block_reason().unwrap().contains("Refresh"));
+    }
+
+    #[test]
+    fn repository_commit_and_item_web_urls_encode_the_ref() {
+        assert_eq!(
+            repo_commit_web_url(
+                "https://dev.azure.com/contoso/",
+                "Platform",
+                "Catalog Repo",
+                "9f2c4e1a"
+            ),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog%20Repo/commit/9f2c4e1a"
+        );
+        assert_eq!(
+            repo_item_web_url(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/src/My File.cs",
+                "GB",
+                "feature/cache"
+            ),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog?path=%2Fsrc%2FMy%20File.cs&version=GBfeature%2Fcache"
+        );
     }
 }

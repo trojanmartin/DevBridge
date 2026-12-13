@@ -13,6 +13,7 @@ use rune::TextEdit;
 
 use crate::diff::FileContent;
 use crate::find::{FindHits, FindState};
+use crate::model::RepoTag;
 
 /// One directory response is capped before it reaches the UI. Azure DevOps can return a very
 /// large folder; the cap keeps the response bounded and the tree footer explains the truncation.
@@ -81,6 +82,613 @@ impl RepoRef {
 
     pub fn label(&self) -> String {
         format!("{} · {}", self.kind.label(), self.name)
+    }
+}
+
+/// One commit page. Azure DevOps caps a single page at [`COMMITS_PAGE_SIZE`]; the state layer
+/// keeps at most [`MAX_COMMITS`] rows before the footer reports the history as capped.
+pub const COMMITS_PAGE_SIZE: usize = 50;
+pub const MAX_COMMITS: usize = 500;
+/// A full commit message is rendered in the detail pane, but never unbounded.
+pub const MAX_COMMIT_MESSAGE_CHARS: usize = 4_000;
+/// One commit's changed-file list is bounded independently of the PR diff caps.
+pub const MAX_COMMIT_CHANGES: usize = 1_000;
+/// A commit detail keeps a few read-only file previews at most; the selection is never evicted.
+pub const MAX_COMMIT_FILE_CACHE: usize = 4;
+/// Branch rows in the first-class list. The list is client-side filtered, so it must stay small.
+pub const MAX_BRANCHES: usize = 300;
+/// Ahead/behind is fetched one branch at a time (the stats API is per branch). One explicit
+/// "load more" action adds this many names and the state layer keeps the in-flight set small.
+pub const BRANCH_STATS_BATCH: usize = 12;
+pub const MAX_BRANCH_STATS_IN_FLIGHT: usize = 6;
+
+/// One commit in the repository history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoCommit {
+    pub id: String,
+    /// The full (bounded) message. [`RepoCommit::summary`] is the first line.
+    pub message: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored: String,
+    pub committed: String,
+    pub parents: Vec<String>,
+    pub remote_url: Option<String>,
+}
+
+impl RepoCommit {
+    /// The short object id used in rows and badges.
+    pub fn short_id(&self) -> &str {
+        let end = self.id.len().min(8);
+        &self.id[..end]
+    }
+
+    /// The first non-empty message line.
+    pub fn summary(&self) -> &str {
+        self.message
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+    }
+
+    /// The message below the summary line, trimmed. Empty when the message is a single line.
+    pub fn body(&self) -> &str {
+        let Some((_, rest)) = self.message.split_once('\n') else {
+            return "";
+        };
+        rest.trim()
+    }
+}
+
+/// One changed file in a commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoCommitChange {
+    pub path: String,
+    pub original_path: Option<String>,
+    pub change_type: String,
+    pub is_folder: bool,
+}
+
+impl RepoCommitChange {
+    /// The badge label for the Azure DevOps change types.
+    pub fn label(&self) -> &'static str {
+        let kind = self.change_type.to_ascii_lowercase();
+        if kind.contains("add") {
+            "Added"
+        } else if kind.contains("delete") {
+            "Deleted"
+        } else if kind.contains("rename") {
+            "Renamed"
+        } else if kind.contains("merge") {
+            "Merged"
+        } else if kind.contains("branch") {
+            "Branched"
+        } else if kind.contains("edit") {
+            "Edited"
+        } else {
+            "Changed"
+        }
+    }
+}
+
+/// The lazily loaded detail for one selected commit.
+#[derive(Clone, Debug, Default)]
+pub struct RepoCommitDetailState {
+    pub id: String,
+    /// Bumped whenever a different commit detail is requested; late replies are ignored.
+    pub request: u64,
+    pub commit: Option<RepoCommit>,
+    pub changes: Vec<RepoCommitChange>,
+    /// The changed-file list stopped at [`MAX_COMMIT_CHANGES`].
+    pub truncated: bool,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+    /// The changed file whose read-only preview is open inside the detail.
+    pub selected_file: Option<String>,
+    pub files: HashMap<String, Arc<FileContent>>,
+    pub loading_files: HashSet<String>,
+    pub file_errors: HashMap<String, String>,
+}
+
+impl RepoCommitDetailState {
+    pub fn content(&self, path: &str) -> Option<&Arc<FileContent>> {
+        self.files.get(&normalize_item_path(path))
+    }
+
+    pub fn file_error(&self, path: &str) -> Option<&str> {
+        self.file_errors
+            .get(&normalize_item_path(path))
+            .map(String::as_str)
+    }
+
+    pub fn is_loading_file(&self, path: &str) -> bool {
+        self.loading_files.contains(&normalize_item_path(path))
+    }
+
+    pub fn apply_file_result(&mut self, path: &str, result: Result<FileContent, String>) {
+        let path = normalize_item_path(path);
+        self.loading_files.remove(&path);
+        match result {
+            Ok(content) => {
+                self.file_errors.remove(&path);
+                self.files.insert(path.clone(), Arc::new(content));
+                self.trim_file_cache(&path);
+            }
+            Err(error) => {
+                self.file_errors.insert(path, error);
+            }
+        }
+    }
+
+    fn trim_file_cache(&mut self, selected: &str) {
+        while self.files.len() > MAX_COMMIT_FILE_CACHE {
+            let Some(evict) = self
+                .files
+                .keys()
+                .find(|path| path.as_str() != selected)
+                .cloned()
+            else {
+                break;
+            };
+            self.files.remove(&evict);
+        }
+    }
+}
+
+/// The repository commits mode: one ref and optional path, a bounded page list and one selected
+/// commit detail. The state layer owns loading; this struct only stores and applies results.
+#[derive(Clone, Debug, Default)]
+pub struct RepoCommitsState {
+    pub reference: Option<RepoRef>,
+    /// File history filter, set when the user opens a file's history from Files.
+    pub path_filter: Option<String>,
+    pub commits: Vec<RepoCommit>,
+    pub loading: bool,
+    pub loaded: bool,
+    /// The last page (or first page) error. Older pages keep the rows already loaded.
+    pub error: Option<String>,
+    /// Offset of the next page.
+    pub next_skip: usize,
+    /// Offset of the page currently in flight, so a mismatched reply is dropped.
+    pub requested_skip: usize,
+    pub exhausted: bool,
+    /// Generation for ref/path/refresh changes. Every reply carries it back.
+    pub request: u64,
+    /// The row cursor. Up/Down moves it; Enter (or a click) loads the detail.
+    pub selected: Option<String>,
+    pub detail: Option<RepoCommitDetailState>,
+    /// Monotonic detail generation. A refresh or a different commit always changes it.
+    pub detail_seq: u64,
+    /// Local text filter over the loaded rows.
+    pub filter: TextEdit,
+    /// Inline ref picker, borrowed from the explorer's branch/tag cache.
+    pub picker_open: bool,
+    pub picker_filter: TextEdit,
+}
+
+impl RepoCommitsState {
+    pub fn new(reference: Option<RepoRef>) -> RepoCommitsState {
+        RepoCommitsState {
+            reference,
+            ..RepoCommitsState::default()
+        }
+    }
+
+    /// Switch the ref and drop every list/detail result that belonged to the old one. The file
+    /// history path filter is kept because it still describes the file being inspected.
+    pub fn set_reference(&mut self, reference: Option<RepoRef>) {
+        self.reference = reference;
+        self.picker_open = false;
+        self.picker_filter = TextEdit::default();
+        self.reset_results();
+    }
+
+    pub fn set_path_filter(&mut self, path: Option<&str>) {
+        let path = path.map(normalize_item_path).filter(|path| path != "/");
+        if self.path_filter == path {
+            return;
+        }
+        self.path_filter = path;
+        self.reset_results();
+    }
+
+    /// Clear rows, paging and the selected detail, then invalidate replies from the old state.
+    pub fn reset_results(&mut self) {
+        self.request = self.request.wrapping_add(1);
+        self.commits.clear();
+        self.loading = false;
+        self.loaded = false;
+        self.error = None;
+        self.next_skip = 0;
+        self.requested_skip = 0;
+        self.exhausted = false;
+        self.selected = None;
+        self.detail = None;
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+    }
+
+    /// Reserve the page at `skip`. Returns the generation to carry in the worker message.
+    pub fn begin_load(&mut self, skip: usize) -> Option<u64> {
+        if self.loading || (skip > 0 && (self.exhausted || self.commits.len() >= MAX_COMMITS)) {
+            return None;
+        }
+        self.loading = true;
+        self.error = None;
+        self.requested_skip = skip;
+        Some(self.request)
+    }
+
+    /// Apply one page. A stale generation or an offset other than the one in flight is ignored.
+    pub fn apply_page(
+        &mut self,
+        request: u64,
+        skip: usize,
+        result: Result<Vec<RepoCommit>, String>,
+    ) -> bool {
+        if request != self.request || skip != self.requested_skip {
+            return false;
+        }
+        self.loading = false;
+        match result {
+            Ok(page) => {
+                self.error = None;
+                self.loaded = true;
+                let returned = page.len();
+                if skip == 0 {
+                    self.commits.clear();
+                }
+                let mut seen: HashSet<String> = self.commits.iter().map(|c| c.id.clone()).collect();
+                for commit in page {
+                    if commit.id.is_empty() || !seen.insert(commit.id.clone()) {
+                        continue;
+                    }
+                    self.commits.push(commit);
+                    if self.commits.len() >= MAX_COMMITS {
+                        break;
+                    }
+                }
+                self.next_skip = skip.saturating_add(returned);
+                self.exhausted = returned < COMMITS_PAGE_SIZE || self.commits.len() >= MAX_COMMITS;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                if skip == 0 {
+                    self.loaded = false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Select a row. The cursor moves without a fetch; the detail is loaded by
+    /// [`Self::begin_detail`] from the explicit click/Enter action.
+    pub fn select(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.selected = Some(id.to_string());
+        }
+    }
+
+    /// Start (or reuse) the detail for `id` and return the generation to carry in the worker.
+    pub fn begin_detail(&mut self, id: &str) -> Option<u64> {
+        if let Some(detail) = self.detail.as_mut()
+            && detail.id == id
+            && (detail.loading || detail.loaded)
+        {
+            return None;
+        }
+        let previous = self
+            .detail
+            .as_ref()
+            .map_or(1, |detail| detail.request.wrapping_add(1));
+        self.detail_seq = self.detail_seq.wrapping_add(1).max(previous);
+        let request = self.detail_seq;
+        self.detail = Some(RepoCommitDetailState {
+            id: id.to_string(),
+            request,
+            loading: true,
+            ..RepoCommitDetailState::default()
+        });
+        Some(request)
+    }
+
+    pub fn apply_detail(
+        &mut self,
+        id: &str,
+        request: u64,
+        result: Result<(RepoCommit, Vec<RepoCommitChange>, bool), String>,
+    ) -> bool {
+        let Some(detail) = self.detail.as_mut() else {
+            return false;
+        };
+        if detail.id != id || detail.request != request {
+            return false;
+        }
+        detail.loading = false;
+        match result {
+            Ok((commit, mut changes, truncated)) => {
+                changes.truncate(MAX_COMMIT_CHANGES);
+                detail.commit = Some(commit);
+                detail.changes = changes;
+                detail.truncated = truncated;
+                detail.loaded = true;
+                detail.error = None;
+            }
+            Err(error) => {
+                detail.loaded = false;
+                detail.error = Some(error);
+            }
+        }
+        true
+    }
+
+    /// Open a changed file's preview inside the current commit detail. Returns the detail
+    /// generation when a worker should read the file.
+    pub fn begin_file(&mut self, id: &str, path: &str) -> Option<u64> {
+        let path = normalize_item_path(path);
+        let detail = self.detail.as_mut().filter(|detail| detail.id == id)?;
+        detail.selected_file = Some(path.clone());
+        detail.file_errors.remove(&path);
+        if detail.content(&path).is_some() || !detail.loading_files.insert(path.clone()) {
+            return None;
+        }
+        Some(detail.request)
+    }
+
+    pub fn apply_file(
+        &mut self,
+        id: &str,
+        request: u64,
+        path: &str,
+        result: Result<FileContent, String>,
+    ) -> bool {
+        let Some(detail) = self.detail.as_mut() else {
+            return false;
+        };
+        if detail.id != id || detail.request != request {
+            return false;
+        }
+        detail.apply_file_result(path, result);
+        true
+    }
+
+    /// Rows after the local filter, in history order.
+    pub fn visible_commits(&self) -> Vec<&RepoCommit> {
+        let query = self.filter.text.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return self.commits.iter().collect();
+        }
+        self.commits
+            .iter()
+            .filter(|commit| {
+                commit.id.to_ascii_lowercase().contains(&query)
+                    || commit.message.to_ascii_lowercase().contains(&query)
+                    || commit.author_name.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// Move the row cursor without fetching anything. The detail only changes on Enter/click.
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        let rows: Vec<String> = self
+            .visible_commits()
+            .iter()
+            .map(|commit| commit.id.clone())
+            .collect();
+        if rows.is_empty() {
+            return false;
+        }
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|selected| rows.iter().position(|id| id == selected));
+        let index = match current {
+            Some(index) => index.saturating_add_signed(delta).min(rows.len() - 1),
+            None if delta < 0 => rows.len() - 1,
+            None => 0,
+        };
+        self.selected = Some(rows[index].clone());
+        true
+    }
+}
+
+/// Which list the first-class branch mode is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoBranchesTab {
+    #[default]
+    Branches,
+    Tags,
+}
+
+impl RepoBranchesTab {
+    pub const ALL: [RepoBranchesTab; 2] = [RepoBranchesTab::Branches, RepoBranchesTab::Tags];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoBranchesTab::Branches => "Branches",
+            RepoBranchesTab::Tags => "Tags",
+        }
+    }
+}
+
+/// One branch's ahead/behind stats plus the commit metadata the stats endpoint returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchStats {
+    pub name: String,
+    pub commit: String,
+    pub author: String,
+    pub authored: String,
+    pub comment: String,
+    pub ahead: i64,
+    pub behind: i64,
+    pub is_base_version: bool,
+}
+
+/// The first-class Branches/Tags mode for one repository. Names and tags are mirrored from the
+/// explorer's canonical caches; only the tab, filter and bounded stats cache live here.
+#[derive(Clone, Debug, Default)]
+pub struct RepoBranchesState {
+    pub tab: RepoBranchesTab,
+    pub search: TextEdit,
+    pub branches: Vec<String>,
+    pub tags: Vec<RepoTag>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub tags_loading: bool,
+    pub tags_loaded: bool,
+    pub tags_error: Option<String>,
+    /// Generation for repo switches/refresh; late stats replies are ignored.
+    pub request: u64,
+    pub stats: HashMap<String, BranchStats>,
+    pub stats_failed: HashSet<String>,
+    pub stats_in_flight: HashSet<String>,
+    /// Number of sorted branch names whose stats have been requested/attempted.
+    pub stats_cursor: usize,
+    /// How many names the current explicit batch target covers.
+    pub stats_target: usize,
+    /// The endpoint is unavailable for this repository; rows still browse/copy/open.
+    pub stats_unavailable: bool,
+}
+
+impl RepoBranchesState {
+    /// Switch tabs without touching the loaded names or the bounded stats cache.
+    pub fn set_tab(&mut self, tab: RepoBranchesTab) {
+        self.tab = tab;
+    }
+
+    /// Drop loaded names, stats and paging for a repo switch or explicit refresh.
+    pub fn reset(&mut self) {
+        self.request = self.request.wrapping_add(1);
+        self.branches.clear();
+        self.tags.clear();
+        self.loading = false;
+        self.loaded = false;
+        self.error = None;
+        self.tags_loading = false;
+        self.tags_loaded = false;
+        self.tags_error = None;
+        self.stats.clear();
+        self.stats_failed.clear();
+        self.stats_in_flight.clear();
+        self.stats_cursor = 0;
+        self.stats_target = 0;
+        self.stats_unavailable = false;
+    }
+
+    pub fn apply_branches(&mut self, mut branches: Vec<String>) {
+        branches.truncate(MAX_BRANCHES);
+        let keep: HashSet<String> = branches.iter().cloned().collect();
+        self.stats.retain(|name, _| keep.contains(name));
+        self.stats_cursor = self.stats_cursor.min(branches.len());
+        self.stats_target = self.stats_target.min(branches.len());
+        self.branches = branches;
+        if self.stats_target == 0 {
+            self.stats_target = self.branches.len().min(BRANCH_STATS_BATCH);
+        }
+        self.loading = false;
+        self.loaded = true;
+        self.error = None;
+    }
+
+    pub fn apply_branch_error(&mut self, error: String) {
+        self.loading = false;
+        self.loaded = !self.branches.is_empty();
+        self.error = Some(error);
+    }
+
+    pub fn apply_tags(&mut self, tags: Vec<RepoTag>) {
+        self.tags = tags;
+        self.tags_loading = false;
+        self.tags_loaded = true;
+        self.tags_error = None;
+    }
+
+    pub fn apply_tag_error(&mut self, error: String) {
+        self.tags_loading = false;
+        self.tags_loaded = !self.tags.is_empty();
+        self.tags_error = Some(error);
+    }
+
+    /// Raise the explicit stats target by one batch, capped at the loaded branch count.
+    pub fn request_more_stats(&mut self) {
+        if self.branches.is_empty() {
+            return;
+        }
+        self.stats_target = (self.stats_target + BRANCH_STATS_BATCH).min(self.branches.len());
+    }
+
+    /// The next sorted branch names whose stats should be requested. Names already loaded,
+    /// failed or in flight are skipped. It only inspects state; the caller starts the workers.
+    pub fn take_stats_requests(&mut self, limit: usize) -> Vec<String> {
+        let mut requests = Vec::new();
+        if self.stats_unavailable {
+            return requests;
+        }
+        while requests.len() < limit && self.stats_cursor < self.stats_target {
+            let Some(name) = self.branches.get(self.stats_cursor).cloned() else {
+                self.stats_cursor = self.stats_target;
+                break;
+            };
+            self.stats_cursor = self.stats_cursor.saturating_add(1);
+            if self.stats.contains_key(&name)
+                || self.stats_failed.contains(&name)
+                || !self.stats_in_flight.insert(name.clone())
+            {
+                continue;
+            }
+            requests.push(name);
+        }
+        requests
+    }
+
+    pub fn apply_stats(&mut self, name: &str, result: Result<BranchStats, String>) -> bool {
+        if !self.stats_in_flight.remove(name) {
+            return false;
+        }
+        match result {
+            Ok(stats) => {
+                self.stats.insert(name.to_string(), stats);
+                self.stats_failed.remove(name);
+            }
+            Err(_) => {
+                self.stats_failed.insert(name.to_string());
+                // Every attempted request failed; keep rows usable and explain the gap once.
+                if self.stats.is_empty()
+                    && self.stats_in_flight.is_empty()
+                    && self.stats_failed.len() >= self.stats_target.min(BRANCH_STATS_BATCH)
+                {
+                    self.stats_unavailable = true;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn filtered_branches(&self) -> Vec<&String> {
+        let query = self.search.text.trim().to_ascii_lowercase();
+        self.branches
+            .iter()
+            .filter(|name| query.is_empty() || name.to_ascii_lowercase().contains(&query))
+            .collect()
+    }
+
+    pub fn filtered_tags(&self) -> Vec<&RepoTag> {
+        let query = self.search.text.trim().to_ascii_lowercase();
+        self.tags
+            .iter()
+            .filter(|tag| query.is_empty() || tag.name.to_ascii_lowercase().contains(&query))
+            .collect()
+    }
+
+    /// True while the current tab still has names without an ahead/behind answer.
+    pub fn stats_remaining(&self) -> usize {
+        self.branches
+            .len()
+            .saturating_sub(self.stats.len())
+            .saturating_sub(self.stats_failed.len())
+            .saturating_sub(self.stats_in_flight.len())
     }
 }
 
@@ -1174,5 +1782,221 @@ mod tests {
         assert!(explorer.search_plan.queue.is_empty());
         assert!(explorer.search_plan.pending.is_empty());
         assert!(!explorer.search_is_current());
+    }
+    fn commit(id: &str) -> RepoCommit {
+        RepoCommit {
+            id: id.into(),
+            message: format!("Commit {id}\n\nBody of {id}"),
+            author_name: "Mara".into(),
+            authored: "2026-01-02T03:04:05Z".into(),
+            ..RepoCommit::default()
+        }
+    }
+
+    #[test]
+    fn commit_pages_dedupe_and_cap() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = state.begin_load(0).expect("first page");
+        let page: Vec<RepoCommit> = (0..COMMITS_PAGE_SIZE)
+            .map(|index| commit(&format!("c{index:03}")))
+            .collect();
+        assert!(state.apply_page(request, 0, Ok(page)));
+        assert_eq!(state.commits.len(), COMMITS_PAGE_SIZE);
+        assert_eq!(state.next_skip, COMMITS_PAGE_SIZE);
+        assert!(!state.exhausted);
+        assert!(state.loaded);
+
+        let request = state.begin_load(COMMITS_PAGE_SIZE).expect("second page");
+        let page = vec![commit("c000"), commit("c050"), commit("c051")];
+        assert!(state.apply_page(request, COMMITS_PAGE_SIZE, Ok(page)));
+        assert_eq!(
+            state.commits.len(),
+            COMMITS_PAGE_SIZE + 2,
+            "duplicates are dropped"
+        );
+        assert_eq!(state.next_skip, COMMITS_PAGE_SIZE + 3);
+        assert!(state.exhausted, "a short page ends the history");
+    }
+
+    #[test]
+    fn commit_replies_from_stale_generations_or_offsets_are_ignored() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = state.begin_load(0).expect("page");
+        assert!(!state.apply_page(request, COMMITS_PAGE_SIZE, Ok(vec![commit("x")])));
+        assert!(state.commits.is_empty());
+        assert!(!state.apply_page(request.wrapping_add(1), 0, Ok(vec![commit("y")])));
+        assert!(state.commits.is_empty(), "stale generations never land");
+
+        state.apply_page(request, 0, Ok(vec![commit("a")]));
+        let old = state.request;
+        state.set_reference(Some(RepoRef::new(RepoRefKind::Tag, "v1.0.0")));
+        assert!(state.commits.is_empty());
+        assert!(state.detail.is_none());
+        assert!(!state.apply_page(old, 0, Ok(vec![commit("stale")])));
+        assert!(state.commits.is_empty());
+    }
+
+    #[test]
+    fn commit_state_switch_ref_clears_list_and_detail_but_keeps_path() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        state.set_path_filter(Some("/src/main.rs"));
+        let request = state.begin_load(0).expect("page");
+        state.apply_page(request, 0, Ok(vec![commit("a")]));
+        state.select("a");
+        state.begin_detail("a");
+        state.set_reference(Some(RepoRef::new(RepoRefKind::Tag, "v2")));
+        assert_eq!(state.path_filter.as_deref(), Some("/src/main.rs"));
+        assert!(state.commits.is_empty());
+        assert!(state.selected.is_none());
+        assert!(state.detail.is_none());
+        assert!(!state.picker_open);
+
+        state.set_path_filter(None);
+        assert!(state.path_filter.is_none());
+    }
+
+    #[test]
+    fn commit_detail_and_file_replies_stay_with_their_generation() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = state.begin_detail("abc").expect("detail");
+        assert!(state.apply_detail("abc", request, Ok((commit("abc"), vec![], false))));
+        assert!(state.detail.as_ref().is_some_and(|detail| detail.loaded));
+        assert!(!state.apply_detail("other", request, Ok((commit("other"), vec![], false))));
+        assert!(
+            state.begin_detail("abc").is_none(),
+            "a loaded detail is reused"
+        );
+
+        let file_request = state.begin_file("abc", "/src/main.rs").expect("file");
+        let stale_request = file_request.wrapping_add(1);
+        assert!(!state.apply_file(
+            "abc",
+            stale_request,
+            "/src/main.rs",
+            Ok(FileContent::text("stale"))
+        ));
+        assert!(state.apply_file(
+            "abc",
+            file_request,
+            "/src/main.rs",
+            Ok(FileContent::text("fn main() {}"))
+        ));
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.content("/src/main.rs"))
+                .and_then(|content| content.text.as_deref()),
+            Some("fn main() {}")
+        );
+    }
+
+    #[test]
+    fn commit_filter_and_cursor_are_local() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = state.begin_load(0).expect("page");
+        state.apply_page(
+            request,
+            0,
+            Ok(vec![commit("aaa1"), commit("bbb2"), commit("ccc3")]),
+        );
+        assert!(state.move_selection(1));
+        assert_eq!(state.selected.as_deref(), Some("aaa1"));
+        assert!(state.move_selection(1));
+        assert_eq!(state.selected.as_deref(), Some("bbb2"));
+        assert!(state.move_selection(5));
+        assert_eq!(state.selected.as_deref(), Some("ccc3"));
+        assert!(state.move_selection(-5));
+        assert_eq!(state.selected.as_deref(), Some("aaa1"));
+
+        state.filter = TextEdit::new("Commit bbb2");
+        let visible: Vec<&str> = state
+            .visible_commits()
+            .iter()
+            .map(|commit| commit.id.as_str())
+            .collect();
+        assert_eq!(visible, ["bbb2"]);
+    }
+
+    #[test]
+    fn branch_stats_requests_are_batched_bounded_and_failure_tolerant() {
+        let mut state = RepoBranchesState::default();
+        state.apply_branches((0..30).map(|index| format!("branch-{index:02}")).collect());
+        assert_eq!(state.stats_target, BRANCH_STATS_BATCH);
+
+        let first = state.take_stats_requests(MAX_BRANCH_STATS_IN_FLIGHT);
+        assert_eq!(first.len(), MAX_BRANCH_STATS_IN_FLIGHT);
+        let more = state.take_stats_requests(100);
+        assert_eq!(more.len(), BRANCH_STATS_BATCH - MAX_BRANCH_STATS_IN_FLIGHT);
+        assert!(state.take_stats_requests(100).is_empty());
+        assert_eq!(state.stats_cursor, BRANCH_STATS_BATCH);
+
+        state.request_more_stats();
+        assert_eq!(state.stats_target, BRANCH_STATS_BATCH * 2);
+        assert_eq!(
+            state.take_stats_requests(MAX_BRANCH_STATS_IN_FLIGHT).len(),
+            MAX_BRANCH_STATS_IN_FLIGHT
+        );
+
+        for name in first {
+            assert!(state.apply_stats(
+                &name,
+                Ok(BranchStats {
+                    name: name.clone(),
+                    ahead: 2,
+                    behind: 1,
+                    is_base_version: name == "branch-00",
+                    ..BranchStats::default()
+                })
+            ));
+        }
+        assert_eq!(state.stats.len(), MAX_BRANCH_STATS_IN_FLIGHT);
+        assert_eq!(state.filtered_branches().len(), 30);
+
+        // One failing branch still browses, copies and opens.
+        let failed = "branch-29";
+        state.stats_target = state.branches.len();
+        while state.stats_cursor < state.branches.len() {
+            for name in state.take_stats_requests(MAX_BRANCH_STATS_IN_FLIGHT) {
+                if name == failed {
+                    assert!(state.apply_stats(&name, Err("HTTP 404".into())));
+                } else if !state.stats.contains_key(&name) {
+                    assert!(state.apply_stats(
+                        &name,
+                        Ok(BranchStats {
+                            name: name.clone(),
+                            ..BranchStats::default()
+                        })
+                    ));
+                }
+            }
+        }
+        assert!(state.stats_failed.contains(failed));
+        assert!(!state.stats_unavailable);
+        assert_eq!(state.filtered_branches().len(), 30);
+    }
+
+    #[test]
+    fn a_fully_failed_stats_batch_marks_ahead_behind_unavailable() {
+        let mut state = RepoBranchesState::default();
+        state.apply_branches(vec!["main".into(), "release/2.4".into()]);
+        let requests = state.take_stats_requests(MAX_BRANCH_STATS_IN_FLIGHT);
+        assert_eq!(requests, ["main", "release/2.4"]);
+        for name in requests {
+            assert!(state.apply_stats(&name, Err("HTTP 404".into())));
+        }
+        assert!(state.stats_unavailable);
+        assert!(
+            state
+                .take_stats_requests(MAX_BRANCH_STATS_IN_FLIGHT)
+                .is_empty()
+        );
+        assert_eq!(state.filtered_branches().len(), 2);
+
+        state.reset();
+        assert!(!state.stats_unavailable);
+        assert!(state.stats.is_empty());
+        assert!(state.stats_failed.is_empty());
+        assert_eq!(state.stats_cursor, 0);
     }
 }

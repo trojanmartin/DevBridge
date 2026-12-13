@@ -41,6 +41,12 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         FocusTarget::RepositoryDetail if s.repo_mode == crate::state::RepoMode::Overview => {
             "repo-overview-readme-refresh".into()
         }
+        FocusTarget::RepositoryDetail if s.repo_mode == crate::state::RepoMode::Commits => {
+            "repo-commits-list".into()
+        }
+        FocusTarget::RepositoryDetail if s.repo_mode == crate::state::RepoMode::Branches => {
+            "repo-branches-list".into()
+        }
         FocusTarget::RepositoryDetail => "repo-explorer-search".into(),
         FocusTarget::RepoPrQueue if repo_pr_rows_empty(s) => "repo-pr-list".into(),
         FocusTarget::RepoPrQueue => "repo-pr-queue".into(),

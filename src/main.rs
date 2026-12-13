@@ -58,6 +58,8 @@ fn main() {
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
+            ("repository-commits", fixtures::repository_commits),
+            ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
             ("repository-prs-detail", fixtures::repository_prs_detail),
@@ -1492,6 +1494,8 @@ mod tests {
             ),
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
+            ("repository-commits", fixtures::repository_commits),
+            ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
             ("repository-prs-detail", fixtures::repository_prs_detail),
@@ -1586,6 +1590,8 @@ mod tests {
                     || runtime.find("diff-file-search").is_some()
                     || runtime.find("repo-overview").is_some()
                     || runtime.find("repo-explorer").is_some()
+                    || runtime.find("repo-commits").is_some()
+                    || runtime.find("repo-branches").is_some()
                     || runtime.find("pr-shell-header").is_some()
                     || runtime.find("screen-run").is_some()
                     || runtime.find("settings-search").is_some()
@@ -15952,16 +15958,25 @@ mod tests {
             );
             let overview = keyed_rect(&runtime, "repo-mode-overview");
             let files = keyed_rect(&runtime, "repo-mode-files");
+            let commits = keyed_rect(&runtime, "repo-mode-commits");
+            let branches = keyed_rect(&runtime, "repo-mode-branches");
             let pull_requests = keyed_rect(&runtime, "repo-mode-prs");
             assert!(
-                overview[0] < files[0] && files[0] < pull_requests[0],
-                "modes read Overview, Files, Pull requests at {size:?}"
+                overview[0] < files[0]
+                    && files[0] < commits[0]
+                    && commits[0] < branches[0]
+                    && branches[0] < pull_requests[0],
+                "modes read Overview, Files, Commits, Branches, Pull requests at {size:?}"
             );
-            let first_gap = files[0] - (overview[0] + overview[2]);
-            let second_gap = pull_requests[0] - (files[0] + files[2]);
+            let gaps = [
+                files[0] - (overview[0] + overview[2]),
+                commits[0] - (files[0] + files[2]),
+                branches[0] - (commits[0] + commits[2]),
+                pull_requests[0] - (branches[0] + branches[2]),
+            ];
             assert!(
-                (first_gap - second_gap).abs() <= 1.0,
-                "mode spacing is consistent at {size:?}: {first_gap} vs {second_gap}"
+                gaps.iter().all(|gap| (gap - gaps[0]).abs() <= 1.0),
+                "mode spacing is consistent at {size:?}: {gaps:?}"
             );
             let title = keyed_rect(&runtime, "topbar-title");
             assert!(
@@ -15970,7 +15985,7 @@ mod tests {
             );
             if compact {
                 assert!(
-                    switch[2] < 140.0,
+                    switch[2] < 170.0,
                     "the mode switch is icon-only/compact at {size:?}: {switch:?}"
                 );
                 assert!(
@@ -15991,6 +16006,8 @@ mod tests {
                 "topbar-title",
                 "repo-mode-switch",
                 "repo-mode-files",
+                "repo-mode-commits",
+                "repo-mode-branches",
                 "repo-mode-prs",
                 "repo-mode-overview",
                 "repo-new-pr",
@@ -16032,6 +16049,267 @@ mod tests {
             );
             assert!(runtime.find("repo-detail-tabs").is_none());
         }
+    }
+
+    #[test]
+    fn repository_commits_mode_renders_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_commits, size);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Commits);
+            assert!(runtime.find("repo-detail-tabs").is_none());
+            for key in [
+                "repo-commits",
+                "repo-commits-toolbar",
+                "repo-commits-ref-toggle",
+                "repo-commits-search",
+                "repo-commits-list",
+                "repo-commit-detail",
+                "repo-commits-refresh",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} renders in commits mode at {size:?}"
+                );
+            }
+            assert!(
+                runtime.find("search").is_none(),
+                "commits mode hides the page filter at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-commits-end").is_some(),
+                "the bounded fixture history reports its end at {size:?}"
+            );
+
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let commits = runtime.state.repo_commits(&repo).expect("commits state");
+            let ids: Vec<String> = commits
+                .commits
+                .iter()
+                .map(|commit| commit.id.clone())
+                .collect();
+            let card = keyed_rect(&runtime, "repo-commits");
+            for id in ids.iter().take(3) {
+                let rect = keyed_rect(&runtime, &format!("repo-commit-{id}"));
+                assert!(
+                    rect[0] >= card[0] && rect[0] + rect[2] <= card[0] + card[2] + 1.0,
+                    "commit row {id} stays inside the card at {size:?}: {rect:?} in {card:?}"
+                );
+                assert!(
+                    rect[0] + rect[2] <= size.0,
+                    "commit row {id} never overflows the window at {size:?}"
+                );
+            }
+            assert!(
+                !keyed_prefix_elements(&runtime, "repo-commit-file-").is_empty(),
+                "the changed-file list renders inside the commit detail at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_commit_cursor_moves_with_arrows_and_enter_opens_the_detail() {
+        let mut runtime = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let ids: Vec<String> = runtime
+            .state
+            .repo_commits(&repo)
+            .expect("commits")
+            .commits
+            .iter()
+            .map(|commit| commit.id.clone())
+            .collect();
+        assert!(ids.len() >= 3);
+
+        click(&mut runtime, &format!("repo-commit-{}", ids[0]));
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .map(|detail| detail.id.clone())
+                .as_deref(),
+            Some(ids[0].as_str())
+        );
+
+        press(&mut runtime, plain_key(rune::Key::Down));
+        let commits = runtime.state.repo_commits(&repo).expect("commits");
+        assert_eq!(commits.selected.as_deref(), Some(ids[1].as_str()));
+        assert_eq!(
+            commits.detail.as_ref().map(|detail| detail.id.clone()),
+            Some(ids[0].clone()),
+            "moving the cursor does not fetch the detail"
+        );
+
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .map(|detail| detail.id.clone()),
+            Some(ids[1].clone())
+        );
+
+        press(&mut runtime, plain_key(rune::Key::Up));
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .expect("commits")
+                .selected
+                .as_deref(),
+            Some(ids[0].as_str())
+        );
+    }
+
+    #[test]
+    fn repository_commit_file_preview_opens_and_closes_inside_the_detail() {
+        let mut runtime = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let path = "/src/Catalog.Core/Search/ISearchIndex.cs";
+        click(&mut runtime, &format!("repo-commit-file-{path}"));
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .and_then(|detail| detail.selected_file.clone())
+                .as_deref(),
+            Some(path)
+        );
+        assert!(runtime.find("repo-commit-file-header").is_some());
+        assert!(
+            runtime.find("repo-commit-file-copy").is_some()
+                && runtime.find("repo-commit-file-open").is_some(),
+            "the preview exposes copy-path and Azure DevOps actions"
+        );
+        click(&mut runtime, "repo-commit-file-close");
+        assert!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .is_some_and(|detail| detail.selected_file.is_none())
+        );
+        assert!(runtime.find("repo-commit-file-header").is_none());
+    }
+
+    #[test]
+    fn repository_file_history_action_hands_off_to_commits_mode() {
+        let mut runtime = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        assert!(runtime.find("repo-file-history").is_some());
+        click(&mut runtime, "repo-file-history");
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Commits);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let commits = runtime.state.repo_commits(&repo).expect("commits state");
+        assert_eq!(
+            commits.path_filter.as_deref(),
+            Some("/src/Catalog.Api/Startup.cs")
+        );
+        assert_eq!(
+            commits.reference,
+            Some(crate::explorer::RepoRef::new(
+                crate::explorer::RepoRefKind::Branch,
+                repo.default_branch.clone()
+            ))
+        );
+        assert!(
+            runtime.find("repo-commits-path-filter").is_some()
+                && runtime.find("repo-commits-path-clear").is_some(),
+            "the file path shows in the commits header with a clear action"
+        );
+        assert!(runtime.find("repo-commits").is_some());
+        assert!(runtime.find("repo-detail-tabs").is_none());
+
+        click(&mut runtime, "repo-commits-path-clear");
+        let commits = runtime.state.repo_commits(&repo).expect("commits state");
+        assert!(commits.path_filter.is_none());
+    }
+
+    #[test]
+    fn repository_branches_mode_renders_search_tabs_and_stats_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_branches, size);
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Branches);
+            assert!(runtime.find("repo-detail-tabs").is_none());
+            for key in [
+                "repo-branches",
+                "repo-branches-toolbar",
+                "repo-branches-tabs",
+                "repo-branches-search",
+                "repo-branches-list",
+                "repo-branches-refresh",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} renders in branches mode at {size:?}"
+                );
+            }
+            assert!(
+                runtime.find("search").is_none(),
+                "branches mode hides the page filter at {size:?}"
+            );
+            assert!(text_in_keyed_row(&runtime, "default", "repo-branch-main"));
+
+            let card = keyed_rect(&runtime, "repo-branches");
+            for key in [
+                "repo-branch-main",
+                "repo-branch-feature/catalog-cache",
+                "repo-branch-user/mara/availability-refactor-with-a-very-long-branch-name",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= card[0] && rect[0] + rect[2] <= card[0] + card[2] + 1.0,
+                    "{key} stays inside the card at {size:?}: {rect:?} in {card:?}"
+                );
+                assert!(
+                    rect[0] + rect[2] <= size.0,
+                    "{key} never overflows the window at {size:?}"
+                );
+            }
+
+            click(&mut runtime, "repo-branches-tab-tags");
+            assert!(runtime.find("repo-tags-list").is_some());
+            assert!(runtime.find("repo-branch-main").is_none());
+            assert!(runtime.find("repo-tag-v2.4.0").is_some());
+            let tags_card = keyed_rect(&runtime, "repo-branches");
+            let tag = keyed_rect(&runtime, "repo-tag-v2.4.0");
+            assert!(
+                tag[0] + tag[2] <= tags_card[0] + tags_card[2] + 1.0,
+                "tag rows stay inside the card at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_branch_row_browses_files_at_the_selected_ref() {
+        let mut runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        click(&mut runtime, "repo-branch-browse-feature/catalog-cache");
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(
+            explorer.reference,
+            Some(crate::explorer::RepoRef::new(
+                crate::explorer::RepoRefKind::Branch,
+                "feature/catalog-cache"
+            ))
+        );
+        assert!(runtime.find("repo-explorer").is_some());
+        assert!(runtime.find("repo-explorer-ref-toggle").is_some());
+    }
+
+    #[test]
+    fn repository_commit_and_branch_shortcuts_switch_modes() {
+        let mut runtime = render_sized(fixtures::repositories, (1360.0, 860.0));
+        press(&mut runtime, command_shift_key('k'));
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Commits);
+        assert!(runtime.find("repo-commits").is_some());
+        press(&mut runtime, command_shift_key('b'));
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Branches);
+        assert!(runtime.find("repo-branches").is_some());
+        press(&mut runtime, command_shift_key('o'));
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Overview);
     }
 
     #[test]

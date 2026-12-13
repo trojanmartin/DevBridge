@@ -11,11 +11,13 @@ use super::find as find_ui;
 use super::prs::activity_tone;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
-    ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES, RepoExplorerState, RepoRefKind,
+    BranchStats, ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES, RepoBranchesState,
+    RepoBranchesTab, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef,
+    RepoRefKind,
 };
 use crate::icons;
-use crate::model::{PullRequest, Repo, relative_time};
-use crate::state::{PrActivityKind, RepoPrFilter, RepoPrSplitDrag, State};
+use crate::model::{PullRequest, Repo, RepoTag, relative_time};
+use crate::state::{PrActivityKind, RepoMode, RepoPrFilter, RepoPrSplitDrag, State};
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
     let projects = s.scoped_projects();
@@ -70,8 +72,10 @@ fn detail(
     layers: &mut Vec<El>,
 ) -> El {
     let content = match s.repo_mode {
-        crate::state::RepoMode::Files => repo_files_card(s, k, repo, compact, viewport_height),
-        crate::state::RepoMode::PullRequests => {
+        RepoMode::Files => repo_files_card(s, k, repo, compact, viewport_height),
+        RepoMode::Commits => repo_commits_card(s, k, repo, compact, viewport_height),
+        RepoMode::Branches => repo_branches_card(s, k, repo, compact, viewport_height),
+        RepoMode::PullRequests => {
             let snapshot = s.snapshot(&repo.org_url, &repo.project);
             let open: Vec<&PullRequest> = snapshot
                 .map(|snap| {
@@ -91,7 +95,7 @@ fn detail(
                 .unwrap_or_default();
             repo_pr_workspace(s, k, repo, &open, &merged, compact, layers)
         }
-        crate::state::RepoMode::Overview => repo_overview(s, k, repo, compact),
+        RepoMode::Overview => repo_overview(s, k, repo, compact),
     };
     // The topbar owns the repository identity, mode switch and actions. There is deliberately no
     // second repository header row here; an opened PR keeps its own persistent shell tabs.
@@ -542,7 +546,14 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
 
     card = card.child(repo_files_toolbar(k, repo, explorer, compact));
     if explorer.picker_open {
-        card = card.child(explorer_ref_picker(s, k, repo, explorer));
+        card = card.child(repo_ref_picker(
+            s,
+            k,
+            repo,
+            &explorer.picker_filter,
+            explorer.reference.as_ref(),
+            RefPickTarget::Explorer,
+        ));
     }
 
     let height = repo_files_height(viewport_height);
@@ -622,13 +633,27 @@ fn repo_files_toolbar(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compac
     )
 }
 
-fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compact: bool) -> El {
-    let reference = explorer.reference.as_ref();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefPickTarget {
+    Explorer,
+    Commits,
+}
+
+/// The inline branch/tag trigger shared by Files and Commits. Only the open state and the
+/// toggle action differ; both read the same branch/tag caches.
+fn repo_ref_trigger(
+    k: &Kit,
+    repo: &Repo,
+    reference: Option<&RepoRef>,
+    picker_open: bool,
+    compact: bool,
+    key: &str,
+    toggle: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
     let default_branch = repo.default_branch.as_str();
     let is_default = reference.is_some_and(|reference| {
         reference.kind == RepoRefKind::Branch && reference.name == default_branch
     });
-    let repo = repo.clone();
     let mut trigger = row()
         .h(26.0)
         .px(8.0)
@@ -675,7 +700,7 @@ fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, comp
     }
     trigger = trigger.child(
         icon(
-            if explorer.picker_open {
+            if picker_open {
                 &icons::CHEVRON_DOWN
             } else {
                 &icons::CHEVRON_RIGHT
@@ -689,27 +714,67 @@ fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, comp
         |reference| format!("{} · choose another branch or tag", reference.label()),
     );
     k.interactive(trigger)
-        .key("repo-explorer-ref-toggle")
+        .key(key)
         .help(help)
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-            if s.toggle_repo_explorer_picker(&repo) {
+        .on_press_tx(toggle)
+}
+
+fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compact: bool) -> El {
+    let trigger_repo = repo.clone();
+    let toggle_repo = repo.clone();
+    repo_ref_trigger(
+        k,
+        &trigger_repo,
+        explorer.reference.as_ref(),
+        explorer.picker_open,
+        compact,
+        "repo-explorer-ref-toggle",
+        move |s: &mut State, tx: &mut rune::Tx| {
+            if s.toggle_repo_explorer_picker(&toggle_repo) {
                 tx.focus("repo-explorer-ref-filter", false);
             } else {
                 tx.blur();
             }
-        })
+        },
+    )
 }
 
-fn explorer_ref_picker(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+fn commits_ref_trigger(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact: bool) -> El {
+    let trigger_repo = repo.clone();
+    let toggle_repo = repo.clone();
+    repo_ref_trigger(
+        k,
+        &trigger_repo,
+        state.reference.as_ref(),
+        state.picker_open,
+        compact,
+        "repo-commits-ref-toggle",
+        move |s: &mut State, tx: &mut rune::Tx| {
+            if s.toggle_repo_commits_picker(&toggle_repo) {
+                tx.focus("repo-explorer-ref-filter", false);
+            } else {
+                tx.blur();
+            }
+        },
+    )
+}
+
+fn repo_ref_picker(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    filter: &rune::TextEdit,
+    active: Option<&RepoRef>,
+    target: RefPickTarget,
+) -> El {
     const REF_ROW_CAP: usize = 60;
-    let query = explorer.picker_filter.text.trim().to_ascii_lowercase();
+    let query = filter.text.trim().to_ascii_lowercase();
     let branches = s.repo_branches.get(&crate::state::branch_key(
         &repo.org_url,
         &repo.project,
         &repo.name,
     ));
     let tags = s.repo_tags.get(&repo.key());
-    let active = explorer.reference.as_ref();
     let mut body = col().w_full().gap(2.0);
     let mut any = false;
 
@@ -762,6 +827,7 @@ fn explorer_ref_picker(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerS
                     &branch,
                     active,
                     is_default,
+                    target,
                 ));
             }
             if remaining > 0 {
@@ -820,6 +886,7 @@ fn explorer_ref_picker(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerS
                     &tag,
                     active,
                     false,
+                    target,
                 ));
             }
             if remaining > 0 {
@@ -849,12 +916,8 @@ fn explorer_ref_picker(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerS
         );
     }
 
-    let body = highlight_filter_matches(
-        body,
-        k,
-        &[explorer.picker_filter.text.as_str()],
-        "filter-hit-repo-refs",
-    );
+    let body = highlight_filter_matches(body, k, &[filter.text.as_str()], "filter-hit-repo-refs");
+    let repo_key = repo.key();
     col()
         .key("repo-explorer-ref-picker")
         .w_full()
@@ -864,18 +927,24 @@ fn explorer_ref_picker(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerS
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(
-            TextInput::new(&explorer.picker_filter)
+            TextInput::new(filter)
                 .label("Find a branch or tag")
                 .placeholder("Filter branches and tags…")
                 .leading_icon(&icons::SEARCH)
                 .clear_button()
                 .width(None)
                 .height(30.0)
-                .on_edit({
-                    let repo_key = repo.key();
-                    move |s: &mut State| {
+                .on_edit(move |s: &mut State| match target {
+                    RefPickTarget::Explorer => {
                         &mut s
                             .repo_explorer
+                            .entry(repo_key.clone())
+                            .or_default()
+                            .picker_filter
+                    }
+                    RefPickTarget::Commits => {
+                        &mut s
+                            .repo_commits
                             .entry(repo_key.clone())
                             .or_default()
                             .picker_filter
@@ -910,6 +979,7 @@ fn ref_group_header(k: &Kit, label: &str, count: usize) -> El {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn explorer_ref_row(
     k: &Kit,
     repo: &Repo,
@@ -917,6 +987,7 @@ fn explorer_ref_row(
     name: &str,
     active: Option<&crate::explorer::RepoRef>,
     is_default: bool,
+    target: RefPickTarget,
 ) -> El {
     let selected = active.is_some_and(|reference| reference.kind == kind && reference.name == name);
     let repo = repo.clone();
@@ -981,7 +1052,10 @@ fn explorer_ref_row(
         name
     ))
     .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-        s.select_repo_explorer_ref(&repo, kind, &chosen);
+        match target {
+            RefPickTarget::Explorer => s.select_repo_explorer_ref(&repo, kind, &chosen),
+            RefPickTarget::Commits => s.select_repo_commits_ref(&repo, kind, &chosen),
+        }
         tx.blur();
     })
 }
@@ -1357,6 +1431,19 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
     header = header.child(meta);
     if !is_folder {
         header = header.child(
+            text_action(k, "History", k.c.text_accent, {
+                let repo = repo.clone();
+                let path = selected.to_string();
+                move |s: &mut State| s.show_repo_file_history(&repo, &path)
+            })
+            .key("repo-file-history")
+            .help("Show the commits that touched this file at the selected ref")
+            .focusable(true)
+            .press_on_return()
+            .focus_fill(k.c.hover)
+            .no_focus_ring(),
+        );
+        header = header.child(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -1562,6 +1649,1221 @@ fn code_preview(
                     .thumb_hover(k.c.text_muted),
             ),
     )
+}
+
+/// The commits mode fills the window below the topbar like Files. The extra points cover the
+/// mode toolbar, page padding and gaps; compact layouts stack the list above the detail.
+fn repo_commits_height(viewport_height: f32) -> f32 {
+    const CHROME_ABOVE_AND_BELOW: f32 = 232.0;
+    (viewport_height - CHROME_ABOVE_AND_BELOW).clamp(260.0, 760.0)
+}
+
+fn repo_commits_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
+    let mut card = padded_card(k).w_full().gap(10.0).key("repo-commits");
+    let Some(state) = s.repo_commits(repo) else {
+        return card.child(loading_state(k, "Loading commit history…"));
+    };
+    card = card.child(repo_commits_toolbar(k, repo, state, compact));
+    if state.picker_open {
+        card = card.child(repo_ref_picker(
+            s,
+            k,
+            repo,
+            &state.picker_filter,
+            state.reference.as_ref(),
+            RefPickTarget::Commits,
+        ));
+    }
+    let height = repo_commits_height(viewport_height);
+    let list = repo_commits_list(k, repo, state);
+    let detail = repo_commit_detail(k, repo, state);
+    if compact {
+        // Stacked master-detail: the list keeps a readable window and the detail gets enough
+        // room for its message and changed files; the page scroller reveals the rest.
+        card.child(list.w_full().h(300.0))
+            .child(detail.w_full().h((height + 140.0).max(430.0)))
+    } else {
+        card.child(
+            row()
+                .w_full()
+                .h(height)
+                .items_stretch()
+                .child(list.w(430.0))
+                .child(detail.grow(1.0).min_w(0.0)),
+        )
+    }
+}
+
+fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact: bool) -> El {
+    let repo_key = repo.key();
+    let mut bar = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .key("repo-commits-toolbar")
+        .child(section_label(k, "Commits"))
+        .child(commits_ref_trigger(k, repo, state, compact));
+    if let Some(path) = state.path_filter.clone() {
+        let chip_row = row()
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .center()
+            .radius(k.radius.md)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_01)
+            .child(icon(&icons::FILE, 11.0).color(k.c.icon_faint))
+            .child(
+                text(crate::explorer::item_name(&path).to_string())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .max_w(if compact { 120.0 } else { 190.0 })
+                    .truncate()
+                    .help(path.clone()),
+            )
+            .child(
+                IconButton::new(&icons::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Show the whole ref's history")
+                    .on_press({
+                        let repo = repo.clone();
+                        move |s: &mut State| s.clear_repo_commits_path_filter(&repo)
+                    })
+                    .build(k)
+                    .key("repo-commits-path-clear"),
+            );
+        bar = bar.child(chip_row.key("repo-commits-path-filter"));
+    }
+    bar = bar.child(
+        el().grow(1.0).min_w(80.0).child(
+            TextInput::new(&state.filter)
+                .label("Filter commits")
+                .placeholder("Filter commits…")
+                .leading_icon(&icons::SEARCH)
+                .clear_button()
+                .width(None)
+                .height(28.0)
+                .on_edit(move |s: &mut State| {
+                    &mut s.repo_commits.entry(repo_key.clone()).or_default().filter
+                })
+                .build(k)
+                .key("repo-commits-search"),
+        ),
+    );
+    if state.loading {
+        bar = bar.child(
+            Spinner::new()
+                .size(11.0)
+                .build(k)
+                .key("repo-commits-spinner"),
+        );
+    }
+    bar.child(
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Reload this commit history")
+            .on_press({
+                let repo = repo.clone();
+                move |s: &mut State| s.refresh_repo_commits(&repo)
+            })
+            .build(k)
+            .key("repo-commits-refresh"),
+    )
+}
+
+fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
+    let rows = state.visible_commits();
+    let mut pane = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(7.0)
+                .center_y()
+                .child(section_label(
+                    k,
+                    if state.path_filter.is_some() {
+                        "Commits touching this file"
+                    } else {
+                        "History"
+                    },
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    text(format!("{} loaded", state.commits.len()))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("repo-commits-count"),
+                ),
+        );
+    let body = if state.commits.is_empty() {
+        if let Some(error) = state.error.as_deref() {
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .key("repo-commits-error")
+                .child(banner(
+                    k,
+                    Tone::Danger,
+                    "Could not load commits",
+                    error,
+                    None,
+                ))
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press({
+                            let repo = repo.clone();
+                            move |s: &mut State| s.refresh_repo_commits(&repo)
+                        })
+                        .build(k)
+                        .key("repo-commits-retry"),
+                )
+        } else if !state.loaded {
+            loading_state(k, "Loading commits…").key("repo-commits-loading")
+        } else {
+            compact_notice(
+                k,
+                if state.path_filter.is_some() {
+                    "No commits touched this file"
+                } else {
+                    "No commits"
+                },
+                "This ref has no commits in the bounded history. Try another branch or tag.",
+            )
+            .key("repo-commits-empty")
+        }
+    } else if rows.is_empty() {
+        compact_notice(
+            k,
+            "No commits match this filter",
+            "Clear the filter or reopen the commit list.",
+        )
+        .key("repo-commits-filter-empty")
+    } else {
+        let mut list =
+            focus_list(col().w_full().gap(0.0), "Commit history").key("repo-commits-list");
+        for commit in &rows {
+            list = list.child(commit_row(k, repo, commit, state.selected.as_deref()));
+        }
+        let mut footer = col().w_full().gap(6.0).padding(8.0);
+        if let Some(error) = state.error.as_deref() {
+            footer = footer.child(banner(
+                k,
+                Tone::Warning,
+                "Older commits failed",
+                error,
+                None,
+            ));
+        }
+        if state.exhausted {
+            footer = footer.child(
+                text("End of the loaded history.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key("repo-commits-end"),
+            );
+        } else if state.commits.len() >= crate::explorer::MAX_COMMITS {
+            footer = footer.child(
+                text(format!(
+                    "Showing the first {} commits. Narrow the ref or file to see more.",
+                    crate::explorer::MAX_COMMITS
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("repo-commits-capped"),
+            );
+        } else if !state.loading {
+            footer = footer.child(
+                text_action(k, "Load older", k.c.text_accent, {
+                    let repo = repo.clone();
+                    move |s: &mut State| s.load_repo_commits(&repo, true)
+                })
+                .key("repo-commits-load-older")
+                .help("Load the next bounded page")
+                .focusable(true)
+                .press_on_return()
+                .focus_fill(k.c.hover)
+                .no_focus_ring(),
+            );
+        }
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(list)
+            .child(footer)
+            .scroll_bar(k)
+            .key("repo-commits-list-scroll")
+    };
+    pane = pane.child(el().w_full().grow(1.0).min_h(0.0).child(body));
+    pane
+}
+
+fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>) -> El {
+    let is_selected = selected == Some(commit.id.as_str());
+    let summary = {
+        let summary = commit.summary();
+        if summary.is_empty() {
+            "(no message)"
+        } else {
+            summary
+        }
+    };
+    let repo = repo.clone();
+    let id = commit.id.clone();
+    let focus_id = commit.id.clone();
+    let focus_repo = repo.clone();
+    let when = if commit.authored.trim().is_empty() {
+        commit.committed.as_str()
+    } else {
+        commit.authored.as_str()
+    };
+    k.interactive(
+        row()
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(if is_selected {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(
+                text(commit.short_id().to_string())
+                    .font(k.ty.mono)
+                    .color(if is_selected {
+                        k.c.text_accent
+                    } else {
+                        k.c.text_faint
+                    }),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(summary.to_string())
+                            .font(k.ty.ui)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .help(commit.message.clone()),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(5.0)
+                            .center_y()
+                            .child(
+                                text(if commit.author_name.is_empty() {
+                                    "Unknown author".to_string()
+                                } else {
+                                    commit.author_name.clone()
+                                })
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .max_w(150.0)
+                                .truncate(),
+                            )
+                            .child(text("·").font(k.ty.small).color(k.c.text_faint))
+                            .child(
+                                text(relative_time(when))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .help(when.to_string()),
+                            ),
+                    ),
+            ),
+    )
+    .key(format!("repo-commit-{}", commit.id))
+    .help(format!("Open commit {}", commit.short_id()))
+    .on_press(move |s: &mut State| s.select_repo_commit(&repo, &id))
+    .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
+        if focused {
+            // Moving the cursor never fetches; the detail loads on Enter/click only.
+            s.ensure_repo_commits(&focus_repo).select(&focus_id);
+        }
+    })
+    .focusable(true)
+    .focus_selected(is_selected)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
+}
+
+fn repo_commit_detail(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
+    let mut pane = col()
+        .key("repo-commit-detail")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+    let Some(detail) = state.detail.as_ref() else {
+        return pane.child(
+            empty_state(
+                k,
+                &icons::CLOCK,
+                "Select a commit",
+                "Choose a commit to read its full message, parents and changed files.",
+                None,
+            )
+            .key("repo-commit-detail-empty"),
+        );
+    };
+    let commit_url =
+        crate::model::repo_commit_web_url(&repo.org_url, &repo.project, &repo.name, &detail.id);
+    let short_id: String = detail.id.chars().take(8).collect();
+    let mut header = row()
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(7.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            text(short_id)
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .key("repo-commit-detail-id")
+                .help(detail.id.clone()),
+        )
+        .child(el().grow(1.0));
+    let copy_id = detail.id.clone();
+    header = header.child(
+        IconButton::new(&icons::COPY)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Copy the full commit id")
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                tx.copy(copy_id.clone());
+                s.toast("Commit id copied", false);
+            })
+            .build(k)
+            .key("repo-commit-copy"),
+    );
+    let open_url = commit_url.clone();
+    header = header.child(
+        IconButton::new(&icons::EXTERNAL)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Open this commit in Azure DevOps")
+            .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &open_url);
+            })
+            .build(k)
+            .key("repo-commit-open"),
+    );
+    if detail.selected_file.is_some() {
+        header = header.child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Back to the changed files")
+                .on_press({
+                    let repo = repo.clone();
+                    move |s: &mut State| {
+                        if let Some(detail) = s
+                            .repo_commits
+                            .get_mut(&repo.key())
+                            .and_then(|state| state.detail.as_mut())
+                        {
+                            detail.selected_file = None;
+                        }
+                    }
+                })
+                .build(k)
+                .key("repo-commit-file-close"),
+        );
+    }
+    pane = pane.child(header);
+
+    if detail.loading && detail.commit.is_none() {
+        return pane.child(loading_state(k, "Loading commit…").key("repo-commit-detail-loading"));
+    }
+    if let Some(error) = detail.error.as_deref() {
+        return pane.child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .key("repo-commit-detail-error")
+                .child(banner(
+                    k,
+                    Tone::Danger,
+                    "Could not load this commit",
+                    error,
+                    None,
+                ))
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press({
+                            let repo = repo.clone();
+                            let id = detail.id.clone();
+                            move |s: &mut State| s.select_repo_commit(&repo, &id)
+                        })
+                        .build(k)
+                        .key("repo-commit-detail-retry"),
+                ),
+        );
+    }
+    let Some(commit) = detail.commit.as_ref() else {
+        return pane.child(
+            compact_notice(
+                k,
+                "Commit unavailable",
+                "The commit detail has not loaded yet.",
+            )
+            .key("repo-commit-detail-empty"),
+        );
+    };
+
+    if let Some(path) = detail.selected_file.clone() {
+        pane = pane.child(commit_file_preview(k, repo, detail, &path));
+        return pane;
+    }
+
+    let mut content = col().w_full().gap(10.0).padding(12.0);
+    let subject = if commit.summary().is_empty() {
+        "(no message)"
+    } else {
+        commit.summary()
+    };
+    content = content.child(
+        text(subject.to_string())
+            .font(ts(14.0, 600.0, 19.0))
+            .color(k.c.text_base)
+            .wrap()
+            .key("repo-commit-subject"),
+    );
+    if !commit.body().is_empty() {
+        content = content.child(
+            text(commit.body().to_string())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .selectable(true)
+                .key("repo-commit-message"),
+        );
+    }
+    let authored = if commit.authored.trim().is_empty() {
+        commit.committed.as_str()
+    } else {
+        commit.authored.as_str()
+    };
+    let author = if commit.author_email.trim().is_empty() {
+        format!(
+            "{} · {}",
+            author_label(&commit.author_name),
+            relative_time(authored)
+        )
+    } else {
+        format!(
+            "{} <{}> · {}",
+            author_label(&commit.author_name),
+            commit.author_email,
+            relative_time(authored)
+        )
+    };
+    content = content.child(
+        row()
+            .w_full()
+            .gap(7.0)
+            .center_y()
+            .child(
+                text(author)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .help(authored.to_string()),
+            )
+            .key("repo-commit-author"),
+    );
+    if !commit.parents.is_empty() {
+        let mut parents = row().w_full().gap(6.0).center_y().flex_wrap();
+        parents = parents.child(section_label(k, "Parents"));
+        for (index, parent) in commit.parents.iter().take(2).enumerate() {
+            let repo = repo.clone();
+            let parent = parent.clone();
+            let short: String = parent.chars().take(8).collect();
+            parents = parents.child(
+                k.interactive(
+                    row()
+                        .h(22.0)
+                        .px(7.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_muted)
+                        .center()
+                        .child(text(short).font(k.ty.mono).color(k.c.text_muted)),
+                )
+                .key(format!("repo-commit-parent-{index}"))
+                .help(format!("Open parent commit {parent}"))
+                .on_press(move |s: &mut State| s.select_repo_commit(&repo, &parent))
+                .focusable(true)
+                .focus_fill(k.c.hover)
+                .no_focus_ring(),
+            );
+        }
+        content = content.child(parents.key("repo-commit-parents"));
+    }
+    content = content.child(divider(k)).child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(section_label(
+                k,
+                &format!("Changed files ({})", detail.changes.len()),
+            ))
+            .child(el().grow(1.0))
+            .child(
+                text("select a file to preview it")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    if detail.changes.is_empty() {
+        content = content.child(compact_notice(
+            k,
+            "No changed files",
+            "This commit reports no file changes.",
+        ));
+    } else {
+        let mut files = col().w_full().gap(1.0);
+        for change in &detail.changes {
+            files = files.child(commit_change_row(k, repo, change));
+        }
+        content = content.child(files);
+        if detail.truncated {
+            content = content.child(
+                text(format!(
+                    "Showing the first {} changed files.",
+                    crate::explorer::MAX_COMMIT_CHANGES
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+            );
+        }
+    }
+    pane.child(
+        el().w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(14.0)
+            .child(content)
+            .scroll_bar(k)
+            .key("repo-commit-detail-scroll"),
+    )
+}
+
+fn author_label(name: &str) -> String {
+    if name.trim().is_empty() {
+        "Unknown author".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn change_tone(label: &str) -> Tone {
+    match label {
+        "Added" => Tone::Success,
+        "Deleted" => Tone::Danger,
+        "Renamed" | "Branched" => Tone::Info,
+        _ => Tone::Muted,
+    }
+}
+
+fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
+    let label = change.label();
+    let mut line = row()
+        .w_full()
+        .min_h(26.0)
+        .px(6.0)
+        .py(4.0)
+        .gap(7.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .child(if change.is_folder {
+            icon(&icons::FOLDER, 12.0).color(k.c.icon_faint)
+        } else {
+            file_badge(k, &change.path)
+        })
+        .child(
+            text(change.path.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .truncate()
+                .help(change.path.clone()),
+        )
+        .child(badge(k, label, change_tone(label)));
+    if let Some(original) = change.original_path.as_deref()
+        && original != change.path
+    {
+        line = line.child(
+            text(format!("from {original}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .max_w(180.0)
+                .truncate(),
+        );
+    }
+    if change.is_folder {
+        return line.key(format!("repo-commit-folder-{}", change.path));
+    }
+    let repo = repo.clone();
+    let path = change.path.clone();
+    k.interactive(line)
+        .key(format!("repo-commit-file-{}", change.path))
+        .help(format!("Preview {}", change.path))
+        .on_press(move |s: &mut State| s.select_repo_commit_file(&repo, &path))
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+}
+
+fn commit_file_preview(
+    k: &Kit,
+    repo: &Repo,
+    detail: &crate::explorer::RepoCommitDetailState,
+    path: &str,
+) -> El {
+    let url = crate::model::repo_item_web_url(
+        &repo.org_url,
+        &repo.project,
+        &repo.name,
+        path,
+        "GC",
+        &detail.id,
+    );
+    let copy_path = path.to_string();
+    let file_url = url.clone();
+    let mut header = row()
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(7.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            text(path.to_string())
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(path.to_string()),
+        )
+        .child(
+            IconButton::new(&icons::COPY)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Copy this file path")
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    tx.copy(copy_path.clone());
+                    s.toast("File path copied", false);
+                })
+                .build(k)
+                .key("repo-commit-file-copy"),
+        )
+        .child(
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Open this file at the commit in Azure DevOps")
+                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &file_url);
+                })
+                .build(k)
+                .key("repo-commit-file-open"),
+        );
+    header = header.key("repo-commit-file-header");
+    let body = if detail.is_loading_file(path) {
+        loading_state(k, "Loading file…").key("repo-commit-file-loading")
+    } else if let Some(error) = detail.file_error(path) {
+        banner(k, Tone::Danger, "Could not load this file", error, None)
+            .padding(12.0)
+            .key("repo-commit-file-error")
+    } else if let Some(content) = detail.content(path) {
+        let hits = crate::find::FindHits::default();
+        let find = crate::find::FindState::default();
+        explorer_file_body(k, path, content, &hits, &find)
+    } else {
+        compact_notice(
+            k,
+            "File not loaded",
+            "Select this file again to load its read-only preview.",
+        )
+    };
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(header)
+        .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+}
+
+fn repo_branches_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
+    let mut card = padded_card(k).w_full().gap(10.0).key("repo-branches");
+    let Some(state) = s.repo_branch_list(repo) else {
+        return card.child(loading_state(k, "Loading branches and tags…"));
+    };
+    card = card.child(repo_branches_header(k, repo, state, compact));
+    card = card.child(
+        TextInput::new(&state.search)
+            .label("Filter branches and tags")
+            .placeholder(if state.tab == RepoBranchesTab::Tags {
+                "Filter tags…"
+            } else {
+                "Filter branches…"
+            })
+            .leading_icon(&icons::SEARCH)
+            .clear_button()
+            .width(None)
+            .height(30.0)
+            .on_edit({
+                let repo = repo.clone();
+                move |s: &mut State| {
+                    &mut s
+                        .repo_branch_lists
+                        .entry(crate::state::branch_key(
+                            &repo.org_url,
+                            &repo.project,
+                            &repo.name,
+                        ))
+                        .or_default()
+                        .search
+                }
+            })
+            .build(k)
+            .key("repo-branches-search"),
+    );
+    let height = repo_commits_height(viewport_height);
+    card.child(
+        col()
+            .w_full()
+            .h(height)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(14.0)
+            .child(branches_body(k, repo, state))
+            .scroll_bar(k)
+            .key("repo-branches-scroll"),
+    )
+}
+
+fn repo_branches_header(k: &Kit, repo: &Repo, state: &RepoBranchesState, compact: bool) -> El {
+    let mut toggle = segmented_compact(k).key("repo-branches-tabs");
+    for tab in RepoBranchesTab::ALL {
+        let count = match tab {
+            RepoBranchesTab::Branches => state.branches.len(),
+            RepoBranchesTab::Tags => state.tags.len(),
+        };
+        let label = if compact {
+            tab.label().to_string()
+        } else {
+            format!("{} {count}", tab.label())
+        };
+        toggle = toggle.child(segment_button(
+            k,
+            label,
+            state.tab == tab,
+            format!("repo-branches-tab-{}", tab.label().to_ascii_lowercase()),
+            {
+                let repo = repo.clone();
+                move |s: &mut State| s.select_repo_branch_tab(&repo, tab)
+            },
+        ));
+    }
+    let loading = state.loading || state.tags_loading;
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .key("repo-branches-toolbar")
+        .child(section_label(k, "Branches and tags"))
+        .child(toggle)
+        .child(el().grow(1.0))
+        .child(if loading {
+            Spinner::new()
+                .size(11.0)
+                .build(k)
+                .key("repo-branches-spinner")
+        } else {
+            el()
+        })
+        .child(
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Reload branches, tags and ahead/behind")
+                .on_press({
+                    let repo = repo.clone();
+                    move |s: &mut State| s.refresh_repo_branches(&repo)
+                })
+                .build(k)
+                .key("repo-branches-refresh"),
+        )
+}
+
+fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Option<El> {
+    if state.tab != RepoBranchesTab::Branches || state.branches.is_empty() {
+        return None;
+    }
+    let mut footer = row().w_full().gap(8.0).center_y().flex_wrap();
+    if state.stats_unavailable {
+        footer = footer.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::INFO, 11.0).color(k.c.text_faint))
+                .child(
+                    text("Ahead/behind is unavailable for this repository. Branches still browse, copy and open.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .wrap(),
+                )
+                .key("repo-branches-stats-unavailable"),
+        );
+    } else if state.stats_remaining() > 0 && !state.loading {
+        footer = footer.child(
+            text_action(k, "Load more ahead/behind", k.c.text_accent, {
+                let repo = repo.clone();
+                move |s: &mut State| s.load_more_repo_branch_stats(&repo)
+            })
+            .key("repo-branches-load-more")
+            .help("Fetch ahead/behind for the next bounded batch of branches")
+            .focusable(true)
+            .press_on_return()
+            .focus_fill(k.c.hover)
+            .no_focus_ring(),
+        );
+    } else {
+        return None;
+    }
+    Some(footer.key("repo-branches-stats-footer"))
+}
+
+fn branches_body(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> El {
+    match state.tab {
+        RepoBranchesTab::Branches => {
+            if let Some(error) = state.error.as_deref()
+                && state.branches.is_empty()
+            {
+                return col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .key("repo-branches-error")
+                    .child(banner(
+                        k,
+                        Tone::Danger,
+                        "Could not load branches",
+                        error,
+                        None,
+                    ))
+                    .child(branch_retry(k, repo))
+                    .key("repo-branches-error");
+            }
+            if state.branches.is_empty() {
+                return if state.loading || !state.loaded {
+                    loading_state(k, "Loading branches…").key("repo-branches-loading")
+                } else {
+                    compact_notice(
+                        k,
+                        "No branches",
+                        "This repository has no branches to browse yet.",
+                    )
+                    .key("repo-branches-empty")
+                };
+            }
+            let rows = state.filtered_branches();
+            if rows.is_empty() {
+                return compact_notice(
+                    k,
+                    "No branches match this filter",
+                    "Clear the filter to see every branch.",
+                )
+                .key("repo-branches-filter-empty");
+            }
+            let mut list = focus_list(col().w_full().gap(1.0), "Branches");
+            for name in rows {
+                list = list.child(branch_row(k, repo, state, name));
+            }
+            let mut body = col()
+                .w_full()
+                .gap(4.0)
+                .child(list.key("repo-branches-list"));
+            if let Some(footer) = branches_stats_notice(k, repo, state) {
+                body = body.child(footer);
+            }
+            body
+        }
+        RepoBranchesTab::Tags => {
+            if let Some(error) = state.tags_error.as_deref()
+                && state.tags.is_empty()
+            {
+                return col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .child(banner(k, Tone::Danger, "Could not load tags", error, None))
+                    .child(branch_retry(k, repo))
+                    .key("repo-tags-error");
+            }
+            if state.tags.is_empty() {
+                return if state.tags_loading || !state.tags_loaded {
+                    loading_state(k, "Loading tags…").key("repo-tags-loading")
+                } else {
+                    compact_notice(k, "No tags", "This repository has no tags yet.")
+                        .key("repo-tags-empty")
+                };
+            }
+            let rows = state.filtered_tags();
+            if rows.is_empty() {
+                return compact_notice(
+                    k,
+                    "No tags match this filter",
+                    "Clear the filter to see every tag.",
+                )
+                .key("repo-tags-filter-empty");
+            }
+            let mut list = focus_list(col().w_full().gap(1.0), "Tags");
+            for tag in rows {
+                list = list.child(tag_row(k, repo, tag, state));
+            }
+            list.key("repo-tags-list")
+        }
+    }
+}
+
+fn branch_retry(k: &Kit, repo: &Repo) -> El {
+    let repo = repo.clone();
+    Button::new("Retry")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| s.refresh_repo_branches(&repo))
+        .build(k)
+        .key("repo-branches-retry")
+}
+
+fn branch_stats_label(stats: Option<&BranchStats>, failed: bool) -> (String, Tone) {
+    match stats {
+        Some(stats) => (
+            format!("{} ahead · {} behind", stats.ahead, stats.behind),
+            Tone::Muted,
+        ),
+        None if failed => ("ahead/behind unavailable".to_string(), Tone::Muted),
+        None => ("— ahead · — behind".to_string(), Tone::Muted),
+    }
+}
+
+fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) -> El {
+    let stats = state.stats.get(name);
+    let failed = state.stats_failed.contains(name);
+    let is_default =
+        name == &repo.default_branch || stats.is_some_and(|stats| stats.is_base_version);
+    let (stats_label, stats_tone) = branch_stats_label(stats, failed);
+    let author = stats
+        .map(|stats| stats.author.clone())
+        .filter(|author| !author.trim().is_empty());
+    let authored = stats
+        .map(|stats| stats.authored.clone())
+        .filter(|authored| !authored.trim().is_empty());
+    let commit = stats.map(|stats| stats.commit.clone()).unwrap_or_default();
+    let mut meta = row().w_full().gap(5.0).center_y().child(
+        text(stats_label)
+            .font(k.ty.small)
+            .color(tone_fg(k, stats_tone))
+            .key(format!("repo-branch-stats-{name}")),
+    );
+    if !commit.is_empty() {
+        meta = meta
+            .child(text("·").font(k.ty.small).color(k.c.text_faint))
+            .child(text(commit).font(k.ty.mono).color(k.c.text_faint));
+    }
+    if let Some(author) = author {
+        meta = meta
+            .child(text("·").font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(author)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .max_w(140.0)
+                    .truncate(),
+            );
+    }
+    if let Some(authored) = authored {
+        meta = meta.child(
+            text(format!("· {}", relative_time(&authored)))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .help(authored),
+        );
+    }
+    let mut title = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::BRANCH, 12.0).color(k.c.icon_faint))
+        .child(
+            text(name.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(name.clone()),
+        );
+    if is_default {
+        title = title.child(badge(k, "default", Tone::Muted));
+    }
+    let content = row()
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(title).child(meta))
+        .child(row_actions(k, repo, name, RepoRefKind::Branch));
+    k.interactive(content)
+        .key(format!("repo-branch-{name}"))
+        .help(format!("Branch {name}"))
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+}
+
+fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El {
+    let is_default = state
+        .stats
+        .get(&tag.name)
+        .is_some_and(|stats| stats.is_base_version);
+    let content = row()
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::TAG, 12.0).color(k.c.icon_faint))
+                        .child(
+                            text(tag.name.clone())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .help(tag.name.clone()),
+                        )
+                        .child(if is_default {
+                            badge(k, "default", Tone::Muted)
+                        } else {
+                            el()
+                        }),
+                )
+                .child(
+                    row().w_full().gap(5.0).center_y().child(
+                        text(if tag.commit.is_empty() {
+                            "commit unavailable".to_string()
+                        } else {
+                            format!("commit {}", tag.commit)
+                        })
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint),
+                    ),
+                ),
+        )
+        .child(row_actions(k, repo, &tag.name, RepoRefKind::Tag));
+    k.interactive(content)
+        .key(format!("repo-tag-{}", tag.name))
+        .help(format!("Tag {}", tag.name))
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+}
+
+/// Per-row actions shared by branches and tags: browse files at the ref, copy the name and open
+/// it in Azure DevOps. Icon buttons keep long names readable at the 1040px minimum.
+fn row_actions(k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
+    let browse_repo = repo.clone();
+    let browse = name.to_string();
+    let copy_name = name.to_string();
+    let url = {
+        let prefix = if kind == RepoRefKind::Tag { "GT" } else { "GB" };
+        crate::model::repo_item_web_url(&repo.org_url, &repo.project, &repo.name, "/", prefix, name)
+    };
+    let open_url = url;
+    let help_prefix = if kind == RepoRefKind::Tag {
+        "tag"
+    } else {
+        "branch"
+    };
+    row()
+        .gap(2.0)
+        .center_y()
+        .child(
+            IconButton::new(&icons::FOLDER)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(format!("Browse files at this {help_prefix}"))
+                .on_press(move |s: &mut State| match kind {
+                    RepoRefKind::Tag => s.browse_repo_tag(&browse_repo, &browse),
+                    _ => s.browse_repo_branch(&browse_repo, &browse),
+                })
+                .build(k)
+                .key(format!("repo-{help_prefix}-browse-{name}")),
+        )
+        .child(
+            IconButton::new(&icons::COPY)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(format!("Copy this {help_prefix} name"))
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    tx.copy(copy_name.clone());
+                    s.toast(format!("Copied {copy_name}"), false);
+                })
+                .build(k)
+                .key(format!("repo-{help_prefix}-copy-{name}")),
+        )
+        .child(
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(format!("Open this {help_prefix} in Azure DevOps"))
+                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &open_url);
+                })
+                .build(k)
+                .key(format!("repo-{help_prefix}-open-{name}")),
+        )
 }
 
 pub(super) fn compact_notice(k: &Kit, title: &str, body: &str) -> El {

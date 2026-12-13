@@ -27,8 +27,10 @@ use crate::diff::{
     PrDiffFiles, PrIteration, changed_file_tree, prefetch_candidates,
 };
 use crate::explorer::{
-    MAX_SEARCH_IN_FLIGHT, MAX_VISIBLE_ROWS, RepoExplorerState, RepoRef, RepoRefKind,
-    RepoSearchTarget, RepoTreePage, VisibleTree, normalize_item_path,
+    BRANCH_STATS_BATCH, BranchStats, COMMITS_PAGE_SIZE, MAX_BRANCH_STATS_IN_FLIGHT,
+    MAX_SEARCH_IN_FLIGHT, MAX_VISIBLE_ROWS, RepoBranchesState, RepoBranchesTab, RepoCommit,
+    RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind, RepoSearchTarget,
+    RepoTreePage, VisibleTree, normalize_item_path,
 };
 use crate::find::{FindHits, FindState};
 use crate::jira::{
@@ -174,16 +176,26 @@ pub enum RepoMode {
     PullRequests,
     #[default]
     Overview,
+    Commits,
+    Branches,
 }
 
 impl RepoMode {
-    pub const ALL: [RepoMode; 3] = [RepoMode::Overview, RepoMode::Files, RepoMode::PullRequests];
+    pub const ALL: [RepoMode; 5] = [
+        RepoMode::Overview,
+        RepoMode::Files,
+        RepoMode::Commits,
+        RepoMode::Branches,
+        RepoMode::PullRequests,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             RepoMode::Files => "Files",
             RepoMode::PullRequests => "Pull requests",
             RepoMode::Overview => "Overview",
+            RepoMode::Commits => "Commits",
+            RepoMode::Branches => "Branches",
         }
     }
 
@@ -192,6 +204,8 @@ impl RepoMode {
             RepoMode::Files => "Browse repository files, branches and tags",
             RepoMode::PullRequests => "Show the repository pull-request queue",
             RepoMode::Overview => "Repository README, open pull requests and pipeline status",
+            RepoMode::Commits => "Browse the commit history at a branch, tag or file",
+            RepoMode::Branches => "Browse branches and tags with ahead/behind",
         }
     }
 
@@ -201,6 +215,8 @@ impl RepoMode {
             RepoMode::Files => "mod+shift+f",
             RepoMode::PullRequests => "mod+shift+p",
             RepoMode::Overview => "mod+shift+o",
+            RepoMode::Commits => "mod+shift+k",
+            RepoMode::Branches => "mod+shift+b",
         }
     }
 
@@ -209,6 +225,8 @@ impl RepoMode {
             RepoMode::Files => "repo-mode-files",
             RepoMode::PullRequests => "repo-mode-prs",
             RepoMode::Overview => "repo-mode-overview",
+            RepoMode::Commits => "repo-mode-commits",
+            RepoMode::Branches => "repo-mode-branches",
         }
     }
 }
@@ -2903,6 +2921,31 @@ pub enum Msg {
         path: String,
         result: Result<FileContent, String>,
     },
+    RepoCommits {
+        repo_key: String,
+        request: u64,
+        skip: usize,
+        result: Result<Vec<RepoCommit>, String>,
+    },
+    RepoCommitDetail {
+        repo_key: String,
+        commit_id: String,
+        request: u64,
+        result: Result<(RepoCommit, Vec<RepoCommitChange>, bool), String>,
+    },
+    RepoCommitFile {
+        repo_key: String,
+        commit_id: String,
+        request: u64,
+        path: String,
+        result: Result<FileContent, String>,
+    },
+    RepoBranchStats {
+        repo_key: String,
+        request: u64,
+        branch: String,
+        result: Result<BranchStats, String>,
+    },
     Releases(Result<Vec<ReleaseManifest>, String>),
     ReleaseTrackerChecked(Result<usize, String>),
     ReleaseDetail {
@@ -3183,6 +3226,12 @@ pub struct State {
     /// Read-only repository file trees and previews, keyed by `Repo::key()`. Memory only; a
     /// ref switch clears that repository's tree and every cached file.
     pub repo_explorer: HashMap<String, RepoExplorerState>,
+    /// Read-only commit history per repository, keyed by `Repo::key()`. Memory only; entering
+    /// the mode or an explicit action loads a bounded page.
+    pub repo_commits: HashMap<String, RepoCommitsState>,
+    /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
+    /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
+    pub repo_branch_lists: HashMap<String, RepoBranchesState>,
     /// The repository detail's current topbar mode: Overview, Files or Pull requests.
     pub repo_mode: RepoMode,
     /// Bounded read-only Overview data, keyed by `Repo::key()`. Memory only.
@@ -3822,6 +3871,8 @@ impl State {
             repo_tags: HashMap::new(),
             repo_branches: HashMap::new(),
             repo_explorer: HashMap::new(),
+            repo_commits: HashMap::new(),
+            repo_branch_lists: HashMap::new(),
             repo_mode: RepoMode::Overview,
             repo_overview: HashMap::new(),
             repo_actions_menu: false,
@@ -4474,6 +4525,8 @@ impl State {
                 RepoMode::Files => self.show_repo_files(),
                 RepoMode::PullRequests => self.show_repo_pull_requests(),
                 RepoMode::Overview => self.show_repo_overview(),
+                RepoMode::Commits => self.show_repo_commits(),
+                RepoMode::Branches => self.show_repo_branches(),
             }
         }
         self.request_current_context_focus();
@@ -12180,6 +12233,8 @@ impl State {
         self.repo_tags.clear();
         self.repo_branches.clear();
         self.repo_explorer.clear();
+        self.repo_commits.clear();
+        self.repo_branch_lists.clear();
         self.repo_overview.clear();
         self.expanded_projects.clear();
         self.jira_issues.clear();
@@ -13430,6 +13485,24 @@ impl State {
             .map(|repo| repo.id.clone())
     }
 
+    /// Resolve a cached repository by `Repo::key()` without touching the network.
+    fn repo_for_repo_key(&self, key: &str) -> Option<Repo> {
+        self.snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .find(|repo| repo.key() == key)
+            .cloned()
+    }
+
+    /// Resolve a cached repository by the branch cache key (`org|project|name`).
+    fn repo_for_branch_key(&self, key: &str) -> Option<Repo> {
+        self.snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .find(|repo| Self::repo_branch_key(repo) == key)
+            .cloned()
+    }
+
     pub fn select_repo(&mut self, repo: &crate::model::Repo) {
         if !self.repo_allowed(&repo.org_url, &repo.project, &repo.name) {
             return;
@@ -13449,6 +13522,10 @@ impl State {
         self.repo_actions_menu = false;
         self.selected_pr = None;
         self.pr_detail = None;
+        // Commit history and branch stats belong to the repository that was open. Dropping the
+        // per-repository mode caches on a switch keeps the new workspace from showing stale rows.
+        self.repo_commits.clear();
+        self.repo_branch_lists.clear();
         self.begin_navigation(false);
         self.selected_repo = Some(key);
         self.touch_recent("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
@@ -13501,6 +13578,8 @@ impl State {
             RepoMode::Files => self.show_repo_files(),
             RepoMode::PullRequests => self.show_repo_pull_requests(),
             RepoMode::Overview => self.show_repo_overview(),
+            RepoMode::Commits => self.show_repo_commits(),
+            RepoMode::Branches => self.show_repo_branches(),
         }
     }
 
@@ -14209,6 +14288,539 @@ impl State {
         }
         self.toggle_repo_explorer_folder(repo, &path);
         true
+    }
+
+    /// The read-only commit history state for a repository, if its mode has been opened.
+    pub fn repo_commits(&self, repo: &crate::model::Repo) -> Option<&RepoCommitsState> {
+        self.repo_commits.get(&repo.key())
+    }
+
+    fn repo_commits_reference(&self, repo: &crate::model::Repo) -> Option<RepoRef> {
+        self.repo_explorer
+            .get(&repo.key())
+            .and_then(|explorer| explorer.reference.clone())
+            .or_else(|| {
+                (!repo.default_branch.trim().is_empty())
+                    .then(|| RepoRef::new(RepoRefKind::Branch, repo.default_branch.trim()))
+            })
+    }
+
+    /// Create the commits state for a repository. The starting ref follows the Files browser so
+    /// switching between Files and Commits keeps the user on the same branch or tag.
+    pub fn ensure_repo_commits(&mut self, repo: &crate::model::Repo) -> &mut RepoCommitsState {
+        let key = repo.key();
+        let reference = self.repo_commits_reference(repo);
+        let state = self
+            .repo_commits
+            .entry(key)
+            .or_insert_with(|| RepoCommitsState::new(reference.clone()));
+        if state.reference.is_none() {
+            state.reference = reference;
+        }
+        state
+    }
+
+    /// Show the repository's commit history. Entering the mode is the explicit trigger for the
+    /// first bounded page; returning to an already loaded page does not refetch.
+    pub fn show_repo_commits(&mut self) {
+        self.repo_mode = RepoMode::Commits;
+        self.repo_actions_menu = false;
+        if let Some(key) = self.selected_repo.clone()
+            && let Some(state) = self.repo_explorer.get_mut(&key)
+        {
+            // The hidden file search must not keep crawling unopened folders.
+            state.cancel_search();
+        }
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return;
+        };
+        self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        self.load_repo_tags(&repo);
+        self.load_repo_commits(&repo, false);
+    }
+
+    /// Load the first page (or the next older page) of commits at the state's ref and optional
+    /// path filter. Rendering never calls this; mode entry, refresh and the explicit footer do.
+    pub fn load_repo_commits(&mut self, repo: &crate::model::Repo, append: bool) {
+        let key = repo.key();
+        let backend = self.backend.clone();
+        let state = self.ensure_repo_commits(repo);
+        if !append && (state.loading || state.loaded) {
+            return;
+        }
+        let skip = if append { state.next_skip } else { 0 };
+        let Some(request) = state.begin_load(skip) else {
+            return;
+        };
+        let Some(reference) = state.reference.clone() else {
+            state.loading = false;
+            state.error = Some("Choose a branch or tag to browse commits.".into());
+            return;
+        };
+        let path_filter = state.path_filter.clone();
+        let Some(backend) = backend else {
+            if let Some(state) = self.repo_commits.get_mut(&key) {
+                state.apply_page(
+                    request,
+                    skip,
+                    Err("No Azure DevOps provider is available.".into()),
+                );
+            }
+            return;
+        };
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let shared = Arc::clone(&self.shared);
+        let msg_key = key.clone();
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-commits".into())
+            .spawn(move || {
+                let result = backend
+                    .repo_commits(crate::az_rest::RepoCommitsRequest {
+                        org_url: &org_url,
+                        project: &project,
+                        repository: &repository,
+                        reference: &reference.name,
+                        kind: reference.kind,
+                        path_filter: path_filter.as_deref(),
+                        top: COMMITS_PAGE_SIZE as u32,
+                        skip: skip as u32,
+                    })
+                    .map_err(|err| err.message());
+                shared.post(Msg::RepoCommits {
+                    repo_key: msg_key,
+                    request,
+                    skip,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(state) = self.repo_commits.get_mut(&key)
+        {
+            state.apply_page(
+                request,
+                skip,
+                Err("Could not start the commit-history worker.".into()),
+            );
+        }
+    }
+
+    /// Explicit refresh: drop the loaded rows and detail, then load the first page again.
+    pub fn refresh_repo_commits(&mut self, repo: &crate::model::Repo) {
+        self.ensure_repo_commits(repo).reset_results();
+        self.load_repo_commits(repo, false);
+    }
+
+    /// Switch the commits ref. Unlike the Files browser this does not load the file tree; the
+    /// history at the new ref is the only request.
+    pub fn select_repo_commits_ref(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoRefKind,
+        name: &str,
+    ) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.ensure_repo_commits(repo)
+            .set_reference(Some(RepoRef::new(kind, name)));
+        self.load_repo_commits(repo, false);
+    }
+
+    /// Open or close the inline branch/tag picker in Commits mode. Opening it fetches the names
+    /// through the same caches the Files picker uses.
+    pub fn toggle_repo_commits_picker(&mut self, repo: &crate::model::Repo) -> bool {
+        self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        self.load_repo_tags(repo);
+        let state = self.ensure_repo_commits(repo);
+        state.picker_open = !state.picker_open;
+        state.picker_open
+    }
+
+    pub fn close_repo_commits_picker(&mut self, repo: &crate::model::Repo) -> bool {
+        let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
+            return false;
+        };
+        if !state.picker_open {
+            return false;
+        }
+        state.picker_open = false;
+        true
+    }
+
+    pub fn clear_repo_commits_filter(&mut self, repo: &crate::model::Repo) -> bool {
+        let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
+            return false;
+        };
+        if state.filter.text.is_empty() {
+            return false;
+        }
+        state.filter = TextEdit::default();
+        true
+    }
+
+    pub fn clear_repo_branch_search(&mut self, repo: &crate::model::Repo) -> bool {
+        let key = Self::repo_branch_key(repo);
+        let Some(state) = self.repo_branch_lists.get_mut(&key) else {
+            return false;
+        };
+        if state.search.text.is_empty() {
+            return false;
+        }
+        state.search = TextEdit::default();
+        true
+    }
+
+    /// Open one file's history: the explicit Files → Commits handoff. The commits mode keeps the
+    /// current ref and narrows the list with `searchCriteria.itemPath`.
+    pub fn show_repo_file_history(&mut self, repo: &crate::model::Repo, path: &str) {
+        let reference = self.repo_commits_reference(repo);
+        let state = self.ensure_repo_commits(repo);
+        if state.reference != reference {
+            state.set_reference(reference);
+        }
+        state.set_path_filter(Some(path));
+        let already_open = self.repo_mode == RepoMode::Commits;
+        self.set_repo_mode(RepoMode::Commits);
+        if already_open {
+            self.load_repo_commits(repo, false);
+        }
+    }
+
+    /// Clear the file-history path and show the whole ref's history again.
+    pub fn clear_repo_commits_path_filter(&mut self, repo: &crate::model::Repo) {
+        let state = self.ensure_repo_commits(repo);
+        state.path_filter = None;
+        state.reset_results();
+        self.load_repo_commits(repo, false);
+    }
+
+    /// Move the commit cursor. It never fetches; Enter (or a click) loads the detail.
+    pub fn move_repo_commit_selection(&mut self, repo: &crate::model::Repo, delta: isize) -> bool {
+        let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
+            return false;
+        };
+        state.move_selection(delta)
+    }
+
+    /// Enter on the commit list: select the focused commit and load its detail.
+    pub fn activate_repo_commit_selection(&mut self, repo: &crate::model::Repo) -> bool {
+        let Some(id) = self
+            .repo_commits
+            .get(&repo.key())
+            .and_then(|state| state.selected.clone())
+        else {
+            return false;
+        };
+        self.select_repo_commit(repo, &id);
+        true
+    }
+
+    /// Select one commit and load its bounded detail (message, parents, changed files).
+    pub fn select_repo_commit(&mut self, repo: &crate::model::Repo, commit_id: &str) {
+        let commit_id = commit_id.trim();
+        if commit_id.is_empty() {
+            return;
+        }
+        self.ensure_repo_commits(repo).select(commit_id);
+        self.load_repo_commit_detail(repo, commit_id);
+    }
+
+    fn load_repo_commit_detail(&mut self, repo: &crate::model::Repo, commit_id: &str) {
+        let key = repo.key();
+        let backend = self.backend.clone();
+        let Some(request) = self.ensure_repo_commits(repo).begin_detail(commit_id) else {
+            return;
+        };
+        let Some(backend) = backend else {
+            if let Some(state) = self.repo_commits.get_mut(&key) {
+                state.apply_detail(
+                    commit_id,
+                    request,
+                    Err("No Azure DevOps provider is available.".into()),
+                );
+            }
+            return;
+        };
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let shared = Arc::clone(&self.shared);
+        let msg_key = key.clone();
+        let msg_id = commit_id.to_string();
+        let worker_id = commit_id.to_string();
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-commit".into())
+            .spawn(move || {
+                let result = match backend.repo_commit(&org_url, &project, &repository, &worker_id)
+                {
+                    Ok(commit) => backend
+                        .repo_commit_changes(&org_url, &project, &repository, &worker_id)
+                        .map(|(changes, truncated)| (commit, changes, truncated))
+                        .map_err(|err| err.message()),
+                    Err(err) => Err(err.message()),
+                };
+                shared.post(Msg::RepoCommitDetail {
+                    repo_key: msg_key,
+                    commit_id: msg_id,
+                    request,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(state) = self.repo_commits.get_mut(&key)
+        {
+            state.apply_detail(
+                commit_id,
+                request,
+                Err("Could not start the commit-detail worker.".into()),
+            );
+        }
+    }
+
+    /// Open a changed file's read-only preview inside the commit detail. The file is read at the
+    /// commit id through the same bounded Git Items path as the explorer.
+    pub fn select_repo_commit_file(&mut self, repo: &crate::model::Repo, path: &str) {
+        let key = repo.key();
+        let backend = self.backend.clone();
+        let Some(commit_id) = self
+            .repo_commits
+            .get(&key)
+            .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
+        else {
+            return;
+        };
+        let Some(request) = self.ensure_repo_commits(repo).begin_file(&commit_id, path) else {
+            return;
+        };
+        let path = normalize_item_path(path);
+        let Some(backend) = backend else {
+            if let Some(state) = self.repo_commits.get_mut(&key) {
+                state.apply_file(
+                    &commit_id,
+                    request,
+                    &path,
+                    Err("No Azure DevOps provider is available.".into()),
+                );
+            }
+            return;
+        };
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let shared = Arc::clone(&self.shared);
+        let msg_key = key.clone();
+        let msg_id = commit_id.clone();
+        let msg_path = path.clone();
+        let worker_id = commit_id.clone();
+        let worker_path = path.clone();
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-commit-file".into())
+            .spawn(move || {
+                let result = backend
+                    .repo_file_content(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_path,
+                        &worker_id,
+                        RepoRefKind::Commit,
+                    )
+                    .map_err(|err| err.message());
+                shared.post(Msg::RepoCommitFile {
+                    repo_key: msg_key,
+                    commit_id: msg_id,
+                    request,
+                    path: msg_path,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(state) = self.repo_commits.get_mut(&key)
+        {
+            state.apply_file(
+                &commit_id,
+                request,
+                &path,
+                Err("Could not start the commit file worker.".into()),
+            );
+        }
+    }
+
+    fn repo_branch_key(repo: &crate::model::Repo) -> String {
+        branch_key(&repo.org_url, &repo.project, &repo.name)
+    }
+
+    /// The first-class Branches/Tags state for a repository, if it has been opened.
+    pub fn repo_branch_list(&self, repo: &crate::model::Repo) -> Option<&RepoBranchesState> {
+        self.repo_branch_lists.get(&Self::repo_branch_key(repo))
+    }
+
+    fn ensure_repo_branch_list(&mut self, repo: &crate::model::Repo) -> &mut RepoBranchesState {
+        let key = Self::repo_branch_key(repo);
+        self.repo_branch_lists.entry(key).or_default()
+    }
+
+    /// Show branches and tags. Entering the mode loads the names lazily and starts one bounded
+    /// ahead/behind batch; it never walks the whole branch list.
+    pub fn show_repo_branches(&mut self) {
+        self.repo_mode = RepoMode::Branches;
+        self.repo_actions_menu = false;
+        if let Some(key) = self.selected_repo.clone()
+            && let Some(state) = self.repo_explorer.get_mut(&key)
+        {
+            state.cancel_search();
+        }
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return;
+        };
+        self.enter_repo_branches(&repo);
+    }
+
+    fn enter_repo_branches(&mut self, repo: &crate::model::Repo) {
+        self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        self.load_repo_tags(repo);
+        self.sync_repo_branch_list(repo);
+        self.advance_repo_branch_stats(repo);
+    }
+
+    /// Mirror the canonical branch/tag caches into the mode state. The explorer picker and this
+    /// list therefore always show the same names.
+    fn sync_repo_branch_list(&mut self, repo: &crate::model::Repo) {
+        let branch_key = Self::repo_branch_key(repo);
+        let branches = self.repo_branches.get(&branch_key).cloned();
+        let tags = self.repo_tags.get(&repo.key()).cloned();
+        let state = self.repo_branch_lists.entry(branch_key).or_default();
+        if let Some(cache) = branches {
+            if cache.error.is_some() {
+                state.apply_branch_error(cache.error.unwrap_or_default());
+            } else {
+                state.apply_branches(cache.branches);
+            }
+            state.loading = cache.loading;
+        }
+        if let Some(cache) = tags {
+            if let Some(error) = cache.error {
+                state.apply_tag_error(error);
+            } else {
+                state.apply_tags(cache.tags);
+            }
+            state.tags_loading = cache.loading;
+        }
+        if state.stats_target == 0 {
+            state.stats_target = state.branches.len().min(BRANCH_STATS_BATCH);
+        }
+    }
+
+    /// Explicit refresh: drop the ahead/behind cache and the in-memory name caches, then reload.
+    pub fn refresh_repo_branches(&mut self, repo: &crate::model::Repo) {
+        let key = Self::repo_branch_key(repo);
+        if let Some(state) = self.repo_branch_lists.get_mut(&key) {
+            state.reset();
+        }
+        self.repo_branches.remove(&key);
+        self.repo_tags.remove(&repo.key());
+        self.enter_repo_branches(repo);
+    }
+
+    /// Raise the ahead/behind target by one explicit batch and start the next requests.
+    pub fn load_more_repo_branch_stats(&mut self, repo: &crate::model::Repo) {
+        self.ensure_repo_branch_list(repo).request_more_stats();
+        self.advance_repo_branch_stats(repo);
+    }
+
+    /// Start up to the bounded in-flight limit. Replies call back into here so the batch drains
+    /// without ever requesting the whole branch list.
+    fn advance_repo_branch_stats(&mut self, repo: &crate::model::Repo) {
+        let key = Self::repo_branch_key(repo);
+        let backend = self.backend.clone();
+        let shared = Arc::clone(&self.shared);
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let base = (!repo.default_branch.trim().is_empty())
+            .then(|| repo.default_branch.trim().to_string());
+        loop {
+            let Some(state) = self.repo_branch_lists.get_mut(&key) else {
+                return;
+            };
+            let free = MAX_BRANCH_STATS_IN_FLIGHT.saturating_sub(state.stats_in_flight.len());
+            let requests = state.take_stats_requests(free);
+            if requests.is_empty() {
+                return;
+            }
+            let request = state.request;
+            let Some(backend) = backend.clone() else {
+                for branch in requests {
+                    state.apply_stats(
+                        &branch,
+                        Err("No Azure DevOps provider is available.".into()),
+                    );
+                }
+                continue;
+            };
+            for branch in requests {
+                let shared = Arc::clone(&shared);
+                let backend = backend.clone();
+                let org_url = org_url.clone();
+                let project = project.clone();
+                let repository = repository.clone();
+                let base = base.clone();
+                let msg_key = key.clone();
+                let worker_branch = branch.clone();
+                let spawn = thread::Builder::new()
+                    .name("devbridge-branch-stats".into())
+                    .spawn(move || {
+                        let result = backend
+                            .branch_stats(
+                                &org_url,
+                                &project,
+                                &repository,
+                                &worker_branch,
+                                base.as_deref(),
+                            )
+                            .map_err(|err| err.message());
+                        shared.post(Msg::RepoBranchStats {
+                            repo_key: msg_key,
+                            request,
+                            branch: worker_branch,
+                            result,
+                        });
+                    });
+                if spawn.is_err() {
+                    state.apply_stats(&branch, Err("Could not start the stats worker.".into()));
+                }
+            }
+            return;
+        }
+    }
+
+    /// Choose the Branches or Tags list without touching the loads.
+    pub fn select_repo_branch_tab(&mut self, repo: &crate::model::Repo, tab: RepoBranchesTab) {
+        self.ensure_repo_branch_list(repo).set_tab(tab);
+    }
+
+    /// Browse the Files browser at a branch. This is the same path as the inline ref picker:
+    /// set the reference (clearing tree caches) and load the root, then land in Files.
+    pub fn browse_repo_branch(&mut self, repo: &crate::model::Repo, name: &str) {
+        self.select_repo_explorer_ref(repo, RepoRefKind::Branch, name);
+        self.set_repo_mode(RepoMode::Files);
+    }
+
+    /// Browse the Files browser at a tag, sharing the ref picker's path.
+    pub fn browse_repo_tag(&mut self, repo: &crate::model::Repo, name: &str) {
+        self.select_repo_explorer_ref(repo, RepoRefKind::Tag, name);
+        self.set_repo_mode(RepoMode::Files);
     }
 
     pub fn select_pipeline(&mut self, pipeline: &Pipeline) {
@@ -16740,6 +17352,9 @@ impl State {
                     }
                     Err(error) => state.error = Some(error),
                 }
+                if let Some(repo) = self.repo_for_repo_key(&key) {
+                    self.sync_repo_branch_list(&repo);
+                }
                 true
             }
             Msg::RepoBranches { key, result } => {
@@ -16757,6 +17372,17 @@ impl State {
                         }
                     }
                     Err(error) => state.error = Some(error),
+                }
+                if let Some(repo) = self.repo_for_branch_key(&key) {
+                    self.sync_repo_branch_list(&repo);
+                    if self.repo_mode == RepoMode::Branches
+                        && self
+                            .selected_repo_ref()
+                            .is_some_and(|selected| Self::repo_branch_key(selected) == key)
+                    {
+                        // Names just arrived; start the first bounded ahead/behind batch.
+                        self.advance_repo_branch_stats(&repo);
+                    }
                 }
                 true
             }
@@ -16821,6 +17447,59 @@ impl State {
                 }
                 state.apply_file_result(&path, result);
                 true
+            }
+            Msg::RepoCommits {
+                repo_key,
+                request,
+                skip,
+                result,
+            } => {
+                let Some(state) = self.repo_commits.get_mut(&repo_key) else {
+                    return false;
+                };
+                state.apply_page(request, skip, result)
+            }
+            Msg::RepoCommitDetail {
+                repo_key,
+                commit_id,
+                request,
+                result,
+            } => {
+                let Some(state) = self.repo_commits.get_mut(&repo_key) else {
+                    return false;
+                };
+                state.apply_detail(&commit_id, request, result)
+            }
+            Msg::RepoCommitFile {
+                repo_key,
+                commit_id,
+                request,
+                path,
+                result,
+            } => {
+                let Some(state) = self.repo_commits.get_mut(&repo_key) else {
+                    return false;
+                };
+                state.apply_file(&commit_id, request, &path, result)
+            }
+            Msg::RepoBranchStats {
+                repo_key,
+                request,
+                branch,
+                result,
+            } => {
+                let Some(state) = self.repo_branch_lists.get_mut(&repo_key) else {
+                    return false;
+                };
+                if state.request != request {
+                    return false;
+                }
+                let applied = state.apply_stats(&branch, result);
+                if applied && let Some(repo) = self.repo_for_branch_key(&repo_key) {
+                    // Drain the bounded batch from the poll path, never from render.
+                    self.advance_repo_branch_stats(&repo);
+                }
+                applied
             }
             Msg::AdoLink { request, result } => {
                 if !self.link_form.open || !self.link_form.busy || self.link_form.request != request
@@ -24997,5 +25676,160 @@ parameters:
             state.db.pref(PR_FILTER_PRESETS_PREF).unwrap().as_deref(),
             Some("[]")
         );
+    }
+
+    fn repo_commit(id: &str) -> RepoCommit {
+        RepoCommit {
+            id: id.into(),
+            message: format!("Subject {id}\n\nBody"),
+            author_name: "Mara".into(),
+            authored: "2026-01-02T03:04:05Z".into(),
+            ..RepoCommit::default()
+        }
+    }
+
+    #[test]
+    fn file_history_hands_the_path_and_ref_to_commits_mode() {
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        state.backend = None;
+        let repo = state.selected_repo_ref().expect("fixture repo").clone();
+        state.repo_mode = RepoMode::Files;
+        state.repo_explorer.insert(
+            repo.key(),
+            RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "release/2.4"))),
+        );
+
+        state.show_repo_file_history(&repo, "/src/main.rs");
+        assert_eq!(state.repo_mode, RepoMode::Commits);
+        let commits = state.repo_commits(&repo).expect("commits state");
+        assert_eq!(
+            commits.reference,
+            Some(RepoRef::new(RepoRefKind::Branch, "release/2.4"))
+        );
+        assert_eq!(commits.path_filter.as_deref(), Some("/src/main.rs"));
+        assert!(
+            commits.error.is_some(),
+            "no backend reports the failure without leaving the mode"
+        );
+
+        state.clear_repo_commits_path_filter(&repo);
+        assert!(
+            state
+                .repo_commits(&repo)
+                .is_some_and(|commits| commits.path_filter.is_none())
+        );
+    }
+
+    #[test]
+    fn browsing_a_branch_or_tag_sets_the_explorer_ref_and_lands_in_files() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        state.selected_repo = Some(repo.key());
+        state.repo_mode = RepoMode::Branches;
+
+        state.browse_repo_branch(&repo, "release/2.4");
+        assert_eq!(state.repo_mode, RepoMode::Files);
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(
+            explorer.reference,
+            Some(RepoRef::new(RepoRefKind::Branch, "release/2.4"))
+        );
+        assert!(
+            explorer
+                .root()
+                .is_none_or(|root| root.loading || root.error.is_some()),
+            "the root is (re)loaded through the same path as the ref picker"
+        );
+
+        state.repo_mode = RepoMode::Branches;
+        state.browse_repo_tag(&repo, "v2.4.0");
+        assert_eq!(state.repo_mode, RepoMode::Files);
+        assert_eq!(
+            state.repo_explorer(&repo).expect("explorer").reference,
+            Some(RepoRef::new(RepoRefKind::Tag, "v2.4.0"))
+        );
+    }
+
+    #[test]
+    fn commit_page_replies_apply_by_generation_and_ignore_stale_offsets() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let key = repo.key();
+        let mut commits = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = commits.begin_load(0).expect("page");
+        state.repo_commits.insert(key.clone(), commits);
+
+        assert!(state.apply(Msg::RepoCommits {
+            repo_key: key.clone(),
+            request,
+            skip: 0,
+            result: Ok(vec![repo_commit("aaa1"), repo_commit("bbb2")]),
+        }));
+        let commits = state.repo_commits(&repo).expect("commits");
+        assert_eq!(commits.commits.len(), 2);
+        assert_eq!(commits.next_skip, 2);
+        assert!(commits.exhausted);
+
+        // A late reply for a different skip never appends out of order.
+        assert!(!state.apply(Msg::RepoCommits {
+            repo_key: key.clone(),
+            request,
+            skip: 50,
+            result: Ok(vec![repo_commit("ccc3")]),
+        }));
+        assert_eq!(state.repo_commits(&repo).expect("commits").commits.len(), 2);
+
+        // Switching ref bumps the generation; the old reply is dropped.
+        state.select_repo_commits_ref(&repo, RepoRefKind::Tag, "v2.4.0");
+        assert!(!state.apply(Msg::RepoCommits {
+            repo_key: key.clone(),
+            request,
+            skip: 0,
+            result: Ok(vec![repo_commit("stale")]),
+        }));
+        assert!(
+            state
+                .repo_commits(&repo)
+                .is_some_and(|commits| commits.commits.is_empty())
+        );
+    }
+
+    #[test]
+    fn branch_stats_replies_require_the_current_generation() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let key = branch_key(&repo.org_url, &repo.project, &repo.name);
+        let mut branches = RepoBranchesState::default();
+        branches.apply_branches(vec!["main".into(), "release/2.4".into()]);
+        branches.request = 7;
+        let requests = branches.take_stats_requests(MAX_BRANCH_STATS_IN_FLIGHT);
+        assert_eq!(requests, ["main", "release/2.4"]);
+        state.repo_branch_lists.insert(key.clone(), branches);
+
+        assert!(!state.apply(Msg::RepoBranchStats {
+            repo_key: key.clone(),
+            request: 6,
+            branch: "main".into(),
+            result: Err("stale".into()),
+        }));
+        assert!(state.apply(Msg::RepoBranchStats {
+            repo_key: key.clone(),
+            request: 7,
+            branch: "main".into(),
+            result: Ok(BranchStats {
+                name: "main".into(),
+                ahead: 0,
+                behind: 0,
+                is_base_version: true,
+                ..BranchStats::default()
+            }),
+        }));
+        let branches = state.repo_branch_list(&repo).expect("branch list");
+        assert!(branches.stats.contains_key("main"));
+        assert!(!branches.stats_in_flight.contains("main"));
     }
 }

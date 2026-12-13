@@ -31,8 +31,8 @@ use crate::diff::{
     self, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration,
 };
 use crate::explorer::{
-    MAX_TREE_ENTRIES_PER_DIR, RepoRefKind, RepoTreeEntry, RepoTreePage, item_name,
-    normalize_item_path,
+    BranchStats, MAX_TREE_ENTRIES_PER_DIR, RepoCommit, RepoCommitChange, RepoRefKind,
+    RepoTreeEntry, RepoTreePage, item_name, normalize_item_path,
 };
 use crate::model::{
     IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun, Policy, PrAutoComplete,
@@ -291,6 +291,21 @@ struct RawResponse {
     truncated: bool,
 }
 
+/// One bounded commits page request. The paging values are explicit so the state layer keeps
+/// them bounded and the URL builder stays a pure function.
+#[derive(Clone, Copy, Debug)]
+pub struct RepoCommitsRequest<'a> {
+    pub org_url: &'a str,
+    pub project: &'a str,
+    pub repository: &'a str,
+    pub reference: &'a str,
+    pub kind: RepoRefKind,
+    /// `searchCriteria.itemPath` for a single file's history.
+    pub path_filter: Option<&'a str>,
+    pub top: u32,
+    pub skip: u32,
+}
+
 impl fmt::Debug for AzRest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Never expose an access token or PAT through a derived Debug output.
@@ -485,6 +500,64 @@ impl AzRest {
         );
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_branches(&value))
+    }
+
+    /// One bounded page of commits at a branch or tag, optionally restricted to a file path.
+    /// Explicit actions only: the mode entry, refresh, "load older" and file history.
+    pub fn repo_commits(
+        &self,
+        request: RepoCommitsRequest<'_>,
+    ) -> Result<Vec<RepoCommit>, AzRestError> {
+        let url = repo_commits_url(&request);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_repo_commits(&value))
+    }
+
+    /// One commit's author, committer, parents and full message.
+    pub fn repo_commit(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        commit_id: &str,
+    ) -> Result<RepoCommit, AzRestError> {
+        let url = repo_commit_url(org_url, project, repository, commit_id);
+        let value = self.request(Method::GET, &url, None)?;
+        parse_repo_commit(&value).ok_or_else(|| {
+            AzRestError::Malformed(format!("Azure DevOps returned no commit for {commit_id}."))
+        })
+    }
+
+    /// The changed files of one commit, bounded by [`crate::explorer::MAX_COMMIT_CHANGES`].
+    pub fn repo_commit_changes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        commit_id: &str,
+    ) -> Result<(Vec<RepoCommitChange>, bool), AzRestError> {
+        let url = repo_commit_changes_url(org_url, project, repository, commit_id);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_commit_changes(&value))
+    }
+
+    /// Ahead/behind for one branch. `base` is the comparison branch (the default branch in the
+    /// branch list). The endpoint is per branch, so callers request a small bounded set.
+    pub fn branch_stats(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        branch: &str,
+        base: Option<&str>,
+    ) -> Result<BranchStats, AzRestError> {
+        let url = branch_stats_url(org_url, project, repository, branch, base);
+        let value = self.request(Method::GET, &url, None)?;
+        parse_branch_stats(&value, branch).ok_or_else(|| {
+            AzRestError::Malformed(format!(
+                "Azure DevOps returned no branch stats for {branch}."
+            ))
+        })
     }
 
     /// Find a README variant at the repository's default branch and read a bounded preview.
@@ -1921,6 +1994,85 @@ fn repo_file_url(
     )
 }
 
+/// One commits page at a branch or tag. The item path narrows the history to one file, which is
+/// how the Files preview opens a file's history without a separate endpoint.
+fn repo_commits_url(request: &RepoCommitsRequest<'_>) -> String {
+    let mut path = format!(
+        "git/repositories/{}/commits?searchCriteria.itemVersion.version={}&searchCriteria.itemVersion.versionType={}",
+        encode_component(request.repository),
+        encode_component(request.reference),
+        request.kind.version_type()
+    );
+    if let Some(filter) = request
+        .path_filter
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        path.push_str(&format!(
+            "&searchCriteria.itemPath={}",
+            encode_component(&normalize_item_path(filter))
+        ));
+    }
+    path.push_str(&format!(
+        "&searchCriteria.$top={}&searchCriteria.$skip={}&api-version=7.1",
+        request.top, request.skip
+    ));
+    project_api(request.org_url, request.project, &path)
+}
+
+fn repo_commit_url(org_url: &str, project: &str, repository: &str, commit_id: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/commits/{}?api-version=7.1",
+            encode_component(repository),
+            encode_component(commit_id)
+        ),
+    )
+}
+
+fn repo_commit_changes_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    commit_id: &str,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/commits/{}/changes?api-version=7.1",
+            encode_component(repository),
+            encode_component(commit_id)
+        ),
+    )
+}
+
+/// The per-branch stats endpoint. `name` is a single branch and the optional base descriptor
+/// compares it with the default branch.
+fn branch_stats_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    branch: &str,
+    base: Option<&str>,
+) -> String {
+    let mut path = format!(
+        "git/repositories/{}/stats/branches?name={}",
+        encode_component(repository),
+        encode_component(branch)
+    );
+    if let Some(base) = base.map(str::trim).filter(|base| !base.is_empty()) {
+        path.push_str(&format!(
+            "&baseVersionDescriptor.version={}&baseVersionDescriptor.versionType=branch",
+            encode_component(base)
+        ));
+    }
+    path.push_str("&api-version=7.1");
+    project_api(org_url, project, &path)
+}
+
 fn array_items(value: &Value) -> &[Value] {
     if let Some(items) = value.as_array() {
         items
@@ -2047,6 +2199,122 @@ fn parse_branches(value: &Value) -> Vec<String> {
     out.sort_by_key(|branch| branch.to_ascii_lowercase());
     out.dedup();
     out
+}
+
+/// Parse one commit object (list row or detail response). Missing optional fields are tolerated;
+/// only an empty commit id rejects the item.
+fn parse_repo_commit(item: &Value) -> Option<RepoCommit> {
+    let id = opt_s(item, "commitId")
+        .or_else(|| opt_s(item, "id"))
+        .filter(|id| !id.trim().is_empty())?;
+    let author = item.get("author").unwrap_or(&Value::Null);
+    let committer = item.get("committer").unwrap_or(&Value::Null);
+    let parents = item
+        .get("parents")
+        .and_then(Value::as_array)
+        .map(|parents| {
+            parents
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|parent| !parent.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RepoCommit {
+        id,
+        message: truncate(
+            &opt_s(item, "comment").unwrap_or_default(),
+            crate::explorer::MAX_COMMIT_MESSAGE_CHARS,
+        ),
+        author_name: opt_s(author, "name").unwrap_or_default(),
+        author_email: opt_s(author, "email").unwrap_or_default(),
+        authored: opt_s(author, "date").unwrap_or_default(),
+        committed: opt_s(committer, "date").unwrap_or_default(),
+        parents,
+        remote_url: opt_s(item, "remoteUrl").filter(|url| !url.trim().is_empty()),
+    })
+}
+
+fn parse_repo_commits(value: &Value) -> Vec<RepoCommit> {
+    array_items(value)
+        .iter()
+        .filter_map(parse_repo_commit)
+        .collect()
+}
+
+/// Parse the commit changes response: `changes[].item.path` plus the change type at the entry.
+/// The returned flag says the raw list was capped before it reached the state layer.
+fn parse_commit_changes(value: &Value) -> (Vec<RepoCommitChange>, bool) {
+    let entries = value
+        .get("changes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| array_items(value));
+    let mut out = Vec::new();
+    for entry in entries {
+        let item = entry.get("item").unwrap_or(&Value::Null);
+        let original_path = opt_s(entry, "originalPath")
+            .filter(|path| !path.is_empty())
+            .or_else(|| opt_s(item, "originalPath").filter(|path| !path.is_empty()));
+        let mut path = s(item, "path");
+        if path.trim().is_empty() {
+            path = original_path.clone().unwrap_or_default();
+        }
+        if path.trim().is_empty() {
+            continue;
+        }
+        out.push(RepoCommitChange {
+            path: normalize_item_path(&path),
+            original_path: original_path.map(|path| normalize_item_path(&path)),
+            change_type: s(entry, "changeType"),
+            is_folder: item
+                .get("isFolder")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| s(item, "gitObjectType").eq_ignore_ascii_case("tree")),
+        });
+    }
+    let truncated = out.len() > crate::explorer::MAX_COMMIT_CHANGES;
+    out.truncate(crate::explorer::MAX_COMMIT_CHANGES);
+    out.sort_by(|a, b| {
+        a.path
+            .to_ascii_lowercase()
+            .cmp(&b.path.to_ascii_lowercase())
+    });
+    out.dedup_by(|a, b| a.path == b.path && a.change_type == b.change_type);
+    (out, truncated)
+}
+
+/// Parse one branch's stats. The endpoint returns the object directly; a `value` array is also
+/// accepted because some proxies wrap single-object responses.
+fn parse_branch_stats(value: &Value, fallback_name: &str) -> Option<BranchStats> {
+    let item = value
+        .get("value")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .unwrap_or(value);
+    let name = opt_s(item, "name")
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+    let commit = item.get("commit").unwrap_or(&Value::Null);
+    let commit_id = opt_s(commit, "commitId").unwrap_or_default();
+    let author = commit.get("author").unwrap_or(&Value::Null);
+    if name.is_empty() {
+        return None;
+    }
+    Some(BranchStats {
+        name,
+        commit: commit_id.chars().take(8).collect(),
+        author: opt_s(author, "name").unwrap_or_default(),
+        authored: opt_s(author, "date").unwrap_or_default(),
+        comment: opt_s(commit, "comment").unwrap_or_default(),
+        ahead: as_i64(item.get("aheadCount")).unwrap_or(0),
+        behind: as_i64(item.get("behindCount")).unwrap_or(0),
+        is_base_version: item
+            .get("isBaseVersion")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 /// Folders first, then names, with the requested folder itself and empty paths dropped. The
@@ -4169,5 +4437,165 @@ mod tests {
                 .expect("run detail");
             assert!(detail.error.is_none(), "{:?}", detail.error);
         }
+    }
+    #[test]
+    fn repository_commits_url_pages_and_filters_by_path() {
+        let url = repo_commits_url(&RepoCommitsRequest {
+            org_url: "https://dev.azure.com/contoso/",
+            project: "Platform",
+            repository: "Catalog Repo",
+            reference: "feature/cache",
+            kind: RepoRefKind::Branch,
+            path_filter: Some("src/My File.cs"),
+            top: 50,
+            skip: 100,
+        });
+        assert!(url.contains("git/repositories/Catalog%20Repo/commits?"));
+        assert!(url.contains("searchCriteria.itemVersion.version=feature%2Fcache"));
+        assert!(url.contains("searchCriteria.itemVersion.versionType=branch"));
+        assert!(url.contains("searchCriteria.itemPath=%2Fsrc%2FMy%20File.cs"));
+        assert!(url.contains("searchCriteria.$top=50"));
+        assert!(url.contains("searchCriteria.$skip=100"));
+        assert!(url.ends_with("api-version=7.1"));
+
+        let whole_ref = repo_commits_url(&RepoCommitsRequest {
+            org_url: "https://dev.azure.com/contoso",
+            project: "Platform",
+            repository: "Catalog",
+            reference: "v2.4.0",
+            kind: RepoRefKind::Tag,
+            path_filter: None,
+            top: 50,
+            skip: 0,
+        });
+        assert!(!whole_ref.contains("itemPath"));
+        assert!(whole_ref.contains("versionType=tag"));
+        assert!(whole_ref.contains("searchCriteria.$skip=0"));
+    }
+
+    #[test]
+    fn parses_repository_commits_tolerantly() {
+        let value = json!({
+            "value": [
+                {
+                    "commitId": "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a",
+                    "comment": "Bound the search page\n\nLarge results are sliced.",
+                    "author": {
+                        "name": "Mara Jensen",
+                        "email": "mara@contoso.example",
+                        "date": "2026-01-02T03:04:05Z"
+                    },
+                    "committer": { "date": "2026-01-02T04:05:06Z" },
+                    "parents": ["p1", "", "p2"],
+                    "remoteUrl": "https://dev.azure.com/contoso/Platform/_git/Catalog/commit/9f2c"
+                },
+                { "commitId": "", "comment": "skipped" },
+                { "comment": "missing id is skipped" }
+            ]
+        });
+        let commits = parse_repo_commits(&value);
+        assert_eq!(commits.len(), 1);
+        let commit = &commits[0];
+        assert_eq!(commit.short_id(), "9f2c4e1a");
+        assert_eq!(commit.summary(), "Bound the search page");
+        assert_eq!(commit.body(), "Large results are sliced.");
+        assert_eq!(commit.author_name, "Mara Jensen");
+        assert_eq!(commit.author_email, "mara@contoso.example");
+        assert_eq!(commit.authored, "2026-01-02T03:04:05Z");
+        assert_eq!(commit.committed, "2026-01-02T04:05:06Z");
+        assert_eq!(commit.parents, ["p1", "p2"]);
+        assert!(commit.remote_url.is_some());
+
+        let sparse = parse_repo_commit(&json!({ "commitId": "abc" })).expect("sparse commit");
+        assert!(sparse.message.is_empty());
+        assert_eq!(sparse.authored, "");
+        assert!(sparse.parents.is_empty());
+    }
+
+    #[test]
+    fn parses_commit_changes_with_types_and_folders() {
+        let value = json!({
+            "changeCounts": { "Add": 1, "Edit": 2 },
+            "changes": [
+                {
+                    "item": { "path": "/src/Catalog.Core/Search/ISearchIndex.cs", "gitObjectType": "blob" },
+                    "changeType": "add"
+                },
+                {
+                    "item": { "path": "/src/Catalog.Core/Products/ProductService.cs" },
+                    "changeType": "edit"
+                },
+                {
+                    "item": { "path": "/src/Catalog.Core", "isFolder": true, "gitObjectType": "tree" },
+                    "changeType": "edit"
+                }
+            ]
+        });
+        let (changes, truncated) = parse_commit_changes(&value);
+        assert!(!truncated);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes
+                .iter()
+                .find(|change| change.path == "/src/Catalog.Core/Products/ProductService.cs")
+                .map(RepoCommitChange::label),
+            Some("Edited")
+        );
+        assert!(changes.iter().any(|change| change.is_folder));
+        assert!(changes.iter().all(|change| change.path.starts_with('/')));
+    }
+
+    #[test]
+    fn branch_stats_url_names_one_branch_and_base() {
+        let url = branch_stats_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "Catalog",
+            "feature/cache",
+            Some("main"),
+        );
+        assert!(url.contains("git/repositories/Catalog/stats/branches?name=feature%2Fcache"));
+        assert!(url.contains("baseVersionDescriptor.version=main"));
+        assert!(url.contains("baseVersionDescriptor.versionType=branch"));
+        assert!(url.ends_with("api-version=7.1"));
+
+        let default_base = branch_stats_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            "main",
+            None,
+        );
+        assert!(!default_base.contains("baseVersionDescriptor"));
+    }
+
+    #[test]
+    fn parses_branch_stats_object_and_value_wrapper() {
+        let value = json!({
+            "name": "feature/cache",
+            "aheadCount": 3,
+            "behindCount": 1,
+            "isBaseVersion": false,
+            "commit": {
+                "commitId": "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a",
+                "comment": "Cache price snapshots",
+                "author": { "name": "Ivo Petrov", "date": "2026-02-03T04:05:06Z" }
+            }
+        });
+        let stats = parse_branch_stats(&value, "feature/cache").expect("stats");
+        assert_eq!(stats.name, "feature/cache");
+        assert_eq!(stats.commit, "9f2c4e1a");
+        assert_eq!(stats.ahead, 3);
+        assert_eq!(stats.behind, 1);
+        assert_eq!(stats.author, "Ivo Petrov");
+        assert_eq!(stats.authored, "2026-02-03T04:05:06Z");
+        assert!(!stats.is_base_version);
+
+        let wrapped =
+            parse_branch_stats(&json!({ "value": [value] }), "fallback").expect("wrapped stats");
+        assert_eq!(wrapped.name, "feature/cache");
+        let fallback = parse_branch_stats(&json!({ "name": "" }), "main").expect("fallback name");
+        assert_eq!(fallback.name, "main");
+        assert_eq!(fallback.ahead, 0);
     }
 }
