@@ -21,8 +21,9 @@ use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextHighlight, col, el, icon, rich, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MediaViewer, ScrollBar,
-    Select, SelectAppearance, Spinner, TextArea, TextInput, ViewerMode,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MediaViewer, Placement,
+    ScrollBar, Select, SelectAppearance, Spinner, TextArea, TextInput, ViewerMode, headless,
+    popover,
 };
 
 use super::components::*;
@@ -190,6 +191,147 @@ fn line_highlights(
     highlights
 }
 
+/// A row in an app popover menu. The row keeps the diff toolbar's stable key and exposes a
+/// menuitem/menuitemcheckbox role, with the check (or its empty slot) trailing the label.
+#[allow(clippy::too_many_arguments)]
+fn diff_menu_row(
+    k: &Kit,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    mark: Option<bool>,
+    radio: bool,
+    disabled: bool,
+    help: &'static str,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let key = key.into();
+    let label = label.into();
+    let fg = if disabled {
+        k.c.text_faint
+    } else {
+        k.c.text_base
+    };
+    let visual = row()
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .opacity(if disabled { 0.48 } else { 1.0 })
+        .child(
+            text(label.clone())
+                .font(k.ty.ui)
+                .color(fg)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(if mark == Some(true) {
+            icon_el(&icons::CHECK, 14.0, k.c.icon_accent)
+        } else {
+            el().size(14.0, 14.0)
+        });
+    let mut item = headless::MenuItem::new(key.clone(), label)
+        .visual(visual)
+        .disabled(disabled)
+        .help(help);
+    if let Some(on) = mark {
+        item = if radio {
+            item.radio(on)
+        } else {
+            item.checked(on)
+        };
+    }
+    let row = item.build_menu_item(key, mark == Some(true));
+    if disabled {
+        return row;
+    }
+    let press = Rc::new(on_press);
+    let pointer = press.clone();
+    let keyboard = press;
+    k.interactive(row)
+        .on_press(move |s: &mut State| pointer(s))
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                if ev.key == rune::Key::Enter {
+                    keyboard(s);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+}
+
+/// The shared menu body. Up/Down/Home/End move focus between the keyed rows; Enter activates the
+/// focused row, and Escape or an outside press closes the modal popover.
+fn diff_menu_body(key: &str, label: &str, width: f32, rows: Vec<El>, order: Vec<String>) -> El {
+    let order: Rc<Vec<String>> = Rc::new(order);
+    let key = key.to_string();
+    let label = label.to_string();
+    col()
+        .key(key)
+        .w(width)
+        .padding(4.0)
+        .gap(1.0)
+        .role("menu")
+        .label(label)
+        .children(rows)
+        .on_key(
+            move |_: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if ev.mods != rune::Mods::default() {
+                    return false;
+                }
+                let focused = tx.focused();
+                let current =
+                    focused.and_then(|focused| order.iter().position(|key| key == focused));
+                let target = match ev.key {
+                    rune::Key::Down => match current {
+                        Some(index) => order.get((index + 1) % order.len()),
+                        None => order.first(),
+                    },
+                    rune::Key::Up => match current {
+                        Some(index) => order.get((index + order.len() - 1) % order.len()),
+                        None => order.last(),
+                    },
+                    rune::Key::Home => order.first(),
+                    rune::Key::End => order.last(),
+                    _ => None,
+                };
+                let Some(target) = target else {
+                    return false;
+                };
+                tx.focus(target.clone(), true);
+                true
+            },
+        )
+}
+
+/// Mount one open toolbar menu as an anchored modal popover in the shared layer list.
+fn push_diff_menu(
+    k: &Kit,
+    anchor: &str,
+    body: El,
+    close: impl Fn(&mut State) + 'static,
+    layers: &mut Vec<El>,
+) {
+    layers.push(popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, close),
+        anchor,
+        Placement::BottomEnd,
+        6.0,
+    ));
+}
+
+fn menu_separator(k: &Kit) -> El {
+    el().w_full()
+        .h(1.0)
+        .my(3.0)
+        .fill(k.c.border_muted)
+        .a11y_hidden()
+}
+
 /// The diff workspace fills the remaining height of the PR shell. Its tree, code viewport and
 /// file browser scroll independently; the parent bounds the card.
 pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
@@ -214,7 +356,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     if list_primary {
         body = body.child(file_list(k, view, None, has_file, true));
     } else {
-        body = body.child(file_panel(s, k, view, compact, queue_open));
+        body = body.child(file_panel(s, k, view, compact, queue_open, layers));
     }
 
     let mut workspace = card(k)
@@ -225,7 +367,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .gap(0.0);
     // The scope bar also hosts the review cluster, so it stays present for changed-file browsing
     // even before the iteration list arrives.
-    workspace = workspace.child(update_scope_controls(k, view, compact, layers));
+    workspace = workspace.child(update_scope_controls(k, view, layers));
     col()
         .key("diff-view")
         .w_full()
@@ -236,11 +378,17 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .child(workspace.child(body))
 }
 
-/// The right-side file view controls. Content and layout share one compact cluster, with
-/// whitespace filtering separated by a subtle divider. The file header repeats this cluster in a
-/// second row so it stays legible and right-aligned at the 1040x680 minimum. `change` is `None`
-/// for source previews, which have no diff sides.
-fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>, icon_only: bool) -> El {
+/// The right-side file view controls: the permanent Diff / Whole file pair and one View menu for
+/// the layout, wrapping and whitespace options. The file header repeats this cluster in a second
+/// row so it stays legible and right-aligned at the 1040x680 minimum. `change` is `None` for
+/// source previews, which have no diff sides.
+fn view_controls(
+    k: &Kit,
+    view: &DiffView,
+    change: Option<&PrChange>,
+    icon_only: bool,
+    layers: &mut Vec<El>,
+) -> El {
     if change.is_some_and(|change| crate::diff::is_image_path(&change.path)) {
         return row()
             .key("diff-view-controls")
@@ -253,29 +401,102 @@ fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>, icon_only:
                     .color(k.c.text_faint),
             );
     }
+    let split_available = change.is_none_or(PrChange::split_available);
+    // One-sided files always render unified, so Unified reads as selected even when the view's
+    // remembered layout is Split. The remembered value stays untouched for two-sided files.
+    let split_selected = split_available && view.diff_layout == DiffLayout::SideBySide;
+    let trigger = Button::new("View")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(view.view_menu_open)
+        .help("Layout, wrapping and whitespace options")
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            s.open_diff_view_menu();
+            tx.focus_when_shown("diff-layout-unified", true);
+        })
+        .build(k)
+        .key("diff-view-menu");
+    if view.view_menu_open {
+        let rows = vec![
+            diff_menu_row(
+                k,
+                "diff-layout-unified",
+                "Unified",
+                Some(!split_selected),
+                true,
+                false,
+                "Show one old/new column",
+                |s: &mut State| {
+                    s.set_diff_layout(DiffLayout::Unified);
+                    s.close_diff_view_menu();
+                },
+            ),
+            diff_menu_row(
+                k,
+                "diff-layout-split",
+                "Split",
+                Some(split_selected),
+                true,
+                !split_available,
+                if split_available {
+                    "Show old and new code side by side"
+                } else {
+                    "Split view is not available for added or deleted files"
+                },
+                |s: &mut State| {
+                    s.set_diff_layout(DiffLayout::SideBySide);
+                    s.close_diff_view_menu();
+                },
+            ),
+            menu_separator(k),
+            diff_menu_row(
+                k,
+                "diff-wrap-toggle",
+                "Wrap long lines",
+                Some(view.wraps()),
+                false,
+                false,
+                "Wrap long code lines inside the pane",
+                |s: &mut State| {
+                    s.toggle_diff_wrap();
+                    s.close_diff_view_menu();
+                },
+            ),
+            diff_menu_row(
+                k,
+                "diff-ignore-whitespace",
+                "Ignore whitespace",
+                Some(view.ignore_whitespace),
+                false,
+                false,
+                "Ignore whitespace-only changes",
+                |s: &mut State| {
+                    s.toggle_ignore_whitespace();
+                    s.close_diff_view_menu();
+                },
+            ),
+        ];
+        let mut order = vec!["diff-layout-unified".to_string()];
+        if split_available {
+            order.push("diff-layout-split".to_string());
+        }
+        order.push("diff-wrap-toggle".to_string());
+        order.push("diff-ignore-whitespace".to_string());
+        let body = diff_menu_body("diff-view-menu-card", "View options", 210.0, rows, order);
+        push_diff_menu(
+            k,
+            "diff-view-menu",
+            body,
+            |s: &mut State| s.close_diff_view_menu(),
+            layers,
+        );
+    }
     row()
         .key("diff-view-controls")
         .gap(6.0)
         .center_y()
         .child(content_mode_controls(k, view, icon_only))
-        .child(layout_controls(k, view, change, icon_only))
-        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(
-            segmented_compact(k).child(
-                segment_button(
-                    k,
-                    "W",
-                    view.ignore_whitespace,
-                    "diff-ignore-whitespace",
-                    |s: &mut State| s.toggle_ignore_whitespace(),
-                )
-                .help(if view.ignore_whitespace {
-                    "Stop ignoring whitespace-only changes"
-                } else {
-                    "Ignore whitespace-only changes"
-                }),
-            ),
-        )
+        .child(trigger)
 }
 
 /// The compact changed-file shortcut shown in the code header on small windows.
@@ -304,7 +525,7 @@ fn source_preview_selected(view: &DiffView) -> bool {
 /// The push/update scope chooser. Chips keep the control inline and scrollable without another
 /// popover layer; `All changes` restores the full PR diff and each `Update N` compares that
 /// iteration with the previous push.
-fn update_scope_controls(k: &Kit, view: &DiffView, compact: bool, layers: &mut Vec<El>) -> El {
+fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
     let mut options = vec!["All changes".to_string()];
     let mut details = vec![Some("Every change in the pull request".to_string())];
     for iteration in view.iterations.iter().rev() {
@@ -351,19 +572,10 @@ fn update_scope_controls(k: &Kit, view: &DiffView, compact: bool, layers: &mut V
     if view.update_loading {
         row_el = row_el.child(Spinner::new().size(11.0).build(k).key("diff-scope-loading"));
     }
-    // The scope bar is always full width, so the per-view wrap toggle lives here instead of
-    // competing with content/layout/whitespace in the file header's right cluster. Images have
-    // no code to wrap, so they keep the old image-only header without this control.
-    if view
-        .selected_change()
-        .is_none_or(|change| !crate::diff::is_image_path(&change.path))
-    {
-        row_el = row_el.child(wrap_control(k, view, compact));
-    }
     // Review-workspace chrome lives on the full-width scope bar so the changed-file tree header
     // stays a calm list header at 1360, where the pane is only ~340 points wide.
     if view.list_mode == DiffListMode::Changed {
-        row_el = row_el.child(review_controls(k, view, view.unreviewed_count()));
+        row_el = row_el.child(review_controls(k, view, view.unreviewed_count(), layers));
     }
     let mut bar = col()
         .key("diff-scope-bar")
@@ -382,61 +594,10 @@ fn update_scope_controls(k: &Kit, view: &DiffView, compact: bool, layers: &mut V
     bar
 }
 
-/// The per-view wrap toggle in the scope bar. Compact windows keep the icon only; wider windows
-/// spell out `Wrap`. Both carry the selected state and the same stable key.
-fn wrap_control(k: &Kit, view: &DiffView, compact: bool) -> El {
-    let help = if view.wraps() {
-        "Long lines wrap. Turn off to scroll wide code sideways."
-    } else {
-        "Long lines scroll sideways. Turn on to wrap them."
-    };
-    let group = segmented_compact(k);
-    let group = if compact {
-        group.child(
-            segment_icon_button(
-                k,
-                &icons::WRAP,
-                "Wrap long lines",
-                false,
-                view.wraps(),
-                "diff-wrap-toggle",
-                |s: &mut State| s.toggle_diff_wrap(),
-            )
-            .help(help),
-        )
-    } else {
-        group.child(
-            segment_button(
-                k,
-                "Wrap",
-                view.wraps(),
-                "diff-wrap-toggle",
-                |s: &mut State| s.toggle_diff_wrap(),
-            )
-            .help(help),
-        )
-    };
-    group.key("diff-wrap-control")
-}
-
 fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, primary: bool) -> El {
     let changed_mode = view.list_mode == DiffListMode::Changed;
     let visible = view.visible_files();
     let filtered = !view.filter.text.trim().is_empty();
-    let mark_all = IconButton::new(&icons::CHECK)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("Mark every changed file in this pull request as viewed")
-        .on_press(|s: &mut State| s.mark_all_diff_viewed())
-        .build(k)
-        .key("diff-mark-all-viewed");
-    let reset = IconButton::new(&icons::REFRESH)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("Clear every viewed mark for this pull request")
-        .on_press(|s: &mut State| s.reset_diff_viewed())
-        .build(k)
-        .key("diff-reset-viewed");
 
     let mut title = row().w_full().center_y().gap(4.0);
     if changed_mode {
@@ -458,9 +619,7 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted)
                 .key("diff-files-viewed"),
-            )
-            .child(mark_all)
-            .child(reset);
+            );
     } else {
         let commit = view.short_source_commit().unwrap_or("source");
         title = title
@@ -591,17 +750,108 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
     )
 }
 
-/// The compact review cluster on the full-width diff scope bar. `Next unreviewed` carries the
-/// remaining count, `Hide viewed` and `Auto-advance` are per-view toggles; all three use the
-/// shared chip/button primitives and read as review-workspace chrome rather than tree chrome.
-fn review_controls(k: &Kit, view: &DiffView, remaining: usize) -> El {
+/// The compact Review control on the full-width diff scope bar: a primary press jumps to the next
+/// unreviewed file and an attached chevron opens the review options menu. The tree header stays a
+/// calm list header; all review chrome lives here.
+fn review_controls(k: &Kit, view: &DiffView, remaining: usize, layers: &mut Vec<El>) -> El {
     let next_label = if remaining == 0 {
         "All reviewed".to_string()
     } else {
         format!("Next unreviewed · {remaining}")
     };
+    let trigger = IconButton::new(&icons::CHEVRON_DOWN)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .expanded(view.review_menu_open)
+        .help(if view.review_menu_open {
+            "Hide review options"
+        } else {
+            "Review options"
+        })
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            s.open_diff_review_menu();
+            tx.focus_when_shown("diff-hide-viewed", true);
+        })
+        .build(k)
+        .key("diff-review-menu");
+    if view.review_menu_open {
+        let rows = vec![
+            diff_menu_row(
+                k,
+                "diff-hide-viewed",
+                "Hide viewed",
+                Some(view.hide_viewed),
+                false,
+                false,
+                "Hide viewed files from the changed-file tree",
+                |s: &mut State| {
+                    s.toggle_diff_hide_viewed();
+                    s.close_diff_review_menu();
+                },
+            ),
+            diff_menu_row(
+                k,
+                "diff-auto-advance",
+                "Auto-advance",
+                Some(view.auto_advance),
+                false,
+                false,
+                "Select the next unreviewed file after marking this one viewed",
+                |s: &mut State| {
+                    s.toggle_diff_auto_advance();
+                    s.close_diff_review_menu();
+                },
+            ),
+            menu_separator(k),
+            diff_menu_row(
+                k,
+                "diff-mark-all-viewed",
+                "Mark all viewed",
+                None,
+                false,
+                false,
+                "Mark every changed file in this pull request as viewed",
+                |s: &mut State| {
+                    s.mark_all_diff_viewed();
+                    s.close_diff_review_menu();
+                },
+            ),
+            diff_menu_row(
+                k,
+                "diff-reset-viewed",
+                "Reset viewed",
+                None,
+                false,
+                false,
+                "Clear every viewed mark for this pull request",
+                |s: &mut State| {
+                    s.reset_diff_viewed();
+                    s.close_diff_review_menu();
+                },
+            ),
+        ];
+        let body = diff_menu_body(
+            "diff-review-menu-card",
+            "Review options",
+            210.0,
+            rows,
+            vec![
+                "diff-hide-viewed".to_string(),
+                "diff-auto-advance".to_string(),
+                "diff-mark-all-viewed".to_string(),
+                "diff-reset-viewed".to_string(),
+            ],
+        );
+        push_diff_menu(
+            k,
+            "diff-review-menu",
+            body,
+            |s: &mut State| s.close_diff_review_menu(),
+            layers,
+        );
+    }
     row()
-        .gap(6.0)
+        .gap(2.0)
         .center_y()
         .child(
             Button::new(next_label)
@@ -620,20 +870,7 @@ fn review_controls(k: &Kit, view: &DiffView, remaining: usize) -> El {
                 .build(k)
                 .key("diff-next-unreviewed"),
         )
-        .child(
-            chip_compact(k, "Hide viewed", view.hide_viewed, |s: &mut State| {
-                s.toggle_diff_hide_viewed()
-            })
-            .key("diff-hide-viewed")
-            .help("Hide viewed files from the changed-file tree"),
-        )
-        .child(
-            chip_compact(k, "Auto-advance", view.auto_advance, |s: &mut State| {
-                s.toggle_diff_auto_advance()
-            })
-            .key("diff-auto-advance")
-            .help("Select the next unreviewed file after marking this one viewed"),
-        )
+        .child(trigger)
 }
 
 /// The selected file is still open in the detail pane but hidden from the tree by the reviewed
@@ -1247,82 +1484,6 @@ fn content_mode_controls(k: &Kit, view: &DiffView, icon_only: bool) -> El {
     group
 }
 
-fn layout_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>, icon_only: bool) -> El {
-    let split_available = change.is_none_or(PrChange::split_available);
-    // One-sided files always render unified, so Unified reads as selected even when the view's
-    // remembered layout is Split. The remembered value stays untouched for two-sided files.
-    let layout = if split_available {
-        view.diff_layout
-    } else {
-        DiffLayout::Unified
-    };
-    let unified = |k: &Kit| {
-        if icon_only {
-            segment_icon_button(
-                k,
-                &icons::DIFF_UNIFIED,
-                "Unified",
-                false,
-                layout == DiffLayout::Unified,
-                "diff-layout-unified",
-                |s: &mut State| s.set_diff_layout(DiffLayout::Unified),
-            )
-            .help("Show one old/new column")
-        } else {
-            segment_button(
-                k,
-                "Unified",
-                layout == DiffLayout::Unified,
-                "diff-layout-unified",
-                |s: &mut State| s.set_diff_layout(DiffLayout::Unified),
-            )
-            .help("Show one old/new column")
-        }
-    };
-    let mut group = segmented_compact(k).child(unified(k));
-    if split_available {
-        let split = if icon_only {
-            segment_icon_button(
-                k,
-                &icons::DIFF_SPLIT,
-                "Split",
-                false,
-                layout == DiffLayout::SideBySide,
-                "diff-layout-split",
-                |s: &mut State| s.set_diff_layout(DiffLayout::SideBySide),
-            )
-            .help("Show old and new code side by side")
-        } else {
-            segment_button(
-                k,
-                "Split",
-                layout == DiffLayout::SideBySide,
-                "diff-layout-split",
-                |s: &mut State| s.set_diff_layout(DiffLayout::SideBySide),
-            )
-            .help("Show old and new code side by side")
-        };
-        group = group.child(split);
-    } else {
-        group = group.child(
-            row()
-                .h(24.0)
-                .px(8.0)
-                .center()
-                .radius(10.0)
-                .border(1.0, k.c.border_muted)
-                .child(
-                    text("Split")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint.alpha(0.55)),
-                )
-                .key("diff-layout-split-unavailable")
-                .help("Split view is not available for added or deleted files"),
-        );
-    }
-    group
-}
-
 fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
     let mut group = segmented_compact(k);
     for side in [FileSide::Source, FileSide::Base] {
@@ -1365,7 +1526,14 @@ fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
     group
 }
 
-fn file_panel(s: &State, k: &Kit, view: &DiffView, compact: bool, queue_open: bool) -> El {
+fn file_panel(
+    s: &State,
+    k: &Kit,
+    view: &DiffView,
+    compact: bool,
+    queue_open: bool,
+    layers: &mut Vec<El>,
+) -> El {
     let mut panel = col().w_full().grow(1.0).min_w(0.0).h_full().min_h(0.0);
     if view.loading_files {
         return panel.child(
@@ -1379,7 +1547,7 @@ fn file_panel(s: &State, k: &Kit, view: &DiffView, compact: bool, queue_open: bo
         && let Some(selected) = source.selected.as_deref()
         && view.change_for_source_path(selected).is_none()
     {
-        return source_panel(k, view, source, selected, compact);
+        return source_panel(k, view, source, selected, compact, layers);
     }
     if view.update_loading {
         return panel
@@ -1438,7 +1606,7 @@ fn file_panel(s: &State, k: &Kit, view: &DiffView, compact: bool, queue_open: bo
     let find_hits = view.find_hits();
 
     panel = panel.child(file_header(
-        k, view, change, compact, queue_open, &find_hits,
+        k, view, change, compact, queue_open, &find_hits, layers,
     ));
 
     if crate::diff::is_image_path(&change.path) {
@@ -2119,11 +2287,139 @@ fn change_map_column(markers: &[&DiffChangeMarker], tone: &str, color: Color) ->
     column
 }
 
+/// One Comments split control: the primary press shows or hides inline threads, and the attached
+/// chevron opens the All / Unresolved / Mine filter. The menu stays reachable while comments are
+/// hidden, and choosing a filter reveals the cards it filters.
+fn comments_control(k: &Kit, view: &DiffView, change: &PrChange, layers: &mut Vec<El>) -> El {
+    let path = change.display_path();
+    let counts = crate::comments::thread_filter_counts(
+        view.file_threads(path).iter(),
+        view.me_unique.as_deref(),
+        false,
+    );
+    let trigger = IconButton::new(&icons::CHEVRON_DOWN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(view.comments_menu_open)
+        .help(if view.comments_menu_open {
+            "Hide comment filters"
+        } else {
+            "Comment filters"
+        })
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            s.open_diff_comments_menu();
+            tx.focus_when_shown("diff-thread-filter-all", true);
+        })
+        .build(k)
+        .key("diff-comments-menu");
+    if view.comments_menu_open {
+        let mut rows = Vec::new();
+        let mut order = Vec::new();
+        for (index, filter) in crate::comments::PrThreadFilter::ALL.into_iter().enumerate() {
+            let key = format!("diff-thread-filter-{}", filter.key());
+            rows.push(diff_menu_row(
+                k,
+                key.clone(),
+                format!("{} · {}", filter.label(), counts[index]),
+                Some(view.thread_filter == filter),
+                true,
+                false,
+                "Filter inline comment threads",
+                move |s: &mut State| {
+                    s.set_diff_thread_filter(filter);
+                    s.show_diff_comments();
+                    s.close_diff_comments_menu();
+                },
+            ));
+            order.push(key);
+        }
+        let body = diff_menu_body(
+            "diff-comments-menu-card",
+            "Comment filters",
+            220.0,
+            rows,
+            order,
+        );
+        push_diff_menu(
+            k,
+            "diff-comments-menu",
+            body,
+            |s: &mut State| s.close_diff_comments_menu(),
+            layers,
+        );
+    }
+    let toggle = IconButton::new(&icons::COMMENT)
+        .variant(if view.comments_hidden {
+            IconButtonVariant::Ghost
+        } else {
+            IconButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .help(if view.comments_hidden {
+            "Show inline comments"
+        } else {
+            "Hide inline comments"
+        })
+        .on_press(|s: &mut State| s.toggle_diff_comments())
+        .build(k)
+        .key("diff-comments-toggle");
+    row().gap(1.0).center_y().child(toggle).child(trigger)
+}
+
+/// The file header's one overflow menu. Reload stays an explicit user action; the row keeps no
+/// permanent reload icon.
+fn file_overflow_menu(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
+    let trigger = IconButton::new(&icons::MORE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(view.file_menu_open)
+        .help(if view.file_menu_open {
+            "Hide file actions"
+        } else {
+            "File actions"
+        })
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            s.open_diff_file_menu();
+            tx.focus_when_shown("diff-file-reload", true);
+        })
+        .build(k)
+        .key("diff-file-menu");
+    if view.file_menu_open {
+        let body = diff_menu_body(
+            "diff-file-menu-card",
+            "File actions",
+            200.0,
+            vec![diff_menu_row(
+                k,
+                "diff-file-reload",
+                "Reload this file",
+                None,
+                false,
+                false,
+                "Reload this file",
+                |s: &mut State| {
+                    s.reload_diff_file();
+                    s.close_diff_file_menu();
+                },
+            )],
+            vec!["diff-file-reload".to_string()],
+        );
+        push_diff_menu(
+            k,
+            "diff-file-menu",
+            body,
+            |s: &mut State| s.close_diff_file_menu(),
+            layers,
+        );
+    }
+    trigger
+}
+
 /// The selected file's header. A wide pane keeps everything on one row; a narrow pane (the
 /// compact window or a repository diff with the PR queue open) splits into two rows: identity,
-/// counts, navigation and refresh on the first, the thread filter and view controls on the
-/// second. Both rows live inside the same bordered block, and the path keeps a readable minimum
-/// before it truncates.
+/// navigation, comments and overflow on the first, the content pair and View menu on the second.
+/// Both rows live inside the same bordered block, and the path keeps a readable minimum before it
+/// truncates.
 fn file_header(
     k: &Kit,
     view: &DiffView,
@@ -2131,6 +2427,7 @@ fn file_header(
     compact: bool,
     queue_open: bool,
     find_hits: &FindHits,
+    layers: &mut Vec<El>,
 ) -> El {
     let can_prev = view.diff_file_step_enabled(-1);
     let can_next = view.diff_file_step_enabled(1);
@@ -2200,45 +2497,9 @@ fn file_header(
         .on_press(|s: &mut State| s.select_adjacent_diff_file(1))
         .build(k)
         .key("diff-file-next");
-    let comments = IconButton::new(&icons::COMMENT)
-        .variant(if view.comments_hidden {
-            IconButtonVariant::Ghost
-        } else {
-            IconButtonVariant::GhostMuted
-        })
-        .control_size(ControlSize::Small)
-        .help(if view.comments_hidden {
-            "Show inline comments"
-        } else {
-            "Hide inline comments"
-        })
-        .on_press(|s: &mut State| s.toggle_diff_comments())
-        .build(k)
-        .key("diff-comments-toggle");
-    let filter = (!view.comments_hidden && !is_image).then(|| {
-        let path = change.display_path();
-        let counts = crate::comments::thread_filter_counts(
-            view.file_threads(path).iter(),
-            view.me_unique.as_deref(),
-            false,
-        );
-        super::prs::pr_thread_filter_control(
-            k,
-            counts,
-            view.thread_filter,
-            "diff-thread-filter-",
-            true,
-            |s: &mut State, filter| s.set_diff_thread_filter(filter),
-        )
-    });
-    let reload = IconButton::new(&icons::REFRESH)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("Reload this file")
-        .on_press(|s: &mut State| s.reload_diff_file())
-        .build(k)
-        .key("diff-file-reload");
-    let controls = view_controls(k, view, Some(change), icon_controls);
+    let comments = comments_control(k, view, change, layers);
+    let overflow = file_overflow_menu(k, view, layers);
+    let controls = view_controls(k, view, Some(change), icon_controls, layers);
 
     let mut header = col()
         .key("diff-file-header")
@@ -2259,12 +2520,9 @@ fn file_header(
             .child(prev)
             .child(next)
             .child(comments)
-            .child(reload);
-        let mut actions = row().w_full().gap(8.0).center_y();
-        if let Some(filter) = filter {
-            actions = actions.child(filter);
-        }
-        actions = actions.child(el().grow(1.0)).child(controls);
+            .child(overflow);
+        let actions = row().w_full().gap(8.0).center_y();
+        let actions = actions.child(el().grow(1.0)).child(controls);
         header = header.child(identity).child(actions);
     } else {
         let mut identity = row().w_full().gap(8.0).center_y();
@@ -2278,12 +2536,8 @@ fn file_header(
             .child(stats)
             .child(prev)
             .child(next)
-            .child(comments);
-        if let Some(filter) = filter {
-            identity = identity.child(filter);
-        }
-        identity = identity
-            .child(reload)
+            .child(comments)
+            .child(overflow)
             .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
             .child(controls);
         header = header.child(identity);
@@ -3939,6 +4193,7 @@ fn source_panel(
     source: &RepoExplorerState,
     selected: &str,
     compact: bool,
+    layers: &mut Vec<El>,
 ) -> El {
     let entry = source.entry(selected);
     let is_folder = entry.is_some_and(|entry| entry.is_folder);
@@ -3983,7 +4238,7 @@ fn source_panel(
     }
     let header = header
         .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(view_controls(k, view, None, false));
+        .child(view_controls(k, view, None, false, layers));
 
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
     if is_folder {

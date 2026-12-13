@@ -3218,6 +3218,62 @@ mod tests {
         runtime.frame(1.0 / 60.0);
     }
 
+    /// Open the diff file-header View menu if it is closed. Menu items only mount while open.
+    fn open_diff_view_menu(runtime: &mut Runtime<State>) {
+        if !runtime
+            .state
+            .diff_view
+            .as_ref()
+            .is_some_and(|view| view.view_menu_open)
+        {
+            click(runtime, "diff-view-menu");
+        }
+    }
+
+    /// Pick one View menu item and wait for the menu to close.
+    fn choose_diff_view(runtime: &mut Runtime<State>, key: &str) {
+        open_diff_view_menu(runtime);
+        click(runtime, key);
+    }
+
+    fn open_diff_review_menu(runtime: &mut Runtime<State>) {
+        if !runtime
+            .state
+            .diff_view
+            .as_ref()
+            .is_some_and(|view| view.review_menu_open)
+        {
+            click(runtime, "diff-review-menu");
+        }
+    }
+
+    fn choose_diff_review(runtime: &mut Runtime<State>, key: &str) {
+        open_diff_review_menu(runtime);
+        click(runtime, key);
+    }
+
+    fn open_diff_comments_menu(runtime: &mut Runtime<State>) {
+        if !runtime
+            .state
+            .diff_view
+            .as_ref()
+            .is_some_and(|view| view.comments_menu_open)
+        {
+            click(runtime, "diff-comments-menu");
+        }
+    }
+
+    fn open_diff_file_menu(runtime: &mut Runtime<State>) {
+        if !runtime
+            .state
+            .diff_view
+            .as_ref()
+            .is_some_and(|view| view.file_menu_open)
+        {
+            click(runtime, "diff-file-menu");
+        }
+    }
+
     /// Move the pointer over a keyed element and let Rune's hover reveal settle.
     fn hover(runtime: &mut Runtime<State>, key: &str) {
         let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key}"));
@@ -9879,7 +9935,7 @@ mod tests {
             let runtime = render_sized(fixtures::repository_diff, size);
             let header = keyed_rect(&runtime, "diff-file-header");
             let path = keyed_rect(&runtime, "diff-file-path");
-            let reload = keyed_rect(&runtime, "diff-file-reload");
+            let overflow = keyed_rect(&runtime, "diff-file-menu");
             assert!(
                 path[0] >= header[0]
                     && path[0] + path[2] <= header[0] + header[2]
@@ -9892,11 +9948,11 @@ mod tests {
                 "the file path keeps a readable minimum at {size:?}: {path:?}"
             );
             assert!(
-                reload[0] >= header[0]
-                    && reload[0] + reload[2] <= header[0] + header[2]
-                    && reload[1] >= header[1]
-                    && reload[1] + reload[3] <= header[1] + header[3],
-                "the refresh control stays inside the header at {size:?}: {reload:?} in {header:?}"
+                overflow[0] >= header[0]
+                    && overflow[0] + overflow[2] <= header[0] + header[2]
+                    && overflow[1] >= header[1]
+                    && overflow[1] + overflow[3] <= header[1] + header[3],
+                "the overflow control stays inside the header at {size:?}: {overflow:?} in {header:?}"
             );
             assert!(
                 header[3] > 60.0,
@@ -9941,20 +9997,20 @@ mod tests {
         // A wide full-width diff keeps the single-row header.
         let runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
         let header = keyed_rect(&runtime, "diff-file-header");
-        let reload = keyed_rect(&runtime, "diff-file-reload");
+        let overflow = keyed_rect(&runtime, "diff-file-menu");
         let controls = keyed_rect(&runtime, "diff-view-controls");
         assert!(
             header[3] < 60.0,
             "the wide diff keeps one header row: {header:?}"
         );
         assert!(
-            (controls[1] + controls[3] / 2.0 - (reload[1] + reload[3] / 2.0)).abs() < 1.5,
-            "wide view controls share the path row: {controls:?} vs {reload:?}"
+            (controls[1] + controls[3] / 2.0 - (overflow[1] + overflow[3] / 2.0)).abs() < 1.5,
+            "wide view controls share the path row: {controls:?} vs {overflow:?}"
         );
     }
 
     #[test]
-    fn wrap_toggle_lives_in_the_full_width_scope_bar() {
+    fn wrap_toggle_lives_in_the_file_header_view_menu() {
         type SceneSize = (fn(&mut State), (f32, f32));
         let scenes: [SceneSize; 4] = [
             (fixtures::diff_viewer, (1360.0, 860.0)),
@@ -9963,48 +10019,31 @@ mod tests {
             (fixtures::repository_diff, (1040.0, 680.0)),
         ];
         for (scene, size) in scenes {
-            let runtime = render_sized(scene, size);
+            let mut runtime = render_sized(scene, size);
             let bar = keyed_rect(&runtime, "diff-scope-bar");
-            let toggle = keyed_rect(&runtime, "diff-wrap-toggle");
-            let header = keyed_rect(&runtime, "diff-file-header");
             assert!(
-                toggle[0] >= bar[0] && toggle[0] + toggle[2] <= bar[0] + bar[2],
-                "wrap toggle stays inside the scope bar at {size:?}: {toggle:?} in {bar:?}"
+                runtime.find("diff-wrap-toggle").is_none(),
+                "Wrap only mounts inside the View menu at {size:?}"
+            );
+            assert!(
+                runtime.find("diff-wrap-control").is_none(),
+                "the scope bar carries no wrap control at {size:?}"
             );
             if runtime.find("diff-next-unreviewed").is_some() {
                 let next = keyed_rect(&runtime, "diff-next-unreviewed");
                 assert!(
                     next[0] >= bar[0] && next[0] + next[2] <= bar[0] + bar[2],
-                    "the review cluster stays inside the scope bar at {size:?}: {next:?} in {bar:?}"
-                );
-                assert!(
-                    toggle[0] < next[0],
-                    "wrap sits before the review cluster at {size:?}: {toggle:?} vs {next:?}"
+                    "the Review control stays inside the scope bar at {size:?}: {next:?} in {bar:?}"
                 );
             }
+            open_diff_view_menu(&mut runtime);
+            let _toggle = keyed_rect(&runtime, "diff-wrap-toggle");
             assert!(
-                toggle[1] + toggle[3] <= header[1] + 0.5,
-                "wrap toggle sits in the scope bar above the file header at {size:?}: {toggle:?} vs {header:?}"
+                text_in_keyed_row(&runtime, "Wrap long lines", "diff-wrap-toggle"),
+                "the View menu spells out the wrap toggle at {size:?}"
             );
-            if size.0 >= 1360.0 {
-                assert!(
-                    text_in_keyed_row(&runtime, "Wrap", "diff-wrap-toggle"),
-                    "wide windows spell out Wrap at {size:?}"
-                );
-            } else {
-                assert!(
-                    !text_in_keyed_row(&runtime, "Wrap", "diff-wrap-toggle"),
-                    "the minimum window uses the icon-only control at {size:?}"
-                );
-                assert!(
-                    element_info(&runtime, "diff-wrap-toggle")
-                        .help
-                        .as_deref()
-                        .is_some_and(|help| help.contains("Long lines")),
-                    "the icon control keeps an explanatory tooltip at {size:?}"
-                );
-            }
             assert!(runtime.state.diff_view.as_ref().expect("diff view").wraps());
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
 
@@ -10042,7 +10081,7 @@ mod tests {
                 "the long line wraps by default at {size:?}"
             );
 
-            click(&mut runtime, "diff-wrap-toggle");
+            choose_diff_view(&mut runtime, "diff-wrap-toggle");
             settle(&mut runtime);
             assert_eq!(
                 element_info(&runtime, &scroll_key).scroll_axes,
@@ -10144,7 +10183,7 @@ mod tests {
                 };
                 assert!(wrapped, "the long line wraps at {size:?} (split {split})");
 
-                click(&mut runtime, "diff-wrap-toggle");
+                choose_diff_view(&mut runtime, "diff-wrap-toggle");
                 settle(&mut runtime);
                 if split {
                     for side in ["base", "source"] {
@@ -11102,7 +11141,7 @@ mod tests {
     fn diff_controls_stay_inside_the_window_at_every_text_scale() {
         for scale in [1.0, 1.1, 1.25] {
             for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-                let runtime = render_a11y(
+                let mut runtime = render_a11y(
                     fixtures::diff_viewer,
                     size,
                     scale,
@@ -11114,14 +11153,60 @@ mod tests {
                     "diff-file-header",
                     "diff-view-controls",
                     "diff-next-unreviewed",
-                    "diff-hide-viewed",
-                    "diff-auto-advance",
+                    "diff-review-menu",
+                    "diff-comments-toggle",
+                    "diff-comments-menu",
+                    "diff-file-menu",
+                    "diff-view-menu",
                 ] {
                     let [x, _, width, _] = keyed_rect(&runtime, key);
                     assert!(
                         x >= -0.5 && x + width <= size.0 + 0.5,
                         "{key} escapes the window at {scale}x {size:?}: x={x} width={width}"
                     );
+                }
+                for (open, keys) in [
+                    (
+                        open_diff_view_menu as fn(&mut Runtime<State>),
+                        vec![
+                            "diff-layout-unified",
+                            "diff-layout-split",
+                            "diff-wrap-toggle",
+                            "diff-ignore-whitespace",
+                        ],
+                    ),
+                    (
+                        open_diff_review_menu as fn(&mut Runtime<State>),
+                        vec![
+                            "diff-hide-viewed",
+                            "diff-auto-advance",
+                            "diff-mark-all-viewed",
+                            "diff-reset-viewed",
+                        ],
+                    ),
+                    (
+                        open_diff_file_menu as fn(&mut Runtime<State>),
+                        vec!["diff-file-reload"],
+                    ),
+                    (
+                        open_diff_comments_menu as fn(&mut Runtime<State>),
+                        vec![
+                            "diff-thread-filter-all",
+                            "diff-thread-filter-unresolved",
+                            "diff-thread-filter-mine",
+                        ],
+                    ),
+                ] {
+                    open(&mut runtime);
+                    for key in keys {
+                        let [x, _, width, _] = keyed_rect(&runtime, key);
+                        assert!(
+                            x >= -0.5 && x + width <= size.0 + 0.5,
+                            "{key} escapes the window at {scale}x {size:?}: x={x} width={width}"
+                        );
+                    }
+                    press(&mut runtime, plain_key(rune::Key::Escape));
+                    assert!(runtime.state.shared.drain().is_empty());
                 }
             }
         }
@@ -12938,7 +13023,7 @@ mod tests {
                 settle(&mut runtime);
             }
 
-            // The code header keeps only content, layout and whitespace controls.
+            // The code header keeps the permanent Diff / Whole file pair and one View menu.
             let header = keyed_rect(&runtime, "diff-file-header");
             let controls = keyed_rect(&runtime, "diff-view-controls");
             assert!(
@@ -12951,19 +13036,9 @@ mod tests {
             );
             same_height(
                 &runtime,
-                &[
-                    "diff-content-diff",
-                    "diff-content-file",
-                    "diff-layout-unified",
-                    "diff-layout-split",
-                    "diff-ignore-whitespace",
-                ],
+                &["diff-content-diff", "diff-content-file"],
                 size,
                 "file view",
-            );
-            assert!(
-                text_in_keyed_row(&runtime, "W", "diff-ignore-whitespace"),
-                "{size:?} whitespace toggle uses the compact W label"
             );
             assert_ne!(
                 color_of(&runtime, "diff-content-diff"),
@@ -12971,18 +13046,6 @@ mod tests {
             );
             assert_eq!(
                 color_of(&runtime, "diff-content-file"),
-                rune::Color::TRANSPARENT
-            );
-            assert_ne!(
-                color_of(&runtime, "diff-layout-unified"),
-                rune::Color::TRANSPARENT
-            );
-            assert_eq!(
-                color_of(&runtime, "diff-layout-split"),
-                rune::Color::TRANSPARENT
-            );
-            assert_eq!(
-                color_of(&runtime, "diff-ignore-whitespace"),
                 rune::Color::TRANSPARENT
             );
 
@@ -12999,24 +13062,70 @@ mod tests {
             click(&mut runtime, "diff-content-diff");
             settle(&mut runtime);
 
-            click(&mut runtime, "diff-layout-split");
+            open_diff_view_menu(&mut runtime);
+            for key in [
+                "diff-layout-unified",
+                "diff-layout-split",
+                "diff-wrap-toggle",
+                "diff-ignore-whitespace",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} lives in the View menu at {size:?}"
+                );
+            }
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-layout-unified")
+                    .iter()
+                    .any(|state| state == "checked"),
+                "{size:?} Unified reads as selected"
+            );
+            assert!(
+                !a11y_states(&runtime.accessibility_json(), "diff-layout-split")
+                    .iter()
+                    .any(|state| state == "checked"),
+                "{size:?} Split is not selected"
+            );
+
+            choose_diff_view(&mut runtime, "diff-layout-split");
             settle(&mut runtime);
-            assert_ne!(
-                color_of(&runtime, "diff-layout-split"),
-                rune::Color::TRANSPARENT
-            );
             assert_eq!(
-                color_of(&runtime, "diff-layout-unified"),
-                rune::Color::TRANSPARENT
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .expect("diff open")
+                    .diff_layout,
+                state::DiffLayout::SideBySide,
+                "{size:?}"
             );
-            click(&mut runtime, "diff-layout-unified");
+            open_diff_view_menu(&mut runtime);
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-layout-split")
+                    .iter()
+                    .any(|state| state == "checked"),
+                "{size:?} Split reads as selected"
+            );
+            choose_diff_view(&mut runtime, "diff-layout-unified");
             settle(&mut runtime);
 
-            click(&mut runtime, "diff-ignore-whitespace");
+            choose_diff_view(&mut runtime, "diff-ignore-whitespace");
             settle(&mut runtime);
-            assert_ne!(
-                color_of(&runtime, "diff-ignore-whitespace"),
-                rune::Color::TRANSPARENT
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .expect("diff open")
+                    .ignore_whitespace,
+                "{size:?}"
+            );
+            open_diff_view_menu(&mut runtime);
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-ignore-whitespace")
+                    .iter()
+                    .any(|state| state == "checked"),
+                "{size:?}"
             );
             assert!(runtime.state.shared.drain().is_empty());
         }
@@ -13061,7 +13170,7 @@ mod tests {
                 "{size:?} Cmd+A missed source lines: {all:?}"
             );
 
-            click(&mut runtime, "diff-layout-split");
+            choose_diff_view(&mut runtime, "diff-layout-split");
             let clipboard = rune::clipboard::memory();
             runtime.use_clipboard(&clipboard);
             runtime.update(|_, tx| tx.select_all_text("diff-lines"));
@@ -13351,7 +13460,7 @@ mod tests {
             text_in_keyed_row(&runtime, "Whole file", "diff-content-file"),
             "the content toggle uses the readable Whole file label"
         );
-        click(&mut runtime, "diff-layout-split");
+        choose_diff_view(&mut runtime, "diff-layout-split");
         assert_eq!(
             runtime
                 .state
@@ -13405,7 +13514,7 @@ mod tests {
             s.cancel_diff_comment();
         });
         runtime.frame(1.0 / 60.0);
-        click(&mut runtime, "diff-layout-unified");
+        choose_diff_view(&mut runtime, "diff-layout-unified");
         assert!(runtime.find("diff-line-right-86").is_some());
 
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -13437,7 +13546,7 @@ mod tests {
             }
         });
         runtime.frame(1.0 / 60.0);
-        click(&mut runtime, "diff-ignore-whitespace");
+        choose_diff_view(&mut runtime, "diff-ignore-whitespace");
         assert!(
             runtime.find("diff-no-whitespace-changes").is_some(),
             "the transformed presentation reports whitespace-only changes"
@@ -13447,15 +13556,6 @@ mod tests {
 
     #[test]
     fn diff_viewer_one_sided_files_force_unified_without_losing_split() {
-        let fill_of = |runtime: &Runtime<State>, key: &str| {
-            runtime
-                .elements()
-                .into_iter()
-                .rev()
-                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
-                .map(|element| element.fill)
-                .unwrap_or_else(|| panic!("{key}"))
-        };
         let added = "/src/Catalog.Modules/Gastro/GastroModule.cs".to_string();
         let deleted = "/src/Catalog.Modules/Gastro/Legacy/GastroLegacyClient.cs".to_string();
         let modified = "/src/Catalog.Api/Program.cs".to_string();
@@ -13463,7 +13563,7 @@ mod tests {
             let mut runtime = render_sized(fixtures::diff_viewer, size);
             runtime.state.backend = None;
 
-            click(&mut runtime, "diff-layout-split");
+            choose_diff_view(&mut runtime, "diff-layout-split");
             assert!(runtime.find("diff-split-row-1").is_some(), "{size:?}");
             assert_eq!(
                 runtime
@@ -13496,15 +13596,26 @@ mod tests {
                 vec![crate::diff::FileSide::Source],
                 "{size:?}"
             );
+            open_diff_view_menu(&mut runtime);
             assert!(
-                runtime.find("diff-layout-split-unavailable").is_some(),
-                "{size:?}"
+                runtime.find("diff-layout-split-unavailable").is_none(),
+                "{size:?} Split is one menu item, not a placeholder"
             );
-            assert!(runtime.find("diff-layout-split").is_none(), "{size:?}");
-            assert_ne!(
-                fill_of(&runtime, "diff-layout-unified"),
-                rune::Color::TRANSPARENT,
+            assert!(disabled(&runtime, "diff-layout-split"), "{size:?}");
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-layout-unified")
+                    .iter()
+                    .any(|state| state == "checked"),
                 "{size:?} Unified reads as selected because it is what renders"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                !runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .expect("diff")
+                    .view_menu_open
             );
             assert!(
                 keyed_prefix_elements(&runtime, "diff-split-").is_empty(),
@@ -13584,15 +13695,19 @@ mod tests {
                 vec![crate::diff::FileSide::Base],
                 "{size:?}"
             );
+            open_diff_view_menu(&mut runtime);
             assert!(
-                runtime.find("diff-layout-split-unavailable").is_some(),
+                runtime.find("diff-layout-split-unavailable").is_none(),
                 "{size:?}"
             );
-            assert_ne!(
-                fill_of(&runtime, "diff-layout-unified"),
-                rune::Color::TRANSPARENT,
+            assert!(disabled(&runtime, "diff-layout-split"), "{size:?}");
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-layout-unified")
+                    .iter()
+                    .any(|state| state == "checked"),
                 "{size:?}"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
 
             // Returning to a modified file restores the still-remembered Split layout.
             click(&mut runtime, "diff-content-diff");
@@ -13609,11 +13724,14 @@ mod tests {
                 crate::state::DiffLayout::SideBySide,
                 "{size:?}"
             );
+            open_diff_view_menu(&mut runtime);
             assert!(runtime.find("diff-layout-split").is_some(), "{size:?}");
+            assert!(!disabled(&runtime, "diff-layout-split"), "{size:?}");
             assert!(
                 runtime.find("diff-layout-split-unavailable").is_none(),
                 "{size:?}"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(runtime.find("diff-split-row-1").is_some(), "{size:?}");
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
@@ -15140,8 +15258,14 @@ mod tests {
                     .contains("116"),
                 "{size:?} shows the remaining review count"
             );
+            assert!(runtime.find("diff-hide-viewed").is_none(), "{size:?}");
+            assert!(runtime.find("diff-auto-advance").is_none(), "{size:?}");
+            open_diff_review_menu(&mut runtime);
             assert!(runtime.find("diff-hide-viewed").is_some(), "{size:?}");
             assert!(runtime.find("diff-auto-advance").is_some(), "{size:?}");
+            assert!(runtime.find("diff-mark-all-viewed").is_some(), "{size:?}");
+            assert!(runtime.find("diff-reset-viewed").is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
             click(&mut runtime, "diff-next-unreviewed");
             assert_eq!(
                 runtime
@@ -15226,7 +15350,7 @@ mod tests {
                 .expanded_folders
                 .clone();
 
-            click(&mut runtime, "diff-hide-viewed");
+            choose_diff_review(&mut runtime, "diff-hide-viewed");
             assert!(runtime.state.diff_view.as_ref().unwrap().hide_viewed);
             assert!(
                 runtime
@@ -15260,7 +15384,7 @@ mod tests {
 
             // With auto-advance off, marking the open file viewed keeps the detail open and
             // shows the selected-hidden hint with an explicit Show action.
-            click(&mut runtime, "diff-auto-advance");
+            choose_diff_review(&mut runtime, "diff-auto-advance");
             assert!(!runtime.state.diff_view.as_ref().unwrap().auto_advance);
             click(&mut runtime, "diff-viewed-/src/Catalog.Api/Program.cs");
             assert_eq!(
@@ -15284,8 +15408,12 @@ mod tests {
                 assert!(runtime.find("diff-file-header").is_some(), "{size:?}");
             }
 
+            settle(&mut runtime);
             click(&mut runtime, "diff-selected-hidden-show");
-            assert!(!runtime.state.diff_view.as_ref().unwrap().hide_viewed);
+            assert!(
+                !runtime.state.diff_view.as_ref().unwrap().hide_viewed,
+                "{size:?}"
+            );
             assert!(
                 runtime
                     .find("diff-file-/src/Catalog.Api/Program.cs")
@@ -15335,7 +15463,7 @@ mod tests {
                 .and_then(|view| view.selected.clone()),
             selected
         );
-        click(&mut runtime, "diff-mark-all-viewed");
+        choose_diff_review(&mut runtime, "diff-mark-all-viewed");
         assert_eq!(
             runtime
                 .state
@@ -15374,13 +15502,9 @@ mod tests {
             fixtures::diff_viewer_hide_viewed,
         ] {
             for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-                let runtime = render_sized(scene, size);
+                let mut runtime = render_sized(scene, size);
                 let bar = keyed_rect(&runtime, "diff-scope-bar");
-                for key in [
-                    "diff-next-unreviewed",
-                    "diff-hide-viewed",
-                    "diff-auto-advance",
-                ] {
+                for key in ["diff-next-unreviewed", "diff-review-menu"] {
                     let rect = keyed_rect(&runtime, key);
                     assert!(
                         rect[0] >= bar[0] - 0.5
@@ -15397,12 +15521,275 @@ mod tests {
                         "{key} overflows {size:?}: {rect:?}"
                     );
                 }
+                open_diff_review_menu(&mut runtime);
+                for key in [
+                    "diff-hide-viewed",
+                    "diff-auto-advance",
+                    "diff-mark-all-viewed",
+                    "diff-reset-viewed",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= -0.5
+                            && rect[1] >= -0.5
+                            && rect[0] + rect[2] <= size.0 + 0.5
+                            && rect[1] + rect[3] <= size.1 + 0.5,
+                        "{key} overflows {size:?}: {rect:?}"
+                    );
+                }
+                assert!(
+                    runtime.find("diff-mark-all-viewed").is_some()
+                        && runtime.find("diff-reset-viewed").is_some(),
+                    "the tree header no longer carries viewing actions at {size:?}"
+                );
                 assert!(
                     runtime.find("diff-files-shown").is_some(),
                     "the tree header keeps the shown count at {size:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn diff_review_menu_toggles_and_bulk_actions_update_the_tree() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_files, size);
+            if runtime.find("diff-file-list").is_none() {
+                click(&mut runtime, "diff-files-toggle");
+            }
+            let (total, initial) = {
+                let view = runtime.state.diff_view.as_ref().expect("diff view");
+                (view.total_files(), view.viewed_count())
+            };
+
+            assert!(!runtime.state.diff_view.as_ref().unwrap().hide_viewed);
+            choose_diff_review(&mut runtime, "diff-hide-viewed");
+            assert!(runtime.state.diff_view.as_ref().unwrap().hide_viewed);
+            open_diff_review_menu(&mut runtime);
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-hide-viewed")
+                    .iter()
+                    .any(|state| state == "checked"),
+                "{size:?} Hide viewed reads as selected"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+
+            assert!(runtime.state.diff_view.as_ref().unwrap().auto_advance);
+            choose_diff_review(&mut runtime, "diff-auto-advance");
+            assert!(!runtime.state.diff_view.as_ref().unwrap().auto_advance);
+
+            choose_diff_review(&mut runtime, "diff-mark-all-viewed");
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().viewed_count(),
+                total,
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "diff-files-viewed"),
+                Some(format!("{total}/{total} viewed")),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find("diff-next-unreviewed")
+                    .is_some_and(|_| disabled(&runtime, "diff-next-unreviewed")),
+                "{size:?} a finished review disables Next unreviewed"
+            );
+
+            choose_diff_review(&mut runtime, "diff-reset-viewed");
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().viewed_count(),
+                0,
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "diff-files-viewed"),
+                Some(format!("0/{total} viewed")),
+                "{size:?}"
+            );
+            assert!(initial > 0, "the fixture starts with viewed files");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_comments_split_control_and_menu_filter_threads() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.state.backend = None;
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("diff-inline-9101").is_some(), "{size:?}");
+
+            click(&mut runtime, "diff-comments-toggle");
+            assert!(runtime.state.diff_view.as_ref().unwrap().comments_hidden);
+            assert!(runtime.find("diff-inline-9101").is_none(), "{size:?}");
+
+            // The filter menu stays reachable while the cards are hidden, and choosing a filter
+            // reveals the cards it filters.
+            open_diff_comments_menu(&mut runtime);
+            for key in [
+                "diff-thread-filter-all",
+                "diff-thread-filter-unresolved",
+                "diff-thread-filter-mine",
+            ] {
+                assert!(runtime.find(key).is_some(), "{key} at {size:?}");
+            }
+            click(&mut runtime, "diff-thread-filter-mine");
+            let view = runtime.state.diff_view.as_ref().expect("diff view");
+            assert_eq!(view.thread_filter, crate::comments::PrThreadFilter::Mine);
+            assert!(!view.comments_hidden);
+            assert!(
+                runtime.find("diff-inline-9101").is_some(),
+                "{size:?} choosing a filter shows comments"
+            );
+
+            open_diff_comments_menu(&mut runtime);
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-thread-filter-mine")
+                    .iter()
+                    .any(|state| state == "checked"),
+                "{size:?} Mine reads as selected"
+            );
+            click(&mut runtime, "diff-thread-filter-unresolved");
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().thread_filter,
+                crate::comments::PrThreadFilter::Unresolved
+            );
+            assert!(runtime.find("diff-thread-9102").is_none(), "{size:?}");
+            assert!(runtime.find("diff-thread-9101").is_some(), "{size:?}");
+
+            click(&mut runtime, "diff-comments-toggle");
+            assert!(runtime.state.diff_view.as_ref().unwrap().comments_hidden);
+            click(&mut runtime, "diff-comments-toggle");
+            assert!(!runtime.state.diff_view.as_ref().unwrap().comments_hidden);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_file_overflow_reloads_without_network() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.state.backend = None;
+            runtime.frame(1.0 / 60.0);
+            let path = runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.selected.clone())
+                .expect("selected file");
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .unwrap()
+                    .file_cache
+                    .contains_key(&path),
+                "{size:?} the fixture caches the selected file"
+            );
+
+            open_diff_file_menu(&mut runtime);
+            click(&mut runtime, "diff-file-reload");
+            let view = runtime.state.diff_view.as_ref().expect("diff view");
+            assert_eq!(view.selected.as_deref(), Some(path.as_str()), "{size:?}");
+            assert!(
+                !view.file_cache.contains_key(&path),
+                "{size:?} reload drops the cached diff"
+            );
+            assert_eq!(
+                view.file_error.as_deref(),
+                Some("No Azure DevOps provider is available."),
+                "{size:?} the explicit reload runs the existing load path"
+            );
+            assert!(!view.file_menu_open, "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_toolbar_controls_stay_inside_their_bars_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::diff_viewer, size);
+            let header = keyed_rect(&runtime, "diff-file-header");
+            let scope = keyed_rect(&runtime, "diff-scope-bar");
+            let lines = keyed_rect(&runtime, "diff-lines");
+            for key in [
+                "diff-file-path",
+                "diff-file-prev",
+                "diff-file-next",
+                "diff-comments-toggle",
+                "diff-comments-menu",
+                "diff-content-diff",
+                "diff-content-file",
+                "diff-view-menu",
+                "diff-file-menu",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= header[0] - 0.5
+                        && rect[1] >= header[1] - 0.5
+                        && rect[0] + rect[2] <= header[0] + header[2] + 0.5
+                        && rect[1] + rect[3] <= header[1] + header[3] + 0.5,
+                    "{key} leaves the file header at {size:?}: {rect:?} in {header:?}"
+                );
+            }
+            for key in ["diff-next-unreviewed", "diff-review-menu"] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= scope[0] - 0.5
+                        && rect[1] >= scope[1] - 0.5
+                        && rect[0] + rect[2] <= scope[0] + scope[2] + 0.5
+                        && rect[1] + rect[3] <= scope[1] + scope[3] + 0.5,
+                    "{key} leaves the scope bar at {size:?}: {rect:?} in {scope:?}"
+                );
+            }
+            assert!(
+                scope[1] + scope[3] <= header[1] + 0.5,
+                "the scope bar sits above the file header at {size:?}: {scope:?} vs {header:?}"
+            );
+            assert!(
+                header[1] + header[3] <= lines[1] + 0.5,
+                "the file header never covers the code pane at {size:?}: {header:?} vs {lines:?}"
+            );
+            if let Some(list) = runtime.presented("diff-file-list") {
+                let list = list.0;
+                assert!(
+                    header[0] >= list[0] + list[2] - 0.5,
+                    "the file header stays in the code pane, not over the file list at {size:?}: \
+                     {header:?} vs {list:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_toolbar_menus_are_keyboard_accessible_and_close_on_outside_press() {
+        let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        open_diff_view_menu(&mut runtime);
+        press(&mut runtime, plain_key(rune::Key::Down));
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(
+            runtime.state.diff_view.as_ref().expect("diff").diff_layout,
+            state::DiffLayout::SideBySide,
+            "Down/Enter picks Split from the View menu"
+        );
+        assert!(!runtime.state.diff_view.as_ref().unwrap().view_menu_open);
+
+        open_diff_review_menu(&mut runtime);
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(!runtime.state.diff_view.as_ref().unwrap().review_menu_open);
+
+        open_diff_file_menu(&mut runtime);
+        let scope = keyed_rect(&runtime, "diff-scope-bar");
+        runtime.pointer_down(scope[0] + 4.0, scope[1] + 4.0);
+        runtime.pointer_up(scope[0] + 4.0, scope[1] + 4.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.state.diff_view.as_ref().unwrap().file_menu_open,
+            "an outside press closes the menu"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
     }
 
     #[test]
@@ -15451,17 +15838,11 @@ mod tests {
 
         // Auto-advance keeps the review going and closes the compact drawer, so reopen it.
         click(&mut runtime, "diff-files-toggle");
-        let (x, y) = runtime.find("diff-mark-all-viewed").expect("mark all");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
+        choose_diff_review(&mut runtime, "diff-mark-all-viewed");
         let view = runtime.state.diff_view.as_ref().expect("diff open");
         assert_eq!(view.viewed_count(), view.total_files());
 
-        let (x, y) = runtime.find("diff-reset-viewed").expect("reset viewed");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
+        choose_diff_review(&mut runtime, "diff-reset-viewed");
         assert_eq!(
             runtime
                 .state
@@ -16154,7 +16535,7 @@ mod tests {
             });
             runtime.frame(1.0 / 60.0);
             click(&mut runtime, "diff-content-file");
-            click(&mut runtime, "diff-layout-split");
+            choose_diff_view(&mut runtime, "diff-layout-split");
 
             let view = runtime.state.diff_view.as_ref().expect("diff open");
             assert!(view.whole_file_split(), "{size:?}");
@@ -16337,7 +16718,7 @@ mod tests {
                 "{size:?} rendering the split starts no work"
             );
 
-            click(&mut runtime, "diff-layout-unified");
+            choose_diff_view(&mut runtime, "diff-layout-unified");
             assert!(
                 runtime.find("diff-whole-file-text").is_some(),
                 "{size:?} Unified restores the single whole-file view"
@@ -16365,7 +16746,7 @@ mod tests {
             }
         });
         click(&mut runtime, "diff-content-file");
-        click(&mut runtime, "diff-layout-split");
+        choose_diff_view(&mut runtime, "diff-layout-split");
         let view = runtime.state.diff_view.as_ref().expect("diff open");
         assert!(
             view.file_content_error
@@ -16409,8 +16790,8 @@ mod tests {
         assert!(runtime.find("diff-whole-file-code-left-1").is_some());
         assert!(runtime.state.shared.drain().is_empty());
 
-        click(&mut runtime, "diff-layout-unified");
-        click(&mut runtime, "diff-layout-split");
+        choose_diff_view(&mut runtime, "diff-layout-unified");
+        choose_diff_view(&mut runtime, "diff-layout-split");
         let view = runtime.state.diff_view.as_ref().expect("diff open");
         assert!(view.file_content_loading.is_none());
         assert!(view.file_content_queued.is_none());
@@ -16827,13 +17208,7 @@ mod tests {
                 .presented("diff-view-controls")
                 .expect("view controls")
                 .0;
-            for key in [
-                "diff-content-diff",
-                "diff-content-file",
-                "diff-layout-unified",
-                "diff-layout-split",
-                "diff-ignore-whitespace",
-            ] {
+            for key in ["diff-content-diff", "diff-content-file"] {
                 assert!(
                     runtime.find(key).is_some(),
                     "{key} lives in the file-header view cluster at {size:?}"
@@ -16847,14 +17222,27 @@ mod tests {
                 header[0] + header[2] - (controls[0] + controls[2]) < 40.0,
                 "{size:?} controls stay right-aligned"
             );
-            let reload = runtime
-                .presented("diff-file-reload")
-                .expect("file reload")
+            open_diff_view_menu(&mut runtime);
+            for key in [
+                "diff-layout-unified",
+                "diff-layout-split",
+                "diff-wrap-toggle",
+                "diff-ignore-whitespace",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} lives in the View menu at {size:?}"
+                );
+            }
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            let overflow = runtime
+                .presented("diff-file-menu")
+                .expect("file overflow")
                 .0;
             if compact {
                 assert!(
-                    center_y(controls) > center_y(reload) + 10.0,
-                    "{size:?} the action row sits below the path/navigation row: {controls:?} vs {reload:?}"
+                    center_y(controls) > center_y(overflow) + 10.0,
+                    "{size:?} the action row sits below the path/navigation row: {controls:?} vs {overflow:?}"
                 );
                 assert!(
                     (60.0..110.0).contains(&header[3]),
@@ -16862,8 +17250,8 @@ mod tests {
                 );
             } else {
                 assert!(
-                    (center_y(controls) - center_y(reload)).abs() < 1.5,
-                    "{size:?} file controls share the path/navigation row: {controls:?} vs {reload:?}"
+                    (center_y(controls) - center_y(overflow)).abs() < 1.5,
+                    "{size:?} file controls share the path/navigation row: {controls:?} vs {overflow:?}"
                 );
                 assert!(
                     header[3] < 60.0,
@@ -17311,7 +17699,7 @@ mod tests {
 
         runtime.update(|s, _| s.toast = None);
         runtime.frame(1.0 / 60.0);
-        click(&mut runtime, "diff-layout-split");
+        choose_diff_view(&mut runtime, "diff-layout-split");
         assert!(
             runtime.find("toast").is_none(),
             "the hint is shown only once per install"
@@ -23630,7 +24018,7 @@ mod tests {
             select_modified_gastro_module(&mut runtime);
             let expected = gastro_expected_text(&runtime);
 
-            click(&mut runtime, "diff-layout-split");
+            choose_diff_view(&mut runtime, "diff-layout-split");
             runtime.update(|_, tx| tx.scroll_into_view("diff-code-right-1"));
             for _ in 0..10 {
                 runtime.frame(1.0 / 60.0);
@@ -25192,6 +25580,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     fn diff_thread_filters_and_mention_results_render_without_requests() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::diff_viewer, size);
+            open_diff_comments_menu(&mut runtime);
             for key in [
                 "diff-thread-filter-all",
                 "diff-thread-filter-unresolved",
@@ -25199,6 +25588,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             ] {
                 assert!(runtime.find(key).is_some(), "{key} renders at {size:?}");
             }
+            press(&mut runtime, plain_key(rune::Key::Escape));
             runtime.update(|s, _| {
                 s.set_diff_thread_filter(crate::comments::PrThreadFilter::Unresolved)
             });

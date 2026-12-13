@@ -2788,6 +2788,16 @@ pub struct SplitPaneScroll {
     pub applied: u64,
 }
 
+/// The four transient toolbar menus in the diff workspace. Opening one closes the others so at
+/// most one modal popover is mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffMenu {
+    Review,
+    View,
+    Comments,
+    File,
+}
+
 /// The pull-request diff workspace. The file list comes from the detail prefetch or a
 /// background load; each remaining file's diff is fetched lazily and cached for the lifetime of
 /// the open view.
@@ -2809,6 +2819,14 @@ pub struct DiffView {
     pub update_request: u64,
     /// The update scope selectbox is open. Transient.
     pub update_select_open: bool,
+    /// The scope-bar Review menu is open. Local UI state only; choosing an item closes it.
+    pub review_menu_open: bool,
+    /// The file-header View menu is open. Local UI state only.
+    pub view_menu_open: bool,
+    /// The file-header Comments filter menu is open. Local UI state only.
+    pub comments_menu_open: bool,
+    /// The file-header `⋯` overflow menu is open. Local UI state only.
+    pub file_menu_open: bool,
     pub loading_files: bool,
     pub error: Option<String>,
     pub filter: TextEdit,
@@ -2932,6 +2950,15 @@ pub(crate) struct ChangedTreeCache {
 }
 
 impl DiffView {
+    /// Whether any of the diff toolbar's popover menus is open. Menus mount as modal app
+    /// overlays, so global keys and PR navigation stay blocked until the menu closes.
+    pub fn menu_open(&self) -> bool {
+        self.review_menu_open
+            || self.view_menu_open
+            || self.comments_menu_open
+            || self.file_menu_open
+    }
+
     /// Changed files that match the filter, in Azure DevOps order (paths are sorted when the
     /// list is fetched).
     pub fn visible_files(&self) -> Vec<&PrChange> {
@@ -9005,6 +9032,7 @@ impl State {
             || self.pr_reviewers_form.is_some()
             || self.merge_form.is_some()
             || self.link_form.open
+            || self.diff_view.as_ref().is_some_and(DiffView::menu_open)
     }
 
     /// Check GitHub Releases explicitly from Settings → About. The network request runs on a
@@ -11529,6 +11557,56 @@ impl State {
     pub fn toggle_diff_update_select_open(&mut self) {
         if let Some(view) = self.diff_view.as_mut() {
             view.update_select_open = !view.update_select_open;
+        }
+    }
+
+    /// Show or hide the diff toolbar menus. Local UI state only: opening a menu never fetches,
+    /// writes or starts a worker, and only one toolbar menu is open at a time.
+    pub fn open_diff_review_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::Review, true);
+    }
+
+    pub fn close_diff_review_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::Review, false);
+    }
+
+    pub fn open_diff_view_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::View, true);
+    }
+
+    pub fn close_diff_view_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::View, false);
+    }
+
+    pub fn open_diff_comments_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::Comments, true);
+    }
+
+    pub fn close_diff_comments_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::Comments, false);
+    }
+
+    pub fn open_diff_file_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::File, true);
+    }
+
+    pub fn close_diff_file_menu(&mut self) {
+        self.set_diff_menu_open(DiffMenu::File, false);
+    }
+
+    fn set_diff_menu_open(&mut self, menu: DiffMenu, open: bool) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.review_menu_open = open && menu == DiffMenu::Review;
+            view.view_menu_open = open && menu == DiffMenu::View;
+            view.comments_menu_open = open && menu == DiffMenu::Comments;
+            view.file_menu_open = open && menu == DiffMenu::File;
+        }
+    }
+
+    /// Choosing an inline-thread filter also reveals the cards it filters.
+    pub fn show_diff_comments(&mut self) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.comments_hidden = false;
         }
     }
 
