@@ -42,7 +42,7 @@ use crate::icons;
 use crate::model::relative_time;
 use crate::state::{
     CommentSurface, DiffContentMode, DiffImageSide, DiffImageSideState, DiffLayout,
-    DiffLineSelection, DiffListMode, DiffView, MentionSurface, State,
+    DiffLineSelection, DiffListMode, DiffView, MentionSurface, RepoMode, Screen, State,
 };
 
 /// Inline thread cards are capped per file; a heavily reviewed file offers "Show all" instead of
@@ -64,6 +64,13 @@ const CHANGE_MAP_GAP: f32 = 1.0;
 /// A one-line change would otherwise round away on a long file. Cap the marker count separately
 /// in [`crate::diff::MAX_CHANGE_MAP_MARKERS`] so these minima stay bounded.
 const CHANGE_MAP_MIN_MARKER: f32 = 2.0;
+/// The file header keeps one row on a wide code pane and splits into two rows below this width.
+/// The queue-open repository diff and the compact window fall below it; the full-width PR diff
+/// at 1360 stays single-row.
+const NARROW_HEADER_WIDTH: f32 = 600.0;
+/// Below this pane width the two-row header also uses icon-only content/layout segments so the
+/// thread filter and every control fit without clipping.
+const COMPACT_CONTROLS_WIDTH: f32 = 460.0;
 
 /// The layout width of a scroll viewport from the previous frame. Rows that must keep the pane's
 /// width while unwrapped code scrolls sideways (hunk headers, inline cards) use it; `None` on the
@@ -191,6 +198,12 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     };
     let source_preview = source_preview_selected(view);
     let has_file = view.selected_change().is_some() || source_preview;
+    // The repository diff workspace can open a pull-request queue beside the code. That leaves
+    // far less width than the window suggests, so the file header uses its two-row layout there
+    // even at the wide window size.
+    let queue_open = s.screen == Screen::Repositories
+        && s.repo_mode == RepoMode::PullRequests
+        && !s.repo_pr_list_collapsed;
     // Compact layouts use two full-width panes: the file browser or the code, never two cramped
     // side-by-side columns. A chosen file brings the code back; Files brings the tree back.
     let list_primary = compact && (view.files_open || !has_file);
@@ -201,7 +214,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     if list_primary {
         body = body.child(file_list(k, view, None, has_file, true));
     } else {
-        body = body.child(file_panel(k, view, compact));
+        body = body.child(file_panel(k, view, compact, queue_open));
     }
 
     let mut workspace = card(k)
@@ -227,7 +240,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
 /// whitespace filtering separated by a subtle divider. The file header repeats this cluster in a
 /// second row so it stays legible and right-aligned at the 1040x680 minimum. `change` is `None`
 /// for source previews, which have no diff sides.
-fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
+fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>, icon_only: bool) -> El {
     if change.is_some_and(|change| crate::diff::is_image_path(&change.path)) {
         return row()
             .key("diff-view-controls")
@@ -244,8 +257,8 @@ fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
         .key("diff-view-controls")
         .gap(6.0)
         .center_y()
-        .child(content_mode_controls(k, view))
-        .child(layout_controls(k, view, change))
+        .child(content_mode_controls(k, view, icon_only))
+        .child(layout_controls(k, view, change, icon_only))
         .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
         .child(
             segmented_compact(k).child(
@@ -1181,8 +1194,36 @@ fn list_mode_controls(k: &Kit, view: &DiffView) -> El {
         )
 }
 
-fn content_mode_controls(k: &Kit, view: &DiffView) -> El {
-    segmented_compact(k)
+fn content_mode_controls(k: &Kit, view: &DiffView, icon_only: bool) -> El {
+    let mut group = segmented_compact(k);
+    if icon_only {
+        return group
+            .child(
+                segment_icon_button(
+                    k,
+                    &icons::DIFF,
+                    "Diff",
+                    false,
+                    view.content_mode == DiffContentMode::Diff,
+                    "diff-content-diff",
+                    |s: &mut State| s.set_diff_content_mode(DiffContentMode::Diff),
+                )
+                .help("Show the unified diff for this file"),
+            )
+            .child(
+                segment_icon_button(
+                    k,
+                    &icons::FILE,
+                    "Whole file",
+                    false,
+                    view.content_mode == DiffContentMode::File,
+                    "diff-content-file",
+                    |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
+                )
+                .help("Show the whole file at the pull-request iteration"),
+            );
+    }
+    group = group
         .child(
             segment_button(
                 k,
@@ -1202,10 +1243,11 @@ fn content_mode_controls(k: &Kit, view: &DiffView) -> El {
                 |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
             )
             .help("Show the whole file at the pull-request iteration"),
-        )
+        );
+    group
 }
 
-fn layout_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
+fn layout_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>, icon_only: bool) -> El {
     let split_available = change.is_none_or(PrChange::split_available);
     // One-sided files always render unified, so Unified reads as selected even when the view's
     // remembered layout is Split. The remembered value stays untouched for two-sided files.
@@ -1214,18 +1256,43 @@ fn layout_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
     } else {
         DiffLayout::Unified
     };
-    let mut group = segmented_compact(k).child(
-        segment_button(
-            k,
-            "Unified",
-            layout == DiffLayout::Unified,
-            "diff-layout-unified",
-            |s: &mut State| s.set_diff_layout(DiffLayout::Unified),
-        )
-        .help("Show one old/new column"),
-    );
+    let unified = |k: &Kit| {
+        if icon_only {
+            segment_icon_button(
+                k,
+                &icons::DIFF_UNIFIED,
+                "Unified",
+                false,
+                layout == DiffLayout::Unified,
+                "diff-layout-unified",
+                |s: &mut State| s.set_diff_layout(DiffLayout::Unified),
+            )
+            .help("Show one old/new column")
+        } else {
+            segment_button(
+                k,
+                "Unified",
+                layout == DiffLayout::Unified,
+                "diff-layout-unified",
+                |s: &mut State| s.set_diff_layout(DiffLayout::Unified),
+            )
+            .help("Show one old/new column")
+        }
+    };
+    let mut group = segmented_compact(k).child(unified(k));
     if split_available {
-        group = group.child(
+        let split = if icon_only {
+            segment_icon_button(
+                k,
+                &icons::DIFF_SPLIT,
+                "Split",
+                false,
+                layout == DiffLayout::SideBySide,
+                "diff-layout-split",
+                |s: &mut State| s.set_diff_layout(DiffLayout::SideBySide),
+            )
+            .help("Show old and new code side by side")
+        } else {
             segment_button(
                 k,
                 "Split",
@@ -1233,8 +1300,9 @@ fn layout_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
                 "diff-layout-split",
                 |s: &mut State| s.set_diff_layout(DiffLayout::SideBySide),
             )
-            .help("Show old and new code side by side"),
-        );
+            .help("Show old and new code side by side")
+        };
+        group = group.child(split);
     } else {
         group = group.child(
             row()
@@ -1297,7 +1365,7 @@ fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
     group
 }
 
-fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
+fn file_panel(k: &Kit, view: &DiffView, compact: bool, queue_open: bool) -> El {
     let mut panel = col().w_full().grow(1.0).min_w(0.0).h_full().min_h(0.0);
     if view.loading_files {
         return panel.child(
@@ -1369,7 +1437,9 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
     let path = change.display_path().to_string();
     let find_hits = view.find_hits();
 
-    panel = panel.child(file_header(k, view, change, compact, &find_hits));
+    panel = panel.child(file_header(
+        k, view, change, compact, queue_open, &find_hits,
+    ));
 
     if crate::diff::is_image_path(&change.path) {
         return panel.child(image_diff_body(k, view, change, compact));
@@ -1879,128 +1949,170 @@ fn change_map_column(markers: &[&DiffChangeMarker], tone: &str, color: Color) ->
     column
 }
 
-/// The selected file's two-row header: identity plus previous/next/reload, then the compact
-/// Files shortcut and the right-aligned view-control cluster. Stacking keeps the cluster legible
-/// at the minimum window instead of squeezing mode, content, layout and whitespace into one line.
+/// The selected file's header. A wide pane keeps everything on one row; a narrow pane (the
+/// compact window or a repository diff with the PR queue open) splits into two rows: identity,
+/// counts, navigation and refresh on the first, the thread filter and view controls on the
+/// second. Both rows live inside the same bordered block, and the path keeps a readable minimum
+/// before it truncates.
 fn file_header(
     k: &Kit,
     view: &DiffView,
     change: &PrChange,
     compact: bool,
+    queue_open: bool,
     find_hits: &FindHits,
 ) -> El {
     let can_prev = view.diff_file_step_enabled(-1);
     let can_next = view.diff_file_step_enabled(1);
     let is_image = crate::diff::is_image_path(&change.path);
-    let mut header = row()
-        .key("diff-file-header")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
-    if compact {
-        header = header.child(files_toggle(k));
-    }
-    header = header
-        .child(
-            text(change.display_path())
-                .font(k.ty.mono)
-                .color(if view.is_viewed(&change.path) {
-                    k.c.text_muted
-                } else {
-                    k.c.text_base
-                })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .help(change.display_path()),
-        )
-        .child(badge(k, change.change_label(), change_tone(change)))
-        .child(match view.selected_update {
-            Some(update) => badge(k, format!("Update {update}"), Tone::Info),
-            None => el(),
+    let width = pane_width("diff-file-header");
+    let narrow = !is_image
+        && (compact || queue_open || width.is_some_and(|width| width < NARROW_HEADER_WIDTH));
+    let icon_controls = !is_image
+        && (width.is_some_and(|width| width < COMPACT_CONTROLS_WIDTH)
+            || (width.is_none() && queue_open));
+    let gap = if icon_controls { 6.0 } else { 8.0 };
+
+    let path = text(change.display_path())
+        .font(k.ty.mono)
+        .color(if view.is_viewed(&change.path) {
+            k.c.text_muted
+        } else {
+            k.c.text_base
         })
-        .child(match view.file.as_ref() {
-            Some(diff) if !diff.binary && !diff.too_large && diff.has_changes() => row()
-                .gap(5.0)
-                .child(
-                    text(format!("+{}", diff.additions))
-                        .font(k.ty.small_medium)
-                        .color(k.c.success.fg),
-                )
-                .child(
-                    text(format!("−{}", diff.deletions))
-                        .font(k.ty.small_medium)
-                        .color(k.c.danger.fg),
-                ),
-            _ => el(),
+        .grow(1.0)
+        .min_w(if narrow { 96.0 } else { 0.0 })
+        .truncate()
+        .key("diff-file-path")
+        .help(change.display_path());
+    let change_badge = if icon_controls {
+        badge(k, change.label(), change_tone(change)).help(change.change_label())
+    } else {
+        badge(k, change.change_label(), change_tone(change))
+    };
+    let update_badge = match view.selected_update {
+        Some(update) => badge(k, format!("Update {update}"), Tone::Info),
+        None => el(),
+    };
+    let stats = match view.file.as_ref() {
+        Some(diff) if !diff.binary && !diff.too_large && diff.has_changes() => row()
+            .gap(5.0)
+            .child(
+                text(format!("+{}", diff.additions))
+                    .font(k.ty.small_medium)
+                    .color(k.c.success.fg),
+            )
+            .child(
+                text(format!("−{}", diff.deletions))
+                    .font(k.ty.small_medium)
+                    .color(k.c.danger.fg),
+            ),
+        _ => el(),
+    };
+    let prev = IconButton::new(&icons::ARROW_UP)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Previous changed file (Alt+↑)")
+        .disabled(!can_prev)
+        .on_press(|s: &mut State| s.select_adjacent_diff_file(-1))
+        .build(k)
+        .key("diff-file-prev");
+    let next = IconButton::new(&icons::ARROW_DOWN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Next changed file (Alt+↓)")
+        .disabled(!can_next)
+        .on_press(|s: &mut State| s.select_adjacent_diff_file(1))
+        .build(k)
+        .key("diff-file-next");
+    let comments = IconButton::new(&icons::COMMENT)
+        .variant(if view.comments_hidden {
+            IconButtonVariant::Ghost
+        } else {
+            IconButtonVariant::GhostMuted
         })
-        .child(
-            IconButton::new(&icons::ARROW_UP)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Previous changed file (Alt+↑)")
-                .disabled(!can_prev)
-                .on_press(|s: &mut State| s.select_adjacent_diff_file(-1))
-                .build(k)
-                .key("diff-file-prev"),
-        )
-        .child(
-            IconButton::new(&icons::ARROW_DOWN)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Next changed file (Alt+↓)")
-                .disabled(!can_next)
-                .on_press(|s: &mut State| s.select_adjacent_diff_file(1))
-                .build(k)
-                .key("diff-file-next"),
-        )
-        .child(
-            IconButton::new(&icons::COMMENT)
-                .variant(if view.comments_hidden {
-                    IconButtonVariant::Ghost
-                } else {
-                    IconButtonVariant::GhostMuted
-                })
-                .control_size(ControlSize::Small)
-                .help(if view.comments_hidden {
-                    "Show inline comments"
-                } else {
-                    "Hide inline comments"
-                })
-                .on_press(|s: &mut State| s.toggle_diff_comments())
-                .build(k)
-                .key("diff-comments-toggle"),
-        );
-    if !view.comments_hidden && !is_image {
+        .control_size(ControlSize::Small)
+        .help(if view.comments_hidden {
+            "Show inline comments"
+        } else {
+            "Hide inline comments"
+        })
+        .on_press(|s: &mut State| s.toggle_diff_comments())
+        .build(k)
+        .key("diff-comments-toggle");
+    let filter = (!view.comments_hidden && !is_image).then(|| {
         let path = change.display_path();
         let counts = crate::comments::thread_filter_counts(
             view.file_threads(path).iter(),
             view.me_unique.as_deref(),
             false,
         );
-        header = header.child(super::prs::pr_thread_filter_control(
+        super::prs::pr_thread_filter_control(
             k,
             counts,
             view.thread_filter,
             "diff-thread-filter-",
             true,
             |s: &mut State, filter| s.set_diff_thread_filter(filter),
-        ));
-    }
-    let header = header
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload this file")
-                .on_press(|s: &mut State| s.reload_diff_file())
-                .build(k)
-                .key("diff-file-reload"),
         )
-        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(view_controls(k, view, Some(change)));
+    });
+    let reload = IconButton::new(&icons::REFRESH)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Reload this file")
+        .on_press(|s: &mut State| s.reload_diff_file())
+        .build(k)
+        .key("diff-file-reload");
+    let controls = view_controls(k, view, Some(change), icon_controls);
+
+    let mut header = col()
+        .key("diff-file-header")
+        .w_full()
+        .padding(if icon_controls { 10.0 } else { 12.0 })
+        .gap(if narrow { 6.0 } else { 0.0 })
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+    if narrow {
+        let mut identity = row().w_full().gap(gap).center_y();
+        if compact {
+            identity = identity.child(files_toggle(k));
+        }
+        identity = identity
+            .child(path)
+            .child(change_badge)
+            .child(update_badge)
+            .child(stats)
+            .child(prev)
+            .child(next)
+            .child(comments)
+            .child(reload);
+        let mut actions = row().w_full().gap(8.0).center_y();
+        if let Some(filter) = filter {
+            actions = actions.child(filter);
+        }
+        actions = actions.child(el().grow(1.0)).child(controls);
+        header = header.child(identity).child(actions);
+    } else {
+        let mut identity = row().w_full().gap(8.0).center_y();
+        if compact {
+            identity = identity.child(files_toggle(k));
+        }
+        identity = identity
+            .child(path)
+            .child(change_badge)
+            .child(update_badge)
+            .child(stats)
+            .child(prev)
+            .child(next)
+            .child(comments);
+        if let Some(filter) = filter {
+            identity = identity.child(filter);
+        }
+        identity = identity
+            .child(reload)
+            .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
+            .child(controls);
+        header = header.child(identity);
+    }
     if !view.find.open {
         return header;
     }
@@ -3696,7 +3808,7 @@ fn source_panel(
     }
     let header = header
         .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(view_controls(k, view, None));
+        .child(view_controls(k, view, None, false));
 
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
     if is_folder {

@@ -5504,8 +5504,8 @@ mod tests {
             "diff controls stay right-aligned while find is open"
         );
         assert!(
-            header[3] < 60.0,
-            "find is its own row under the one-row file header"
+            header[3] < 110.0,
+            "find is its own row under the responsive file header"
         );
         assert!(
             (find[1] - (header[1] + header[3])).abs() < 2.0,
@@ -8614,6 +8614,18 @@ mod tests {
                 "{size:?}"
             );
 
+            let scroll_key = "diff-scroll-src/Catalog.Api/Program.cs";
+            let scroll = keyed_rect(&runtime, scroll_key);
+            let (sx, sy) = (scroll[0] + scroll[2] / 2.0, scroll[1] + scroll[3] / 2.0);
+            runtime.pointer_move(sx, sy);
+            for _ in 0..12 {
+                let collapse = keyed_rect(&runtime, "diff-thread-collapse-9101");
+                if collapse[1] >= scroll[1] && collapse[1] + collapse[3] <= size.1 - 2.0 {
+                    break;
+                }
+                runtime.wheel(sx, sy, -120.0);
+                runtime.frame(1.0 / 60.0);
+            }
             click(&mut runtime, "diff-thread-collapse-9101");
             assert!(
                 runtime.find("diff-comment-body-9101-91011").is_none(),
@@ -8976,6 +8988,86 @@ mod tests {
             element_text(&runtime, &key).as_deref(),
             Some(added.text.as_str()),
             "find highlighting keeps the raw text"
+        );
+    }
+
+    #[test]
+    fn diff_file_header_keeps_path_and_refresh_inside_at_narrow_widths() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_diff, size);
+            let header = keyed_rect(&runtime, "diff-file-header");
+            let path = keyed_rect(&runtime, "diff-file-path");
+            let reload = keyed_rect(&runtime, "diff-file-reload");
+            assert!(
+                path[0] >= header[0]
+                    && path[0] + path[2] <= header[0] + header[2]
+                    && path[1] >= header[1]
+                    && path[1] + path[3] <= header[1] + header[3],
+                "the file path stays inside the header at {size:?}: {path:?} in {header:?}"
+            );
+            assert!(
+                path[2] >= 96.0,
+                "the file path keeps a readable minimum at {size:?}: {path:?}"
+            );
+            assert!(
+                reload[0] >= header[0]
+                    && reload[0] + reload[2] <= header[0] + header[2]
+                    && reload[1] >= header[1]
+                    && reload[1] + reload[3] <= header[1] + header[3],
+                "the refresh control stays inside the header at {size:?}: {reload:?} in {header:?}"
+            );
+            assert!(
+                header[3] > 60.0,
+                "the queue-open header uses two rows at {size:?}: {header:?}"
+            );
+
+            let elements = runtime.elements();
+            let header_index = elements
+                .iter()
+                .position(|element| {
+                    !element.exiting && element.key.as_deref() == Some("diff-file-header")
+                })
+                .expect("file header");
+            for (index, element) in elements.iter().enumerate() {
+                if element.exiting || index == header_index {
+                    continue;
+                }
+                let mut cursor = index;
+                let mut inside = false;
+                while let Some(parent) = elements[cursor].parent {
+                    if parent == header_index {
+                        inside = true;
+                        break;
+                    }
+                    cursor = parent;
+                }
+                if !inside {
+                    continue;
+                }
+                assert!(
+                    element.rect[0] >= header[0] - 1.0
+                        && element.rect[1] >= header[1] - 1.0
+                        && element.rect[0] + element.rect[2] <= header[0] + header[2] + 1.0
+                        && element.rect[1] + element.rect[3] <= header[1] + header[3] + 1.0,
+                    "header child {:?} escapes the header at {size:?}: {:?} in {header:?}",
+                    element.key,
+                    element.rect
+                );
+            }
+        }
+
+        // A wide full-width diff keeps the single-row header.
+        let runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        let header = keyed_rect(&runtime, "diff-file-header");
+        let reload = keyed_rect(&runtime, "diff-file-reload");
+        let controls = keyed_rect(&runtime, "diff-view-controls");
+        assert!(
+            header[3] < 60.0,
+            "the wide diff keeps one header row: {header:?}"
+        );
+        assert!(
+            (controls[1] + controls[3] / 2.0 - (reload[1] + reload[3] / 2.0)).abs() < 1.5,
+            "wide view controls share the path row: {controls:?} vs {reload:?}"
         );
     }
 
@@ -15667,14 +15759,25 @@ mod tests {
                 .presented("diff-file-reload")
                 .expect("file reload")
                 .0;
-            assert!(
-                (center_y(controls) - center_y(reload)).abs() < 1.5,
-                "{size:?} file controls share the path/navigation row: {controls:?} vs {reload:?}"
-            );
-            assert!(
-                header[3] < 60.0,
-                "{size:?} file header stays one row: {header:?}"
-            );
+            if compact {
+                assert!(
+                    center_y(controls) > center_y(reload) + 10.0,
+                    "{size:?} the action row sits below the path/navigation row: {controls:?} vs {reload:?}"
+                );
+                assert!(
+                    (60.0..110.0).contains(&header[3]),
+                    "{size:?} file header uses two rows at the compact size: {header:?}"
+                );
+            } else {
+                assert!(
+                    (center_y(controls) - center_y(reload)).abs() < 1.5,
+                    "{size:?} file controls share the path/navigation row: {controls:?} vs {reload:?}"
+                );
+                assert!(
+                    header[3] < 60.0,
+                    "{size:?} the wide file header stays one row: {header:?}"
+                );
+            }
             if !compact {
                 assert!(
                     mode[0] + mode[2] <= controls[0],
