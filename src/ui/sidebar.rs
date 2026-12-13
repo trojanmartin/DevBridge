@@ -55,7 +55,7 @@ fn header(s: &State, k: &Kit, inset: f32) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help(format!("Collapse sidebar ({})", shortcut_label("mod+b")))
-                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     s.toggle_sidebar_collapsed();
                     tx.focus_when_shown("sidebar-rail-expand", true);
                 })
@@ -84,7 +84,7 @@ fn filter_field(s: &State, k: &Kit) -> El {
         .border(1.0, k.c.border_base)
         .cursor(Cursor::Text)
         .help("Filter the repositories selected for sync without changing the Workspace scope · / focuses this field")
-        .on_press_tx(|_: &mut State, tx: &mut Tx| tx.focus("sidebar-repo-filter", false));
+        .on_press(|_: &mut State, tx: &mut Tx| tx.focus("sidebar-repo-filter", false));
     // The traffic-light inset eats most of a 200-point sidebar; drop the glyph before the field
     // becomes too narrow to read.
     if s.sidebar_width >= 240.0 {
@@ -768,7 +768,7 @@ fn workspace_summary(s: &State, k: &Kit) -> El {
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
-        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             if s.workspace_menu {
                 s.close_workspace_menu();
             } else {
@@ -820,7 +820,7 @@ fn footer(s: &State, k: &Kit) -> El {
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .help(format!("Theme: {}", s.theme.label()))
-                        .on_press_tx(|s: &mut State, tx: &mut Tx| s.cycle_theme(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.cycle_theme(tx))
                         .build(k),
                 )
                 .child(
@@ -912,7 +912,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .help(format!("Expand sidebar ({})", shortcut_label("mod+b")))
-            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 s.toggle_sidebar_collapsed();
                 tx.focus_when_shown("sidebar-header-toggle", true);
             })
@@ -1001,7 +1001,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .help(format!("Theme: {}", s.theme.label()))
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.cycle_theme(tx))
+                    .on_press(|s: &mut State, tx: &mut Tx| s.cycle_theme(tx))
                     .build(k)
                     .key("sidebar-rail-theme"),
             )
@@ -1019,7 +1019,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .help("Workspace: choose what syncs")
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if s.workspace_menu {
                             s.close_workspace_menu();
                         } else {
@@ -1714,7 +1714,7 @@ fn action_icon_tx<S: 'static>(
     .label(help.to_string())
     .focusable(true)
     .role("button")
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| pointer(s, tx))
+    .on_press(move |s: &mut S, tx: &mut Tx| pointer(s, tx))
     .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
         if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
             key_press(s, tx);

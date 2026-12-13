@@ -148,4 +148,4 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 
 ## Rune pin
 
-Rune is pinned to revision `7e4730f0559b`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`.
+Rune is pinned to revision `5455269fd7f2`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`. Rune vendors AccessKit and tiny-skia-path as renamed path dependencies, so those are not patched here.

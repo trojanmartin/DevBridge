@@ -762,7 +762,7 @@ fn repo_search_field(k: &Kit, scope: Option<El>, field: El, focus_key: &str, hel
         .border(1.0, k.c.border_base)
         .cursor(Cursor::Text)
         .help(help)
-        .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| tx.focus(&focus, false))
+        .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.focus(&focus, false))
         .child(icon(&icons::SEARCH, 13.0).color(k.c.icon_faint));
     if let Some(scope) = scope {
         frame = frame
@@ -889,10 +889,7 @@ fn repo_ref_trigger(
         || "Choose a branch or tag".to_string(),
         |reference| format!("{} · choose another branch or tag", reference.label()),
     );
-    k.interactive(trigger)
-        .key(key)
-        .help(help)
-        .on_press_tx(toggle)
+    k.interactive(trigger).key(key).help(help).on_press(toggle)
 }
 
 fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compact: bool) -> El {
@@ -1227,7 +1224,7 @@ fn explorer_ref_row(
         kind.label().to_ascii_lowercase(),
         name
     ))
-    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
         match target {
             RefPickTarget::Explorer => s.select_repo_explorer_ref(&repo, kind, &chosen),
             RefPickTarget::Commits => s.select_repo_commits_ref(&repo, kind, &chosen),
@@ -1729,7 +1726,7 @@ fn explorer_code_result_row(
     k.interactive(row_el)
         .key(format!("repo-code-match-{path}"))
         .help(format!("Open {path}"))
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if s.open_repo_code_match(&press_repo, &press_path) {
                 tx.focus("repo-find-input", false);
             }
@@ -2662,7 +2659,7 @@ fn repo_commit_detail(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .help("Copy the full commit id")
-            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.copy(copy_id.clone());
                 s.toast("Commit id copied", false);
             })
@@ -2675,7 +2672,7 @@ fn repo_commit_detail(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .help("Open this commit in Azure DevOps")
-            .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                 open_external(tx, &open_url);
             })
             .build(k)
@@ -2990,7 +2987,7 @@ fn commit_file_preview(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help("Copy this file path")
-                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     tx.copy(copy_path.clone());
                     s.toast("File path copied", false);
                 })
@@ -3002,7 +2999,7 @@ fn commit_file_preview(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help("Open this file at the commit in Azure DevOps")
-                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                     open_external(tx, &file_url);
                 })
                 .build(k)
@@ -3474,7 +3471,7 @@ fn row_actions(k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help(format!("Copy this {help_prefix} name"))
-                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     tx.copy(copy_name.clone());
                     s.toast(format!("Copied {copy_name}"), false);
                 })
@@ -3486,7 +3483,7 @@ fn row_actions(k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help(format!("Open this {help_prefix} in Azure DevOps"))
-                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                     open_external(tx, &open_url);
                 })
                 .build(k)

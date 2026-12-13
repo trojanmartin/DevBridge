@@ -766,7 +766,7 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
                 .icon(&icons::EXTERNAL)
                 .control_size(ControlSize::Small)
                 .help("Open the release manifest in Azure DevOps in the default browser")
-                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                .on_press(move |_: &mut State, tx: &mut Tx| {
                     open_external(tx, &url);
                 })
                 .build(k)
@@ -781,7 +781,7 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
                 .icon(&icons::EXTERNAL)
                 .control_size(ControlSize::Small)
                 .help("Open the release commit in Azure DevOps in the default browser")
-                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                .on_press(move |_: &mut State, tx: &mut Tx| {
                     open_external(tx, &url);
                 })
                 .build(k)
@@ -1179,7 +1179,7 @@ fn paired_pr_row(
     } else {
         let url = pr.url.clone();
         k.interactive(body)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 open_external(tx, &url);
             })
     }
@@ -1798,7 +1798,7 @@ fn service_pr_without_jira_row(
         interactive
     } else {
         let url = pr.url.clone();
-        interactive.on_press_tx(move |_: &mut State, tx: &mut Tx| {
+        interactive.on_press(move |_: &mut State, tx: &mut Tx| {
             open_external(tx, &url);
         })
     };
@@ -2369,7 +2369,7 @@ fn jira_badge(k: &Kit, jira_base: &str, key: &str, url: &str, status: Option<&st
     if let Some(url) = release_jira_url(jira_base, key, url) {
         k.interactive(chip)
             .help(format!("Open {key} in Jira"))
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 open_external(tx, &url);
             })
     } else {

@@ -304,7 +304,7 @@ fn bar(
                 .control_size(ControlSize::Small)
                 .help("Previous match (Shift+Enter)")
                 .disabled(!enabled)
-                .on_press_tx(on_prev)
+                .on_press(on_prev)
                 .build(k)
                 .key(format!("{prefix}-prev")),
         )
@@ -314,7 +314,7 @@ fn bar(
                 .control_size(ControlSize::Small)
                 .help("Next match (Enter)")
                 .disabled(!enabled)
-                .on_press_tx(on_next)
+                .on_press(on_next)
                 .build(k)
                 .key(format!("{prefix}-next")),
         )
@@ -323,7 +323,7 @@ fn bar(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help("Close find (Escape)")
-                .on_press_tx(on_close)
+                .on_press(on_close)
                 .build(k)
                 .key(format!("{prefix}-close")),
         )

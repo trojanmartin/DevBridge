@@ -75,7 +75,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::EXTERNAL)
                     .help("Open this run in Azure DevOps in the default browser")
-                    .on_press_tx({
+                    .on_press({
                         let url = run.web_url.clone();
                         move |_: &mut State, tx: &mut rune::Tx| {
                             open_external(tx, &url);

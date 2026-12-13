@@ -844,6 +844,7 @@ pub fn write_token(email: &str, token: &str) -> Result<(), JiraError> {
 pub fn delete_token() -> Result<(), JiraError> {
     Credentials::system()
         .delete(CREDENTIAL_SERVICE)
+        .map(|_| ())
         .map_err(|err| {
             JiraError::Config(format!(
                 "Could not remove the Jira token from the system credential store: {err}"

@@ -1401,6 +1401,7 @@ fn action_menu_item_tx(
     help: &'static str,
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
+    let key = key.into();
     let fg = if disabled {
         k.c.text_faint
     } else if danger {
@@ -1438,7 +1439,7 @@ fn action_menu_item_tx(
         .key(key)
         .help(help);
     if !disabled {
-        item = k.interactive(item).on_press_tx(on_press);
+        item = k.interactive(item).on_press(on_press);
     }
     item
 }
@@ -1619,7 +1620,7 @@ fn repo_search_scope_menu(s: &State, k: &Kit) -> El {
                 .focusable(true)
                 .focus_fill(k.c.hover)
                 .no_focus_ring()
-                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.set_repo_files_mode(&pick_repo, mode);
                     s.close_repo_search_scope();
                     tx.focus(
@@ -3595,7 +3596,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
                     Button::new("Restart & install")
                         .variant(ButtonVariant::Submit)
                         .icon(&icons::CHECK)
-                        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
+                        .on_press(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
                         .build(k)
                         .key("update-install"),
                 )
@@ -3612,7 +3613,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
                 Button::new("Retry install")
                     .variant(ButtonVariant::Submit)
                     .icon(&icons::REFRESH)
-                    .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
                     .build(k)
                     .key("update-retry")
             } else {
@@ -3671,7 +3672,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
                 .variant(ButtonVariant::GhostFaint)
                 .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL)
-                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
                 .build(k),
         );
         content = content.child(actions).child(footer);

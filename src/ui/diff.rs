@@ -3058,7 +3058,7 @@ fn whole_file_split_cell(
     }
     let code = code
         .key(format!("diff-whole-file-code-{copy_side}-{line_no}"))
-        .on_press_tx(move |s: &mut State, _: &mut rune::Tx| {
+        .on_press(move |s: &mut State, _: &mut rune::Tx| {
             if let Some(view) = s.diff_view.as_mut()
                 && view.split_copy_side != Some(comment_side)
             {
@@ -3451,7 +3451,7 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                 } else {
                     "Collapse this comment"
                 })
-                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.toggle_diff_thread_collapsed(thread_id);
                     tx.instant();
                 })
@@ -3716,7 +3716,7 @@ fn diff_thread_menu_trigger(k: &Kit, thread_id: i64, open: bool) -> El {
         } else {
             "Thread actions"
         })
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.toggle_diff_thread_menu(thread_id);
             tx.instant();
         })
@@ -3738,10 +3738,15 @@ fn diff_thread_overflow_menu(k: &Kit, view: &DiffView, thread: &PrThread) -> El 
     if thread.reply_parent().is_some() {
         let thread_id = thread.id;
         menu = menu.child(
-            text_action_tx(k, "Reply", k.c.text_accent, move |s: &mut State, tx| {
-                s.start_diff_reply(thread_id);
-                tx.instant();
-            })
+            text_action_tx(
+                k,
+                "Reply",
+                k.c.text_accent,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.start_diff_reply(thread_id);
+                    tx.instant();
+                },
+            )
             .key(format!("diff-thread-menu-reply-{}", thread.id))
             .help("Reply to this comment thread"),
         );
@@ -3786,10 +3791,15 @@ fn diff_thread_status_menu_action(k: &Kit, thread_id: i64, status: ThreadStatus)
         ThreadStatus::Active => k.c.text_accent,
         ThreadStatus::Closed => k.c.text_muted,
     };
-    text_action_tx(k, status.action_label(), color, move |s: &mut State, tx| {
-        s.set_diff_thread_status(thread_id, status);
-        tx.instant();
-    })
+    text_action_tx(
+        k,
+        status.action_label(),
+        color,
+        move |s: &mut State, tx: &mut rune::Tx| {
+            s.set_diff_thread_status(thread_id, status);
+            tx.instant();
+        },
+    )
     .key(format!(
         "diff-thread-menu-{}-{thread_id}",
         status.action_key()
@@ -3811,7 +3821,7 @@ fn diff_comment_menu_trigger(k: &Kit, thread_id: i64, comment_id: i64, open: boo
         } else {
             "Comment actions"
         })
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.toggle_diff_comment_menu(thread_id, comment_id);
             tx.instant();
         })
@@ -3828,18 +3838,28 @@ fn diff_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
         .key(format!("diff-comment-menu-panel-{thread_id}-{comment_id}"))
         .child(el().grow(1.0))
         .child(
-            text_action_tx(k, "Edit", k.c.text_muted, move |s: &mut State, tx| {
-                s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, false);
-                tx.instant();
-            })
+            text_action_tx(
+                k,
+                "Edit",
+                k.c.text_muted,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, false);
+                    tx.instant();
+                },
+            )
             .key(format!("diff-comment-menu-edit-{thread_id}-{comment_id}"))
             .help("Edit your comment"),
         )
         .child(
-            text_action_tx(k, "Delete", k.c.danger.fg, move |s: &mut State, tx| {
-                s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, true);
-                tx.instant();
-            })
+            text_action_tx(
+                k,
+                "Delete",
+                k.c.danger.fg,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, true);
+                    tx.instant();
+                },
+            )
             .key(format!("diff-comment-menu-delete-{thread_id}-{comment_id}"))
             .help("Delete your comment"),
         )
@@ -4294,7 +4314,7 @@ fn split_side_row(
             .help(format!(
                 "Comment on line {line_no} · Shift-click another line to extend"
             ))
-            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if let Some(view) = s.diff_view.as_mut()
                     && view.split_copy_side != Some(side)
                 {
@@ -4350,7 +4370,7 @@ fn split_side_row(
                     ))
                     // Track a caret-only click too, so Cmd/Ctrl+A after clicking a pane copies
                     // that pane rather than the flow's last text (which is on the new side).
-                    .on_press_tx(move |s: &mut State, _: &mut rune::Tx| {
+                    .on_press(move |s: &mut State, _: &mut rune::Tx| {
                         if let Some(view) = s.diff_view.as_mut()
                             && view.split_copy_side != Some(side)
                         {
@@ -4748,7 +4768,7 @@ fn diff_line(
             .help(format!(
                 "Comment on line {line_no} · Shift-click another line to extend"
             ))
-            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 // Shift-click extends the open line draft on the same file and side.
                 if tx.mods().shift {
                     s.extend_diff_line_comment(side, line_no);

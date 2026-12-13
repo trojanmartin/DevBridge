@@ -1,7 +1,7 @@
 //! Shared visual pieces: cards, badges, avatars, section titles and empty states.
 
 use rune::{Color, El, Icon, TextHighlight, TextStyle, Tx, col, el, icon, rich, row, text};
-use rune_kit::syntax::{SyntaxTheme, highlight, lang_for_path};
+use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
 use rune_kit::{Button, ButtonVariant, Kit, Spinner};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -277,7 +277,7 @@ pub fn text_action_tx<S: 'static>(
             .radius(k.radius.sm)
             .child(text(label).font(k.ty.small_medium).color(color)),
     )
-    .on_press_tx(on_press)
+    .on_press(on_press)
 }
 
 pub fn checkbox(k: &Kit, on: bool) -> El {
@@ -477,6 +477,7 @@ pub fn segment_button<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let label = label.into();
+    let key = key.into();
     let base = row()
         .h(24.0)
         .px(8.0)
@@ -531,6 +532,7 @@ pub fn segment_icon_button<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let label = label.into();
+    let key = key.into();
     let fg = if selected {
         k.c.text_base
     } else {
@@ -988,7 +990,7 @@ pub fn source_text_lines_with_annotations(
     find: Option<&SourceFind<'_>>,
 ) -> (El, bool) {
     let (preview, truncated) = crate::explorer::preview_slice(source);
-    let highlighted = highlight(lang_for_path(path), preview);
+    let highlighted = Highlighter::builtin().highlight(lang_for_path(path), preview);
     let theme = SyntaxTheme::from_kit(k);
     let spans = theme.spans(&highlighted, 0);
     // Every rendered line is one selectable text in a single group, so a drag or Shift-click
@@ -1079,7 +1081,7 @@ pub(crate) struct SourcePreview {
 impl SourcePreview {
     pub(crate) fn new(k: &Kit, path: &str, source: &str) -> SourcePreview {
         let (preview, truncated) = crate::explorer::preview_slice(source);
-        let highlighted = highlight(lang_for_path(path), preview);
+        let highlighted = Highlighter::builtin().highlight(lang_for_path(path), preview);
         let spans = SyntaxTheme::from_kit(k).spans(&highlighted, 0);
         let mut lines = Vec::new();
         let mut offset = 0usize;

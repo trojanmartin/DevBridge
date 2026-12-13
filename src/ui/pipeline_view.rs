@@ -1332,7 +1332,7 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, compact: bool) ->
                     Button::new("Open")
                         .variant(ButtonVariant::GhostMuted)
                         .icon(&icons::EXTERNAL)
-                        .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                             let _ = tx.open_url(&open_url);
                         })
                         .build(k)

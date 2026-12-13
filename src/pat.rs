@@ -103,6 +103,7 @@ pub fn write(token: &str) -> Result<(), PatError> {
 pub fn delete() -> Result<(), PatError> {
     Credentials::system()
         .delete(CREDENTIAL_SERVICE)
+        .map(|_| ())
         .map_err(|err| {
             PatError::Store(format!(
                 "Could not remove the Azure DevOps personal access token from the system credential store: {err}"

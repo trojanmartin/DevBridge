@@ -523,7 +523,7 @@ fn theme_segment(k: &Kit, choice: ThemeChoice, selected: bool) -> El {
         );
     k.interactive(base)
         .key(format!("settings-theme-{}", choice.as_str()))
-        .on_press_tx(move |s: &mut State, tx| s.set_theme(choice, tx))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.set_theme(choice, tx))
         .help(format!("Use the {} theme", choice.label()))
 }
 
@@ -1119,7 +1119,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
             } else {
                 &icons::ARROW_DOWN
             })
-            .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 if s.update.phase == UpdatePhase::Ready {
                     s.install_update(tx);
                 } else {
@@ -1170,7 +1170,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
                 .variant(ButtonVariant::GhostFaint)
                 .control_size(ControlSize::Small)
                 .icon(&icons::EXTERNAL)
-                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
                 .build(k)
                 .key("about-update-release"),
         );
@@ -1607,7 +1607,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                         .child(
                             Button::new("Copy DevBridge config")
                                 .variant(ButtonVariant::Outline)
-                                .on_press_tx(|s: &mut State, tx| {
+                                .on_press(|s: &mut State, tx: &mut rune::Tx| {
                                     if let Some(snippet) = &s.deep_links.snippet {
                                         tx.copy(snippet.clone());
                                         s.deep_links.notice = Some((
@@ -1635,7 +1635,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                         Button::new("Open brew.sh")
                             .variant(ButtonVariant::Outline)
                             .icon(&icons::EXTERNAL)
-                            .on_press_tx(|_: &mut State, tx| {
+                            .on_press(|_: &mut State, tx: &mut rune::Tx| {
                                 open_external(tx, "https://brew.sh");
                             })
                             .build(k)
@@ -1898,7 +1898,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                         Button::new("Get Browser Tamer")
                             .variant(ButtonVariant::Outline)
                             .icon(&icons::EXTERNAL)
-                            .on_press_tx(|_: &mut State, tx| {
+                            .on_press(|_: &mut State, tx: &mut rune::Tx| {
                                 open_external(tx, crate::deep_links::BROWSER_TAMER_URL);
                             })
                             .build(k)
@@ -1958,7 +1958,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                         .child(
                             Button::new("Copy command")
                                 .variant(ButtonVariant::Outline)
-                                .on_press_tx(|s: &mut State, tx| {
+                                .on_press(|s: &mut State, tx: &mut rune::Tx| {
                                     if let Some(command) =
                                         crate::deep_links::browser_tamer_command()
                                     {
@@ -2363,7 +2363,7 @@ fn cli_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
             Button::new("Install guide")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::EXTERNAL)
-                .on_press_tx(|_: &mut State, tx: &mut rune::Tx| {
+                .on_press(|_: &mut State, tx: &mut rune::Tx| {
                     open_external(tx, azure_cli_install_url());
                 })
                 .build(k)

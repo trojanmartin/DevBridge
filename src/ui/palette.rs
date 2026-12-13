@@ -629,7 +629,7 @@ fn item_row(k: &Kit, item: &PaletteItem, index: usize, selected: bool) -> El {
     k.interactive(content)
         .key(key)
         .help(meta)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.execute_palette_item(&press, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.execute_palette_item(&press, tx))
 }
 
 fn empty_state(k: &Kit, query: &str) -> El {

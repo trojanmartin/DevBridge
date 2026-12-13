@@ -2588,7 +2588,7 @@ fn copy_link_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .control_size(ControlSize::Small)
         .help("Copy the Azure DevOps pull-request link")
         .disabled(pr.web_url.is_empty())
-        .on_press_tx({
+        .on_press({
             let url = external_web_url(&pr.web_url);
             move |s: &mut State, tx: &mut rune::Tx| {
                 tx.copy(url.clone());
@@ -2608,7 +2608,7 @@ fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .control_size(ControlSize::Small)
         .help("Open this pull request in Azure DevOps in the default browser")
         .disabled(pr.web_url.is_empty())
-        .on_press_tx({
+        .on_press({
             let url = pr.web_url.clone();
             move |_: &mut State, tx: &mut rune::Tx| {
                 open_external(tx, &url);
@@ -3895,7 +3895,7 @@ fn thread_menu_trigger(k: &Kit, thread_id: i64, open: bool) -> El {
         } else {
             "Thread actions"
         })
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.toggle_pr_thread_menu(thread_id);
             tx.instant();
         })
@@ -3918,7 +3918,7 @@ fn pr_thread_collapse_toggle(k: &Kit, thread_id: i64, collapsed: bool) -> El {
     } else {
         "Collapse this comment thread"
     })
-    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
         s.toggle_pr_thread_collapsed(thread_id);
         tx.instant();
     })
@@ -4012,10 +4012,15 @@ fn pr_thread_overflow_menu(k: &Kit, pr: &PullRequest, thread: &PrThread) -> El {
     if thread.reply_parent().is_some() {
         let thread_id = thread.id;
         menu = menu.child(
-            text_action_tx(k, "Reply", k.c.text_accent, move |s: &mut State, tx| {
-                s.start_pr_reply(thread_id);
-                tx.instant();
-            })
+            text_action_tx(
+                k,
+                "Reply",
+                k.c.text_accent,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.start_pr_reply(thread_id);
+                    tx.instant();
+                },
+            )
             .key(format!("pr-thread-menu-reply-{}", thread.id))
             .help("Reply to this comment thread"),
         );
@@ -4071,10 +4076,15 @@ fn pr_thread_status_menu_action(k: &Kit, thread_id: i64, status: ThreadStatus) -
         ThreadStatus::Active => k.c.text_accent,
         ThreadStatus::Closed => k.c.text_muted,
     };
-    text_action_tx(k, status.action_label(), color, move |s: &mut State, tx| {
-        s.set_pr_thread_status(thread_id, status);
-        tx.instant();
-    })
+    text_action_tx(
+        k,
+        status.action_label(),
+        color,
+        move |s: &mut State, tx: &mut rune::Tx| {
+            s.set_pr_thread_status(thread_id, status);
+            tx.instant();
+        },
+    )
     .key(format!(
         "pr-thread-menu-{}-{thread_id}",
         status.action_key()
@@ -4098,7 +4108,7 @@ fn comment_menu_trigger(k: &Kit, thread_id: i64, comment_id: i64, open: bool) ->
         } else {
             "Comment actions"
         })
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.toggle_pr_comment_menu(thread_id, comment_id);
             tx.instant();
         })
@@ -4116,28 +4126,38 @@ fn pr_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
         .key(format!("pr-comment-menu-panel-{thread_id}-{comment_id}"))
         .child(el().grow(1.0))
         .child(
-            text_action_tx(k, "Edit", k.c.text_muted, move |s: &mut State, tx| {
-                s.begin_comment_edit(
-                    crate::state::CommentSurface::Detail,
-                    thread_id,
-                    comment_id,
-                    false,
-                );
-                tx.instant();
-            })
+            text_action_tx(
+                k,
+                "Edit",
+                k.c.text_muted,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.begin_comment_edit(
+                        crate::state::CommentSurface::Detail,
+                        thread_id,
+                        comment_id,
+                        false,
+                    );
+                    tx.instant();
+                },
+            )
             .key(format!("pr-comment-menu-edit-{thread_id}-{comment_id}"))
             .help("Edit your comment"),
         )
         .child(
-            text_action_tx(k, "Delete", k.c.danger.fg, move |s: &mut State, tx| {
-                s.begin_comment_edit(
-                    crate::state::CommentSurface::Detail,
-                    thread_id,
-                    comment_id,
-                    true,
-                );
-                tx.instant();
-            })
+            text_action_tx(
+                k,
+                "Delete",
+                k.c.danger.fg,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.begin_comment_edit(
+                        crate::state::CommentSurface::Detail,
+                        thread_id,
+                        comment_id,
+                        true,
+                    );
+                    tx.instant();
+                },
+            )
             .key(format!("pr-comment-menu-delete-{thread_id}-{comment_id}"))
             .help("Delete your comment"),
         )
@@ -4431,7 +4451,7 @@ fn copy_link_button(k: &Kit, pr: &PullRequest) -> El {
         .control_size(ControlSize::Small)
         .help("Copy the Azure DevOps pull-request link")
         .disabled(pr.web_url.is_empty())
-        .on_press_tx({
+        .on_press({
             let url = external_web_url(&pr.web_url);
             move |s: &mut State, tx: &mut rune::Tx| {
                 tx.copy(url.clone());
@@ -4449,7 +4469,7 @@ fn open_in_ado_button(k: &Kit, pr: &PullRequest) -> El {
         .icon(&icons::EXTERNAL)
         .help("Open this pull request in Azure DevOps in the default browser")
         .disabled(pr.web_url.is_empty())
-        .on_press_tx({
+        .on_press({
             let url = pr.web_url.clone();
             move |_: &mut State, tx: &mut rune::Tx| {
                 open_external(tx, &url);
@@ -4857,7 +4877,7 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
                 .child(icon_el(&icons::SEARCH, 14.0, k.c.icon_muted)),
         )
         .help("Link an existing Jira issue")
-        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
             s.open_jira_link_search();
             tx.focus_when_shown("jira-link-search", false);
         })
@@ -5715,9 +5735,14 @@ pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El
     for key in keys.iter().take(2) {
         if let Some(url) = jira_issue_url(s, key) {
             line = line.child(
-                text_action_tx(k, key, k.c.text_accent, move |_: &mut State, tx| {
-                    open_external(tx, &url);
-                })
+                text_action_tx(
+                    k,
+                    key,
+                    k.c.text_accent,
+                    move |_: &mut State, tx: &mut rune::Tx| {
+                        open_external(tx, &url);
+                    },
+                )
                 .key(format!("pr-jira-link-{}-{key}", pr.id))
                 .help(format!("Open {key} in Jira")),
             );
@@ -5736,9 +5761,14 @@ pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El
             let url = jira_fix_version_url_for(&issue.web_url, key, version);
             let label = format!("Fix {version}");
             line = line.child(
-                text_action_tx(k, &label, k.c.text_muted, move |_: &mut State, tx| {
-                    open_external(tx, &url);
-                })
+                text_action_tx(
+                    k,
+                    &label,
+                    k.c.text_muted,
+                    move |_: &mut State, tx: &mut rune::Tx| {
+                        open_external(tx, &url);
+                    },
+                )
                 .key(format!("pr-jira-fix-{}-{key}-{version}", pr.id))
                 .help(format!("Open Jira issues with fix version {version}")),
             );
@@ -5945,11 +5975,11 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         });
     if !url.is_empty() {
         let open_url = url.clone();
-        summary_el =
-            k.interactive(summary_el)
-                .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
-                    open_external(tx, &open_url);
-                });
+        summary_el = k
+            .interactive(summary_el)
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &open_url);
+            });
     }
     let mut top = row()
         .w_full()
@@ -6014,9 +6044,14 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         };
         let fix_url = jira_fix_version_url(issue, version);
         card = card.child(
-            text_action_tx(k, &label, k.c.text_accent, move |_: &mut State, tx| {
-                open_external(tx, &fix_url);
-            })
+            text_action_tx(
+                k,
+                &label,
+                k.c.text_accent,
+                move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &fix_url);
+                },
+            )
             .key(format!("jira-fix-version-{key}"))
             .help(format!("Fix versions: {}", issue.fix_versions.join(", "))),
         );
@@ -6113,7 +6148,7 @@ fn jira_external_link(k: &Kit, url: &str, key: &str) -> El {
     )
     .key(format!("jira-issue-open-{key}"))
     .help("Open issue in Jira")
-    .on_press_tx({
+    .on_press({
         let url = url.to_string();
         move |_: &mut State, tx: &mut rune::Tx| {
             open_external(tx, &url);

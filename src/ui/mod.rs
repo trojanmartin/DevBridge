@@ -759,7 +759,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
                     .icon(&icons::PLUS)
                     .control_size(ControlSize::Small)
                     .help("Create a pull request in this repository")
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if s.open_pr_create_form() {
                             tx.focus("pr-create-title", false);
                         }
@@ -1029,7 +1029,7 @@ fn search_frame(k: &Kit, width: f32, help: String, field: El) -> El {
         .border(1.0, k.c.border_base)
         .cursor(Cursor::Text)
         .help(help)
-        .on_press_tx(|_: &mut State, tx: &mut Tx| tx.focus("search", false))
+        .on_press(|_: &mut State, tx: &mut Tx| tx.focus("search", false))
         .child(icon(&icons::SEARCH, 14.0).color(k.c.icon_faint))
         .child(field)
 }

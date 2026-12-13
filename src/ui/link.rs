@@ -78,7 +78,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
                     .variant(ButtonVariant::Submit)
                     .icon(&icons::LINK)
                     .disabled(form.busy || form.url.text.trim().is_empty())
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.submit_link_form();
                         s.flush_pending_external_url(tx);
                     })

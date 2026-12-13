@@ -50,7 +50,7 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .help(format!("Theme: {}", s.theme.label()))
-                    .on_press_tx(|s: &mut State, tx: &mut rune::Tx| s.cycle_theme(tx))
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| s.cycle_theme(tx))
                     .build(k),
             )
             .child(
@@ -446,7 +446,7 @@ fn cli_auth(s: &State, k: &Kit) -> El {
             Some(
                 Button::new("Install guide")
                     .variant(ButtonVariant::Outline)
-                    .on_press_tx(|_: &mut State, tx: &mut rune::Tx| {
+                    .on_press(|_: &mut State, tx: &mut rune::Tx| {
                         open_external(tx, azure_cli_install_url());
                     })
                     .build(k)
