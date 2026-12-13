@@ -29,6 +29,8 @@ use crate::icons;
 use crate::model::Favorite;
 use crate::state::{FocusTarget, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label};
 use components::*;
+#[cfg(test)]
+pub(crate) use components::{LOOK_UP_MENU_ID, TRANSLATE_MENU_ID};
 
 /// The app's topbar doubles as the drawn Windows titlebar; both must use the same height.
 pub(crate) const TITLEBAR_HEIGHT: f32 = 56.0;
@@ -52,6 +54,86 @@ fn brand_leading_for(inset: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// Calm fallback shown while Rune holds a caught render, poll or handler panic. The window stays
+/// open; Reload resets transient UI, re-reads the SQLite cache and clears the recovery latch.
+/// Nothing here fetches, starts a worker, or reads a credential.
+pub fn panic_fallback(s: &State, report: &rune::PanicReport, cx: &mut Cx<State>) -> El {
+    let k = Kit::neutral(s.is_dark(cx));
+    // Bound the diagnostic so a panicking virtual row with a huge context cannot make the
+    // fallback itself expensive to lay out.
+    let details: String = report.details().chars().take(400).collect();
+    el().key("panic-fallback")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .center()
+        .padding(24.0)
+        .child(
+            col()
+                .w(560.0)
+                .gap(12.0)
+                .padding(24.0)
+                .radius(k.radius.lg)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .child(icon_tile(
+                    40.0,
+                    &icons::WARNING,
+                    20.0,
+                    k.c.warning.fg,
+                    k.c.warning.fg.alpha(0.12),
+                ))
+                .child(text("This view needs a reload").font(ts(20.0, 600.0, 26.0)).color(k.c.text_base))
+                .child(
+                    text("DevBridge caught an error before it could close the window. Your cached pull requests, repositories and pipelines are safe.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(selectable_text(
+                    &k,
+                    text(details.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap_anywhere(),
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("Reload")
+                                .variant(ButtonVariant::Submit)
+                                .icon(&icons::REFRESH)
+                                .on_press(|s: &mut State, tx: &mut Tx| {
+                                    s.recover_after_panic();
+                                    tx.recover_panic();
+                                })
+                                .build(&k)
+                                .key("panic-reload"),
+                        )
+                        .child(
+                            Button::new("Copy details")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    s.copy_text(
+                                        None,
+                                        &details,
+                                        Some("Error details copied".into()),
+                                        tx,
+                                    );
+                                })
+                                .build(&k)
+                                .key("panic-copy-details"),
+                        )
+                        .child(el().grow(1.0)),
+                ),
+        )
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {

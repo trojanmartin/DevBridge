@@ -1,6 +1,9 @@
 //! Shared visual pieces: cards, badges, avatars, section titles and empty states.
 
-use rune::{Color, El, Icon, TextHighlight, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{
+    Color, El, Icon, PopupItem, PopupMenu, SelectionMenuContext, TextHighlight, TextStyle, Tx, col,
+    el, icon, rich, row, text,
+};
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
 use rune_kit::{Button, ButtonVariant, Kit, Spinner};
 use std::collections::HashMap;
@@ -133,11 +136,65 @@ pub fn section_label(k: &Kit, label: &str) -> El {
         .color(k.c.text_faint)
 }
 
+/// Stable ids of the app's additions to Rune's selectable-text context menu.
+pub const LOOK_UP_MENU_ID: &str = "look-up";
+pub const TRANSLATE_MENU_ID: &str = "translate-selection";
+
+/// Extend the built-in selectable-text menu (Copy, plus link actions) with system Look Up on
+/// Apple platforms and an explicit Translate hand-off. Attach only to prose and identifier text:
+/// source and diff code keep their own selection and copy side behavior.
+pub fn prose_selection(el: El) -> El {
+    el.selection_menu(
+        |_: &State, ctx: &SelectionMenuContext, menu: PopupMenu| {
+            let term = ctx.text().trim();
+            if term.is_empty() {
+                return menu;
+            }
+            let mut menu = menu.separator();
+            if cfg!(any(target_os = "macos", target_os = "ios")) {
+                menu = menu.item(PopupItem::new(LOOK_UP_MENU_ID, "Look Up").symbol("book"));
+            }
+            menu.item(PopupItem::new(TRANSLATE_MENU_ID, "Translate…").symbol("character.bubble"))
+        },
+        |_: &mut State, id: &str, ctx: &SelectionMenuContext, tx: &mut Tx| {
+            let term = ctx.text().trim();
+            if term.is_empty() {
+                return;
+            }
+            match id {
+                LOOK_UP_MENU_ID => tx.look_up(term, ctx),
+                // Rune has no native Translate binding at the pinned revision. Hand the selected
+                // text to the platform's default browser only after this explicit menu pick.
+                TRANSLATE_MENU_ID => open_external(tx, &translate_url(term)),
+                _ => {}
+            }
+        },
+    )
+}
+
+/// A Translate web hand-off for the current selection. Bounded so a whole-document selection
+/// cannot build an unbounded URL; nothing is fetched inside the app.
+fn translate_url(term: &str) -> String {
+    let bounded: String = term.chars().take(800).collect();
+    let mut url = String::from("https://translate.google.com/?op=translate&text=");
+    for byte in bounded.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                url.push(byte as char);
+            }
+            b' ' => url.push_str("%20"),
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url
+}
+
 /// Make a read-only text element selectable with the same highlight as the kit's fields. Apply
 /// it only to plain labels and values: interactive children keep their own press handling, and
-/// selection never changes layout or truncation.
+/// selection never changes layout or truncation. Every selectable label also gets the prose
+/// selection menu (Copy + Look Up/Translate); source code never goes through this helper.
 pub fn selectable_text(k: &Kit, el: El) -> El {
-    el.selectable(true).selection_color(k.selection())
+    prose_selection(el.selectable(true).selection_color(k.selection()))
 }
 
 /// A section label that can be selected and copied, for detail cards whose values are already

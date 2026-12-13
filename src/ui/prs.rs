@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, IconButton,
-    IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement, ScrollBar, Spinner, TextArea,
-    TextInput, popover,
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, CopyButton,
+    IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Placement, ScrollBar, Spinner,
+    TextArea, TextInput, popover,
 };
 
 use super::components::*;
@@ -2233,7 +2233,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     }
     identity = identity
         .child(el().grow(1.0))
-        .child(copy_link_action(k, pr, true))
+        .child(copy_link_action(s, k, pr, true))
         .child(open_ado_action(k, pr, true))
         .child(refresh_action(s, k, pr, true))
         .child(
@@ -2579,24 +2579,30 @@ fn reject_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .key("pr-reject")
 }
 
-fn copy_link_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
-    if !compact {
-        return copy_link_button(k, pr);
-    }
-    IconButton::new(&icons::LINK)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("Copy the Azure DevOps pull-request link")
-        .disabled(pr.web_url.is_empty())
-        .on_press({
-            let url = external_web_url(&pr.web_url);
-            move |s: &mut State, tx: &mut rune::Tx| {
-                tx.copy(url.clone());
-                s.toast("Azure DevOps link copied", false);
-            }
-        })
-        .build(k)
-        .key("pr-copy-link")
+/// Copy the PR link as plain text plus the OS URL format. The control's check mark only appears
+/// once the clipboard backend acknowledges the write; a superseded write shows nothing new and a
+/// real failure reports an error instead.
+fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
+    let key = "pr-copy-link";
+    let url = external_web_url(&pr.web_url);
+    let title = format!("#{} {}", pr.id, pr.title);
+    let button = CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        s.copy_link(Some(key), &url, Some(&title), None, tx);
+    })
+    .copied(s.copy_copied(key))
+    .icon(&icons::LINK)
+    .control_size(ControlSize::Small)
+    .help("Copy the Azure DevOps pull-request link")
+    .disabled(pr.web_url.is_empty());
+    let button = if compact {
+        button.icon_variant(IconButtonVariant::GhostMuted)
+    } else {
+        button
+            .show_label(true)
+            .label("Copy link")
+            .variant(ButtonVariant::GhostMuted)
+    };
+    button.build(k).key(key)
 }
 
 fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
@@ -2650,8 +2656,7 @@ fn copy_branch_action(k: &Kit, pr: &PullRequest) -> El {
     text_action_tx(k, "Copy", k.c.text_faint, {
         let branch = pr.source.clone();
         move |s: &mut State, tx: &mut rune::Tx| {
-            tx.copy(branch.clone());
-            s.toast("Source branch copied", false);
+            s.copy_text(None, &branch, Some("Source branch copied".into()), tx);
         }
     })
     .key("pr-copy-branch")
@@ -3067,15 +3072,17 @@ pub(crate) fn comment_markdown(k: &Kit, body: &str, key: String) -> El {
         return text("—").font(k.ty.small).color(k.c.text_faint).key(key);
     }
     let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
-    Markdown::new(body.to_string())
-        .style(style)
-        .selectable(true)
-        .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
-            open_external(tx, url);
-        })
-        .build(k)
-        .w_full()
-        .key(key)
+    prose_selection(
+        Markdown::new(body.to_string())
+            .style(style)
+            .selectable(true)
+            .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
+                open_external(tx, url);
+            })
+            .build(k)
+            .w_full()
+            .key(key),
+    )
 }
 
 /// Pull-request discussion for the Overview: PR-level threads live directly below the
@@ -4340,7 +4347,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
                     .w_full()
                     .max_h(180.0)
                     .scroll(ScrollSpec::default())
-                    .child(
+                    .child(prose_selection(
                         Markdown::new(description_text)
                             .style(style)
                             .selectable(true)
@@ -4350,7 +4357,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
                             .build(k)
                             .w_full()
                             .key(format!("pr-description-{}", pr.id)),
-                    )
+                    ))
                     .scroll_bar(k),
             );
         }
@@ -4443,23 +4450,6 @@ fn reviewers_section(k: &Kit, pr: &PullRequest) -> El {
         reviewers = reviewers.child(reviewer_row(k, reviewer, index));
     }
     section.child(reviewers)
-}
-
-fn copy_link_button(k: &Kit, pr: &PullRequest) -> El {
-    Button::new("Copy link")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help("Copy the Azure DevOps pull-request link")
-        .disabled(pr.web_url.is_empty())
-        .on_press({
-            let url = external_web_url(&pr.web_url);
-            move |s: &mut State, tx: &mut rune::Tx| {
-                tx.copy(url.clone());
-                s.toast("Azure DevOps link copied", false);
-            }
-        })
-        .build(k)
-        .key("pr-copy-link")
 }
 
 fn open_in_ado_button(k: &Kit, pr: &PullRequest) -> El {
@@ -6120,8 +6110,7 @@ fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -
             "Copy key",
             k.c.text_muted,
             move |s: &mut State, tx: &mut rune::Tx| {
-                tx.copy(copy_key.clone());
-                s.toast(format!("Copied {copy_key}"), false);
+                s.copy_text(None, &copy_key, Some(format!("Copied {copy_key}")), tx);
             },
         )
         .key(format!("jira-issue-menu-copy-{key}"))

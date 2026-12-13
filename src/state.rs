@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rune::{ColorScheme, Cx, TextEdit, Tx, Waker};
-use rune_kit::ComboboxState;
+use rune::{ClipboardContent, ColorScheme, CopyError, Cx, LiveRegion, TextEdit, Tx, Waker};
+use rune_kit::{ComboboxState, CopyButton, CopyButtonState};
 
 use crate::ado_link::AdoPrLink;
 use crate::az::{Az, normalize_org};
@@ -4131,6 +4131,13 @@ pub struct State {
     pub expanded_release_services: HashSet<String>,
     pub next_release_refresh: Option<f64>,
     pub toast: Option<Toast>,
+    /// Transient inline copy confirmations keyed by the copy control's stable key. The state
+    /// machine only switches to "Copied" after the clipboard write completes; expiry is driven
+    /// by `poll` and the app clock. In-memory only and never part of the saved session.
+    pub copy_feedback: HashMap<String, CopyButtonState>,
+    /// The last panic Rune caught for this window, for diagnostics after recovery. Never shown
+    /// during normal rendering and never persisted.
+    pub last_panic: Option<String>,
     pub next_auto_refresh: Option<f64>,
     pub next_run_refresh: Option<f64>,
     /// Next poll for the open PR's queued/running policy checks.
@@ -4719,6 +4726,8 @@ impl State {
             expanded_release_services: HashSet::new(),
             next_release_refresh: None,
             toast: None,
+            copy_feedback: HashMap::new(),
+            last_panic: None,
             next_auto_refresh: None,
             next_run_refresh: None,
             next_running_checks_refresh: None,
@@ -5519,6 +5528,175 @@ impl State {
             until: 0.0,
             error,
         });
+    }
+
+    /// Whether an inline copy control is in its transient "Copied" window. Render only reads
+    /// this; the confirmation starts in [`Self::finish_copy`] after the clipboard accepts the
+    /// write and ends in [`Self::poll_copy_feedback`].
+    pub fn copy_copied(&self, key: &str) -> bool {
+        self.copy_feedback
+            .get(key)
+            .is_some_and(CopyButtonState::is_copied)
+    }
+
+    /// Advance every inline copy confirmation on the app clock. Returns true when a control
+    /// reverted to idle so the view rebuilds. Old idle entries are pruned so row-level copy
+    /// controls cannot grow the map without bound.
+    pub(crate) fn poll_copy_feedback(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for state in self.copy_feedback.values_mut() {
+            changed |= state.poll(now);
+        }
+        if self.copy_feedback.len() > 64 {
+            self.copy_feedback.retain(|_, state| state.is_copied());
+        }
+        changed
+    }
+
+    /// Copy plain text. `key` marks an inline control copied after the write completes; `message`
+    /// shows a toast for menu items whose inline confirmation is no longer mounted. Superseded
+    /// writes stay silent and real failures report a toast instead of a false confirmation.
+    pub fn copy_text(
+        &mut self,
+        key: Option<&str>,
+        text: &str,
+        message: Option<String>,
+        tx: &mut Tx,
+    ) {
+        self.copy_content(key, ClipboardContent::new(text), message, tx);
+    }
+
+    /// Copy a link in the OS's native URL format beside its plain text, so pasting into a field
+    /// that understands URLs keeps the link. The title is optional (`public.url-name` on macOS).
+    pub fn copy_link(
+        &mut self,
+        key: Option<&str>,
+        url: &str,
+        title: Option<&str>,
+        message: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let content = match title.filter(|title| !title.trim().is_empty()) {
+            Some(title) => ClipboardContent::new(url).with_url_and_title(url, title),
+            None => ClipboardContent::new(url).with_url(url),
+        };
+        self.copy_content(key, content, message, tx);
+    }
+
+    /// Copy a rich payload (Markdown plus HTML, say) and wait for the clipboard backend's
+    /// acknowledgement before confirming it.
+    pub fn copy_content(
+        &mut self,
+        key: Option<&str>,
+        content: ClipboardContent,
+        message: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let key = key.map(str::to_owned);
+        tx.copy_rich_then(content, move |s: &mut State, result, tx| {
+            s.finish_copy(key, message, result, tx);
+        });
+    }
+
+    /// The one place a clipboard write is acknowledged. Only `Ok` starts an inline confirmation
+    /// or shows the success toast; `Superseded` means another, newer copy won and is not an error.
+    fn finish_copy(
+        &mut self,
+        key: Option<String>,
+        message: Option<String>,
+        result: Result<(), CopyError>,
+        tx: &mut Tx,
+    ) {
+        match result {
+            Ok(()) => {
+                if let Some(key) = key {
+                    self.copy_feedback
+                        .entry(key)
+                        .or_default()
+                        .trigger_tx(CopyButton::DEFAULT_DURATION, tx);
+                    tx.announce("Copied", LiveRegion::Polite);
+                }
+                if let Some(message) = message {
+                    self.toast(message.clone(), false);
+                    tx.announce(message, LiveRegion::Polite);
+                }
+            }
+            Err(CopyError::Superseded) => {}
+            Err(error) => {
+                if let Some(key) = key {
+                    self.copy_feedback.remove(&key);
+                }
+                self.toast(format!("Could not copy to the clipboard: {error}"), true);
+            }
+        }
+    }
+
+    /// Reset transient UI and re-read the SQLite cache after Rune caught a panic. The fallback's
+    /// explicit Reload action calls this before `Tx::recover_panic`, so the rebuilt view starts
+    /// from durable state rather than the partial state that panicked. No network work and no
+    /// credential reads happen here.
+    pub fn recover_after_panic(&mut self) {
+        self.palette_open = false;
+        self.palette_index = 0;
+        self.shortcuts_open = false;
+        self.pr_row_menu = None;
+        self.pr_action_menu = None;
+        self.repo_actions_menu = false;
+        self.sidebar_menu = None;
+        self.workspace_menu = false;
+        self.jira_issue_menu = None;
+        self.update.modal_open = false;
+        self.toast = None;
+        self.close_comment_menus();
+        self.pending_focus = None;
+        self.pending_key_focus = None;
+        self.copy_feedback.clear();
+        self.last_panic = None;
+        self.reload_cached_state();
+    }
+
+    /// Re-read the local cache exactly as startup does: organizations, projects, snapshots, PR
+    /// read state, favourites, recents and the last sync time.
+    fn reload_cached_state(&mut self) {
+        let db = &self.db;
+        let orgs = db.load_orgs().unwrap_or_default();
+        let mut projects = Vec::new();
+        for org in &orgs {
+            let mut rows = db.load_projects(&org.url).unwrap_or_default();
+            for project in &mut rows {
+                project.org_name = org.name.clone();
+            }
+            projects.extend(rows);
+        }
+        let selected = projects
+            .iter()
+            .filter(|project| project.selected)
+            .map(Project::key)
+            .collect();
+        let mut snapshots = HashMap::new();
+        for snapshot in db.load_snapshots().unwrap_or_default() {
+            snapshots.insert(
+                Snapshot::key(&snapshot.org_url, &snapshot.project),
+                snapshot,
+            );
+        }
+        let pr_seen = db
+            .load_pr_seen()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|seen| (seen.key(), seen))
+            .collect();
+        let favorites = db.favorites().unwrap_or_default();
+        let recents = db.recents(40).unwrap_or_default();
+        let last_synced = db.pref("last_sync").ok().flatten();
+        self.orgs = orgs;
+        self.projects = projects;
+        self.selected = selected;
+        self.snapshots = snapshots;
+        self.pr_seen = pr_seen;
+        self.favorites = favorites;
+        self.recents = recents;
+        self.sync.last_synced = last_synced;
     }
 
     pub fn selected_projects(&self) -> Vec<&Project> {
@@ -20790,7 +20968,7 @@ impl State {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.last_poll = now;
         self.sync_split_pane_scroll(tx);
-        let mut changed = false;
+        let mut changed = self.poll_copy_feedback(now);
         if self.pending_external_url.is_some() {
             self.flush_pending_external_url(tx);
             changed = true;

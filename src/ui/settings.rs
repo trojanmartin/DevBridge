@@ -2,8 +2,8 @@
 
 use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Field, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, CopyButton, Field, IconButton, IconButtonVariant, Kit,
+    ScrollBar, Spinner, Switch, TextInput,
 };
 
 use super::components::*;
@@ -1633,19 +1633,19 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            Button::new("Copy DevBridge config")
-                                .variant(ButtonVariant::Outline)
-                                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                                    if let Some(snippet) = &s.deep_links.snippet {
-                                        tx.copy(snippet.clone());
-                                        s.deep_links.notice = Some((
-                                            true,
-                                            "DevBridge config copied to the clipboard.".into(),
-                                        ));
-                                    }
-                                })
-                                .build(k)
-                                .key("deep-links-copy-config"),
+                            CopyButton::on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                                if let Some(snippet) = s.deep_links.snippet.clone() {
+                                    s.copy_text(Some("deep-links-copy-config"), &snippet, None, tx);
+                                }
+                            })
+                            .copied(s.copy_copied("deep-links-copy-config"))
+                            .icon(&icons::COPY)
+                            .show_label(true)
+                            .label("Copy DevBridge config")
+                            .copied_label("Copied")
+                            .variant(ButtonVariant::Outline)
+                            .build(k)
+                            .key("deep-links-copy-config"),
                         )
                         .child(el().grow(1.0)),
                 );
@@ -1984,21 +1984,24 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                                 .wrap_anywhere(),
                         )
                         .child(
-                            Button::new("Copy command")
-                                .variant(ButtonVariant::Outline)
-                                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                                    if let Some(command) =
-                                        crate::deep_links::browser_tamer_command()
-                                    {
-                                        tx.copy(command);
-                                        s.deep_links.notice = Some((
-                                            true,
-                                            "Browser Tamer command copied to the clipboard.".into(),
-                                        ));
-                                    }
-                                })
-                                .build(k)
-                                .key("deep-links-copy-command"),
+                            CopyButton::on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                                if let Some(command) = crate::deep_links::browser_tamer_command() {
+                                    s.copy_text(
+                                        Some("deep-links-copy-command"),
+                                        &command,
+                                        None,
+                                        tx,
+                                    );
+                                }
+                            })
+                            .copied(s.copy_copied("deep-links-copy-command"))
+                            .icon(&icons::COPY)
+                            .show_label(true)
+                            .label("Copy command")
+                            .copied_label("Copied")
+                            .variant(ButtonVariant::Outline)
+                            .build(k)
+                            .key("deep-links-copy-command"),
                         ),
                 );
             }

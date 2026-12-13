@@ -1,6 +1,6 @@
 //! Modal overlays: organization setup, pipeline trigger, cancel confirmation, shortcuts and toast.
 
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{ClipboardContent, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Field,
     IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface, ScrollBar, Spinner,
@@ -1017,9 +1017,15 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             format!("pr-row-copy-markdown-{}", pr.id),
             "Copy this pull request as Markdown for a handoff",
             move |s: &mut State, tx: &mut rune::Tx| {
-                tx.copy(crate::pr_markdown::pr_markdown(&target));
+                let markdown = crate::pr_markdown::pr_markdown(&target);
+                let html = crate::pr_markdown::pr_markdown_html(&target);
                 s.close_pr_row_menu();
-                s.toast("Pull request copied as Markdown", false);
+                s.copy_content(
+                    None,
+                    ClipboardContent::new(markdown).with_html(html),
+                    Some("Pull request copied as Markdown".into()),
+                    tx,
+                );
             },
         ));
         let target = pr.clone();
@@ -1313,9 +1319,15 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
             {
                 let pr = pr.clone();
                 move |s: &mut State, tx: &mut rune::Tx| {
-                    tx.copy(crate::pr_markdown::pr_markdown(&pr));
+                    let markdown = crate::pr_markdown::pr_markdown(&pr);
+                    let html = crate::pr_markdown::pr_markdown_html(&pr);
                     s.close_pr_action_menu();
-                    s.toast("Pull request copied as Markdown", false);
+                    s.copy_content(
+                        None,
+                        ClipboardContent::new(markdown).with_html(html),
+                        Some("Pull request copied as Markdown".into()),
+                        tx,
+                    );
                 }
             },
         ))
@@ -1735,8 +1747,13 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                     "Copy the Azure DevOps project URL",
                     move |s: &mut State, tx: &mut rune::Tx| {
                         s.close_sidebar_menu();
-                        tx.copy(copy_link.clone());
-                        s.toast("Project link copied", false);
+                        s.copy_link(
+                            None,
+                            &copy_link,
+                            None,
+                            Some("Project link copied".into()),
+                            tx,
+                        );
                     },
                 ))
                 .child(action_menu_item_tx(
@@ -1828,8 +1845,13 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                     "Copy the Azure DevOps repository URL",
                     move |s: &mut State, tx: &mut rune::Tx| {
                         s.close_sidebar_menu();
-                        tx.copy(copy_link.clone());
-                        s.toast("Repository link copied", false);
+                        s.copy_link(
+                            None,
+                            &copy_link,
+                            None,
+                            Some("Repository link copied".into()),
+                            tx,
+                        );
                     },
                 ))
                 .child(action_menu_item_tx(

@@ -2,7 +2,7 @@
 
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown,
+    Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, Markdown,
     MarkdownStyle, ScrollBar, Spinner, TextInput,
 };
 
@@ -336,7 +336,7 @@ fn repo_overview_readme(s: &State, k: &Kit, repo: &Repo) -> El {
         );
     }
     let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
-    card.child(
+    card.child(prose_selection(
         Markdown::new(readme.content.clone())
             .style(style)
             .selectable(true)
@@ -346,7 +346,7 @@ fn repo_overview_readme(s: &State, k: &Kit, repo: &Repo) -> El {
             .build(k)
             .w_full()
             .key("repo-overview-readme-body"),
-    )
+    ))
 }
 
 fn repo_overview_prs(s: &State, k: &Kit, repo: &Repo) -> El {
@@ -1910,6 +1910,8 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(
+            // Keep this path plain: the preview below owns the file's selection group, and a
+            // second selectable label in the header would make Cmd+A ambiguous.
             text(selected.to_string())
                 .font(k.ty.mono)
                 .color(k.c.text_base)
@@ -2280,7 +2282,7 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
     }
     let height = repo_history_height(viewport_height);
     let list = repo_commits_list(k, repo, state);
-    let detail = repo_commit_detail(k, repo, state);
+    let detail = repo_commit_detail(s, k, repo, state);
     if compact {
         // Stacked master-detail, bounded to the card like Browse: the list keeps a readable
         // window and the commit detail scrolls inside its own pane instead of pushing part of
@@ -2617,7 +2619,7 @@ fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>)
     .no_focus_ring()
 }
 
-fn repo_commit_detail(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
+fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
     let mut pane = col()
         .key("repo-commit-detail")
         .w_full()
@@ -2645,26 +2647,28 @@ fn repo_commit_detail(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
         .gap(7.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(
+        .child(selectable_text(
+            k,
             text(short_id)
                 .font(k.ty.mono)
                 .color(k.c.text_base)
                 .key("repo-commit-detail-id")
                 .help(detail.id.clone()),
-        )
+        ))
         .child(el().grow(1.0));
     let copy_id = detail.id.clone();
+    let copy_key = "repo-commit-copy";
     header = header.child(
-        IconButton::new(&icons::COPY)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Copy the full commit id")
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                tx.copy(copy_id.clone());
-                s.toast("Commit id copied", false);
-            })
-            .build(k)
-            .key("repo-commit-copy"),
+        CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            s.copy_text(Some(copy_key), &copy_id, None, tx);
+        })
+        .copied(s.copy_copied(copy_key))
+        .icon(&icons::COPY)
+        .icon_variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Copy the full commit id")
+        .build(k)
+        .key(copy_key),
     );
     let open_url = commit_url.clone();
     header = header.child(
@@ -2745,7 +2749,7 @@ fn repo_commit_detail(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
     };
 
     if let Some(path) = detail.selected_file.clone() {
-        pane = pane.child(commit_file_preview(k, repo, detail, &path));
+        pane = pane.child(commit_file_preview(s, k, repo, detail, &path));
         return pane;
     }
 
@@ -2951,6 +2955,7 @@ fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
 }
 
 fn commit_file_preview(
+    s: &State,
     k: &Kit,
     repo: &Repo,
     detail: &crate::explorer::RepoCommitDetailState,
@@ -2973,7 +2978,8 @@ fn commit_file_preview(
         .gap(7.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(
+        .child(selectable_text(
+            k,
             text(path.to_string())
                 .font(k.ty.mono)
                 .color(k.c.text_base)
@@ -2981,18 +2987,18 @@ fn commit_file_preview(
                 .min_w(0.0)
                 .truncate()
                 .help(path.to_string()),
-        )
+        ))
         .child(
-            IconButton::new(&icons::COPY)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Copy this file path")
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    tx.copy(copy_path.clone());
-                    s.toast("File path copied", false);
-                })
-                .build(k)
-                .key("repo-commit-file-copy"),
+            CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                s.copy_text(Some("repo-commit-file-copy"), &copy_path, None, tx);
+            })
+            .copied(s.copy_copied("repo-commit-file-copy"))
+            .icon(&icons::COPY)
+            .icon_variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Copy this file path")
+            .build(k)
+            .key("repo-commit-file-copy"),
         )
         .child(
             IconButton::new(&icons::EXTERNAL)
@@ -3048,7 +3054,7 @@ fn repo_refs(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f3
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(14.0)
-            .child(branches_body(k, repo, state))
+            .child(branches_body(s, k, repo, state))
             .scroll_bar(k)
             .key("repo-branches-scroll"),
     )
@@ -3179,7 +3185,7 @@ fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Opt
     Some(footer.key("repo-branches-stats-footer"))
 }
 
-fn branches_body(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> El {
+fn branches_body(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState) -> El {
     match state.tab {
         RepoBranchesTab::Branches => {
             if let Some(error) = state.error.as_deref()
@@ -3223,7 +3229,7 @@ fn branches_body(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> El {
             }
             let mut list = focus_list(col().w_full().gap(1.0), "Branches");
             for name in rows {
-                list = list.child(branch_row(k, repo, state, name));
+                list = list.child(branch_row(s, k, repo, state, name));
             }
             let mut body = col()
                 .w_full()
@@ -3265,7 +3271,7 @@ fn branches_body(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> El {
             }
             let mut list = focus_list(col().w_full().gap(1.0), "Tags");
             for tag in rows {
-                list = list.child(tag_row(k, repo, tag, state));
+                list = list.child(tag_row(s, k, repo, tag, state));
             }
             list.key("repo-tags-list")
         }
@@ -3293,7 +3299,7 @@ fn branch_stats_label(stats: Option<&BranchStats>, failed: bool) -> (String, Ton
     }
 }
 
-fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) -> El {
+fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) -> El {
     let stats = state.stats.get(name);
     let failed = state.stats_failed.contains(name);
     let is_default =
@@ -3341,7 +3347,8 @@ fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) ->
         .gap(6.0)
         .center_y()
         .child(icon(&icons::BRANCH, 12.0).color(k.c.icon_faint))
-        .child(
+        .child(selectable_text(
+            k,
             text(name.clone())
                 .font(k.ty.ui)
                 .color(k.c.text_base)
@@ -3349,7 +3356,7 @@ fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) ->
                 .min_w(0.0)
                 .truncate()
                 .help(name.clone()),
-        );
+        ));
     if is_default {
         title = title.child(badge(k, "default", Tone::Muted));
     }
@@ -3361,7 +3368,7 @@ fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) ->
         .center_y()
         .radius(k.radius.sm)
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(title).child(meta))
-        .child(row_actions(k, repo, name, RepoRefKind::Branch));
+        .child(row_actions(s, k, repo, name, RepoRefKind::Branch));
     let browse_repo = repo.clone();
     let browse_name = name.clone();
     k.interactive(content)
@@ -3373,7 +3380,7 @@ fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) ->
         .on_press(move |s: &mut State| s.browse_repo_branch(&browse_repo, &browse_name))
 }
 
-fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El {
+fn tag_row(s: &State, k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El {
     let is_default = state
         .stats
         .get(&tag.name)
@@ -3396,7 +3403,8 @@ fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El
                         .gap(6.0)
                         .center_y()
                         .child(icon(&icons::TAG, 12.0).color(k.c.icon_faint))
-                        .child(
+                        .child(selectable_text(
+                            k,
                             text(tag.name.clone())
                                 .font(k.ty.ui)
                                 .color(k.c.text_base)
@@ -3404,7 +3412,7 @@ fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El
                                 .min_w(0.0)
                                 .truncate()
                                 .help(tag.name.clone()),
-                        )
+                        ))
                         .child(if is_default {
                             badge(k, "default", Tone::Muted)
                         } else {
@@ -3423,7 +3431,7 @@ fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El
                     ),
                 ),
         )
-        .child(row_actions(k, repo, &tag.name, RepoRefKind::Tag));
+        .child(row_actions(s, k, repo, &tag.name, RepoRefKind::Tag));
     let browse_repo = repo.clone();
     let browse_tag = tag.name.clone();
     k.interactive(content)
@@ -3437,7 +3445,7 @@ fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El
 
 /// Per-row actions shared by branches and tags: browse files at the ref, copy the name and open
 /// it in Azure DevOps. Icon buttons keep long names readable at the 1040px minimum.
-fn row_actions(k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
+fn row_actions(s: &State, k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
     let browse_repo = repo.clone();
     let browse = name.to_string();
     let copy_name = name.to_string();
@@ -3451,6 +3459,7 @@ fn row_actions(k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
     } else {
         "branch"
     };
+    let copy_key = format!("repo-{help_prefix}-copy-{name}");
     row()
         .gap(2.0)
         .center_y()
@@ -3466,18 +3475,19 @@ fn row_actions(k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -> El {
                 .build(k)
                 .key(format!("repo-{help_prefix}-browse-{name}")),
         )
-        .child(
-            IconButton::new(&icons::COPY)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help(format!("Copy this {help_prefix} name"))
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    tx.copy(copy_name.clone());
-                    s.toast(format!("Copied {copy_name}"), false);
-                })
-                .build(k)
-                .key(format!("repo-{help_prefix}-copy-{name}")),
-        )
+        .child({
+            let state_key = copy_key.clone();
+            CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                s.copy_text(Some(&state_key), &copy_name, None, tx);
+            })
+            .copied(s.copy_copied(&copy_key))
+            .icon(&icons::COPY)
+            .icon_variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(format!("Copy this {help_prefix} name"))
+            .build(k)
+            .key(copy_key)
+        })
         .child(
             IconButton::new(&icons::EXTERNAL)
                 .variant(IconButtonVariant::GhostMuted)

@@ -173,7 +173,12 @@ fn main() {
             drag_regions: true,
             ..rune::Chrome::DEFAULT
         })
-        .on_open_url(handle_open_url);
+        .on_open_url(handle_open_url)
+        // A render, poll or handler panic latches a calm per-window fallback instead of taking
+        // the process down. Reload resets transient UI and re-reads the SQLite cache.
+        .recover_panics_with(ui::panic_fallback)
+        .capture_panic_location(true)
+        .on_panic(record_panic);
     // Replace the native Windows titlebar with the app's own topbar; Rune draws the caption
     // buttons over it and `Cx::chrome_insets().trailing` keeps the content clear of them.
     #[cfg(windows)]
@@ -193,6 +198,12 @@ fn handle_open_url(s: &mut State, url: &str, tx: &mut Tx) {
     crate::deep_links::activate_app();
 }
 
+/// Record the caught panic for diagnostics after recovery. The fallback renders the report
+/// directly; this hook only keeps the last one in memory.
+fn record_panic(s: &mut State, report: &rune::PanicReport, _tx: &mut Tx) {
+    s.last_panic = Some(report.details());
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.poll(now, tx)
 }
@@ -203,6 +214,18 @@ mod tests {
     use rune::{Env, Runtime};
     use state::Screen;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// One-shot view panic for the panic-recovery test. The real app view is used as soon as
+    /// the flag is clear, so Reload exercises the normal rebuild path.
+    static PANIC_ONCE: AtomicBool = AtomicBool::new(false);
+
+    fn panic_once_view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
+        if PANIC_ONCE.swap(false, Ordering::SeqCst) {
+            panic!("intentional render panic for the recovery test");
+        }
+        ui::view(s, cx)
+    }
 
     fn render(scene: fn(&mut State)) -> Runtime<State> {
         render_sized(scene, (1360.0, 860.0))
@@ -4803,6 +4826,8 @@ mod tests {
     #[test]
     fn pull_request_navigation_focuses_the_first_row_and_enter_opens_detail() {
         let mut runtime = render(fixtures::dashboard);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
         runtime.update(|state, _| state.set_screen(Screen::PullRequests));
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
@@ -4833,6 +4858,7 @@ mod tests {
             "opening the PR detail should focus its first action"
         );
         press(&mut runtime, plain_key(rune::Key::Enter));
+        settle(&mut runtime);
         assert!(
             runtime
                 .state
@@ -22626,6 +22652,8 @@ mod tests {
             let copy_key = format!("pr-row-copy-markdown-{id}");
             assert!(runtime.find(&copy_key).is_some(), "{size:?}");
             click(&mut runtime, &copy_key);
+            // The success toast appears only after the clipboard acknowledges the write.
+            settle(&mut runtime);
             let copied = clipboard
                 .text()
                 .map(|text| text.to_string())
@@ -22669,6 +22697,222 @@ mod tests {
             .unwrap_or_default();
         assert!(copied.starts_with("#31915 feat: PROJ-41851"), "{copied}");
         assert!(runtime.state.pr_action_menu.is_none());
+    }
+
+    #[test]
+    fn inline_copy_controls_confirm_only_after_the_clipboard_acknowledges() {
+        let mut runtime = render(fixtures::pr_detail);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        assert!(!runtime.state.copy_copied("pr-copy-link"));
+        assert!(clipboard.text().is_none(), "render never copies");
+
+        click(&mut runtime, "pr-copy-link");
+        settle(&mut runtime);
+        assert!(
+            runtime.state.copy_copied("pr-copy-link"),
+            "the check mark starts only after the write completes"
+        );
+        let content = clipboard.content().expect("clipboard content");
+        assert_eq!(
+            content.text(),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915?devbridge=web"
+        );
+        assert_eq!(
+            content.url(),
+            Some(
+                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915?devbridge=web"
+            ),
+            "the native URL format is offered beside plain text"
+        );
+        assert!(
+            content
+                .url_title()
+                .is_some_and(|title| title.contains("#31915"))
+        );
+
+        // The confirmation is transient and returns to the resting control. Unit runtimes do
+        // not install the app poll hook, so advance the same state machine directly.
+        runtime.update(|s, _| assert!(s.poll_copy_feedback(10.0)));
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.copy_copied("pr-copy-link"));
+
+        // A rejected write must not show a copied check or the success toast.
+        clipboard.fail_writes(Some("denied"));
+        click(&mut runtime, "pr-copy-link");
+        settle(&mut runtime);
+        assert!(!runtime.state.copy_copied("pr-copy-link"));
+        assert!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("Could not copy")),
+            "a failed clipboard write reports an error"
+        );
+        clipboard.fail_writes(None);
+
+        // Same-handler supersession: the earlier control never confirms, the winner does.
+        runtime.update(|s, tx| {
+            s.copy_text(Some("copy-a"), "first", None, tx);
+            s.copy_text(Some("copy-b"), "winner", None, tx);
+        });
+        settle(&mut runtime);
+        assert!(!runtime.state.copy_copied("copy-a"));
+        assert!(runtime.state.copy_copied("copy-b"));
+        assert_eq!(
+            clipboard.text().map(|text| text.to_string()).as_deref(),
+            Some("winner")
+        );
+    }
+
+    #[test]
+    fn copy_as_markdown_sends_markdown_text_and_an_html_rendering() {
+        let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let id = 31_931;
+        let row_key = pr_row_key(&runtime.state, "Platform", id);
+        hover(&mut runtime, &row_key);
+        click(&mut runtime, &format!("pr-row-more-{id}"));
+        click(&mut runtime, &format!("pr-row-copy-markdown-{id}"));
+        settle(&mut runtime);
+
+        let content = clipboard.content().expect("clipboard content");
+        assert!(content.text().starts_with("#31931 fix: PROJ-41053"));
+        let html = content.html().expect("rich HTML form");
+        assert!(html.contains("<strong>#31931"), "{html}");
+        assert!(html.contains("<strong>Status:</strong>"), "{html}");
+        assert!(html.contains("<a href=\"https://dev.azure.com/"), "{html}");
+
+        // Failure is reported instead of the success toast.
+        clipboard.fail_writes(Some("denied"));
+        hover(&mut runtime, &row_key);
+        click(&mut runtime, &format!("pr-row-more-{id}"));
+        click(&mut runtime, &format!("pr-row-copy-markdown-{id}"));
+        settle(&mut runtime);
+        assert!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("Could not copy")),
+            "a rejected Markdown copy reports an error"
+        );
+        clipboard.fail_writes(None);
+    }
+
+    #[test]
+    fn prose_selection_menu_offers_look_up_and_translate_but_source_code_keeps_its_own() {
+        let mut runtime = render(fixtures::pr_detail);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.update(|_, tx| tx.select_text("pr-shell-branches", 0..8));
+        runtime.frame(1.0 / 60.0);
+        let [x, y, _w, h] = keyed_rect(&runtime, "pr-shell-branches");
+        runtime.secondary_down(x + 8.0, y + h * 0.5);
+        runtime.secondary_up(x + 8.0, y + h * 0.5);
+        runtime.frame(1.0 / 60.0);
+        let menu = runtime.popup_menu().expect("prose selection menu");
+        assert!(menu.find("copy").is_some_and(|item| item.is_enabled()));
+        assert!(
+            menu.find(ui::TRANSLATE_MENU_ID).is_some(),
+            "prose offers Translate"
+        );
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            assert!(
+                menu.find(ui::LOOK_UP_MENU_ID).is_some(),
+                "Apple platforms offer system Look Up"
+            );
+        }
+        assert!(runtime.take_url_requests().is_empty());
+        assert!(clipboard.text().is_none(), "opening a menu never copies");
+
+        runtime
+            .resolve_popup(Some(ui::TRANSLATE_MENU_ID))
+            .expect("pick translate");
+        runtime.frame(1.0 / 60.0);
+        let urls = runtime.take_url_requests();
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].contains("translate.google.com"), "{:?}", urls[0]);
+        assert!(urls[0].contains("feat%2FPRO"), "{:?}", urls[0]);
+
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            runtime.update(|_, tx| tx.select_text("pr-shell-branches", 0..8));
+            runtime.frame(1.0 / 60.0);
+            runtime.secondary_down(x + 8.0, y + h * 0.5);
+            runtime.secondary_up(x + 8.0, y + h * 0.5);
+            runtime.frame(1.0 / 60.0);
+            runtime
+                .resolve_popup(Some(ui::LOOK_UP_MENU_ID))
+                .expect("pick look up");
+            runtime.frame(1.0 / 60.0);
+            let requests = runtime.take_look_up_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].term(), "feat/PRO");
+            assert!(requests[0].rect().is_some());
+        }
+
+        // Source code keeps Rune's built-in copy menu and its own selection copy behavior.
+        let mut diff = render(fixtures::diff_viewer);
+        diff.update(|_, tx| tx.select_text("diff-code-right-84", 0..5));
+        diff.frame(1.0 / 60.0);
+        let [x, y, _w, h] = keyed_rect(&diff, "diff-code-right-84");
+        diff.secondary_down(x + 4.0, y + h * 0.5);
+        diff.secondary_up(x + 4.0, y + h * 0.5);
+        diff.frame(1.0 / 60.0);
+        let menu = diff.popup_menu().expect("source selection menu");
+        assert!(menu.find("copy").is_some_and(|item| item.is_enabled()));
+        assert!(menu.find(ui::TRANSLATE_MENU_ID).is_none());
+        assert!(menu.find(ui::LOOK_UP_MENU_ID).is_none());
+    }
+
+    #[test]
+    fn panic_fallback_keeps_the_window_and_reload_recovers_from_the_cache() {
+        PANIC_ONCE.store(true, Ordering::SeqCst);
+        let spec = AppSpec::<State> {
+            min_size: Some((1040.0, 680.0)),
+            ..AppSpec::new(
+                "panic-recovery",
+                (1360.0, 860.0),
+                State::init,
+                panic_once_view,
+            )
+        };
+        let mut runtime = rune::App::new(spec)
+            .recover_panics_with(ui::panic_fallback)
+            .capture_panic_location(true)
+            .on_panic(record_panic)
+            .headless_runtime((1360.0, 860.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+
+        assert!(
+            runtime.find("panic-fallback").is_some(),
+            "a caught render panic shows the fallback instead of closing the window"
+        );
+        assert!(runtime.find("panic-reload").is_some());
+        assert!(runtime.find("panic-copy-details").is_some());
+        assert!(
+            runtime
+                .state
+                .last_panic
+                .as_deref()
+                .is_some_and(|details| details.contains("intentional render panic")),
+            "on_panic records the report for diagnostics"
+        );
+        assert!(runtime.panic_report().is_some());
+
+        let (x, y) = runtime.find("panic-reload").expect("reload");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.panic_report().is_none(), "reload clears the latch");
+        assert!(runtime.find("panic-fallback").is_none());
+        assert!(
+            runtime.find("shell").is_some(),
+            "the normal view renders again from reloaded cache state"
+        );
+        assert!(runtime.state.last_panic.is_none());
     }
 
     #[test]

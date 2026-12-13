@@ -43,6 +43,69 @@ pub fn pr_markdown(pr: &PullRequest) -> String {
     out
 }
 
+/// The Markdown handoff as a small HTML fragment, so pasting into Slack, Teams or a word
+/// processor keeps the title, status and link formatting. [`pr_markdown`] stays the plain-text
+/// form of the same cached data.
+pub fn pr_markdown_html(pr: &PullRequest) -> String {
+    let title = one_line(&pr.title);
+    let title = if title.is_empty() {
+        format!("#{}", pr.id)
+    } else {
+        format!("#{} {title}", pr.id)
+    };
+    let mut paragraphs = vec![format!("<p><strong>{}</strong></p>", escape_html(&title))];
+    paragraphs.push(format!(
+        "<p>{} / {} · {} · {} → {}</p>",
+        escape_html(&one_line(&pr.project)),
+        escape_html(&one_line(&pr.repo)),
+        escape_html(&one_line(&pr.author)),
+        escape_html(&one_line(&pr.source)),
+        escape_html(&one_line(&pr.target)),
+    ));
+    let status = state_line(pr);
+    let status = status.strip_prefix("**Status:** ").unwrap_or(&status);
+    paragraphs.push(format!(
+        "<p><strong>Status:</strong> {}</p>",
+        escape_html(status)
+    ));
+    let link = pr.web_url.trim();
+    if !link.is_empty() {
+        let href = escape_html(link);
+        paragraphs.push(format!("<p><a href=\"{href}\">{href}</a></p>"));
+    }
+    let description = description_excerpt(&pr.description);
+    if !description.is_empty() {
+        for paragraph in description.split("\n\n") {
+            let body = paragraph
+                .lines()
+                .map(escape_html)
+                .collect::<Vec<_>>()
+                .join("<br>");
+            if !body.is_empty() {
+                paragraphs.push(format!("<p>{body}</p>"));
+            }
+        }
+    }
+    paragraphs.join("\n")
+}
+
+/// Escape text that is copied into the HTML clipboard form. The Markdown text is never
+/// escaped: it is the form that keeps Markdown syntax.
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The cached status, draft flag, merge readiness and review votes. Nothing is fetched.
 fn state_line(pr: &PullRequest) -> String {
     let status = if pr.is_merged() {
@@ -170,6 +233,40 @@ mod tests {
             markdown.contains("First paragraph.\n\nSecond   paragraph with   spacing."),
             "{markdown}"
         );
+    }
+
+    #[test]
+    fn html_handoff_keeps_the_same_fields_and_escapes_text() {
+        let mut pr = sample();
+        pr.title = "fix: <gateway> & retries".into();
+        pr.description = "First paragraph & more.\r\n\r\nSecond <b>bold</b> paragraph.".into();
+        let html = pr_markdown_html(&pr);
+        assert!(
+            html.starts_with("<p><strong>#31931 fix: &lt;gateway&gt; &amp; retries</strong></p>")
+        );
+        assert!(html.contains(
+            "<p><strong>Status:</strong> Active · Mergeable · 1/2 approved · 1 rejected</p>"
+        ));
+        assert!(html.contains(
+            "<p><a href=\"https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931\">https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931</a></p>"
+        ));
+        assert!(html.contains("<p>First paragraph &amp; more.</p>"));
+        assert!(html.contains("<p>Second &lt;b&gt;bold&lt;/b&gt; paragraph.</p>"));
+        assert!(
+            !html.contains("<b>"),
+            "author text is escaped, not rendered"
+        );
+    }
+
+    #[test]
+    fn html_handoff_omits_the_link_and_description_when_empty() {
+        let mut pr = sample();
+        pr.web_url.clear();
+        pr.description.clear();
+        let html = pr_markdown_html(&pr);
+        assert!(!html.contains("<a href"));
+        assert!(!html.contains("First paragraph"));
+        assert!(html.contains("<p><strong>#31931"));
     }
 
     #[test]
