@@ -85,6 +85,12 @@ pub const SIDEBAR_WIDTH_MAX: f32 = 380.0;
 pub const SIDEBAR_RAIL_WIDTH: f32 = 56.0;
 /// The draggable strip between the expanded sidebar and content.
 pub const SIDEBAR_SPLITTER_WIDTH: f32 = 8.0;
+/// The repository pull-request queue's persisted point width and its drag limits. The queue and
+/// the wide PR/diff workspaces share this preference; the kit split converts it to a ratio with
+/// the measured workspace span.
+pub const REPO_PR_LIST_WIDTH_DEFAULT: f32 = 288.0;
+pub const REPO_PR_LIST_WIDTH_MIN: f32 = 220.0;
+pub const REPO_PR_LIST_WIDTH_MAX: f32 = 400.0;
 /// Collapsed pipeline folder paths, shared by the Pipelines overview's folder tree.
 const COLLAPSED_PIPELINE_FOLDERS_PREF: &str = "collapsed_pipeline_folders";
 /// The saved "Only problems" preset. Stored separately so it survives a restart.
@@ -3892,12 +3898,6 @@ impl Shared {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RepoPrSplitDrag {
-    pub start_x: f32,
-    pub start_width: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
 pub(crate) struct SidebarSplitDrag {
     pub start_x: f32,
     pub start_width: f32,
@@ -4122,7 +4122,6 @@ pub struct State {
     /// Persisted width and collapsed state for the repository PR queue.
     pub repo_pr_list_width: f32,
     pub repo_pr_list_collapsed: bool,
-    pub(crate) repo_pr_split_drag: Option<RepoPrSplitDrag>,
     pub repo_selection: HashMap<String, HashMap<String, Vec<String>>>,
     pub expanded_projects: HashSet<String>,
     /// Global sidebar project order as `Project::key()` values; unlisted projects sort after it.
@@ -4607,8 +4606,8 @@ impl State {
             .ok()
             .flatten()
             .and_then(|value| value.parse::<f32>().ok())
-            .unwrap_or(288.0)
-            .clamp(220.0, 400.0);
+            .unwrap_or(REPO_PR_LIST_WIDTH_DEFAULT)
+            .clamp(REPO_PR_LIST_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX);
         let repo_pr_list_collapsed =
             db.pref("repo_pr_list_collapsed").ok().flatten().as_deref() == Some("1");
         let mut sidebar_project_order = db
@@ -4794,7 +4793,6 @@ impl State {
             repo_pr_search: TextEdit::default(),
             repo_pr_list_width,
             repo_pr_list_collapsed,
-            repo_pr_split_drag: None,
             repo_selection,
             expanded_projects: HashSet::new(),
             sidebar_project_order,
@@ -7355,9 +7353,10 @@ impl State {
         }
     }
 
-    /// Live resize for the repository PR queue; persisted when the drag ends.
+    /// Live resize for the repository PR queue; persisted as the pointer or keyboard moves it so
+    /// a restart keeps the last width even if the window closes mid-drag.
     pub fn set_repo_pr_list_width(&mut self, width: f32) {
-        self.repo_pr_list_width = width.clamp(220.0, 400.0);
+        self.repo_pr_list_width = width.clamp(REPO_PR_LIST_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX);
     }
 
     pub fn save_repo_pr_list_width(&mut self) {

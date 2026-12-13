@@ -20272,6 +20272,139 @@ mod tests {
         assert!(!runtime.state.repo_pr_list_collapsed);
         assert!(runtime.find("repo-pr-list").is_some());
         assert!(runtime.find("repo-pr-queue-rail").is_none());
+        assert!(
+            (keyed_rect(&runtime, "repo-pr-list")[2] - runtime.state.repo_pr_list_width).abs()
+                <= 0.5,
+            "reopening the queue restores the dragged width"
+        );
+    }
+
+    #[test]
+    fn repository_pr_queue_splitter_tracks_the_persisted_width() {
+        let mut runtime = render(fixtures::repository_prs_detail);
+        settle(&mut runtime);
+        let width = runtime.state.repo_pr_list_width;
+        let list = keyed_rect(&runtime, "repo-pr-list");
+        let handle = keyed_rect(&runtime, "repo-pr-splitter");
+        let workspace = keyed_rect(&runtime, "repo-pr-workspace");
+        let detail = keyed_rect(&runtime, "pr-detail");
+        assert!(
+            (list[2] - width).abs() <= 1.0,
+            "the queue pane keeps the persisted point width: {list:?} vs {width}"
+        );
+        assert!(
+            (handle[2] - 10.0).abs() <= 0.5,
+            "the divider keeps its 10 pt hit strip: {handle:?}"
+        );
+        assert!(
+            (handle[0] + handle[2] * 0.5 - (list[0] + list[2])).abs() <= 1.0,
+            "the divider sits on the queue's trailing edge: {handle:?} after {list:?}"
+        );
+        assert!(
+            detail[0] >= list[0] + list[2],
+            "the detail pane starts after the queue: {detail:?} vs {list:?}"
+        );
+        assert!(
+            detail[0] + detail[2] <= workspace[0] + workspace[2] + 0.5,
+            "the split never overflows its workspace: {detail:?} in {workspace:?}"
+        );
+
+        // The wide diff shares the same split, width and handle.
+        click(&mut runtime, "pr-tab-diff");
+        assert!(runtime.find("diff-view").is_some());
+        let diff_workspace = keyed_rect(&runtime, "repo-diff-workspace");
+        let diff_list = keyed_rect(&runtime, "repo-pr-list");
+        let diff_handle = keyed_rect(&runtime, "repo-pr-splitter");
+        let diff_detail = keyed_rect(&runtime, "pr-shell-diff");
+        assert!(
+            (diff_list[2] - width).abs() <= 1.0,
+            "the diff queue keeps the same width: {diff_list:?} vs {width}"
+        );
+        assert!(
+            diff_handle[0] < diff_workspace[0] + diff_workspace[2],
+            "the diff workspace keeps one divider: {diff_handle:?} in {diff_workspace:?}"
+        );
+        assert!(
+            (diff_workspace[2] - (diff_list[2] + diff_detail[2] + 1.0)).abs() <= 1.5,
+            "queue, 1 pt divider and detail fill the diff workspace: \
+             {diff_workspace:?} list={diff_list:?} detail={diff_detail:?}"
+        );
+
+        // The compact workspace stays master-detail: no split and no divider.
+        let compact = render_sized(fixtures::repository_prs_detail, (1040.0, 680.0));
+        assert!(compact.find("repo-pr-splitter").is_none());
+        assert!(compact.find("repo-pr-workspace").is_none());
+        assert!(compact.find("repo-pr-queue-rail").is_some());
+        assert!(compact.find("pr-detail").is_some());
+    }
+
+    #[test]
+    fn repository_pr_queue_splitter_steps_with_the_keyboard() {
+        let mut runtime = render(fixtures::repository_prs_detail);
+        settle(&mut runtime);
+        let start = runtime.state.repo_pr_list_width;
+        runtime.update(|_, tx| tx.focus("repo-pr-splitter", false));
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.find("repo-pr-splitter").is_some(),
+            "the divider is a keyboard focus target"
+        );
+
+        press(&mut runtime, plain_key(rune::Key::Right));
+        let widened = runtime.state.repo_pr_list_width;
+        assert!(
+            widened > start,
+            "Right steps the divider and widens the queue: {start} -> {widened}"
+        );
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("repo_pr_list_width")
+                .expect("pref")
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(widened),
+            "a keyboard step persists like a drag"
+        );
+        settle(&mut runtime);
+        assert!(
+            (keyed_rect(&runtime, "repo-pr-list")[2] - widened).abs() <= 1.0,
+            "the drawn queue follows the keyboard step: {:?} vs {widened}",
+            keyed_rect(&runtime, "repo-pr-list")
+        );
+
+        press(&mut runtime, plain_key(rune::Key::Left));
+        settle(&mut runtime);
+        assert!(
+            runtime.state.repo_pr_list_width < widened,
+            "Left narrows the queue again"
+        );
+
+        for _ in 0..40 {
+            press(&mut runtime, plain_key(rune::Key::Right));
+        }
+        settle(&mut runtime);
+        assert_eq!(
+            runtime.state.repo_pr_list_width,
+            state::REPO_PR_LIST_WIDTH_MAX,
+            "keyboard widening stops at the 400 pt clamp"
+        );
+        let detail = keyed_rect(&runtime, "pr-detail");
+        let workspace = keyed_rect(&runtime, "repo-pr-workspace");
+        assert!(
+            detail[0] + detail[2] <= workspace[0] + workspace[2] + 0.5,
+            "a clamped queue still leaves the detail inside the workspace"
+        );
+
+        for _ in 0..60 {
+            press(&mut runtime, plain_key(rune::Key::Left));
+        }
+        settle(&mut runtime);
+        assert_eq!(
+            runtime.state.repo_pr_list_width,
+            state::REPO_PR_LIST_WIDTH_MIN,
+            "keyboard narrowing stops at the 220 pt clamp"
+        );
     }
 
     #[test]
@@ -23141,6 +23274,8 @@ mod tests {
 
     /// Wheel the page until `key` is actually under the pointer, not merely laid out below the
     /// viewport. Tall previews stay partially clipped, so test a point in their visible part.
+    /// The pick is restricted to input targets: passive overlays, such as a split pane's
+    /// full-size divider track, paint above the panes without taking the pointer.
     fn scroll_key_into_view(runtime: &mut Runtime<State>, key: &str, size: (f32, f32)) {
         let point = (size.0 / 2.0, size.1 / 2.0);
         for _ in 0..40 {
@@ -23151,7 +23286,7 @@ mod tests {
                 if bottom > top {
                     let y = (top + 6.0).min(bottom - 1.0);
                     if runtime
-                        .element_at(x, y)
+                        .element_at_with(x, y, rune::Pick::new().interactive(true))
                         .is_some_and(|picked| picked.key() == Some(key))
                     {
                         return;

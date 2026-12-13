@@ -1,9 +1,9 @@
 //! Unified repository explorer with favourites and a detail pane.
 
-use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, TextInput,
+    Spinner, SplitPane, TextInput,
 };
 
 use super::components::*;
@@ -18,8 +18,8 @@ use crate::explorer::{
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
-    PrActivityKind, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrSplitDrag,
-    RepoPrStatus, State,
+    PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoFilesView, RepoMode,
+    RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -3583,15 +3583,7 @@ pub(crate) fn diff_workspace(s: &State, k: &Kit, compact: bool, layers: &mut Vec
             .child(detail.grow(1.0).min_w(0.0));
     }
     let list = repo_pr_list_card(s, k, repo, compact);
-    row()
-        .key("repo-diff-workspace")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_stretch()
-        .child(list.w(s.repo_pr_list_width))
-        .child(repo_pr_splitter(k))
-        .child(detail.grow(1.0).min_w(0.0))
+    repo_pr_split(s, k, "repo-diff-workspace", list, detail)
 }
 
 /// The slim left-edge queue handle. It replaces the old topbar back-to-queue button and toggle:
@@ -3671,12 +3663,7 @@ fn repo_pr_workspace(s: &State, k: &Kit, repo: &Repo, compact: bool, layers: &mu
     } else {
         let show_list = !s.repo_pr_list_collapsed || selected.is_none();
         if show_list {
-            row()
-                .w_full()
-                .items_stretch()
-                .child(list.w(s.repo_pr_list_width))
-                .child(repo_pr_splitter(k))
-                .child(detail.grow(1.0).min_w(0.0))
+            repo_pr_split(s, k, "repo-pr-workspace", list, detail)
         } else {
             row()
                 .w_full()
@@ -3690,36 +3677,57 @@ fn repo_pr_workspace(s: &State, k: &Kit, repo: &Repo, compact: bool, layers: &mu
     col().w_full().child(body)
 }
 
-fn repo_pr_splitter(k: &Kit) -> El {
-    k.interactive(el().w(10.0).h_full().center().cursor(Cursor::ResizeColumn))
-        .key("repo-pr-splitter")
-        .help("Drag to resize the pull-request list")
-        .on_drag(
-            |s: &mut State, drag: &mut Drag, _: &mut rune::Tx| match drag.phase {
-                Phase::Down => {
-                    s.repo_pr_split_drag = Some(RepoPrSplitDrag {
-                        start_x: drag.window_point()[0],
-                        start_width: s.repo_pr_list_width,
-                    });
-                }
-                Phase::Move => {
-                    if let Some(active) = s.repo_pr_split_drag {
-                        s.set_repo_pr_list_width(
-                            active.start_width + drag.window_point()[0] - active.start_x,
-                        );
-                    }
-                }
-                Phase::Up => {
-                    if let Some(active) = s.repo_pr_split_drag.take() {
-                        s.set_repo_pr_list_width(
-                            active.start_width + drag.window_point()[0] - active.start_x,
-                        );
-                        s.save_repo_pr_list_width();
-                    }
-                }
-            },
+/// The kit divider's hit strip and visible line, plus the first-frame workspace estimate used
+/// before the split has been measured once.
+const REPO_PR_SPLITTER_WIDTH: f32 = 10.0;
+const REPO_PR_DIVIDER_WIDTH: f32 = 1.0;
+const REPO_PR_WORKSPACE_FALLBACK: f32 = 1040.0;
+
+/// The measured width of a wide PR workspace from the previous layout. The kit split takes a
+/// `0.0..=1.0` ratio while the preference is a point width, so the width is divided by the span
+/// instead of redefining what `repo_pr_list_width` means. `None` only on the first build, before
+/// the workspace has been laid out once.
+fn repo_pr_workspace_span(key: &str) -> Option<f32> {
+    rune::memo::layout(key)
+        .map(|rect| rect[2])
+        .filter(|width| width.is_finite() && *width > REPO_PR_DIVIDER_WIDTH + 1.0)
+}
+
+/// The width available to the two panes for a workspace of `span` points, with a nominal
+/// fallback so the first frame still draws a queue near the persisted width.
+fn repo_pr_available(span: Option<f32>) -> f32 {
+    (span.unwrap_or(REPO_PR_WORKSPACE_FALLBACK) - REPO_PR_DIVIDER_WIDTH).max(1.0)
+}
+
+/// The shared wide queue split. Both the PR workspace and the diff workspace mount it, so they
+/// use one divider and one persisted width. The queue width stays a point preference: the ratio is
+/// derived from the measured span, and the split's per-side minimums express the 220–400 pt
+/// clamp, which also stops a drag past the limit from overshooting.
+fn repo_pr_split(s: &State, k: &Kit, workspace_key: &'static str, list: El, detail: El) -> El {
+    let available = repo_pr_available(repo_pr_workspace_span(workspace_key));
+    let ratio = (s.repo_pr_list_width / available).clamp(0.0, 1.0);
+    SplitPane::horizontal(ratio, list, detail)
+        .key(workspace_key)
+        .handle_key("repo-pr-splitter")
+        .label("Resize the pull-request queue")
+        .help(
+            "Drag the divider, or focus it and use the arrow keys, to resize the pull-request list",
         )
-        .child(el().w(1.0).h_full().fill(k.c.border_muted))
+        .min_sizes(
+            REPO_PR_LIST_WIDTH_MIN,
+            (available - REPO_PR_LIST_WIDTH_MAX).max(0.0),
+        )
+        .divider_width(REPO_PR_DIVIDER_WIDTH)
+        .divider_color(k.c.border_muted)
+        .active_color(k.c.border_focus)
+        .handle_size(REPO_PR_SPLITTER_WIDTH)
+        .tab_stop(true)
+        .step(0.02, 0.1)
+        .on_change(move |s: &mut State, ratio: f32| {
+            s.set_repo_pr_list_width(ratio * available);
+            s.save_repo_pr_list_width();
+        })
+        .build(k)
 }
 
 fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
