@@ -351,6 +351,12 @@ impl PullRequest {
         self.status.eq_ignore_ascii_case("active")
     }
 
+    /// Whether this pull request was abandoned. Only these can be reactivated; completed pull
+    /// requests stay immutable.
+    pub fn is_abandoned(&self) -> bool {
+        self.status.eq_ignore_ascii_case("abandoned")
+    }
+
     /// The green "Mergeable" state used by the PR header. Drafts and conflicts are never
     /// mergeable; an empty/notSet status means Azure DevOps has not finished evaluating the PR.
     pub fn is_mergeable(&self) -> bool {

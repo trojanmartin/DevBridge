@@ -1282,6 +1282,73 @@ impl AzRest {
         self.patch_pull_request(pr, abandon_body())
     }
 
+    /// Reactivate an abandoned pull request. Mutating; completed pull requests stay immutable.
+    pub fn reactivate_pull_request(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
+        self.patch_pull_request(pr, reactivate_body())
+    }
+
+    /// Edit one of the signed-in author's own thread comments.
+    ///
+    /// Mutating. Only reachable from the inline comment editor after an explicit Save; the caller
+    /// validates ownership and builds the body with [`comments::edit_comment_body`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pr_thread_comment(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        thread_id: i64,
+        comment_id: i64,
+        body: &Value,
+    ) -> Result<(), AzRestError> {
+        if thread_id <= 0 || comment_id <= 0 {
+            return Err(AzRestError::Command(
+                "Choose an existing comment before editing it.".into(),
+            ));
+        }
+        let url = thread_comment_url(
+            org_url,
+            project,
+            repository,
+            pull_request_id,
+            thread_id,
+            comment_id,
+        );
+        self.request(Method::PATCH, &url, Some(body))?;
+        Ok(())
+    }
+
+    /// Delete one of the signed-in author's own thread comments.
+    ///
+    /// Mutating. Only reachable from the inline delete confirmation; the caller validates
+    /// ownership. The DELETE has no body, as Azure DevOps expects.
+    pub fn delete_pr_thread_comment(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        thread_id: i64,
+        comment_id: i64,
+    ) -> Result<(), AzRestError> {
+        if thread_id <= 0 || comment_id <= 0 {
+            return Err(AzRestError::Command(
+                "Choose an existing comment before deleting it.".into(),
+            ));
+        }
+        let url = thread_comment_url(
+            org_url,
+            project,
+            repository,
+            pull_request_id,
+            thread_id,
+            comment_id,
+        );
+        self.request(Method::DELETE, &url, None)?;
+        Ok(())
+    }
+
     /// Set auto-complete with the signed-in user as `autoCompleteSetBy`. The identity lookup is
     /// intentionally separate from the PATCH so the request body is easy to test.
     pub fn set_auto_complete(
@@ -2628,6 +2695,24 @@ fn pull_request_url(pr: &PullRequest) -> String {
     )
 }
 
+fn thread_comment_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    pull_request_id: i64,
+    thread_id: i64,
+    comment_id: i64,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullRequests/{pull_request_id}/threads/{thread_id}/comments/{comment_id}?api-version=7.1",
+            encode_component(repository)
+        ),
+    )
+}
+
 fn create_pull_request_url(org_url: &str, project: &str, repository: &str) -> String {
     project_api(
         org_url,
@@ -2763,6 +2848,10 @@ fn identity_search_url(org_url: &str, query: &str) -> String {
 
 fn abandon_body() -> Value {
     json!({ "status": "abandoned" })
+}
+
+fn reactivate_body() -> Value {
+    json!({ "status": "active" })
 }
 
 fn auto_complete_body(
@@ -4092,6 +4181,18 @@ mod tests {
         assert!(identity.ends_with("queryMembership=None&api-version=7.1"));
 
         assert_eq!(abandon_body(), json!({ "status": "abandoned" }));
+        assert_eq!(reactivate_body(), json!({ "status": "active" }));
+        assert_eq!(
+            thread_comment_url(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                42,
+                7,
+                7001
+            ),
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pullRequests/42/threads/7/comments/7001?api-version=7.1"
+        );
         assert_eq!(
             cancel_auto_complete_body(),
             json!({ "autoCompleteSetBy": null })

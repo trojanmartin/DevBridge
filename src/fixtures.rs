@@ -3122,10 +3122,14 @@ fn line_position(line: u32) -> Option<PrLinePosition> {
 fn comment_author(name: &str) -> PrThreadAuthor {
     PrThreadAuthor {
         display_name: Some(name.into()),
-        unique_name: Some(format!(
-            "{}@contoso.com",
-            name.to_ascii_lowercase().replace(' ', ".")
-        )),
+        unique_name: Some(if name == "Alex Morgan" {
+            "alex@contoso.com".into()
+        } else {
+            format!(
+                "{}@contoso.com",
+                name.to_ascii_lowercase().replace(' ', ".")
+            )
+        }),
     }
 }
 
@@ -3293,6 +3297,7 @@ fn fixture_pr_comments(pr: &PullRequest) -> PrComments {
         pr: pr.clone(),
         threads: diff_threads(),
         loading: false,
+        me_unique: Some("alex@contoso.com".into()),
         ..PrComments::default()
     }
 }
@@ -3465,6 +3470,9 @@ pub fn diff_viewer(s: &mut State) {
         threads_error: None,
         thread_busy: None,
         thread_error: None,
+        comment_edit: None,
+        me_unique: Some("alex@contoso.com".into()),
+        thread_filter: crate::comments::PrThreadFilter::All,
         selected_line: None,
         composer: None,
         viewed: viewed_fixture_files(),
@@ -3694,6 +3702,7 @@ pub fn diff_viewer_comments(s: &mut State) {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: CommentSide::Right,
                 line: 86,
+                end_line: 86,
             },
             reply: Some(crate::state::ThreadReply {
                 thread_id: 9_101,
@@ -3706,6 +3715,7 @@ pub fn diff_viewer_comments(s: &mut State) {
             ),
             posting: false,
             error: None,
+            mention: crate::state::MentionState::default(),
         });
     }
 }

@@ -18,7 +18,8 @@ use crate::az::{Az, normalize_org};
 use crate::az_rest::AuthMethod;
 use crate::backend::Backend;
 use crate::comments::{
-    CommentSide, PrThread, ThreadIndex, ThreadStatus, ThreadTarget, normalize_path,
+    CommentSide, PrThread, PrThreadFilter, ThreadIndex, ThreadStatus, ThreadTarget, mention_token,
+    normalize_path, thread_matches_filter,
 };
 use crate::db::{CacheStats, Store};
 use crate::deep_links::ConfigState;
@@ -1260,6 +1261,7 @@ pub struct MergeForm {
 #[derive(Clone, Debug)]
 pub enum PrActionKind {
     Abandon,
+    Reactivate,
     AutoComplete {
         strategy: MergeStrategy,
         delete_source_branch: bool,
@@ -1286,6 +1288,7 @@ pub struct PrActionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrActionOutcome {
     Abandoned,
+    Reactivated,
     AutoCompleteSet,
     AutoCompleteCancelled,
     DraftSet,
@@ -1297,6 +1300,7 @@ impl PrActionOutcome {
     pub fn toast(self) -> &'static str {
         match self {
             PrActionOutcome::Abandoned => "Pull request abandoned",
+            PrActionOutcome::Reactivated => "Pull request reactivated",
             PrActionOutcome::AutoCompleteSet => "Auto-complete set",
             PrActionOutcome::AutoCompleteCancelled => "Auto-complete cancelled",
             PrActionOutcome::DraftSet => "Pull request converted to draft",
@@ -1577,6 +1581,7 @@ pub enum JiraTitleAction {
 
 enum PrActionRequest {
     Abandon,
+    Reactivate,
     AutoComplete {
         strategy: MergeStrategy,
         delete_source_branch: bool,
@@ -1918,6 +1923,51 @@ pub struct ThreadReply {
     pub parent_body: Option<String>,
 }
 
+/// Where a comment mutation is rendered. The detail and diff surfaces keep independent editors but
+/// share the request/result path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentSurface {
+    Detail,
+    Diff,
+}
+
+/// The inline editor under one comment card. `delete` marks the confirmation variant, which keeps
+/// no text. `request` makes a stale worker reply harmless.
+#[derive(Clone, Debug)]
+pub struct CommentEditState {
+    pub thread_id: i64,
+    pub comment_id: i64,
+    pub text: TextEdit,
+    pub delete: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub request: u64,
+}
+
+/// The inline `@mention` list attached to a composer. `due` is the debounce deadline poll uses;
+/// nothing searches during render.
+#[derive(Clone, Debug, Default)]
+pub struct MentionState {
+    pub open: bool,
+    /// Byte offset of the `@`.
+    pub start: usize,
+    /// Byte offset of the caret after the token.
+    pub end: usize,
+    pub query: String,
+    pub results: Vec<IdentityRef>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selected: usize,
+    pub request: u64,
+    pub due: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MentionSurface {
+    Detail,
+    Diff,
+}
+
 /// The explicit comment composer. A draft only exists after the user asks to comment on a line,
 /// a file or the pull request; selecting a line never posts anything by itself.
 #[derive(Clone, Debug)]
@@ -1928,6 +1978,8 @@ pub struct CommentComposer {
     pub text: TextEdit,
     pub posting: bool,
     pub error: Option<String>,
+    /// Inline `@mention` autocomplete driven by `poll`, never by render.
+    pub mention: MentionState,
 }
 
 impl CommentComposer {
@@ -1938,6 +1990,7 @@ impl CommentComposer {
             text: TextEdit::default(),
             posting: false,
             error: None,
+            mention: MentionState::default(),
         }
     }
 
@@ -1973,6 +2026,7 @@ fn thread_reply_target(thread: &PrThread) -> ThreadTarget {
             path: anchor.path,
             side: anchor.side,
             line: anchor.line,
+            end_line: anchor.end_line,
         }
     } else if let Some(path) = thread.path() {
         ThreadTarget::File { path }
@@ -2006,6 +2060,33 @@ fn excerpt(text: &str, limit: usize) -> String {
     }
 }
 
+/// Apply an edit/delete worker result to one inline editor. A request mismatch is stale and
+/// leaves the editor untouched; `Some(true)` reports success, `Some(false)` a kept failure.
+fn apply_comment_edit_result(
+    slot: &mut Option<CommentEditState>,
+    thread_id: i64,
+    comment_id: i64,
+    request: u64,
+    result: &Result<(), String>,
+) -> Option<bool> {
+    let editor = slot.as_mut().filter(|editor| {
+        editor.thread_id == thread_id
+            && editor.comment_id == comment_id
+            && editor.request == request
+    })?;
+    editor.busy = false;
+    match result {
+        Ok(()) => {
+            *slot = None;
+            Some(true)
+        }
+        Err(error) => {
+            editor.error = Some(error.clone());
+            Some(false)
+        }
+    }
+}
+
 /// The pull-request detail's comment surface. The diff keeps its own copy for inline placement,
 /// but both read the same cache and in-flight request, so opening the diff after the detail does
 /// not fetch the same threads twice.
@@ -2020,6 +2101,10 @@ pub struct PrComments {
     pub composer: Option<CommentComposer>,
     pub thread_busy: Option<i64>,
     pub thread_error: Option<(i64, String)>,
+    /// The inline editor or delete confirmation for one of the signed-in user's own comments.
+    pub comment_edit: Option<CommentEditState>,
+    /// The signed-in identity captured when this surface loaded; `None` hides own-comment actions.
+    pub me_unique: Option<String>,
 }
 
 /// The repository Overview's bounded, read-only README result. It is loaded by an explicit
@@ -2175,6 +2260,12 @@ pub struct DiffView {
     pub thread_busy: Option<i64>,
     /// The last status-update failure, shown on its thread card until a retry or refresh.
     pub thread_error: Option<(i64, String)>,
+    /// The inline editor or delete confirmation for one of the signed-in user's own comments.
+    pub comment_edit: Option<CommentEditState>,
+    /// The signed-in identity captured when the view opened; `None` hides own-comment actions.
+    pub me_unique: Option<String>,
+    /// Active All / Unresolved / Mine inline-thread filter.
+    pub thread_filter: PrThreadFilter,
     /// The line the user last selected, highlighted in the diff.
     pub selected_line: Option<DiffLineSelection>,
     /// An explicit draft. Nothing is sent until [`State::submit_diff_comment`] runs.
@@ -2474,6 +2565,38 @@ impl DiffView {
     /// All threads attached to a file, including file-level threads.
     pub fn file_threads(&self, path: &str) -> &[PrThread] {
         self.threads.file_threads(path)
+    }
+
+    /// The line draft's range while a new line composer is open, for gutter highlighting.
+    pub fn draft_line_range(&self) -> Option<(CommentSide, u32, u32)> {
+        let composer = self.composer.as_ref()?;
+        if composer.reply.is_some() {
+            return None;
+        }
+        match &composer.target {
+            ThreadTarget::Line {
+                side,
+                line,
+                end_line,
+                ..
+            } => {
+                let end = (*end_line).max(*line);
+                Some((*side, *line, end))
+            }
+            _ => None,
+        }
+    }
+
+    /// Threads on a file that pass the active filter. Automatic system activity is hidden because
+    /// the diff has no show-system toggle; the Overview toggle stays independent.
+    pub fn visible_file_threads(&self, path: &str) -> Vec<&PrThread> {
+        self.threads
+            .file_threads(path)
+            .iter()
+            .filter(|thread| {
+                thread_matches_filter(thread, self.thread_filter, self.me_unique.as_deref(), false)
+            })
+            .collect()
     }
 
     pub fn file_comment_count(&self, path: &str) -> usize {
@@ -2880,6 +3003,21 @@ pub enum Msg {
         thread_id: i64,
         status: ThreadStatus,
         result: Result<(), String>,
+    },
+    CommentChanged {
+        key: String,
+        request: u64,
+        thread_id: i64,
+        comment_id: i64,
+        deleted: bool,
+        result: Result<(), String>,
+    },
+    MentionResults {
+        key: String,
+        surface: MentionSurface,
+        request: u64,
+        query: String,
+        result: Result<Vec<IdentityRef>, String>,
     },
     Voted {
         key: String,
@@ -3370,6 +3508,8 @@ pub struct State {
     pub pr_comments: Option<PrComments>,
     /// Automatic Azure DevOps activity threads are hidden in the PR Overview by default.
     pub pr_comments_show_system: bool,
+    /// All / Unresolved / Mine filter for the Overview comment threads.
+    pub pr_thread_filter: PrThreadFilter,
     /// Active tab in the opened pull-request shell.
     pub pr_tab: PrTab,
     /// Lazy, read-only commit and update history for the selected PR.
@@ -3973,6 +4113,7 @@ impl State {
             diff_stats: HashMap::new(),
             pr_comments: None,
             pr_comments_show_system: false,
+            pr_thread_filter: PrThreadFilter::All,
             pr_tab: PrTab::Overview,
             pr_commits: None,
             pr_updates: None,
@@ -8089,6 +8230,7 @@ impl State {
         let loading_files = cached.is_none();
         // Every newly opened or reopened diff starts from the remembered global defaults.
         let defaults = self.diff_defaults;
+        let me_unique = self.signed_in_unique_name().map(str::to_string);
         self.diff_view = Some(DiffView {
             key: key.clone(),
             pr: pr.clone(),
@@ -8097,6 +8239,7 @@ impl State {
             content_mode: defaults.content_mode,
             diff_layout: defaults.layout,
             ignore_whitespace: defaults.ignore_whitespace,
+            me_unique,
             ..DiffView::default()
         });
         if cached.is_none()
@@ -8276,17 +8419,22 @@ impl State {
     /// without a second fetch.
     pub fn load_pr_comments(&mut self, pr: &PullRequest, force: bool) {
         let key = pr.key();
+        let me_unique = self.signed_in_unique_name().map(str::to_string);
         if self
             .pr_comments
             .as_ref()
             .is_none_or(|comments| comments.key != key)
         {
+            self.pr_thread_filter = PrThreadFilter::All;
             self.pr_comments = Some(PrComments {
                 key: key.clone(),
                 pr: pr.clone(),
                 loading: true,
+                me_unique,
                 ..PrComments::default()
             });
+        } else if let Some(comments) = self.pr_comments.as_mut() {
+            comments.me_unique = me_unique;
         }
         let cached = self.pr_threads_cache.get(&key).cloned();
         let fresh = cached
@@ -10452,8 +10600,15 @@ impl State {
         else {
             return false;
         };
-        if self.open_diff_composer(ThreadTarget::Line { path, side, line }, None)
-            && let Some(view) = self.diff_view.as_mut()
+        if self.open_diff_composer(
+            ThreadTarget::Line {
+                path,
+                side,
+                line,
+                end_line: line,
+            },
+            None,
+        ) && let Some(view) = self.diff_view.as_mut()
         {
             view.selected_line = Some(DiffLineSelection { side, line });
             return true;
@@ -10784,6 +10939,540 @@ impl State {
         }
     }
 
+    /// The signed-in identity used for own-comment actions and the Mine filter.
+    pub fn signed_in_unique_name(&self) -> Option<&str> {
+        self.env
+            .user
+            .as_ref()
+            .map(|user| user.unique_name.as_str())
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    /// Apply the Overview All / Unresolved / Mine filter. Local UI state only.
+    pub fn set_pr_thread_filter(&mut self, filter: PrThreadFilter) {
+        self.pr_thread_filter = filter;
+    }
+
+    /// Apply the diff All / Unresolved / Mine filter. Local UI state only.
+    pub fn set_diff_thread_filter(&mut self, filter: PrThreadFilter) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.thread_filter = filter;
+        }
+    }
+
+    fn comment_surface_edit_mut(
+        &mut self,
+        surface: CommentSurface,
+    ) -> Option<&mut Option<CommentEditState>> {
+        match surface {
+            CommentSurface::Detail => self.pr_comments.as_mut().map(|c| &mut c.comment_edit),
+            CommentSurface::Diff => self.diff_view.as_mut().map(|view| &mut view.comment_edit),
+        }
+    }
+
+    /// The raw content and ownership of one visible comment on a surface.
+    fn surface_comment(
+        &self,
+        surface: CommentSurface,
+        thread_id: i64,
+        comment_id: i64,
+    ) -> Option<(bool, bool, bool, String)> {
+        let (is_system, thread) = match surface {
+            CommentSurface::Detail => {
+                let thread = self.pr_comments.as_ref()?.threads.thread(thread_id)?;
+                (thread.is_system(), thread)
+            }
+            CommentSurface::Diff => {
+                let thread = self.diff_view.as_ref()?.thread(thread_id)?;
+                (thread.is_system(), thread)
+            }
+        };
+        let comment = thread
+            .comments
+            .iter()
+            .find(|comment| comment.id == comment_id)?;
+        Some((
+            is_system,
+            comment.authored_by(self.signed_in_unique_name()),
+            comment.is_deleted,
+            comment.content.clone().unwrap_or_default(),
+        ))
+    }
+
+    /// Open the inline editor or delete confirmation for one of the signed-in user's own comments.
+    /// Only explicit card actions reach this; render never does.
+    pub fn begin_comment_edit(
+        &mut self,
+        surface: CommentSurface,
+        thread_id: i64,
+        comment_id: i64,
+        delete: bool,
+    ) -> bool {
+        if self
+            .comment_surface_edit_mut(surface)
+            .and_then(|editor| editor.as_ref())
+            .is_some_and(|editor| editor.busy)
+        {
+            return false;
+        }
+        if self.signed_in_unique_name().is_none() {
+            self.toast("Sign in to edit your own comments.", true);
+            return false;
+        }
+        let Some((is_system, own, deleted, content)) =
+            self.surface_comment(surface, thread_id, comment_id)
+        else {
+            self.toast("This comment is no longer available.", true);
+            return false;
+        };
+        if is_system || !own {
+            self.toast("You can only edit your own comments.", true);
+            return false;
+        }
+        if deleted {
+            self.toast("Deleted comments cannot be edited.", true);
+            return false;
+        }
+        if let Some(editor) = self.comment_surface_edit_mut(surface) {
+            *editor = Some(CommentEditState {
+                thread_id,
+                comment_id,
+                text: TextEdit::new(content),
+                delete,
+                busy: false,
+                error: None,
+                request: 0,
+            });
+        }
+        true
+    }
+
+    /// Close the inline editor or delete confirmation. Returns true when one was open.
+    pub fn cancel_comment_edit(&mut self, surface: CommentSurface) -> bool {
+        let Some(editor) = self.comment_surface_edit_mut(surface) else {
+            return false;
+        };
+        if editor.as_ref().is_some_and(|editor| editor.busy) {
+            return false;
+        }
+        editor.take().is_some()
+    }
+
+    /// Send the edit or delete after an explicit Save/Delete press. Validation and the ownership
+    /// check run before any worker starts; `request` makes a late reply inert.
+    pub fn submit_comment_edit(&mut self, surface: CommentSurface) {
+        let backend = self.backend.clone();
+        let (key, pr) = match surface {
+            CommentSurface::Detail => {
+                let Some(comments) = self.pr_comments.as_ref() else {
+                    return;
+                };
+                (comments.key.clone(), comments.pr.clone())
+            }
+            CommentSurface::Diff => {
+                let Some(view) = self.diff_view.as_ref() else {
+                    return;
+                };
+                (view.key.clone(), view.pr.clone())
+            }
+        };
+        let Some((thread_id, comment_id, delete, content)) = ({
+            let editor = self
+                .comment_surface_edit_mut(surface)
+                .and_then(|slot| slot.as_ref());
+            editor.filter(|editor| !editor.busy).map(|editor| {
+                (
+                    editor.thread_id,
+                    editor.comment_id,
+                    editor.delete,
+                    editor.text.text.trim().to_string(),
+                )
+            })
+        }) else {
+            return;
+        };
+        let Some((is_system, own, deleted, _)) =
+            self.surface_comment(surface, thread_id, comment_id)
+        else {
+            if let Some(Some(editor)) = self.comment_surface_edit_mut(surface) {
+                editor.error = Some("This comment is no longer available.".into());
+            }
+            return;
+        };
+        if is_system || !own || deleted {
+            if let Some(Some(editor)) = self.comment_surface_edit_mut(surface) {
+                editor.error = Some("You can only edit your own comments.".into());
+            }
+            return;
+        }
+        if !delete && content.is_empty() {
+            if let Some(Some(editor)) = self.comment_surface_edit_mut(surface) {
+                editor.error = Some("Write a comment before saving.".into());
+            }
+            return;
+        }
+        let Some(backend) = backend else {
+            if let Some(Some(editor)) = self.comment_surface_edit_mut(surface) {
+                editor.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        let request = if let Some(Some(editor)) = self.comment_surface_edit_mut(surface) {
+            editor.busy = true;
+            editor.error = None;
+            editor.request = editor.request.wrapping_add(1).max(1);
+            editor.request
+        } else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-comment-edit".into())
+            .spawn(move || {
+                let result = if delete {
+                    backend.delete_pr_comment(&pr, thread_id, comment_id)
+                } else {
+                    backend.edit_pr_comment(&pr, thread_id, comment_id, &content)
+                }
+                .map_err(|err| err.message());
+                shared.post(Msg::CommentChanged {
+                    key,
+                    request,
+                    thread_id,
+                    comment_id,
+                    deleted: delete,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(Some(editor)) = self.comment_surface_edit_mut(surface)
+        {
+            editor.busy = false;
+            editor.error = Some("Could not start the comment worker.".into());
+        }
+    }
+
+    /// Insert the selected mention result into the active composer. Replacement is plain text with
+    /// one trailing space and leaves the caret after it.
+    pub fn insert_mention(&mut self, surface: MentionSurface, index: usize) -> bool {
+        let composer = match surface {
+            MentionSurface::Detail => self
+                .pr_comments
+                .as_mut()
+                .and_then(|comments| comments.composer.as_mut()),
+            MentionSurface::Diff => self
+                .diff_view
+                .as_mut()
+                .and_then(|view| view.composer.as_mut()),
+        };
+        let Some(composer) = composer else {
+            return false;
+        };
+        if composer.posting || !composer.mention.open {
+            return false;
+        }
+        let mention = &mut composer.mention;
+        let Some(identity) = mention.results.get(index).cloned() else {
+            return false;
+        };
+        let Some(token) = mention_token(&composer.text.text, composer.text.focus) else {
+            mention.open = false;
+            mention.due = None;
+            return false;
+        };
+        if token.start != mention.start || token.end != mention.end || token.query != mention.query
+        {
+            mention.open = false;
+            mention.due = None;
+            return false;
+        }
+        let name = if identity.display_name.trim().is_empty() {
+            identity.unique_name.trim().to_string()
+        } else {
+            identity.display_name.trim().to_string()
+        };
+        if name.is_empty() {
+            return false;
+        }
+        composer.text.set_selection(mention.start, mention.end);
+        composer.text.insert(&format!("@{name} "));
+        mention.open = false;
+        mention.due = None;
+        mention.results.clear();
+        mention.loading = false;
+        mention.error = None;
+        mention.request = mention.request.wrapping_add(1).max(1);
+        true
+    }
+
+    /// Insert the currently highlighted mention result.
+    pub fn insert_selected_mention(&mut self, surface: MentionSurface) -> bool {
+        let index = match surface {
+            MentionSurface::Detail => self
+                .pr_comments
+                .as_ref()
+                .and_then(|comments| comments.composer.as_ref())
+                .map(|composer| composer.mention.selected),
+            MentionSurface::Diff => self
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .map(|composer| composer.mention.selected),
+        };
+        index.is_some_and(|index| self.insert_mention(surface, index))
+    }
+
+    /// Whether the mention list is open for a composer.
+    pub fn mention_open(&self, surface: MentionSurface) -> bool {
+        let composer = match surface {
+            MentionSurface::Detail => self
+                .pr_comments
+                .as_ref()
+                .and_then(|comments| comments.composer.as_ref()),
+            MentionSurface::Diff => self
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref()),
+        };
+        composer.is_some_and(|composer| composer.mention.open)
+    }
+
+    /// Move the mention selection with Up/Down. Returns true when the list handled the key.
+    pub fn move_mention_selection(&mut self, surface: MentionSurface, delta: isize) -> bool {
+        let composer = match surface {
+            MentionSurface::Detail => self
+                .pr_comments
+                .as_mut()
+                .and_then(|comments| comments.composer.as_mut()),
+            MentionSurface::Diff => self
+                .diff_view
+                .as_mut()
+                .and_then(|view| view.composer.as_mut()),
+        };
+        let Some(composer) = composer else {
+            return false;
+        };
+        let mention = &mut composer.mention;
+        if !mention.open || mention.results.is_empty() {
+            return false;
+        }
+        let len = mention.results.len();
+        let current = mention.selected.min(len - 1);
+        mention.selected = if delta < 0 {
+            if current == 0 { len - 1 } else { current - 1 }
+        } else {
+            (current + 1) % len
+        };
+        true
+    }
+
+    /// Close the mention list without touching the composer text.
+    pub fn close_mention(&mut self, surface: MentionSurface) -> bool {
+        let composer = match surface {
+            MentionSurface::Detail => self
+                .pr_comments
+                .as_mut()
+                .and_then(|comments| comments.composer.as_mut()),
+            MentionSurface::Diff => self
+                .diff_view
+                .as_mut()
+                .and_then(|view| view.composer.as_mut()),
+        };
+        let Some(composer) = composer else {
+            return false;
+        };
+        let mention = &mut composer.mention;
+        let was_open = mention.open || mention.due.is_some();
+        mention.open = false;
+        mention.due = None;
+        mention.loading = false;
+        mention.results.clear();
+        mention.error = None;
+        was_open
+    }
+
+    /// Advance the debounced `@mention` search for both composers. Poll-only: render never starts a
+    /// search, and a changed token invalidates an in-flight reply by bumping `request`.
+    fn poll_mentions(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        for surface in [MentionSurface::Detail, MentionSurface::Diff] {
+            changed |= self.poll_mention_surface(surface, now, tx);
+        }
+        changed
+    }
+
+    fn poll_mention_surface(&mut self, surface: MentionSurface, now: f64, tx: &mut Tx) -> bool {
+        const MENTION_DEBOUNCE_SECS: f64 = 0.25;
+        let mut changed = false;
+        let mut start: Option<(String, String, u64, String)> = None;
+        let mut wake: Option<f64> = None;
+        {
+            let (key, org_url, composer) = match surface {
+                MentionSurface::Detail => {
+                    let Some(comments) = self.pr_comments.as_mut() else {
+                        return false;
+                    };
+                    (
+                        comments.key.clone(),
+                        comments.pr.org_url.clone(),
+                        comments.composer.as_mut(),
+                    )
+                }
+                MentionSurface::Diff => {
+                    let Some(view) = self.diff_view.as_mut() else {
+                        return false;
+                    };
+                    (
+                        view.key.clone(),
+                        view.pr.org_url.clone(),
+                        view.composer.as_mut(),
+                    )
+                }
+            };
+            let Some(composer) = composer else {
+                return false;
+            };
+            let token = mention_token(&composer.text.text, composer.text.focus);
+            let mention = &mut composer.mention;
+            match token {
+                None => {
+                    if mention.open || mention.due.is_some() || !mention.results.is_empty() {
+                        mention.open = false;
+                        mention.due = None;
+                        mention.loading = false;
+                        mention.results.clear();
+                        mention.error = None;
+                        mention.request = mention.request.wrapping_add(1).max(1);
+                        changed = true;
+                    }
+                }
+                Some(token) => {
+                    let same = mention.open
+                        && mention.start == token.start
+                        && mention.end == token.end
+                        && mention.query == token.query;
+                    if !same {
+                        mention.open = true;
+                        mention.start = token.start;
+                        mention.end = token.end;
+                        mention.query = token.query.clone();
+                        mention.results.clear();
+                        mention.loading = false;
+                        mention.error = None;
+                        mention.selected = 0;
+                        mention.request = mention.request.wrapping_add(1).max(1);
+                        mention.due = Some(now + MENTION_DEBOUNCE_SECS);
+                        changed = true;
+                    }
+                    if mention.open && mention.due.is_some_and(|due| now >= due) {
+                        mention.due = None;
+                        mention.loading = true;
+                        mention.error = None;
+                        mention.request = mention.request.wrapping_add(1).max(1);
+                        start = Some((key, org_url, mention.request, token.query.clone()));
+                    } else if let Some(due) = mention.due {
+                        wake = Some(due);
+                    }
+                }
+            }
+        }
+        if let Some(due) = wake {
+            tx.wake_at(due);
+        }
+        if let Some((key, org_url, request, query)) = start {
+            let Some(backend) = self.backend.clone() else {
+                if let Some(composer) = self.mention_composer_mut(surface) {
+                    composer.mention.loading = false;
+                    composer.mention.error = Some("No Azure DevOps provider is available.".into());
+                }
+                return true;
+            };
+            let shared = Arc::clone(&self.shared);
+            let spawned = thread::Builder::new()
+                .name("devbridge-pr-mention-search".into())
+                .spawn(move || {
+                    let result = backend
+                        .search_identities(&org_url, &query)
+                        .map_err(|err| err.message());
+                    shared.post(Msg::MentionResults {
+                        key,
+                        surface,
+                        request,
+                        query,
+                        result,
+                    });
+                });
+            if spawned.is_err()
+                && let Some(composer) = self.mention_composer_mut(surface)
+            {
+                composer.mention.loading = false;
+                composer.mention.error = Some("Could not start the mention search worker.".into());
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn mention_composer_mut(&mut self, surface: MentionSurface) -> Option<&mut CommentComposer> {
+        match surface {
+            MentionSurface::Detail => self
+                .pr_comments
+                .as_mut()
+                .and_then(|comments| comments.composer.as_mut()),
+            MentionSurface::Diff => self
+                .diff_view
+                .as_mut()
+                .and_then(|view| view.composer.as_mut()),
+        }
+    }
+
+    /// Shift-click in the gutter: extend the open line draft on the same file and side, or start a
+    /// single-line draft when there is none.
+    pub fn extend_diff_line_comment(&mut self, side: CommentSide, line: u32) -> bool {
+        let Some(path) = self
+            .diff_view
+            .as_ref()
+            .and_then(DiffView::selected_change)
+            .map(|change| change.display_path().to_string())
+        else {
+            return false;
+        };
+        let existing = self
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .filter(|composer| !composer.posting && composer.reply.is_none())
+            .and_then(|composer| match &composer.target {
+                ThreadTarget::Line {
+                    path: target_path,
+                    side: target_side,
+                    line: start,
+                    end_line,
+                } if *target_side == side && target_path.trim_start_matches('/') == path => {
+                    Some((*start, (*end_line).max(*start)))
+                }
+                _ => None,
+            });
+        let Some((start, end)) = existing else {
+            return self.start_diff_line_comment(side, line);
+        };
+        let start = start.min(line);
+        let end = end.max(line);
+        if let Some(view) = self.diff_view.as_mut()
+            && let Some(composer) = view.composer.as_mut()
+        {
+            composer.target = ThreadTarget::Line {
+                path,
+                side,
+                line: start,
+                end_line: end,
+            };
+            view.selected_line = Some(DiffLineSelection { side, line: start });
+            return true;
+        }
+        false
+    }
+
     /// Cancel the draft. Returns true when a composer or line selection was cleared, so Escape
     /// can close the viewer only on the second press.
     pub fn cancel_diff_comment(&mut self) -> bool {
@@ -11111,7 +11800,7 @@ impl State {
 
     /// Open the compact review-action menu. Only active PRs have votes to cast.
     pub fn open_pr_action_menu(&mut self, pr: &PullRequest) {
-        if !pr.is_active() || self.pr_vote_busy.is_some() {
+        if (!pr.is_active() && !pr.is_abandoned()) || self.pr_vote_busy.is_some() {
             return;
         }
         self.pr_action_menu = Some(pr.clone());
@@ -11648,7 +12337,13 @@ impl State {
     /// Open one explicit PR management confirmation or form. The menu is closed first so the
     /// header never grows and only one write surface is active.
     pub fn open_pr_action(&mut self, pr: &PullRequest, kind: PrActionKind) {
-        if !pr.is_active() {
+        let reactivate = matches!(kind, PrActionKind::Reactivate);
+        if reactivate {
+            if !pr.is_abandoned() {
+                self.toast("Only abandoned pull requests can be reactivated.", true);
+                return;
+            }
+        } else if !pr.is_active() {
             self.toast("Only active pull requests can be changed.", true);
             return;
         }
@@ -11710,6 +12405,7 @@ impl State {
         let key = pr.key();
         let (request, outcome) = match &action.kind {
             PrActionKind::Abandon => (PrActionRequest::Abandon, PrActionOutcome::Abandoned),
+            PrActionKind::Reactivate => (PrActionRequest::Reactivate, PrActionOutcome::Reactivated),
             PrActionKind::AutoComplete {
                 strategy,
                 delete_source_branch,
@@ -11768,6 +12464,7 @@ impl State {
             .spawn(move || {
                 let result = match request {
                     PrActionRequest::Abandon => backend.abandon_pull_request(&pr),
+                    PrActionRequest::Reactivate => backend.reactivate_pull_request(&pr),
                     PrActionRequest::AutoComplete {
                         strategy,
                         delete_source_branch,
@@ -14913,6 +15610,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_thread_filter = PrThreadFilter::All;
         // Opening the detail is the moment the user has actually seen this revision.
         self.mark_pr_seen(pr);
         self.open_pr_detail(pr);
@@ -17186,6 +17884,96 @@ impl State {
                 }
                 true
             }
+            Msg::CommentChanged {
+                key,
+                request,
+                thread_id,
+                comment_id,
+                deleted,
+                result,
+            } => {
+                let mut applied = false;
+                if let Some(comments) = self.pr_comments.as_mut().filter(|c| c.key == key)
+                    && apply_comment_edit_result(
+                        &mut comments.comment_edit,
+                        thread_id,
+                        comment_id,
+                        request,
+                        &result,
+                    )
+                    .is_some()
+                {
+                    applied = true;
+                }
+                if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key)
+                    && apply_comment_edit_result(
+                        &mut view.comment_edit,
+                        thread_id,
+                        comment_id,
+                        request,
+                        &result,
+                    )
+                    .is_some()
+                {
+                    applied = true;
+                }
+                if !applied {
+                    return true;
+                }
+                match result {
+                    Ok(()) => {
+                        self.toast(
+                            if deleted {
+                                "Comment deleted"
+                            } else {
+                                "Comment updated"
+                            },
+                            false,
+                        );
+                        self.reload_comments_for_key(&key);
+                    }
+                    Err(err) => self.toast(err, true),
+                }
+                true
+            }
+            Msg::MentionResults {
+                key,
+                surface,
+                request,
+                query,
+                result,
+            } => {
+                let composer = match surface {
+                    MentionSurface::Detail => self
+                        .pr_comments
+                        .as_mut()
+                        .filter(|comments| comments.key == key)
+                        .and_then(|comments| comments.composer.as_mut()),
+                    MentionSurface::Diff => self
+                        .diff_view
+                        .as_mut()
+                        .filter(|view| view.key == key)
+                        .and_then(|view| view.composer.as_mut()),
+                };
+                let Some(composer) = composer else {
+                    return true;
+                };
+                let mention = &mut composer.mention;
+                if mention.request != request || !mention.open || mention.query != query {
+                    return true;
+                }
+                mention.loading = false;
+                match result {
+                    Ok(mut identities) => {
+                        identities.truncate(6);
+                        mention.results = identities;
+                        mention.selected = 0;
+                        mention.error = None;
+                    }
+                    Err(error) => mention.error = Some(error),
+                }
+                true
+            }
             Msg::Voted { key, vote, result } => {
                 if self.pr_vote_busy.as_deref() == Some(key.as_str()) {
                     self.pr_vote_busy = None;
@@ -18070,6 +18858,8 @@ impl State {
                 tx.wake_at(due);
             }
         }
+
+        changed |= self.poll_mentions(now, tx);
 
         if !self.scheme_applied {
             tx.set_color_scheme(self.theme.scheme());
@@ -22575,7 +23365,8 @@ parameters:
             ThreadTarget::Line {
                 path: "src/Foo.cs".into(),
                 side: CommentSide::Right,
-                line: 12
+                line: 12,
+                end_line: 12,
             }
         );
         let reply = composer.reply.as_ref().expect("reply context");
@@ -25831,5 +26622,437 @@ parameters:
         let branches = state.repo_branch_list(&repo).expect("branch list");
         assert!(branches.stats.contains_key("main"));
         assert!(!branches.stats_in_flight.contains("main"));
+    }
+
+    fn sign_in_as_alex(state: &mut State) {
+        state.env.user = Some(Me {
+            display_name: "Alex Morgan".into(),
+            unique_name: "alex@contoso.com".into(),
+        });
+    }
+
+    fn own_thread(id: i64) -> PrThread {
+        let mut thread = test_thread(id, Some("/src/Foo.cs"), CommentSide::Right, 30);
+        thread.comments = vec![PrThreadComment {
+            id: id * 10 + 1,
+            parent_comment_id: Some(0),
+            author: Some(PrThreadAuthor {
+                display_name: Some("Alex Morgan".into()),
+                unique_name: Some("alex@contoso.com".into()),
+            }),
+            content: Some("Original wording".into()),
+            ..PrThreadComment::default()
+        }];
+        thread
+    }
+
+    #[test]
+    fn reactivate_is_offered_only_for_abandoned_pull_requests() {
+        let mut state = State::init();
+        state.backend = None;
+        let mut abandoned = diff_pr();
+        abandoned.status = "abandoned".into();
+        let mut completed = diff_pr();
+        completed.status = "completed".into();
+        let active = diff_pr();
+        state.pr_action = None;
+
+        state.open_pr_action(&abandoned, PrActionKind::Reactivate);
+        assert!(state.pr_action.is_some(), "abandoned PRs can reactivate");
+        if let Some(action) = state.pr_action.as_mut() {
+            action.busy = true;
+        }
+        state.submit_pr_action();
+        assert!(
+            state.pr_action.as_ref().is_some_and(|action| action.busy),
+            "a busy action is not submitted twice"
+        );
+        assert!(state.shared.drain().is_empty());
+        if let Some(action) = state.pr_action.as_mut() {
+            action.busy = false;
+        }
+        state.submit_pr_action();
+        assert!(
+            state
+                .pr_action
+                .as_ref()
+                .and_then(|action| action.error.as_deref())
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+
+        state.pr_action = None;
+        state.open_pr_action(&completed, PrActionKind::Reactivate);
+        assert!(
+            state.pr_action.is_none(),
+            "completed pull requests stay immutable"
+        );
+        state.open_pr_action(&active, PrActionKind::Reactivate);
+        assert!(state.pr_action.is_none(), "active PRs are not abandoned");
+
+        state.open_pr_action(&abandoned, PrActionKind::Abandon);
+        assert!(
+            state.pr_action.is_none(),
+            "abandoning requires an active pull request"
+        );
+    }
+
+    #[test]
+    fn reactivate_success_updates_the_cached_pull_request() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = None;
+        let mut pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .next()
+            .cloned()
+            .expect("fixture PR");
+        pr.status = "abandoned".into();
+        state.selected_pr = Some(pr.key());
+        state.open_pr_action(&pr, PrActionKind::Reactivate);
+        if let Some(action) = state.pr_action.as_mut() {
+            action.request = 9;
+            action.busy = true;
+        }
+        let mut active = pr.clone();
+        active.status = "active".into();
+        active.closed = None;
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 9,
+            outcome: PrActionOutcome::Reactivated,
+            result: Ok(active),
+        }));
+        assert!(state.pr_action.is_none());
+        assert_eq!(
+            state.selected_pr_ref().map(|pr| pr.status.as_str()),
+            Some("active")
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Pull request reactivated")
+        );
+    }
+
+    #[test]
+    fn comment_edits_only_open_for_own_visible_comments() {
+        let mut state = State::init();
+        sign_in_as_alex(&mut state);
+        state.backend = None;
+        let pr = diff_pr();
+        state.diff_view = Some(diff_view(&pr));
+        if let Some(view) = state.diff_view.as_mut() {
+            view.threads = ThreadIndex::from_threads(vec![reply_thread(55), own_thread(56)]);
+            view.me_unique = Some("alex@contoso.com".into());
+        }
+
+        assert!(
+            !state.begin_comment_edit(CommentSurface::Diff, 55, 551, false),
+            "another author's comment offers no editor"
+        );
+        assert!(state.diff_view.as_ref().unwrap().comment_edit.is_none());
+
+        assert!(state.begin_comment_edit(CommentSurface::Diff, 56, 561, false));
+        let editor = state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.comment_edit.as_ref())
+            .expect("own editor");
+        assert_eq!(editor.text.text, "Original wording");
+        assert!(!editor.delete);
+
+        state.submit_comment_edit(CommentSurface::Diff);
+        let editor = state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.comment_edit.as_ref())
+            .expect("editor stays open on local failure");
+        assert_eq!(
+            editor.error.as_deref(),
+            Some("No Azure DevOps provider is available.")
+        );
+        assert!(!editor.busy);
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn comment_edit_and_delete_results_apply_once_and_ignore_stale_requests() {
+        let mut state = State::init();
+        sign_in_as_alex(&mut state);
+        state.backend = None;
+        let pr = diff_pr();
+        let key = pr.key();
+        state.diff_view = Some(diff_view(&pr));
+        if let Some(view) = state.diff_view.as_mut() {
+            view.threads = ThreadIndex::from_threads(vec![own_thread(56)]);
+            view.me_unique = Some("alex@contoso.com".into());
+        }
+        state.pr_threads_cache.insert(
+            key.clone(),
+            CachedThreads {
+                fetched_at: Instant::now(),
+                threads: vec![own_thread(56)],
+            },
+        );
+        assert!(state.begin_comment_edit(CommentSurface::Diff, 56, 561, true));
+        if let Some(editor) = state
+            .diff_view
+            .as_mut()
+            .and_then(|view| view.comment_edit.as_mut())
+        {
+            editor.busy = true;
+            editor.request = 4;
+        }
+
+        assert!(state.apply(Msg::CommentChanged {
+            key: key.clone(),
+            request: 3,
+            thread_id: 56,
+            comment_id: 561,
+            deleted: true,
+            result: Ok(()),
+        }));
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.comment_edit.as_ref())
+                .is_some_and(|editor| editor.busy),
+            "a stale reply leaves the editor untouched"
+        );
+
+        assert!(state.apply(Msg::CommentChanged {
+            key: key.clone(),
+            request: 4,
+            thread_id: 56,
+            comment_id: 561,
+            deleted: true,
+            result: Ok(()),
+        }));
+        assert!(state.diff_view.as_ref().unwrap().comment_edit.is_none());
+        assert!(!state.pr_threads_cache.contains_key(&key));
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Comment deleted")
+        );
+    }
+
+    #[test]
+    fn shift_click_extends_and_collapses_the_line_range_draft() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        state.diff_view = Some(diff_view(&pr));
+
+        assert!(state.start_diff_line_comment(CommentSide::Right, 86));
+        assert!(state.extend_diff_line_comment(CommentSide::Right, 90));
+        let target = state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .map(|composer| composer.target.clone())
+            .expect("range draft");
+        assert_eq!(
+            target,
+            ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Right,
+                line: 86,
+                end_line: 90,
+            }
+        );
+        assert_eq!(target.scope_label(), "Lines 86–90 · Foo.cs");
+
+        assert!(state.extend_diff_line_comment(CommentSide::Right, 80));
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.draft_line_range()),
+            Some((CommentSide::Right, 80, 90)),
+            "the range uses min/max of the clicked lines"
+        );
+
+        assert!(
+            state.extend_diff_line_comment(CommentSide::Left, 87),
+            "a different side starts a fresh single-line draft"
+        );
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.draft_line_range()),
+            Some((CommentSide::Left, 87, 87))
+        );
+
+        assert!(state.cancel_diff_comment());
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.draft_line_range().is_none() && view.composer.is_none())
+        );
+        assert!(state.extend_diff_line_comment(CommentSide::Right, 88));
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.draft_line_range()),
+            Some((CommentSide::Right, 88, 88)),
+            "shift-click with no draft starts a single line"
+        );
+    }
+
+    #[test]
+    fn mention_insertion_replaces_the_token_with_plain_text_and_a_space() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        state.diff_view = Some(diff_view(&pr));
+        assert!(state.start_diff_line_comment(CommentSide::Right, 86));
+        if let Some(composer) = state
+            .diff_view
+            .as_mut()
+            .and_then(|view| view.composer.as_mut())
+        {
+            composer.text = TextEdit::new("Hi @pri");
+            composer.mention.open = true;
+            composer.mention.start = 3;
+            composer.mention.end = 7;
+            composer.mention.query = "pri".into();
+            composer.mention.results = vec![IdentityRef {
+                id: "id-1".into(),
+                display_name: "Priya Raman".into(),
+                unique_name: "priya@contoso.com".into(),
+            }];
+        }
+        assert!(state.insert_selected_mention(MentionSurface::Diff));
+        let composer = state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .expect("composer");
+        assert_eq!(composer.text.text, "Hi @Priya Raman ");
+        assert_eq!(composer.text.focus, composer.text.text.len());
+        assert!(!composer.mention.open);
+        assert!(composer.mention.results.is_empty());
+    }
+
+    #[test]
+    fn mention_edits_debounce_and_stale_results_are_ignored() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        state.diff_view = Some(diff_view(&pr));
+        assert!(state.start_diff_line_comment(CommentSide::Right, 86));
+        if let Some(composer) = state
+            .diff_view
+            .as_mut()
+            .and_then(|view| view.composer.as_mut())
+        {
+            composer.text = TextEdit::new("Hi @pri");
+            composer.text.set_caret(7);
+        }
+        let mut tx = Tx::default();
+        assert!(state.poll(0.0, &mut tx));
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .is_some_and(|composer| composer.mention.due.is_some()),
+            "typing schedules the debounce but does not search"
+        );
+        assert!(state.shared.drain().is_empty(), "no request from render");
+
+        let request = state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .map(|composer| composer.mention.request)
+            .unwrap_or_default();
+        assert!(state.apply(Msg::MentionResults {
+            key: pr.key(),
+            surface: MentionSurface::Diff,
+            request: request.wrapping_sub(1),
+            query: "pri".into(),
+            result: Ok(vec![IdentityRef {
+                id: "id-1".into(),
+                display_name: "Priya Raman".into(),
+                unique_name: "priya@contoso.com".into(),
+            }]),
+        }));
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .is_some_and(|composer| composer.mention.results.is_empty()),
+            "a stale reply never fills the list"
+        );
+
+        let mut tx = Tx::default();
+        state.poll(0.4, &mut tx);
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .is_some_and(|composer| composer
+                    .mention
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("No Azure DevOps provider"))),
+            "the debounce fires after the pause"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        if let Some(composer) = state
+            .diff_view
+            .as_mut()
+            .and_then(|view| view.composer.as_mut())
+        {
+            composer.text = TextEdit::new("no token");
+            composer.text.set_caret(8);
+        }
+        let mut tx = Tx::default();
+        state.poll(0.5, &mut tx);
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .is_some_and(|composer| !composer.mention.open && composer.mention.due.is_none())
+        );
+    }
+
+    #[test]
+    fn changing_the_pull_request_resets_the_thread_filter() {
+        let mut state = State::init();
+        state.backend = None;
+        let mut first = diff_pr();
+        first.status = "active".into();
+        state.load_pr_comments(&first, false);
+        state.pr_thread_filter = PrThreadFilter::Unresolved;
+
+        let mut second = first.clone();
+        second.id = 99;
+        state.load_pr_comments(&second, false);
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::All);
+        assert_eq!(
+            state.diff_view.as_ref().map(|view| view.thread_filter),
+            None
+        );
+        state.open_diff_view(&second);
+        assert_eq!(
+            state.diff_view.as_ref().map(|view| view.thread_filter),
+            Some(PrThreadFilter::All)
+        );
     }
 }

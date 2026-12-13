@@ -37,7 +37,10 @@ use crate::explorer::{
 use crate::find::{FindAnchor, FindHit, FindHits};
 use crate::icons;
 use crate::model::relative_time;
-use crate::state::{DiffContentMode, DiffLayout, DiffLineSelection, DiffListMode, DiffView, State};
+use crate::state::{
+    CommentSurface, DiffContentMode, DiffLayout, DiffLineSelection, DiffListMode, DiffView,
+    MentionSurface, State,
+};
 
 /// Inline thread cards are capped per file; a heavily reviewed file offers "Show all" instead of
 /// turning the diff into an unbounded wall of comments.
@@ -1159,12 +1162,12 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
         .ignore_whitespace
         .then(|| ignore_whitespace_lines(&diff.lines));
     let display_lines: &[DiffLine] = ignored.as_deref().unwrap_or(diff.lines.as_slice());
-    let threads: &[PrThread] = if view.comments_hidden {
-        &[]
+    let threads: Vec<&PrThread> = if view.comments_hidden {
+        Vec::new()
     } else {
-        view.file_threads(&path)
+        view.visible_file_threads(&path)
     };
-    let inline = inline_layout(threads, display_lines);
+    let inline = inline_layout(&threads, display_lines);
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
     if let Some(note) = &diff.note {
         body = body.child(
@@ -1367,7 +1370,7 @@ fn file_header(
     if compact {
         header = header.child(files_toggle(k));
     }
-    let header = header
+    header = header
         .child(
             text(change.display_path())
                 .font(k.ty.mono)
@@ -1437,7 +1440,24 @@ fn file_header(
                 .on_press(|s: &mut State| s.toggle_diff_comments())
                 .build(k)
                 .key("diff-comments-toggle"),
-        )
+        );
+    if !view.comments_hidden {
+        let path = change.display_path();
+        let counts = crate::comments::thread_filter_counts(
+            view.file_threads(path).iter(),
+            view.me_unique.as_deref(),
+            false,
+        );
+        header = header.child(super::prs::pr_thread_filter_control(
+            k,
+            counts,
+            view.thread_filter,
+            "diff-thread-filter-",
+            true,
+            |s: &mut State, filter| s.set_diff_thread_filter(filter),
+        ));
+    }
+    let header = header
         .child(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::GhostMuted)
@@ -1592,14 +1612,11 @@ fn whole_file_unified_body(
     let mut threads_by_line: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
     let mut inline_total = 0usize;
     if !view.comments_hidden {
-        for thread in view.file_threads(path) {
-            if let Some((thread_side, start, end)) = thread.anchor_range()
+        for thread in view.visible_file_threads(path) {
+            if let Some((thread_side, start, _)) = thread.anchor_range()
                 && thread_side == comment_side
             {
-                threads_by_line
-                    .entry(end.max(start))
-                    .or_default()
-                    .push(thread);
+                threads_by_line.entry(start).or_default().push(thread);
                 inline_total += 1;
             }
         }
@@ -1951,11 +1968,11 @@ fn whole_file_split_side<'a>(
     let mut threads: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
     let mut threads_total = 0usize;
     if !view.comments_hidden {
-        for thread in view.file_threads(path) {
-            if let Some((thread_side, start, end)) = thread.anchor_range()
+        for thread in view.visible_file_threads(path) {
+            if let Some((thread_side, start, _)) = thread.anchor_range()
                 && thread_side == comment_side
             {
-                threads.entry(end.max(start)).or_default().push(thread);
+                threads.entry(start).or_default().push(thread);
                 threads_total += 1;
             }
         }
@@ -3056,6 +3073,14 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                 .gap(6.0)
                 .center_y()
                 .child(badge(k, thread.status_label(), tone))
+                .child(match thread.anchor() {
+                    Some(anchor) if anchor.end_line > anchor.line => badge(
+                        k,
+                        format!("Lines {}–{}", anchor.line, anchor.end_line),
+                        Tone::Info,
+                    ),
+                    _ => el(),
+                })
                 .child(el().grow(1.0))
                 .child(
                     text(
@@ -3103,43 +3128,202 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
             .key(format!("diff-thread-collapsed-{}", thread.id)),
         );
     }
+    let editor = view.comment_edit.as_ref();
     for comment in &thread.comments {
         let body = comment.body();
-        card = card.child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(2.0)
+        let own = !thread.is_system()
+            && !comment.is_deleted
+            && comment.authored_by(view.me_unique.as_deref());
+        let active_editor = editor.filter(|editor| editor.comment_id == comment.id);
+        let mut meta = row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .child(avatar(k, comment.author_initials(), 18.0, tone))
+            .child(
+                text(comment.author_name())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
+            )
+            .child(el().grow(1.0));
+        if own && editor.is_none() {
+            let thread_id = thread.id;
+            let comment_id = comment.id;
+            meta = meta
                 .child(
-                    row()
-                        .w_full()
-                        .gap(5.0)
-                        .center_y()
-                        .child(avatar(k, comment.author_initials(), 18.0, tone))
-                        .child(
-                            text(comment.author_name())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .truncate(),
-                        )
-                        .child(el().grow(1.0))
-                        .child(
-                            text(
-                                comment
-                                    .published_date()
-                                    .map(relative_time)
-                                    .unwrap_or_else(|| "—".into()),
-                            )
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
-                        ),
+                    text_action(k, "Edit", k.c.text_muted, move |s: &mut State| {
+                        s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, false);
+                    })
+                    .key(format!("diff-comment-edit-{}-{}", thread.id, comment.id))
+                    .help("Edit your comment"),
                 )
-                .child(super::prs::comment_markdown(
-                    k,
-                    body,
-                    format!("diff-comment-body-{}-{}", thread.id, comment.id),
-                )),
+                .child(
+                    text_action(k, "Delete", k.c.danger.fg, move |s: &mut State| {
+                        s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, true);
+                    })
+                    .key(format!("diff-comment-delete-{}-{}", thread.id, comment.id))
+                    .help("Delete your comment"),
+                );
+        }
+        meta = meta.child(
+            text(
+                comment
+                    .published_date()
+                    .map(relative_time)
+                    .unwrap_or_else(|| "—".into()),
+            )
+            .font(k.ty.small)
+            .color(k.c.text_faint),
         );
+        let mut comment_body = col().w_full().min_w(0.0).gap(2.0).child(meta);
+        if let Some(editor) = active_editor {
+            if editor.delete {
+                let busy = editor.busy;
+                let mut confirm = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .key(format!(
+                        "diff-comment-delete-confirm-{}-{}",
+                        thread.id, comment.id
+                    ))
+                    .child(
+                        text("Delete this comment?")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new(if busy { "Deleting…" } else { "Delete" })
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(|s: &mut State| s.submit_comment_edit(CommentSurface::Diff))
+                            .build(k)
+                            .key(format!(
+                                "diff-comment-delete-confirm-submit-{}-{}",
+                                thread.id, comment.id
+                            )),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(|s: &mut State| {
+                                s.cancel_comment_edit(CommentSurface::Diff);
+                            })
+                            .build(k)
+                            .key(format!("diff-comment-cancel-{}-{}", thread.id, comment.id)),
+                    );
+                if let Some(error) = &editor.error {
+                    confirm = confirm.child(
+                        text(error.clone())
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .key(format!(
+                                "diff-comment-edit-error-{}-{}",
+                                thread.id, comment.id
+                            )),
+                    );
+                }
+                comment_body = comment_body.child(confirm);
+            } else {
+                let busy = editor.busy;
+                let thread_id = thread.id;
+                let comment_id = comment.id;
+                let mut edit = col().w_full().min_w(0.0).gap(4.0);
+                edit = edit.child(
+                    TextArea::new(&editor.text)
+                        .label(format!("Edit comment {}", comment.id))
+                        .placeholder("Edit your comment")
+                        .rows(3)
+                        .max_height(160.0)
+                        .width(None)
+                        .animate_edit_layout()
+                        .reveal_caret_on_focus(true)
+                        .disabled(busy)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .diff_view
+                                .as_mut()
+                                .expect("diff view")
+                                .comment_edit
+                                .as_mut()
+                                .expect("comment editor")
+                                .text
+                        })
+                        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                            if ev.key == rune::Key::Escape {
+                                s.cancel_comment_edit(CommentSurface::Diff);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .build(k)
+                        .key(format!(
+                            "diff-comment-edit-input-{}-{}",
+                            thread.id, comment.id
+                        ))
+                        .on_mount(move |_: &mut State, tx: &mut rune::Tx| {
+                            tx.focus(
+                                format!("diff-comment-edit-input-{}-{}", thread_id, comment_id),
+                                false,
+                            );
+                        }),
+                );
+                let controls = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new(if busy { "Saving…" } else { "Save" })
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(|s: &mut State| s.submit_comment_edit(CommentSurface::Diff))
+                            .build(k)
+                            .key(format!("diff-comment-save-{}-{}", thread.id, comment.id)),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(|s: &mut State| {
+                                s.cancel_comment_edit(CommentSurface::Diff);
+                            })
+                            .build(k)
+                            .key(format!("diff-comment-cancel-{}-{}", thread.id, comment.id)),
+                    )
+                    .child(el().grow(1.0))
+                    .child(text("Markdown").font(k.ty.small).color(k.c.text_faint));
+                edit = edit.child(controls);
+                if let Some(error) = &editor.error {
+                    edit = edit.child(
+                        text(error.clone())
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .w_full()
+                            .wrap_anywhere()
+                            .key(format!(
+                                "diff-comment-edit-error-{}-{}",
+                                thread.id, comment.id
+                            )),
+                    );
+                }
+                comment_body = comment_body.child(edit);
+            }
+        } else {
+            comment_body = comment_body.child(super::prs::comment_markdown(
+                k,
+                body,
+                format!("diff-comment-body-{}-{}", thread.id, comment.id),
+            ));
+        }
+        card = card.child(comment_body);
     }
     if !thread.is_system() {
         let composing = view.composer.as_ref().is_some_and(|composer| {
@@ -3301,6 +3485,9 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
                     .expect("composer open")
                     .text
             })
+            .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                mention_input_key(s, ev, MentionSurface::Diff)
+            })
             .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit_diff_comment())
             .build(k)
             .key("diff-comment-input")
@@ -3309,6 +3496,9 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
                 tx.scroll_center("diff-comment-input");
             }),
     );
+    if composer.mention.open {
+        body = body.child(mention_results(k, &composer.mention, MentionSurface::Diff));
+    }
     if let Some(error) = &composer.error {
         body = body.child(
             text(error.clone())
@@ -3377,6 +3567,7 @@ fn new_line_composer<'a>(
             path: target_path,
             side: target_side,
             line: target_line,
+            ..
         } if *target_side == side
             && *target_line == line
             && target_path.trim_start_matches('/') == path.trim_start_matches('/') =>
@@ -3427,7 +3618,13 @@ fn unified_lines(
     let mut shown_threads = 0usize;
     let mut show_all_added = false;
     let sticky_hunks = inline.total == 0;
+    let draft_range = view.draft_line_range();
     for (index, line) in lines.iter().enumerate() {
+        let range_covered = draft_range.is_some_and(|(side, start, end)| {
+            line_anchor(line).is_some_and(|(line_side, line_no)| {
+                line_side == side && start <= line_no && line_no <= end
+            })
+        });
         rendered = rendered.child(diff_line(
             k,
             line,
@@ -3437,6 +3634,7 @@ fn unified_lines(
             !view.comments_hidden,
             find_lines.get(&index).map(Vec::as_slice).unwrap_or(&[]),
             view.find.active,
+            range_covered,
         ));
         if !view.comments_hidden
             && let Some((side, line_no)) = line_anchor(line)
@@ -3572,6 +3770,7 @@ fn split_side_row(
     comments_visible: bool,
     find_hits: &[FindHit],
     find_active: Option<FindAnchor>,
+    range: Option<(CommentSide, u32, u32)>,
 ) -> El {
     let kind = line.map_or(DiffLineKind::Context, |line| line.kind);
     let anchor = line.and_then(|line| split_line_anchor(line, new_side));
@@ -3581,6 +3780,11 @@ fn split_side_row(
                 side,
                 line: line_no,
             })
+    });
+    let range_covered = anchor.is_some_and(|(side, line_no)| {
+        range.is_some_and(|(range_side, start, end)| {
+            range_side == side && start <= line_no && line_no <= end
+        })
     });
     let (fill, fg, marker) = match kind {
         DiffLineKind::Added => (k.c.success.fg.alpha(0.09), k.c.text_base, "+"),
@@ -3652,16 +3856,17 @@ fn split_side_row(
                     CommentSide::Right => "right",
                 }
             ))
-            .help(format!("Comment on line {line_no}"))
+            .help(format!(
+                "Comment on line {line_no} · Shift-click another line to extend"
+            ))
             .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
                 if let Some(view) = s.diff_view.as_mut()
                     && view.split_copy_side != Some(side)
                 {
                     view.split_copy_side = Some(side);
                 }
-                // Shift-click extends the text selection; it must not also open the line
-                // comment composer and move focus out of the code.
                 if tx.mods().shift {
+                    s.extend_diff_line_comment(side, line_no);
                     return;
                 }
                 s.start_diff_line_comment(side, line_no);
@@ -3674,6 +3879,8 @@ fn split_side_row(
         .items_start()
         .fill(if selected {
             k.c.bg_accent.alpha(0.16)
+        } else if range_covered {
+            k.c.bg_accent.alpha(0.09)
         } else {
             fill
         })
@@ -3872,6 +4079,7 @@ fn split_lines(
     } else {
         INLINE_THREAD_CAP
     };
+    let draft_range = view.draft_line_range();
     let mut shown_threads = 0usize;
     let mut show_all_added = false;
     for (row_index, split_row) in split_rows(lines).iter().enumerate() {
@@ -3930,6 +4138,7 @@ fn split_lines(
                 !view.comments_hidden,
                 left_hits,
                 left_active,
+                draft_range,
             ))
             .child(el().w(1.0).h_full().fill(k.c.border_muted))
             .child(split_side_row(
@@ -3942,6 +4151,7 @@ fn split_lines(
                 !view.comments_hidden,
                 right_hits,
                 right_active,
+                draft_range,
             ));
         rendered = rendered.child(line_row);
         if !view.comments_hidden
@@ -4000,6 +4210,7 @@ fn diff_line(
     comments_visible: bool,
     find_hits: &[FindHit],
     find_active: Option<FindAnchor>,
+    range_covered: bool,
 ) -> El {
     if line.kind == DiffLineKind::Hunk {
         let mut hunk = row().w_full().px(12.0).py(3.0).fill(k.c.layer_02);
@@ -4099,10 +4310,13 @@ fn diff_line(
                     CommentSide::Right => "right",
                 }
             ))
-            .help(format!("Comment on line {line_no}"))
+            .help(format!(
+                "Comment on line {line_no} · Shift-click another line to extend"
+            ))
             .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                // Shift-click over the gutter still extends the code selection.
+                // Shift-click extends the open line draft on the same file and side.
                 if tx.mods().shift {
+                    s.extend_diff_line_comment(side, line_no);
                     return;
                 }
                 s.start_diff_line_comment(side, line_no);
@@ -4114,6 +4328,8 @@ fn diff_line(
         .px(4.0)
         .fill(if selected {
             k.c.bg_accent.alpha(0.16)
+        } else if range_covered {
+            k.c.bg_accent.alpha(0.09)
         } else {
             fill
         })
@@ -4200,7 +4416,7 @@ pub(super) struct InlineLayout<'a> {
 /// Place a file's line threads against the rendered rows. The end of a multi-line range wins when
 /// it is on screen; otherwise the start, then the first visible covered row. Threads whose range
 /// is entirely outside the capped/truncated preview are returned as orphans for the panel.
-pub(super) fn inline_layout<'a>(threads: &'a [PrThread], lines: &[DiffLine]) -> InlineLayout<'a> {
+pub(super) fn inline_layout<'a>(threads: &[&'a PrThread], lines: &[DiffLine]) -> InlineLayout<'a> {
     let row_anchors: Vec<Vec<(CommentSide, u32)>> = lines
         .iter()
         .map(|line| {
@@ -4239,13 +4455,12 @@ pub(super) fn inline_layout<'a>(threads: &'a [PrThread], lines: &[DiffLine]) -> 
         total: 0,
     };
 
-    for thread in threads {
+    for &thread in threads {
         let Some((side, start, end)) = thread.anchor_range() else {
             continue;
         };
         let mut first_covered = None;
         let mut start_row = None;
-        let mut end_row = None;
         for (index, anchors) in row_anchors.iter().enumerate() {
             for (row_side, row_line) in anchors {
                 if *row_side == side && start <= *row_line && *row_line <= end {
@@ -4258,9 +4473,6 @@ pub(super) fn inline_layout<'a>(threads: &'a [PrThread], lines: &[DiffLine]) -> 
                     if *row_line == start {
                         start_row = Some(index);
                     }
-                    if *row_line == end {
-                        end_row = Some(index);
-                    }
                 }
             }
         }
@@ -4268,7 +4480,9 @@ pub(super) fn inline_layout<'a>(threads: &'a [PrThread], lines: &[DiffLine]) -> 
             layout.orphans.push(thread);
             continue;
         };
-        let target = end_row.or(start_row).unwrap_or(first);
+        // A range thread is placed at its start line. Only when the start is outside the capped or
+        // truncated preview does it fall back to the first covered row.
+        let target = start_row.unwrap_or(first);
         layout.rows[target].push(thread);
         layout.total += 1;
     }
@@ -4383,7 +4597,7 @@ mod tests {
             line(DiffLineKind::Removed, Some(12), None),
             line(DiffLineKind::Context, Some(13), Some(23)),
         ];
-        let threads = vec![
+        let threads = [
             thread(1, Some("/src/Foo.cs"), CommentSide::Right, 20, 21),
             thread(2, Some("/src/Foo.cs"), CommentSide::Left, 12, 12),
             thread(3, Some("/src/Foo.cs"), CommentSide::Right, 23, 23),
@@ -4394,18 +4608,23 @@ mod tests {
                 ..PrThread::default()
             },
         ];
-        let layout = inline_layout(&threads, &lines);
+        let refs: Vec<&PrThread> = threads.iter().collect();
+        let layout = inline_layout(&refs, &lines);
         assert_eq!(layout.total, 3);
         assert_eq!(layout.orphans.len(), 1);
         assert_eq!(layout.orphans[0].id, 4);
         assert!(layout.rows[0].is_empty());
         assert_eq!(
-            layout.rows[2]
+            layout.rows[1]
                 .iter()
                 .map(|thread| thread.id)
                 .collect::<Vec<_>>(),
             vec![1],
-            "a multi-line right thread lands under the end of its range"
+            "a multi-line right thread lands under its start line"
+        );
+        assert!(
+            layout.rows[2].is_empty(),
+            "the covered end row only gets the gutter count"
         );
         assert_eq!(layout.counts[1], 1);
         assert_eq!(layout.counts[2], 1);
@@ -4436,8 +4655,9 @@ mod tests {
             line(DiffLineKind::Context, Some(10), Some(20)),
             line(DiffLineKind::Context, Some(11), Some(21)),
         ];
-        let threads = vec![thread(1, Some("/src/Foo.cs"), CommentSide::Right, 20, 22)];
-        let layout = inline_layout(&threads, &lines);
+        let threads = [thread(1, Some("/src/Foo.cs"), CommentSide::Right, 20, 22)];
+        let refs: Vec<&PrThread> = threads.iter().collect();
+        let layout = inline_layout(&refs, &lines);
         assert_eq!(layout.total, 1);
         assert_eq!(layout.rows[0][0].id, 1);
         assert_eq!(layout.counts, vec![1, 1]);
@@ -4480,8 +4700,9 @@ mod tests {
     #[test]
     fn inline_layout_maps_left_threads_on_context_rows() {
         let lines = vec![line(DiffLineKind::Context, Some(10), Some(20))];
-        let threads = vec![thread(1, Some("/src/Foo.cs"), CommentSide::Left, 10, 10)];
-        let layout = inline_layout(&threads, &lines);
+        let threads = [thread(1, Some("/src/Foo.cs"), CommentSide::Left, 10, 10)];
+        let refs: Vec<&PrThread> = threads.iter().collect();
+        let layout = inline_layout(&refs, &lines);
         assert_eq!(layout.total, 1);
         assert_eq!(layout.counts[0], 1);
         assert_eq!(layout.left_counts[0], 1);

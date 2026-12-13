@@ -9,7 +9,7 @@ use std::rc::Rc;
 use crate::find::{FindAnchor, FindHit};
 use crate::icons;
 use crate::model::{PipelineRun, Project, PullRequest, Repo, external_web_url};
-use crate::state::{Screen, State};
+use crate::state::{MentionState, MentionSurface, Screen, State};
 
 /// The hit target for an inline icon or text action inside a row or card header.
 pub const INLINE_TARGET: f32 = 20.0;
@@ -1158,6 +1158,133 @@ fn spans_for_line(
 
 /// A compact extension tile stands in for a file-type icon: three characters and a category
 /// colour survive at 20 points, while real file-type icons would need a new icon set.
+/// Keyboard handling shared by the detail and diff composers while the mention list is open.
+/// Enter/Tab insert the highlighted person; Escape closes the list; Up/Down move the selection.
+/// When the list has no rows, Enter falls through to the existing submit behavior.
+pub fn mention_input_key(s: &mut State, ev: &rune::KeyEvent, surface: MentionSurface) -> bool {
+    match ev.key {
+        rune::Key::Up => s.move_mention_selection(surface, -1),
+        rune::Key::Down => s.move_mention_selection(surface, 1),
+        rune::Key::Escape => s.close_mention(surface),
+        rune::Key::Enter | rune::Key::Tab if !ev.mods.shift => {
+            if s.insert_selected_mention(surface) {
+                true
+            } else {
+                // While the list is open, Enter/Tab must not submit the comment underneath it.
+                s.mention_open(surface)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The inline `@mention` result list above a composer footer. It is deliberately part of the
+/// composer card so it never pushes the page or opens a modal; clicking a row inserts the
+/// selected identity.
+pub fn mention_results(k: &Kit, mention: &MentionState, surface: MentionSurface) -> El {
+    let mut list = col()
+        .key("pr-mention-results")
+        .w_full()
+        .min_w(0.0)
+        .gap(1.0)
+        .padding(4.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted);
+    if mention.loading {
+        return list
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Spinner::new().size(11.0).build(k))
+                    .child(
+                        text("Searching people…")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .key("pr-mention-results");
+    }
+    if let Some(error) = &mention.error {
+        return list.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere()
+                .key("pr-mention-results"),
+        );
+    }
+    if mention.results.is_empty() {
+        return list.child(
+            text("No people found")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("pr-mention-results"),
+        );
+    }
+    for (index, identity) in mention.results.iter().take(6).enumerate() {
+        let selected = mention.selected == index;
+        let mut result = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(7.0)
+            .padding(3.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(if selected {
+                k.c.bg_accent.alpha(0.14)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(avatar(
+                k,
+                initials_from(&identity.display_name),
+                16.0,
+                Tone::Accent,
+            ))
+            .child(
+                text(identity.display_name.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .truncate(),
+            )
+            .child(
+                text(identity.unique_name.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate(),
+            )
+            .key(format!("pr-mention-{index}"))
+            .help(format!(
+                "Insert @{} into the comment",
+                identity.display_name
+            ));
+        if selected {
+            result = result.border(1.0, k.c.border_active);
+        }
+        list = list.child(k.interactive(result).on_press(move |s: &mut State| {
+            s.insert_mention(surface, index);
+        }));
+    }
+    list
+}
+
+fn initials_from(name: &str) -> String {
+    let mut initials = name
+        .split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .take(2)
+        .collect::<String>();
+    if initials.is_empty() {
+        initials = name.chars().take(2).collect();
+    }
+    initials.to_ascii_uppercase()
+}
+
 pub fn file_badge(k: &Kit, path: &str) -> El {
     let (label, tone) = file_type_label(path);
     el().w(22.0)

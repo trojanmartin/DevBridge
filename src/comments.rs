@@ -307,6 +307,11 @@ impl ThreadIndex {
         &self.general
     }
 
+    /// Every thread, general and per-file, in stable path order.
+    pub fn threads(&self) -> impl Iterator<Item = &PrThread> {
+        self.general.iter().chain(self.by_file.values().flatten())
+    }
+
     /// File groups in stable path order. General threads are kept separately.
     pub fn file_groups(&self) -> impl Iterator<Item = (&str, &[PrThread])> {
         self.by_file
@@ -372,11 +377,13 @@ pub enum ThreadTarget {
     General,
     /// A `threadContext` with only `filePath`.
     File { path: String },
-    /// A `threadContext` with a one-line range.
+    /// A `threadContext` with a line range. A single-line target has `end_line == line` (a `0`
+    /// end is treated as `line` so older callers keep working).
     Line {
         path: String,
         side: CommentSide,
         line: u32,
+        end_line: u32,
     },
 }
 
@@ -392,12 +399,20 @@ impl ThreadTarget {
         match self {
             ThreadTarget::General => "Pull request comment".into(),
             ThreadTarget::File { path } => format!("File · {}", file_label(path)),
-            ThreadTarget::Line { path, side, line } => {
-                let side = match side {
-                    CommentSide::Right => "Line",
-                    CommentSide::Left => "Old line",
+            ThreadTarget::Line {
+                path,
+                side,
+                line,
+                end_line,
+            } => {
+                let end = if *end_line == 0 { *line } else { *end_line };
+                let scope = match (side, end > *line) {
+                    (CommentSide::Right, false) => format!("Line {line}"),
+                    (CommentSide::Left, false) => format!("Old line {line}"),
+                    (CommentSide::Right, true) => format!("Lines {line}–{end}"),
+                    (CommentSide::Left, true) => format!("Old lines {line}–{end}"),
                 };
-                format!("{side} {line} · {}", file_label(path))
+                format!("{scope} · {}", file_label(path))
             }
         }
     }
@@ -406,10 +421,23 @@ impl ThreadTarget {
         match self {
             ThreadTarget::General => "Comment on this pull request".into(),
             ThreadTarget::File { .. } => "Comment on file".into(),
-            ThreadTarget::Line { side, line, .. } => match side {
-                CommentSide::Right => format!("Comment on line {line}"),
-                CommentSide::Left => format!("Comment on line {line} (old side)"),
-            },
+            ThreadTarget::Line {
+                side,
+                line,
+                end_line,
+                ..
+            } => {
+                let end = if *end_line == 0 { *line } else { *end_line };
+                let range = if end > *line {
+                    format!("lines {line}–{end}")
+                } else {
+                    format!("line {line}")
+                };
+                match side {
+                    CommentSide::Right => format!("Comment on {range}"),
+                    CommentSide::Left => format!("Comment on {range} (old side)"),
+                }
+            }
         }
     }
 
@@ -540,17 +568,33 @@ pub fn new_thread_body(content: &str, target: &ThreadTarget) -> Result<Value, St
             normalize_path(path).ok_or_else(|| "Choose a file before commenting.".to_string())?;
         let mut context = Map::new();
         context.insert("filePath".into(), json!(format!("/{path}")));
-        if let ThreadTarget::Line { side, line, .. } = target {
+        if let ThreadTarget::Line {
+            side,
+            line,
+            end_line,
+            ..
+        } = target
+        {
             if *line == 0 {
                 return Err("A line comment needs a line number.".into());
             }
-            let (start, end) = match side {
+            let range_end = if *end_line == 0 { *line } else { *end_line };
+            if range_end < *line {
+                return Err("A comment range cannot end before it starts.".into());
+            }
+            let (start_key, end_key) = match side {
                 CommentSide::Left => ("leftFileStart", "leftFileEnd"),
                 CommentSide::Right => ("rightFileStart", "rightFileEnd"),
             };
-            let position = json!({ "line": line, "offset": 1 });
-            context.insert(start.into(), position.clone());
-            context.insert(end.into(), position);
+            context.insert(start_key.into(), json!({ "line": line, "offset": 1 }));
+            context.insert(
+                end_key.into(),
+                if range_end > *line {
+                    json!({ "line": range_end, "offset": 1 })
+                } else {
+                    json!({ "line": line, "offset": 1 })
+                },
+            );
         }
         body.insert("threadContext".into(), Value::Object(context));
     }
@@ -576,6 +620,162 @@ pub fn reply_body(content: &str, parent_comment_id: i64) -> Result<Value, String
         "parentCommentId": parent_comment_id,
         "commentType": 1,
     }))
+}
+
+/// Build the JSON body for `PATCH .../threads/{threadId}/comments/{commentId}`.
+///
+/// Only the signed-in author's own comment can be edited; the caller validates ownership before
+/// building this body. The content uses the same non-empty rule as posting.
+pub fn edit_comment_body(content: &str) -> Result<Value, String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Err("Write a comment before saving.".into());
+    }
+    Ok(json!({ "content": content }))
+}
+
+/// The filter applied to rendered comment threads. `Unresolved` keeps active threads; `Mine`
+/// keeps threads where the signed-in user authored a visible comment. Automatic system activity
+/// stays behind the independent show-system toggle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrThreadFilter {
+    #[default]
+    All,
+    Unresolved,
+    Mine,
+}
+
+impl PrThreadFilter {
+    pub const ALL: [PrThreadFilter; 3] = [
+        PrThreadFilter::All,
+        PrThreadFilter::Unresolved,
+        PrThreadFilter::Mine,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PrThreadFilter::All => "All",
+            PrThreadFilter::Unresolved => "Unresolved",
+            PrThreadFilter::Mine => "Mine",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            PrThreadFilter::All => "all",
+            PrThreadFilter::Unresolved => "unresolved",
+            PrThreadFilter::Mine => "mine",
+        }
+    }
+}
+
+impl PrThreadComment {
+    /// Whether this comment was written by `unique_name`, ignoring case. A missing identity never
+    /// matches, so no edit or delete action appears for an unknown signed-in user.
+    pub fn authored_by(&self, unique_name: Option<&str>) -> bool {
+        let Some(unique_name) = unique_name.map(str::trim).filter(|name| !name.is_empty()) else {
+            return false;
+        };
+        self.author
+            .as_ref()
+            .and_then(|author| author.unique_name.as_deref())
+            .is_some_and(|author| author.eq_ignore_ascii_case(unique_name))
+    }
+}
+
+impl PrThread {
+    /// Whether any visible comment in this thread was authored by `unique_name`.
+    pub fn authored_by(&self, unique_name: Option<&str>) -> bool {
+        self.comments
+            .iter()
+            .any(|comment| !comment.is_deleted && comment.authored_by(unique_name))
+    }
+}
+
+/// Whether a thread passes the active filter and the independent show-system toggle.
+pub fn thread_matches_filter(
+    thread: &PrThread,
+    filter: PrThreadFilter,
+    me: Option<&str>,
+    show_system: bool,
+) -> bool {
+    if thread.is_system() && !show_system {
+        return false;
+    }
+    match filter {
+        PrThreadFilter::All => true,
+        PrThreadFilter::Unresolved => thread.status_is("active"),
+        PrThreadFilter::Mine => thread.authored_by(me),
+    }
+}
+
+/// Visible thread counts for `All`, `Unresolved` and `Mine`, in that order. System threads are
+/// excluded unless `show_system` is set, matching [`thread_matches_filter`].
+pub fn thread_filter_counts<'a>(
+    threads: impl Iterator<Item = &'a PrThread>,
+    me: Option<&str>,
+    show_system: bool,
+) -> [usize; 3] {
+    let mut counts = [0usize; 3];
+    for thread in threads {
+        for (index, filter) in PrThreadFilter::ALL.into_iter().enumerate() {
+            if thread_matches_filter(thread, filter, me, show_system) {
+                counts[index] += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// The active `@mention` token at `caret` (a byte index into `text`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionToken {
+    /// Byte offset of the `@`.
+    pub start: usize,
+    /// Byte offset just after the token, where the caret sits.
+    pub end: usize,
+    /// The text after `@`, 1–30 characters.
+    pub query: String,
+}
+
+/// Find the `@mention` token immediately before `caret`.
+///
+/// The token starts at an `@` with a word boundary before it and runs to the caret over 1–30
+/// non-whitespace characters. An email-like `a@b` has no boundary before `@`, so it never opens
+/// the mention list.
+pub fn mention_token(text: &str, caret: usize) -> Option<MentionToken> {
+    let mut caret = caret.min(text.len());
+    while caret > 0 && !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    if caret == 0 {
+        return None;
+    }
+    let before = &text[..caret];
+    let run_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    let run = &before[run_start..];
+    let at = run.rfind('@')?;
+    let at_index = run_start + at;
+    if at_index > 0 {
+        let previous = text[..at_index].chars().next_back()?;
+        if previous.is_alphanumeric() || previous == '_' {
+            return None;
+        }
+    }
+    let query = &text[at_index + 1..caret];
+    let length = query.chars().count();
+    if !(1..=30).contains(&length) {
+        return None;
+    }
+    Some(MentionToken {
+        start: at_index,
+        end: caret,
+        query: query.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -873,6 +1073,7 @@ mod tests {
                 path: "/src/Catalog.Api/Program.cs".into(),
                 side: CommentSide::Right,
                 line: 42,
+                end_line: 42,
             },
         )
         .expect("valid body");
@@ -898,6 +1099,7 @@ mod tests {
                 path: "src/Foo.cs".into(),
                 side: CommentSide::Left,
                 line: 7,
+                end_line: 7,
             },
         )
         .expect("valid left body");
@@ -939,7 +1141,8 @@ mod tests {
                 &ThreadTarget::Line {
                     path: "   ".into(),
                     side: CommentSide::Right,
-                    line: 1
+                    line: 1,
+                    end_line: 1
                 }
             )
             .is_err()
@@ -950,7 +1153,8 @@ mod tests {
                 &ThreadTarget::Line {
                     path: "src/Foo.cs".into(),
                     side: CommentSide::Right,
-                    line: 0
+                    line: 0,
+                    end_line: 0
                 }
             )
             .is_err()
@@ -1073,7 +1277,8 @@ mod tests {
             ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: CommentSide::Right,
-                line: 42
+                line: 42,
+                end_line: 42
             }
             .placeholder(),
             "Comment on line 42"
@@ -1089,11 +1294,243 @@ mod tests {
             ThreadTarget::Line {
                 path: "src/Foo.cs".into(),
                 side: CommentSide::Left,
-                line: 7
+                line: 7,
+                end_line: 7
             }
             .scope_label(),
             "Old line 7 · Foo.cs"
         );
         assert_eq!(ThreadTarget::General.scope_label(), "Pull request comment");
+    }
+
+    #[test]
+    fn line_ranges_serialize_both_sides_and_reject_inverted_ranges() {
+        let right = new_thread_body(
+            "Range",
+            &ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Right,
+                line: 42,
+                end_line: 47,
+            },
+        )
+        .expect("valid right range");
+        assert_eq!(right["threadContext"]["rightFileStart"]["line"], 42);
+        assert_eq!(right["threadContext"]["rightFileEnd"]["line"], 47);
+        assert!(right["threadContext"].get("leftFileStart").is_none());
+
+        let left = new_thread_body(
+            "Range",
+            &ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Left,
+                line: 10,
+                end_line: 12,
+            },
+        )
+        .expect("valid left range");
+        assert_eq!(left["threadContext"]["leftFileStart"]["line"], 10);
+        assert_eq!(left["threadContext"]["leftFileEnd"]["line"], 12);
+
+        let single = new_thread_body(
+            "Single",
+            &ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Right,
+                line: 5,
+                end_line: 0,
+            },
+        )
+        .expect("a zero end defaults to the start line");
+        assert_eq!(single["threadContext"]["rightFileEnd"]["line"], 5);
+
+        assert!(
+            new_thread_body(
+                "Backwards",
+                &ThreadTarget::Line {
+                    path: "src/Foo.cs".into(),
+                    side: CommentSide::Right,
+                    line: 47,
+                    end_line: 42,
+                }
+            )
+            .is_err(),
+            "an inverted range never becomes a request"
+        );
+    }
+
+    #[test]
+    fn range_labels_describe_ranges_and_single_lines() {
+        let range = ThreadTarget::Line {
+            path: "src/Catalog.Api/Program.cs".into(),
+            side: CommentSide::Right,
+            line: 42,
+            end_line: 47,
+        };
+        assert_eq!(range.scope_label(), "Lines 42–47 · Program.cs");
+        assert_eq!(range.reply_label(), "Lines 42–47 · Program.cs");
+        assert_eq!(range.placeholder(), "Comment on lines 42–47");
+        assert_eq!(
+            ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Left,
+                line: 7,
+                end_line: 9,
+            }
+            .scope_label(),
+            "Old lines 7–9 · Foo.cs"
+        );
+        assert_eq!(
+            ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Right,
+                line: 7,
+                end_line: 7,
+            }
+            .scope_label(),
+            "Line 7 · Foo.cs"
+        );
+    }
+
+    #[test]
+    fn edit_body_requires_content_and_trims_it() {
+        assert_eq!(
+            edit_comment_body("  Revised text  ").expect("valid edit"),
+            json!({ "content": "Revised text" })
+        );
+        assert!(edit_comment_body("   ").is_err());
+    }
+
+    fn authored_comment(id: i64, unique_name: &str) -> PrThreadComment {
+        PrThreadComment {
+            id,
+            author: Some(PrThreadAuthor {
+                display_name: Some("Alex Morgan".into()),
+                unique_name: Some(unique_name.into()),
+            }),
+            content: Some("note".into()),
+            ..PrThreadComment::default()
+        }
+    }
+
+    #[test]
+    fn own_comment_detection_is_case_insensitive_and_tolerates_missing_users() {
+        let comment = authored_comment(1, "Alex@Contoso.com");
+        assert!(comment.authored_by(Some("alex@contoso.com")));
+        assert!(!comment.authored_by(Some("priya@contoso.com")));
+        assert!(!comment.authored_by(None));
+        assert!(!comment.authored_by(Some("  ")));
+    }
+
+    #[test]
+    fn thread_filters_respect_status_ownership_and_system_visibility() {
+        let mut active = PrThread {
+            id: 1,
+            status: Some("active".into()),
+            comments: vec![authored_comment(11, "alex@contoso.com")],
+            ..PrThread::default()
+        };
+        let resolved = PrThread {
+            id: 2,
+            status: Some("fixed".into()),
+            comments: vec![authored_comment(21, "priya@contoso.com")],
+            ..PrThread::default()
+        };
+        let system = PrThread {
+            id: 3,
+            status: Some("active".into()),
+            comments: vec![authored_comment(31, "Microsoft.VisualStudio.Services.TFS")],
+            ..PrThread::default()
+        };
+        let threads = [active.clone(), resolved.clone(), system.clone()];
+        let me = Some("alex@contoso.com");
+
+        assert!(thread_matches_filter(
+            &active,
+            PrThreadFilter::All,
+            me,
+            false
+        ));
+        assert!(thread_matches_filter(
+            &active,
+            PrThreadFilter::Unresolved,
+            me,
+            false
+        ));
+        assert!(thread_matches_filter(
+            &active,
+            PrThreadFilter::Mine,
+            me,
+            false
+        ));
+        assert!(!thread_matches_filter(
+            &resolved,
+            PrThreadFilter::Unresolved,
+            me,
+            false
+        ));
+        assert!(!thread_matches_filter(
+            &resolved,
+            PrThreadFilter::Mine,
+            me,
+            false
+        ));
+        assert!(
+            !thread_matches_filter(&system, PrThreadFilter::All, me, false),
+            "system activity stays hidden under every filter"
+        );
+        assert!(thread_matches_filter(
+            &system,
+            PrThreadFilter::All,
+            me,
+            true
+        ));
+
+        assert_eq!(thread_filter_counts(threads.iter(), me, false), [2, 1, 1]);
+        assert_eq!(thread_filter_counts(threads.iter(), me, true), [3, 2, 1]);
+        assert_eq!(
+            thread_filter_counts(threads.iter(), None, false),
+            [2, 1, 0],
+            "a missing signed-in user has no Mine threads"
+        );
+
+        active.status = Some("closed".into());
+        assert!(!thread_matches_filter(
+            &active,
+            PrThreadFilter::Unresolved,
+            me,
+            false
+        ));
+    }
+
+    #[test]
+    fn mention_tokens_require_a_word_boundary_and_one_to_thirty_chars() {
+        let token = mention_token("Hi @pri", 7).expect("token at the end");
+        assert_eq!(token.start, 3);
+        assert_eq!(token.end, 7);
+        assert_eq!(token.query, "pri");
+
+        let token = mention_token("@alex", 5).expect("token at the start");
+        assert_eq!(token.start, 0);
+        assert_eq!(token.query, "alex");
+
+        let token = mention_token("Thanks (@sam", 12).expect("token after a bracket");
+        assert_eq!(token.query, "sam");
+
+        assert!(
+            mention_token("mail a@b", 8).is_none(),
+            "an email is not a mention"
+        );
+
+        let token = mention_token("hello @ali world", 10).expect("caret in the middle");
+        assert_eq!(token.query, "ali");
+        assert_eq!(token.end, 10);
+
+        assert!(mention_token("hello @", 7).is_none(), "empty query");
+        assert!(mention_token("hello world", 11).is_none());
+        let long = format!("@{}", "a".repeat(31));
+        assert!(mention_token(&long, long.len()).is_none());
+        let max = format!("@{}", "a".repeat(30));
+        assert!(mention_token(&max, max.len()).is_some());
     }
 }

@@ -489,6 +489,52 @@ impl Backend {
         self.rest.abandon_pull_request(pr)
     }
 
+    /// Reactivate an abandoned pull request after explicit confirmation.
+    pub fn reactivate_pull_request(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
+        self.rest.reactivate_pull_request(pr)
+    }
+
+    /// Edit the signed-in author's own thread comment after an explicit Save.
+    pub fn edit_pr_comment(
+        &self,
+        pr: &PullRequest,
+        thread_id: i64,
+        comment_id: i64,
+        content: &str,
+    ) -> Result<(), CommentError> {
+        let body = comments::edit_comment_body(content).map_err(CommentError::Invalid)?;
+        self.rest
+            .update_pr_thread_comment(
+                &pr.org_url,
+                &pr.project,
+                &pr.repo,
+                pr.id,
+                thread_id,
+                comment_id,
+                &body,
+            )
+            .map_err(|err| CommentError::Request(err.message()))
+    }
+
+    /// Delete the signed-in author's own thread comment after explicit confirmation.
+    pub fn delete_pr_comment(
+        &self,
+        pr: &PullRequest,
+        thread_id: i64,
+        comment_id: i64,
+    ) -> Result<(), CommentError> {
+        self.rest
+            .delete_pr_thread_comment(
+                &pr.org_url,
+                &pr.project,
+                &pr.repo,
+                pr.id,
+                thread_id,
+                comment_id,
+            )
+            .map_err(|err| CommentError::Request(err.message()))
+    }
+
     /// Set auto-complete as the signed-in identity. The identity id comes from the existing
     /// connectionData cache; no separate identity picker is needed for this action.
     pub fn set_auto_complete(

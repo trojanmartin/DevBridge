@@ -1,6 +1,7 @@
 //! Unified pull-request inbox with the milestone's five predefined views.
 
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
@@ -10,15 +11,15 @@ use rune_kit::{
 };
 
 use super::components::*;
-use crate::comments::{PrThread, ThreadStatus};
+use crate::comments::{PrThread, PrThreadFilter, ThreadStatus};
 use crate::icons;
 use crate::jira::{JiraIssue, JiraIssueType};
 use crate::model::{
     MergeStrategy, Policy, PullRequest, Reviewer, encode_component, external_web_url, relative_time,
 };
 use crate::state::{
-    CommentComposer, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView, RepoMode,
-    Screen, State,
+    CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView,
+    RepoMode, Screen, State,
 };
 
 /// Option id for a filter combobox's "all" row. Filter values never use it.
@@ -1741,6 +1742,7 @@ pub(crate) struct RowActions {
     /// At least one cached policy is a failed evaluation that can be requeued. Decided only
     /// from `State::pr_checks`; no detail read is started from render.
     pub(crate) rerun_checks: bool,
+    pub(crate) reactivate: bool,
 }
 
 impl RowActions {
@@ -1752,6 +1754,7 @@ impl RowActions {
             || self.auto_complete
             || self.cancel_auto_complete
             || self.rerun_checks
+            || self.reactivate
     }
 
     fn menu_any(self) -> bool {
@@ -1761,12 +1764,19 @@ impl RowActions {
             || self.auto_complete
             || self.cancel_auto_complete
             || self.rerun_checks
+            || self.reactivate
     }
 }
 
 /// The same state-driven rules as the PR detail header: drafts only publish, conflicts never
 /// complete or auto-complete, and a vote that is already cast hides its duplicate action.
 pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
+    if pr.is_abandoned() {
+        return RowActions {
+            reactivate: true,
+            ..RowActions::default()
+        };
+    }
     if !pr.is_active() {
         return RowActions::default();
     }
@@ -2230,7 +2240,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
                 .control_size(ControlSize::Small)
                 .label("More pull request actions")
                 .help(
-                    "Vote suggestions, auto-complete, force complete, edit, reviewers, draft or abandon",
+                    "Vote suggestions, auto-complete, force complete, edit, reviewers, draft, reactivate or abandon",
                 )
                 .disabled(busy)
                 .on_press({
@@ -3077,26 +3087,26 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .filter(|comments| comments.key == pr.key());
     let total = comments.map_or(0, |comments| comments.threads.total());
     let show_system = s.pr_comments_show_system;
+    let filter = s.pr_thread_filter;
+    let me = comments.and_then(|comments| comments.me_unique.as_deref());
     let system_count = comments.map_or(0, |comments| {
         comments
             .threads
-            .general()
-            .iter()
-            .chain(
-                comments
-                    .threads
-                    .file_groups()
-                    .flat_map(|(_, threads)| threads),
-            )
+            .threads()
             .filter(|thread| thread.is_system())
             .count()
+    });
+    let filter_counts = comments.map_or([0usize; 3], |comments| {
+        crate::comments::thread_filter_counts(comments.threads.threads(), me, show_system)
     });
     let general_threads: Vec<&PrThread> = comments.map_or_else(Vec::new, |comments| {
         comments
             .threads
             .general()
             .iter()
-            .filter(|thread| show_system || !thread.is_system())
+            .filter(|thread| {
+                crate::comments::thread_matches_filter(thread, filter, me, show_system)
+            })
             .collect()
     });
     let file_groups: Vec<(&str, Vec<&PrThread>)> = comments.map_or_else(Vec::new, |comments| {
@@ -3106,7 +3116,9 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
             .filter_map(|(path, threads)| {
                 let visible: Vec<&PrThread> = threads
                     .iter()
-                    .filter(|thread| show_system || !thread.is_system())
+                    .filter(|thread| {
+                        crate::comments::thread_matches_filter(thread, filter, me, show_system)
+                    })
                     .collect();
                 (!visible.is_empty()).then_some((path, visible))
             })
@@ -3144,6 +3156,16 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
         ));
     if loading {
         header = header.child(Spinner::new().size(11.0).build(k));
+    }
+    if comments.is_some() {
+        header = header.child(pr_thread_filter_control(
+            k,
+            filter_counts,
+            filter,
+            "pr-thread-filter-",
+            false,
+            |s: &mut State, filter| s.set_pr_thread_filter(filter),
+        ));
     }
     header = header.child(el().grow(1.0));
     if system_count > 0 {
@@ -3245,17 +3267,45 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     )),
             );
         } else if !comments.loading && file_count == 0 {
-            section = section.child(selectable_text(
-                k,
-                text(if system_count > 0 && !show_system {
-                    "No comments to show. Automatic activity is hidden."
-                } else {
-                    "No pull-request comments yet."
-                })
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .key("pr-comments-empty"),
-            ));
+            if filter != PrThreadFilter::All {
+                let mut empty = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .key("pr-comments-empty")
+                    .child(
+                        text(format!(
+                            "No threads match {}. {} hidden by this filter.",
+                            filter.label(),
+                            counts_for_other_filters(filter_counts, filter)
+                        ))
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                    );
+                empty = empty.child(
+                    text_action(k, "Show all", k.c.icon_accent, |s: &mut State| {
+                        s.set_pr_thread_filter(PrThreadFilter::All)
+                    })
+                    .key("pr-thread-filter-show-all"),
+                );
+                section = section.child(empty);
+            } else {
+                section = section.child(selectable_text(
+                    k,
+                    text(if system_count > 0 && !show_system {
+                        "No comments to show. Automatic activity is hidden."
+                    } else {
+                        "No pull-request comments yet."
+                    })
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .key("pr-comments-empty"),
+                ));
+            }
         }
     } else {
         section = section.child(
@@ -3340,6 +3390,64 @@ fn pr_comments_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
     section
 }
 
+/// The compact All / Unresolved / Mine segmented filter shared by the Overview and the diff file
+/// header. Counts describe the threads that pass each filter under the current system toggle.
+pub(crate) fn pr_thread_filter_control(
+    k: &Kit,
+    counts: [usize; 3],
+    active: PrThreadFilter,
+    prefix: &str,
+    compact: bool,
+    on_select: impl Fn(&mut State, PrThreadFilter) + 'static,
+) -> El {
+    let on_select = Rc::new(on_select);
+    let mut group = segmented_compact(k)
+        .gap(1.0)
+        .role("tablist")
+        .label("Comment thread filter");
+    for (index, filter) in PrThreadFilter::ALL.into_iter().enumerate() {
+        let press = on_select.clone();
+        let label = if compact {
+            match filter {
+                PrThreadFilter::All => "All",
+                PrThreadFilter::Unresolved => "Open",
+                PrThreadFilter::Mine => "Mine",
+            }
+            .to_string()
+        } else {
+            format!("{} {}", filter.label(), counts[index])
+        };
+        group = group.child(
+            segment_button(
+                k,
+                label,
+                filter == active,
+                format!("{prefix}{}", filter.key()),
+                move |s: &mut State| press(s, filter),
+            )
+            .help(format!(
+                "{} · {} {}",
+                filter.label(),
+                counts[index],
+                if counts[index] == 1 {
+                    "thread"
+                } else {
+                    "threads"
+                }
+            )),
+        );
+    }
+    group
+}
+
+fn counts_for_other_filters(counts: [usize; 3], active: PrThreadFilter) -> usize {
+    let index = PrThreadFilter::ALL
+        .iter()
+        .position(|filter| *filter == active)
+        .unwrap_or(0);
+    counts[0].saturating_sub(counts[index])
+}
+
 fn pr_comment_group_header(k: &Kit, label: &str, count: usize) -> El {
     row()
         .w_full()
@@ -3401,46 +3509,221 @@ fn pr_thread_card(
         .color(k.c.text_faint),
     ));
     card = card.child(header);
+    let editor = comments.comment_edit.as_ref();
     for comment in &thread.comments {
         let body = comment.body();
-        card = card.child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(2.0)
+        let own = !thread.is_system()
+            && !comment.is_deleted
+            && comment.authored_by(comments.me_unique.as_deref());
+        let active_editor = editor.filter(|editor| editor.comment_id == comment.id);
+        let mut meta = row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .selection_group(true)
+            .child(avatar(k, comment.author_initials(), 18.0, tone))
+            .child(selectable_text(
+                k,
+                text(comment.author_name())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
+            ))
+            .child(el().grow(1.0));
+        if own && editor.is_none() {
+            let thread_id = thread.id;
+            let comment_id = comment.id;
+            meta = meta
                 .child(
-                    row()
-                        .w_full()
-                        .gap(5.0)
-                        .center_y()
-                        .selection_group(true)
-                        .child(avatar(k, comment.author_initials(), 18.0, tone))
-                        .child(selectable_text(
-                            k,
-                            text(comment.author_name())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .truncate(),
-                        ))
-                        .child(el().grow(1.0))
-                        .child(selectable_text(
-                            k,
-                            text(
-                                comment
-                                    .published_date()
-                                    .map(relative_time)
-                                    .unwrap_or_else(|| "—".into()),
-                            )
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
-                        )),
+                    text_action(k, "Edit", k.c.text_muted, move |s: &mut State| {
+                        s.begin_comment_edit(
+                            crate::state::CommentSurface::Detail,
+                            thread_id,
+                            comment_id,
+                            false,
+                        );
+                    })
+                    .key(format!("pr-comment-edit-{}-{}", thread.id, comment.id))
+                    .help("Edit your comment"),
                 )
-                .child(comment_markdown(
-                    k,
-                    body,
-                    format!("pr-comment-body-{}-{}", thread.id, comment.id),
-                )),
-        );
+                .child(
+                    text_action(k, "Delete", k.c.danger.fg, move |s: &mut State| {
+                        s.begin_comment_edit(
+                            crate::state::CommentSurface::Detail,
+                            thread_id,
+                            comment_id,
+                            true,
+                        );
+                    })
+                    .key(format!("pr-comment-delete-{}-{}", thread.id, comment.id))
+                    .help("Delete your comment"),
+                );
+        }
+        meta = meta.child(selectable_text(
+            k,
+            text(
+                comment
+                    .published_date()
+                    .map(relative_time)
+                    .unwrap_or_else(|| "—".into()),
+            )
+            .font(k.ty.small)
+            .color(k.c.text_faint),
+        ));
+        let mut comment_body = col().w_full().min_w(0.0).gap(2.0).child(meta);
+        if let Some(editor) = active_editor {
+            if editor.delete {
+                let thread_id = thread.id;
+                let comment_id = comment.id;
+                let busy = editor.busy;
+                let mut confirm = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .key(format!(
+                        "pr-comment-delete-confirm-{}-{}",
+                        thread.id, comment.id
+                    ))
+                    .child(
+                        text("Delete this comment?")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new(if busy { "Deleting…" } else { "Delete" })
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(move |s: &mut State| {
+                                s.submit_comment_edit(crate::state::CommentSurface::Detail)
+                            })
+                            .build(k)
+                            .key(format!(
+                                "pr-comment-delete-confirm-submit-{}-{}",
+                                thread_id, comment_id
+                            )),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(move |s: &mut State| {
+                                s.cancel_comment_edit(crate::state::CommentSurface::Detail);
+                            })
+                            .build(k)
+                            .key(format!("pr-comment-cancel-{}-{}", thread_id, comment_id)),
+                    );
+                if let Some(error) = &editor.error {
+                    confirm = confirm.child(
+                        text(error.clone())
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .key(format!(
+                                "pr-comment-edit-error-{}-{}",
+                                thread.id, comment.id
+                            )),
+                    );
+                }
+                comment_body = comment_body.child(confirm);
+            } else {
+                let busy = editor.busy;
+                let thread_id = thread.id;
+                let comment_id = comment.id;
+                let mut edit = col().w_full().min_w(0.0).gap(4.0);
+                edit = edit.child(
+                    TextArea::new(&editor.text)
+                        .label(format!("Edit comment {}", comment.id))
+                        .placeholder("Edit your comment")
+                        .rows(3)
+                        .max_height(160.0)
+                        .width(None)
+                        .animate_edit_layout()
+                        .reveal_caret_on_focus(true)
+                        .disabled(busy)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .pr_comments
+                                .as_mut()
+                                .expect("pr comments")
+                                .comment_edit
+                                .as_mut()
+                                .expect("comment editor")
+                                .text
+                        })
+                        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                            if ev.key == rune::Key::Escape {
+                                s.cancel_comment_edit(crate::state::CommentSurface::Detail);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .build(k)
+                        .key(format!(
+                            "pr-comment-edit-input-{}-{}",
+                            thread.id, comment.id
+                        ))
+                        .on_mount(move |_: &mut State, tx: &mut rune::Tx| {
+                            tx.focus(
+                                format!("pr-comment-edit-input-{}-{}", thread_id, comment_id),
+                                false,
+                            );
+                        }),
+                );
+                let controls = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new(if busy { "Saving…" } else { "Save" })
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(move |s: &mut State| {
+                                s.submit_comment_edit(crate::state::CommentSurface::Detail)
+                            })
+                            .build(k)
+                            .key(format!("pr-comment-save-{}-{}", thread.id, comment.id)),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(busy)
+                            .on_press(move |s: &mut State| {
+                                s.cancel_comment_edit(crate::state::CommentSurface::Detail);
+                            })
+                            .build(k)
+                            .key(format!("pr-comment-cancel-{}-{}", thread.id, comment.id)),
+                    )
+                    .child(el().grow(1.0))
+                    .child(text("Markdown").font(k.ty.small).color(k.c.text_faint));
+                edit = edit.child(controls);
+                if let Some(error) = &editor.error {
+                    edit = edit.child(
+                        text(error.clone())
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .w_full()
+                            .wrap_anywhere()
+                            .key(format!(
+                                "pr-comment-edit-error-{}-{}",
+                                thread.id, comment.id
+                            )),
+                    );
+                }
+                comment_body = comment_body.child(edit);
+            }
+        } else {
+            comment_body = comment_body.child(comment_markdown(
+                k,
+                body,
+                format!("pr-comment-body-{}-{}", thread.id, comment.id),
+            ));
+        }
+        card = card.child(comment_body);
     }
     if !thread.is_system() {
         let mut actions = row().w_full().gap(2.0).center_y().pt(1.0);
@@ -3608,11 +3891,22 @@ fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
                     .expect("composer")
                     .text
             })
+            .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                mention_input_key(s, ev, MentionSurface::Detail)
+            })
             .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit_pr_comment())
             .build(k)
             .key("pr-comment-input")
             .on_mount(|_: &mut State, tx: &mut rune::Tx| tx.focus("pr-comment-input", false)),
     );
+    let mention_open = composer.mention.open;
+    if mention_open {
+        body = body.child(mention_results(
+            k,
+            &composer.mention,
+            MentionSurface::Detail,
+        ));
+    }
     if let Some(error) = &composer.error {
         body = body.child(
             text(error.clone())

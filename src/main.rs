@@ -3217,11 +3217,14 @@ mod tests {
             assert!(runtime.find(&auto_key).is_none(), "{size:?}");
             press(&mut runtime, plain_key(rune::Key::Escape));
 
-            // Inactive and merged rows carry no row actions at all.
+            // Abandoned rows keep only the Reactivate action; merged rows carry none.
             runtime.update(|s, _| edit_pr(s, id, |pr| pr.status = "abandoned".into()));
             runtime.frame(1.0 / 60.0);
             assert!(runtime.find(&approve_key).is_none(), "{size:?}");
-            assert!(runtime.find(&more_key).is_none(), "{size:?}");
+            assert!(
+                runtime.find(&more_key).is_some(),
+                "{size:?} abandoned rows still offer Reactivate"
+            );
             assert!(runtime.find(&row_key).is_some(), "{size:?}");
         }
     }
@@ -10843,7 +10846,8 @@ mod tests {
             Some(crate::comments::ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: crate::comments::CommentSide::Right,
-                line: 84
+                line: 84,
+                end_line: 84,
             }),
             "split mode still supports explicit line comments"
         );
@@ -10862,7 +10866,8 @@ mod tests {
             Some(crate::comments::ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: crate::comments::CommentSide::Left,
-                line: 84
+                line: 84,
+                end_line: 84,
             }),
             "the old pane comments on the old line side"
         );
@@ -11098,7 +11103,8 @@ mod tests {
             crate::comments::ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: crate::comments::CommentSide::Right,
-                line: 84
+                line: 84,
+                end_line: 84,
             }
         );
         assert!(composer.reply.is_none());
@@ -12675,7 +12681,8 @@ mod tests {
             crate::comments::ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: crate::comments::CommentSide::Right,
-                line: 86
+                line: 86,
+                end_line: 86,
             }
         );
         assert!(composer.reply.is_none());
@@ -12697,7 +12704,8 @@ mod tests {
             crate::comments::ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: crate::comments::CommentSide::Right,
-                line: 86
+                line: 86,
+                end_line: 86,
             }
         );
         assert_eq!(
@@ -12796,7 +12804,8 @@ mod tests {
             crate::comments::ThreadTarget::Line {
                 path: "src/Catalog.Api/Program.cs".into(),
                 side: crate::comments::CommentSide::Right,
-                line: 86
+                line: 86,
+                end_line: 86,
             }
         );
         let reply = composer.reply.as_ref().expect("reply context");
@@ -15782,9 +15791,10 @@ mod tests {
         let mut runtime = render(fixtures::jira_prs);
         assert!(runtime.find("jira-issue-PROJ-41851").is_some());
         // The unread summary and description can place the bottom of the detail pane below the
-        // fold, so scroll far enough to bring the Jira card toggle into view.
+        // fold, so scroll far enough to bring the Jira card toggle into view. Stop short of the
+        // topbar so the toggle stays a visible click target.
         runtime.pointer_move(1000.0, 700.0);
-        runtime.wheel(1000.0, 700.0, -700.0);
+        runtime.wheel(1000.0, 700.0, -620.0);
         for _ in 0..20 {
             runtime.frame(1.0 / 60.0);
         }
@@ -20185,6 +20195,51 @@ mod tests {
     }
 
     #[test]
+    fn pr_thread_filters_render_and_filter_overview_threads_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            for key in [
+                "pr-thread-filter-all",
+                "pr-thread-filter-unresolved",
+                "pr-thread-filter-mine",
+            ] {
+                assert!(runtime.find(key).is_some(), "{key} exists at {size:?}");
+            }
+            assert!(runtime.find("pr-comment-thread-9102").is_some());
+            assert!(runtime.find("pr-comment-thread-9106").is_some());
+
+            runtime
+                .update(|s, _| s.set_pr_thread_filter(crate::comments::PrThreadFilter::Unresolved));
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-comment-thread-9102").is_none(),
+                "resolved threads hide under Unresolved at {size:?}"
+            );
+            assert!(runtime.find("pr-comment-thread-9101").is_some());
+
+            runtime.update(|s, _| s.set_pr_thread_filter(crate::comments::PrThreadFilter::Mine));
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-comment-thread-9106").is_none(),
+                "threads without an Alex comment hide under Mine at {size:?}"
+            );
+            assert!(runtime.find("pr-comment-thread-9103").is_some());
+
+            runtime.update(|s, _| s.toggle_pr_comments_system());
+            runtime.update(|s, _| s.set_pr_thread_filter(crate::comments::PrThreadFilter::All));
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-comment-thread-9107").is_some(),
+                "the system toggle stays independent of the filter at {size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "filtering renders from state at {size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pr_inbox_page_filter_matches_a_pull_request_number() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
@@ -20694,6 +20749,199 @@ mod tests {
                 crate::explorer::RepoRefKind::Tag,
                 "v2.4.0"
             ))
+        );
+    }
+
+    #[test]
+    fn own_comments_offer_inline_edit_and_delete_without_requests() {
+        let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
+        assert!(
+            runtime.find("pr-comment-edit-9103-91031").is_some(),
+            "own comment offers Edit"
+        );
+        assert!(runtime.find("pr-comment-delete-9103-91031").is_some());
+        assert!(
+            runtime.find("pr-comment-edit-9106-91061").is_none(),
+            "another author's comment offers no edit action"
+        );
+
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-edit-9103-91031"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-comment-edit-9103-91031");
+        for key in [
+            "pr-comment-edit-input-9103-91031",
+            "pr-comment-save-9103-91031",
+            "pr-comment-cancel-9103-91031",
+        ] {
+            assert!(runtime.find(key).is_some(), "{key} renders");
+        }
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "opening the editor starts no request"
+        );
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-cancel-9103-91031"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-comment-cancel-9103-91031");
+        assert!(runtime.find("pr-comment-edit-input-9103-91031").is_none());
+
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-delete-9103-91031"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-comment-delete-9103-91031");
+        assert!(
+            runtime
+                .find("pr-comment-delete-confirm-9103-91031")
+                .is_some(),
+            "delete asks for an inline confirmation"
+        );
+        assert!(
+            runtime
+                .find("pr-comment-delete-confirm-submit-9103-91031")
+                .is_some()
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+        runtime.update(|_, tx| tx.scroll_into_view("pr-comment-cancel-9103-91031"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-comment-cancel-9103-91031");
+        assert!(
+            runtime
+                .find("pr-comment-delete-confirm-9103-91031")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn abandoned_pull_request_detail_menu_offers_reactivate() {
+        let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
+        runtime.update(|s, _| {
+            for snapshot in s.snapshots.values_mut() {
+                for pr in snapshot.prs_open.iter_mut() {
+                    if pr.id == 31_915 {
+                        pr.status = "abandoned".into();
+                        pr.closed = Some("2026-12-01T10:00:00Z".into());
+                    }
+                }
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-action-menu");
+        assert!(
+            runtime.find("pr-menu-reactivate").is_some(),
+            "abandoned PRs expose Reactivate"
+        );
+        assert!(
+            runtime.find("pr-menu-abandon").is_none(),
+            "an abandoned PR cannot be abandoned again"
+        );
+        click(&mut runtime, "pr-menu-reactivate");
+        assert!(runtime.find("pr-reactivate-info").is_some());
+        assert!(runtime.find("pr-action-confirm").is_some());
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "opening the confirmation writes nothing"
+        );
+        click(&mut runtime, "pr-action-cancel");
+    }
+
+    #[test]
+    fn abandoned_inbox_row_menu_offers_reactivate() {
+        let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
+        let mut id = 0;
+        runtime.update(|s, _| {
+            for snapshot in s.snapshots.values_mut() {
+                for pr in snapshot.prs_open.iter_mut() {
+                    if pr.id == 31_915 {
+                        pr.status = "abandoned".into();
+                        pr.closed = Some("2026-12-01T10:00:00Z".into());
+                        id = pr.id;
+                    }
+                }
+            }
+        });
+        assert_eq!(id, 31_915);
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, &format!("pr-row-more-{id}"));
+        assert!(
+            runtime.find(&format!("pr-row-reactivate-{id}")).is_some(),
+            "the inbox row menu exposes Reactivate for abandoned PRs"
+        );
+        assert!(
+            runtime.find(&format!("pr-row-complete-{id}")).is_none(),
+            "an abandoned row has no completion action"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn diff_thread_filters_and_mention_results_render_without_requests() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            for key in [
+                "diff-thread-filter-all",
+                "diff-thread-filter-unresolved",
+                "diff-thread-filter-mine",
+            ] {
+                assert!(runtime.find(key).is_some(), "{key} renders at {size:?}");
+            }
+            runtime.update(|s, _| {
+                s.set_diff_thread_filter(crate::comments::PrThreadFilter::Unresolved)
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("diff-thread-9102").is_none());
+            assert!(runtime.find("diff-thread-9101").is_some());
+
+            runtime.update(|s, _| s.set_diff_thread_filter(crate::comments::PrThreadFilter::Mine));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("diff-thread-9104").is_none());
+            assert!(runtime.find("diff-thread-9101").is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+
+        let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        runtime.update(|s, _| {
+            s.set_diff_thread_filter(crate::comments::PrThreadFilter::All);
+            if let Some(view) = s.diff_view.as_mut() {
+                view.composer = None;
+            }
+            s.start_diff_line_comment(crate::comments::CommentSide::Right, 84);
+            if let Some(composer) = s.diff_view.as_mut().and_then(|view| view.composer.as_mut()) {
+                composer.text = rune::TextEdit::new("Hi @pri");
+                composer.text.set_caret(7);
+                composer.mention.open = true;
+                composer.mention.start = 3;
+                composer.mention.end = 7;
+                composer.mention.query = "pri".into();
+                composer.mention.results = vec![
+                    crate::model::IdentityRef {
+                        id: "id-1".into(),
+                        display_name: "Priya Raman".into(),
+                        unique_name: "priya@contoso.com".into(),
+                    },
+                    crate::model::IdentityRef {
+                        id: "id-2".into(),
+                        display_name: "Sam Lee".into(),
+                        unique_name: "sam@contoso.com".into(),
+                    },
+                ];
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("pr-mention-results").is_some());
+        assert!(runtime.find("pr-mention-0").is_some());
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "the mention list renders from state"
+        );
+        press(&mut runtime, plain_key(rune::Key::Down));
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .map(|composer| composer.text.text.clone()),
+            Some("Hi @Sam Lee ".into()),
+            "Down moves the selection and Enter inserts it"
         );
     }
 }

@@ -942,6 +942,24 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             },
         ));
     }
+    if actions.reactivate {
+        let target = pr.clone();
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::REFRESH,
+            "Reactivate pull request",
+            "",
+            false,
+            busy,
+            false,
+            format!("pr-row-reactivate-{}", pr.id),
+            "Reopen this abandoned pull request as active",
+            move |s: &mut State| {
+                s.close_pr_row_menu();
+                s.open_pr_action(&target, PrActionKind::Reactivate);
+            },
+        ));
+    }
     if actions.reject {
         let target = pr.clone();
         rows = rows.child(action_menu_item(
@@ -1239,8 +1257,25 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                     s.open_pr_action(&pr, PrActionKind::SetDraft { draft: !pr.draft })
                 }
             },
-        ))
-        .child(action_menu_item(
+        ));
+    if pr.is_abandoned() {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::REFRESH,
+            "Reactivate pull request",
+            "",
+            false,
+            busy,
+            false,
+            "pr-menu-reactivate",
+            "Reopen this abandoned pull request as active",
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| s.open_pr_action(&pr, PrActionKind::Reactivate)
+            },
+        ));
+    } else {
+        rows = rows.child(action_menu_item(
             k,
             &icons::ERROR,
             "Abandon pull request",
@@ -1254,7 +1289,9 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 let pr = pr_for;
                 move |s: &mut State| s.open_pr_action(&pr, PrActionKind::Abandon)
             },
-        ))
+        ));
+    }
+    rows = rows
         .child(divider(k).my(3.0))
         .child(action_menu_item_tx(
             k,
@@ -1806,6 +1843,12 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             "Abandon pull request",
             true,
         ),
+        PrActionKind::Reactivate => (
+            "Reactivate pull request",
+            "Reopen this abandoned pull request as active.",
+            "Reactivate pull request",
+            false,
+        ),
         PrActionKind::AutoComplete { .. } => (
             "Set auto-complete",
             "Azure DevOps completes this pull request when its policies pass.",
@@ -1891,6 +1934,16 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
                 None,
             )
             .key("pr-abandon-warning"),
+        ),
+        PrActionKind::Reactivate => content.child(
+            banner(
+                k,
+                Tone::Info,
+                "This reopens the pull request",
+                "Azure DevOps makes the pull request active again so it can be reviewed and merged. Existing comments, votes and policies are kept.",
+                None,
+            )
+            .key("pr-reactivate-info"),
         ),
         PrActionKind::AutoComplete {
             strategy,
