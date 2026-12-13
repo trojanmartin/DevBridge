@@ -16431,7 +16431,6 @@ mod tests {
     #[test]
     fn repository_files_sub_switch_routes_browse_history_and_refs() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let compact = size.0 <= 1040.0;
             let mut runtime = render_sized(fixtures::repository_files, size);
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
@@ -16474,13 +16473,15 @@ mod tests {
                     && (history_card[2] - browse_card[2]).abs() <= 1.0,
                 "switching to History keeps the card top and width at {size:?}: {history_card:?} vs {browse_card:?}"
             );
-            if !compact {
-                assert!(
-                    (history_card[1] + history_card[3] - (browse_card[1] + browse_card[3])).abs()
-                        <= 1.0,
-                    "the wide History card shares the Files frame height at {size:?}: {history_card:?} vs {browse_card:?}"
-                );
-            }
+            assert!(
+                (history_card[1] + history_card[3] - (browse_card[1] + browse_card[3])).abs()
+                    <= 1.0,
+                "History shares the Files frame height at {size:?}: {history_card:?} vs {browse_card:?}"
+            );
+            assert!(
+                history_card[1] + history_card[3] <= size.1,
+                "the History card stays inside the window at {size:?}: {history_card:?}"
+            );
 
             click(&mut runtime, "repo-files-view-refs");
             assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
@@ -16505,6 +16506,51 @@ mod tests {
             assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
             assert!(runtime.find("repo-explorer").is_some());
             assert!(runtime.find("repo-explorer-tree").is_some());
+        }
+    }
+
+    #[test]
+    fn repository_history_card_is_bounded_at_the_minimum_window() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_commits, size);
+            let compact = size.0 <= 1040.0;
+            let card = keyed_rect(&runtime, "repo-commits");
+            assert!(
+                card[1] + card[3] <= size.1,
+                "the History card bottom is visible at {size:?}: {card:?}"
+            );
+            let list = keyed_rect(&runtime, "repo-commits-list-scroll");
+            let detail = keyed_rect(&runtime, "repo-commit-detail");
+            let detail_scroll = keyed_rect(&runtime, "repo-commit-detail-scroll");
+            for (name, rect) in [
+                ("repo-commits-list-scroll", list),
+                ("repo-commit-detail", detail),
+                ("repo-commit-detail-scroll", detail_scroll),
+            ] {
+                assert!(
+                    rect[1] >= card[1] - 1.0 && rect[1] + rect[3] <= card[1] + card[3] + 1.0,
+                    "{name} stays inside the card at {size:?}: {rect:?} vs {card:?}"
+                );
+                assert!(
+                    rect[0] + rect[2] <= size.0 + 1.0,
+                    "{name} never overflows horizontally at {size:?}: {rect:?}"
+                );
+            }
+            assert!(
+                detail_scroll[3] > 0.0,
+                "the commit detail owns a scroll viewport at {size:?}: {detail_scroll:?}"
+            );
+            if compact {
+                assert!(
+                    detail[1] >= list[1] + list[3] - 1.0,
+                    "compact History stacks the bounded list above the bounded detail at {size:?}: {list:?} vs {detail:?}"
+                );
+            } else {
+                assert!(
+                    detail[0] >= list[0] + list[2] - 1.0,
+                    "wide History keeps the list beside the detail at {size:?}: {list:?} vs {detail:?}"
+                );
+            }
         }
     }
 

@@ -2301,10 +2301,13 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
     let list = repo_commits_list(k, repo, state);
     let detail = repo_commit_detail(k, repo, state);
     if compact {
-        // Stacked master-detail: the list keeps a readable window and the detail gets enough
-        // room for its message and changed files; the page scroller reveals the rest.
-        body.child(list.w_full().h(300.0))
-            .child(detail.w_full().h((height + 140.0).max(430.0)))
+        // Stacked master-detail, bounded to the card like Browse: the list keeps a readable
+        // window and the commit detail scrolls inside its own pane instead of pushing part of
+        // the card below the window.
+        let list_height = (height * 0.46).clamp(180.0, 260.0);
+        let detail_height = (height - list_height - 10.0).max(180.0);
+        body.child(list.w_full().h(list_height))
+            .child(detail.w_full().h(detail_height))
     } else {
         body.child(
             row()

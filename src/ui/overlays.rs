@@ -1579,8 +1579,8 @@ fn repo_search_scope_menu(s: &State, k: &Kit) -> El {
             .radius(k.radius.sm)
             .child(
                 icon(
-                    if selected {
-                        &icons::CHECK
+                    if mode == RepoCodeSearchMode::Code {
+                        &icons::CODE
                     } else {
                         &icons::FILE
                     },
@@ -1604,6 +1604,11 @@ fn repo_search_scope_menu(s: &State, k: &Kit) -> El {
                     )
                     .child(text(detail).font(k.ty.small).color(k.c.text_faint)),
             )
+            .child(if selected {
+                icon_el(&icons::CHECK, 14.0, k.c.icon_accent)
+            } else {
+                el()
+            })
             .key(format!(
                 "repo-search-scope-{}",
                 mode.label().to_ascii_lowercase()

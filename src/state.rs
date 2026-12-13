@@ -979,11 +979,19 @@ struct UiSession {
     /// migration and never written again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo_pr_list: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_enum"
+    )]
     repo_mode: Option<RepoMode>,
     /// Sessions written before the Files sub-navigation existed have no value here and load
-    /// Browse.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Browse; an unknown value falls back the same way.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_enum"
+    )]
     repo_files_view: Option<RepoFilesView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expanded_orgs: Option<Vec<String>>,
@@ -22184,6 +22192,58 @@ mod tests {
             ..UiSession::default()
         });
         assert_eq!(state.repo_files_view, RepoFilesView::Refs);
+    }
+
+    #[test]
+    fn unknown_repository_mode_or_sub_view_falls_back_without_losing_the_session() {
+        let mut state = State::init();
+        seed(&mut state);
+        let repo = state
+            .snapshot(&org().url, "Platform")
+            .expect("seeded snapshot")
+            .repos[0]
+            .clone();
+
+        // A removed/unknown topbar mode and sub-view degrade to Overview/Browse; everything else
+        // in the payload still loads.
+        let payload = format!(
+            r#"{{"screen":"repositories","selected_repo":"{}","repo_mode":"timeline","repo_files_view":"blame","pr_view":"review"}}"#,
+            repo.key()
+        );
+        let unknown: UiSession = serde_json::from_str(&payload).expect("lenient payload");
+        assert_eq!(unknown.repo_mode, None);
+        assert_eq!(unknown.repo_files_view, None);
+        state.restore_session(unknown);
+        assert_eq!(state.screen, Screen::Repositories);
+        assert_eq!(state.selected_repo.as_deref(), Some(repo.key().as_str()));
+        assert_eq!(state.repo_mode, RepoMode::Overview);
+        assert_eq!(state.repo_files_view, RepoFilesView::Browse);
+        assert_eq!(
+            state.pr_view,
+            PrView::Review,
+            "the rest of the session survives"
+        );
+
+        // The removed topbar modes still map to Files, and known sub-views still load.
+        let aliases: UiSession =
+            serde_json::from_str(r#"{"repo_mode":"commits"}"#).expect("old mode");
+        assert_eq!(aliases.repo_mode, Some(RepoMode::Files));
+        assert_eq!(aliases.repo_files_view, None);
+        let aliases: UiSession =
+            serde_json::from_str(r#"{"repo_mode":"branches"}"#).expect("old mode");
+        assert_eq!(aliases.repo_mode, Some(RepoMode::Files));
+        let known: UiSession =
+            serde_json::from_str(r#"{"repo_mode":"files","repo_files_view":"history"}"#)
+                .expect("known values");
+        assert_eq!(known.repo_mode, Some(RepoMode::Files));
+        assert_eq!(known.repo_files_view, Some(RepoFilesView::History));
+
+        // An unknown sub-view next to a valid mode leaves the mode alone.
+        let mixed: UiSession =
+            serde_json::from_str(r#"{"repo_mode":"files","repo_files_view":"blame"}"#)
+                .expect("mixed payload");
+        assert_eq!(mixed.repo_mode, Some(RepoMode::Files));
+        assert_eq!(mixed.repo_files_view, None);
     }
 
     #[test]
