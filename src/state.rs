@@ -2672,6 +2672,9 @@ pub struct DiffImagePreview {
 pub struct RepoImageViewer {
     pub key: Option<String>,
     pub zoom: StageZoom,
+    /// The laid-out viewport of the image surface, in points. `Stage`-style auto measurement
+    /// keeps the capped fit and the full-pane zoom viewport in sync with the pane.
+    pub viewport: Cell<[f32; 2]>,
 }
 
 impl Default for RepoImageViewer {
@@ -2679,6 +2682,7 @@ impl Default for RepoImageViewer {
         RepoImageViewer {
             key: None,
             zoom: StageZoom::new(),
+            viewport: Cell::new([0.0, 0.0]),
         }
     }
 }
@@ -2688,6 +2692,7 @@ impl std::fmt::Debug for RepoImageViewer {
         f.debug_struct("RepoImageViewer")
             .field("key", &self.key)
             .field("zoom", &self.zoom)
+            .field("viewport", &self.viewport.get())
             .finish()
     }
 }
@@ -11663,16 +11668,16 @@ impl State {
     /// Prepare the A/B image controller for the selected before/after pair. A different image
     /// starts in two-up at the pair's shared aspect ratio; the same image keeps the user's mode,
     /// camera and wipe position. Called from selection, fixture and poll paths, never render.
-    pub fn sync_diff_image_viewer(&mut self) {
+    pub fn sync_diff_image_viewer(&mut self) -> bool {
         let Some(view) = &self.diff_view else {
-            return;
+            return false;
         };
         let Some(preview) = view
             .image
             .as_ref()
             .filter(|preview| view.selected.as_deref() == Some(preview.path.as_str()))
         else {
-            return;
+            return false;
         };
         let key = format!("{}\n{}", view.key, preview.path);
         let aspect = diff_image_pair_aspect(preview);
@@ -11683,8 +11688,12 @@ impl State {
                     .with_mode(ViewerMode::TwoUp)
                     .with_aspect(aspect),
             };
+            true
         } else if self.diff_image_viewer.viewer.aspect() != aspect {
             self.diff_image_viewer.viewer.set_aspect(aspect);
+            true
+        } else {
+            false
         }
     }
 
@@ -11713,11 +11722,6 @@ impl State {
     /// Reset the image comparison camera to fit. Returns whether it changed.
     pub fn fit_diff_image_viewer(&mut self) -> bool {
         self.diff_image_viewer.viewer.reset_camera()
-    }
-
-    /// The comparison camera as a whole percentage of its fitted size.
-    pub fn diff_image_zoom_percent(&self) -> u32 {
-        (self.diff_image_viewer.viewer.camera().zoom * 100.0).round() as u32
     }
 
     /// Whether a pointer gesture (pan, wipe drag, drawing) currently owns the image comparison.
@@ -16692,6 +16696,23 @@ impl State {
         }
     }
 
+    /// Record the Files image surface's laid-out viewport. The first size or a resize asks for
+    /// one immediate rebuild so the capped fit and the pan bounds settle before the next frame.
+    pub fn repo_image_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        let next = [rect[2], rect[3]];
+        if !next[0].is_finite() || !next[1].is_finite() || next[0] <= 1.0 || next[1] <= 1.0 {
+            tx.live_only();
+            return;
+        }
+        let prev = self.repo_image_viewer.viewport.get();
+        if (prev[0] - next[0]).abs() <= 0.5 && (prev[1] - next[1]).abs() <= 0.5 {
+            tx.live_only();
+            return;
+        }
+        self.repo_image_viewer.viewport.set(next);
+        tx.instant();
+    }
+
     /// Fit the Files image preview, returning whether it was zoomed or panned away from fit.
     pub fn fit_repo_image_viewer(&mut self, tx: &mut Tx) -> bool {
         let zoom = &mut self.repo_image_viewer.zoom;
@@ -21547,6 +21568,18 @@ impl State {
         }
         for msg in self.shared.drain() {
             changed |= self.apply(msg);
+        }
+
+        // Image handles decode on Rune's worker, so the before/after pair can be placed before
+        // its dimensions are known. Re-checking the aspect here keeps the comparison panes
+        // locked to the decoded pair without any work in render.
+        if self
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.selected_change())
+            .is_some_and(|change| crate::diff::is_image_path(&change.path))
+        {
+            changed |= self.sync_diff_image_viewer();
         }
 
         // The one-click update continues here, after the verified download was staged. Keeping the

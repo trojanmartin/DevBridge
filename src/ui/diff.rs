@@ -41,8 +41,8 @@ use crate::find::{FindAnchor, FindHit, FindHits};
 use crate::icons;
 use crate::model::relative_time;
 use crate::state::{
-    CommentSurface, DiffContentMode, DiffImageSide, DiffImageSideState, DiffLayout,
-    DiffLineSelection, DiffListMode, DiffView, MentionSurface, RepoMode, Screen, State,
+    CommentSurface, DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState,
+    DiffLayout, DiffLineSelection, DiffListMode, DiffView, MentionSurface, RepoMode, Screen, State,
 };
 
 /// Inline thread cards are capped per file; a heavily reviewed file offers "Show all" instead of
@@ -1632,6 +1632,38 @@ fn file_panel(s: &State, k: &Kit, view: &DiffView, compact: bool, queue_open: bo
     panel.child(body)
 }
 
+/// The intrinsic dimensions the comparison is measured against: the source side first, then the
+/// base side, so both panes share one consistent cap.
+fn diff_image_pair_natural(preview: &DiffImagePreview) -> Option<[f32; 2]> {
+    for side in [&preview.source, &preview.base] {
+        if let Some(image) = side.ready()
+            && let Some([width, height]) = image.size()
+        {
+            return Some([width as f32, height as f32]);
+        }
+    }
+    None
+}
+
+/// The A/B viewer host, capped so a comparison pane never grows past four times the image's
+/// intrinsic size. Two-up budgets a capped pane per side; split-wipe shares one capped stage.
+/// Larger images still fill the available pane and downscale as before.
+fn capped_image_viewer_size(available: [f32; 2], natural: [f32; 2], mode: ViewerMode) -> [f32; 2] {
+    let natural = [natural[0].max(1.0), natural[1].max(1.0)];
+    let (cap_width, cap_height) = if mode == ViewerMode::TwoUp {
+        (
+            natural[0] * 8.0 + rune_kit::DEFAULT_TWO_UP_GAP,
+            natural[1] * 4.0,
+        )
+    } else {
+        (natural[0] * 4.0, natural[1] * 4.0)
+    };
+    [
+        available[0].min(cap_width).max(1.0),
+        available[1].min(cap_height).max(1.0),
+    ]
+}
+
 /// The PR image comparison, built on Rune's aspect-locked `MediaViewer`. Slot A is the base
 /// commit and slot B the source commit; both panes share one camera, so zooming or panning either
 /// side keeps the before/after pair aligned. Two-up is the default and split-wipe compares the
@@ -1679,16 +1711,21 @@ fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compa
     };
     let primary = diff_image_media(k, change, FileSide::Base, &preview.base);
     let secondary = diff_image_media(k, change, FileSide::Source, &preview.source);
-    // The viewer needs explicit point bounds. Measure its host from the previous frame and keep a
-    // conservative first-frame fallback, then clip so a resize can never paint outside the pane.
+    let natural = diff_image_pair_natural(preview);
+    // The viewer needs explicit point bounds. Measure the available pane from the previous frame
+    // and cap the host so a tiny image never stretches across it; a large image still fills and
+    // downscales. Clip the outer pane so a resize can never paint outside it.
     let fallback = if compact {
         [700.0, 300.0]
     } else {
         [880.0, 380.0]
     };
-    let viewport = rune::memo::layout("diff-image-viewer-host")
+    let available = rune::memo::layout("diff-image-viewer-pane")
         .map(|rect| [rect[2].max(1.0), rect[3].max(1.0)])
         .unwrap_or(fallback);
+    let viewport = natural
+        .map(|natural| capped_image_viewer_size(available, natural, s.diff_image_mode()))
+        .unwrap_or(available);
     let viewer = MediaViewer::new(|s: &mut State| &mut s.diff_image_viewer.viewer, primary)
         .secondary(secondary)
         .key("diff-image-viewer")
@@ -1712,7 +1749,7 @@ fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compa
         .min_h(0.0)
         .padding(12.0)
         .gap(8.0)
-        .child(image_diff_toolbar(k, s))
+        .child(image_diff_toolbar(k, s, natural))
         .child(
             row()
                 .w_full()
@@ -1734,13 +1771,19 @@ fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compa
                 )),
         )
         .child(
-            el().key("diff-image-viewer-host")
+            el().key("diff-image-viewer-pane")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .max_w_full()
+                .center()
                 .clip_soft(0.0)
-                .child(viewer),
+                .child(
+                    el().key("diff-image-viewer-host")
+                        .w(viewport[0])
+                        .h(viewport[1])
+                        .instant_changes()
+                        .child(viewer),
+                ),
         )
         .description(format!("Image comparison for {path}"))
 }
@@ -1748,8 +1791,21 @@ fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compa
 /// Two-up / split-wipe mode chips and an explicit camera bar. The viewer itself also handles
 /// wheel/pinch, drag pan, keyboard zoom and the wipe handle; these controls keep the same actions
 /// discoverable and keyboard reachable, and the row never wraps into a second permanent row.
-fn image_diff_toolbar(k: &Kit, s: &State) -> El {
+fn image_diff_toolbar(k: &Kit, s: &State, natural: Option<[f32; 2]>) -> El {
     let mode = s.diff_image_mode();
+    let camera = s.diff_image_viewer.viewer.camera();
+    let level = natural
+        .map(|natural| {
+            (camera.zoom * s.diff_image_viewer.viewer.layout().primary.stage.width / natural[0]
+                * 100.0)
+                .round() as u32
+        })
+        .unwrap_or_else(|| (camera.zoom * 100.0).round() as u32);
+    let level_label = if (camera.zoom - 1.0).abs() <= f32::EPSILON {
+        "Fit".to_string()
+    } else {
+        format!("{level}%")
+    };
     let mut modes = segmented_compact(k).key("diff-image-modes");
     for (label, key, option) in [
         ("Side by side", "diff-image-mode-two-up", ViewerMode::TwoUp),
@@ -1782,12 +1838,13 @@ fn image_diff_toolbar(k: &Kit, s: &State) -> El {
                 .key("diff-image-zoom-out"),
         )
         .child(
-            text(format!("{}%", s.diff_image_zoom_percent()))
+            text(level_label)
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .min_w(42.0)
                 .center()
-                .key("diff-image-zoom-level"),
+                .key("diff-image-zoom-level")
+                .help("Zoom relative to the capped fit; the camera is shared by both sides"),
         )
         .child(
             IconButton::new(&rune_kit::glyphs::PLUS)
@@ -1799,10 +1856,10 @@ fn image_diff_toolbar(k: &Kit, s: &State) -> El {
                 .key("diff-image-zoom-in"),
         )
         .child(
-            Button::new("Fit")
-                .variant(ButtonVariant::Ghost)
+            IconButton::new(&rune_kit::glyphs::FIT)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .help("Fit the comparison to the pane (Esc)")
+                .help("Fit the comparison to the capped pane (Esc)")
                 .on_press(|s: &mut State| {
                     s.fit_diff_image_viewer();
                 })
@@ -6220,6 +6277,20 @@ mod tests {
             new_no: new,
             text: String::new(),
             intraline: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn image_comparison_host_caps_tiny_panes_and_fills_large_ones() {
+        for available in [[880.0, 380.0], [700.0, 300.0]] {
+            let two_up = capped_image_viewer_size(available, [64.0, 40.0], ViewerMode::TwoUp);
+            assert!((two_up[0] - 520.0).abs() < 0.5, "{available:?} {two_up:?}");
+            assert!((two_up[1] - 160.0).abs() < 0.5, "{available:?} {two_up:?}");
+            let split = capped_image_viewer_size(available, [64.0, 40.0], ViewerMode::SplitWipe);
+            assert_eq!(split, [256.0, 160.0], "{available:?}");
+
+            let large = capped_image_viewer_size(available, [1600.0, 1200.0], ViewerMode::TwoUp);
+            assert_eq!(large, available, "large images fill and downscale");
         }
     }
 

@@ -788,62 +788,65 @@ mod tests {
     fn repository_image_zoom_fit_pan_and_escape_never_leave_files() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_image, size);
-            // `Stage::build_auto` measures its flex pane on the second frame.
+            // The layout callback reports the full-pane surface on the second frame.
             runtime.frame(1.0 / 60.0);
             let fitted = keyed_rect(&runtime, "repo-explorer-image");
-            assert!(fitted[2] > 0.0 && fitted[3] > 0.0, "{size:?}: {fitted:?}");
             assert!(
-                runtime.find("artifact-stage").is_some(),
-                "the preview is Rune's Stage at {size:?}"
+                runtime.find("repo-explorer-image-viewport").is_some(),
+                "the preview has a full-pane zoom surface at {size:?}"
             );
-            assert!(runtime.find("preview-controls").is_some(), "{size:?}");
+            assert!(
+                runtime.find("repo-explorer-image-controls").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-image-zoom-in").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-image-zoom-out").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-image-actual").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-image-fit").is_some(),
+                "{size:?}"
+            );
             assert_eq!(
                 element_text(&runtime, "repo-explorer-image-zoom").as_deref(),
                 Some("Fit"),
                 "{size:?}"
             );
-
-            // Zoom in through the same engine the preview's bar drives; the picture grows and the
-            // percentage follows.
-            runtime.update(|s, tx| s.repo_image_viewer.zoom.zoom_in(tx));
-            runtime.frame(1.0 / 60.0);
-            assert!(runtime.state.repo_image_viewer.zoom.zoomed(), "{size:?}");
-            let zoomed = keyed_rect(&runtime, "repo-explorer-image");
+            // A 64×40 image starts at its 4× cap, not across the whole pane.
             assert!(
-                zoomed[2] > fitted[2] + 0.5 && zoomed[3] > fitted[3] + 0.5,
-                "zoom grows the picture at {size:?}: {fitted:?} -> {zoomed:?}"
+                (fitted[2] - 256.0).abs() < 1.0 && (fitted[3] - 160.0).abs() < 1.0,
+                "initial fit is capped at 4× at {size:?}: {fitted:?}"
             );
-            let level = runtime.state.repo_image_viewer.zoom.level();
-            let expected = format!("{level}%");
+
+            // 100% is intrinsic pixels, and the percentage says so.
+            click_key(&mut runtime, "repo-explorer-image-actual");
+            let actual = keyed_rect(&runtime, "repo-explorer-image");
+            assert!(
+                (actual[2] - 64.0).abs() < 1.0 && (actual[3] - 40.0).abs() < 1.0,
+                "100% shows intrinsic pixels at {size:?}: {actual:?}"
+            );
             assert_eq!(
                 element_text(&runtime, "repo-explorer-image-zoom").as_deref(),
-                Some(expected.as_str()),
+                Some("100%"),
                 "{size:?}"
             );
 
-            // A drag on a zoomed picture pans it without changing the zoom.
-            let stage = keyed_rect(&runtime, "artifact-stage");
-            let (cx, cy) = (stage[0] + stage[2] / 2.0, stage[1] + stage[3] / 2.0);
-            runtime.pointer_move(cx, cy);
-            runtime.pointer_down(cx, cy);
-            runtime.frame(0.0);
-            runtime.pointer_move(cx + 24.0, cy + 12.0);
-            runtime.frame(0.0);
-            runtime.pointer_up(cx + 24.0, cy + 12.0);
-            runtime.frame(0.0);
-            assert_ne!(
-                runtime.state.repo_image_viewer.zoom.offset(),
-                [0.0, 0.0],
-                "a drag pans the zoomed picture at {size:?}"
-            );
-
-            // A trackpad pinch zooms about the pointer through the stage's magnify handler.
-            let before_pinch = runtime.state.repo_image_viewer.zoom.scale();
-            runtime.magnify_event(rune::MagnifyEvent::new(0.3).at(cx, cy));
-            runtime.frame(0.0);
+            // Manual zoom is not capped: eight steps from 100% exceed the 4× fit.
+            for _ in 0..8 {
+                click_key(&mut runtime, "repo-explorer-image-zoom-in");
+            }
+            let manual = keyed_rect(&runtime, "repo-explorer-image");
             assert!(
-                runtime.state.repo_image_viewer.zoom.scale() > before_pinch,
-                "pinch zooms in at {size:?}"
+                manual[2] > 256.0 + 1.0,
+                "manual zoom exceeds 4× at {size:?}: {manual:?}"
             );
 
             // Escape fits before it can leave Files, and stays consumed only while away from fit.
@@ -865,7 +868,76 @@ mod tests {
             let refit = keyed_rect(&runtime, "repo-explorer-image");
             assert!(
                 (refit[2] - fitted[2]).abs() < 0.5 && (refit[3] - fitted[3]).abs() < 0.5,
-                "fit restores the fitted footprint at {size:?}: {fitted:?} vs {refit:?}"
+                "Escape restores the capped fit at {size:?}: {fitted:?} vs {refit:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "repo-explorer-image-zoom").as_deref(),
+                Some("Fit"),
+                "{size:?}"
+            );
+
+            // The Fit control is the pointer equivalent.
+            click_key(&mut runtime, "repo-explorer-image-actual");
+            click_key(&mut runtime, "repo-explorer-image-fit");
+            let refit = keyed_rect(&runtime, "repo-explorer-image");
+            assert!(
+                (refit[2] - 256.0).abs() < 1.0,
+                "Fit returns to the 4× cap at {size:?}: {refit:?}"
+            );
+
+            // Zoom in once through the same engine the bar drives; the picture grows and the
+            // percentage follows.
+            runtime.update(|s, tx| s.repo_image_viewer.zoom.zoom_in(tx));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.repo_image_viewer.zoom.zoomed(), "{size:?}");
+            let zoomed = keyed_rect(&runtime, "repo-explorer-image");
+            assert!(
+                zoomed[2] > fitted[2] + 0.5 && zoomed[3] > fitted[3] + 0.5,
+                "zoom grows the picture at {size:?}: {fitted:?} -> {zoomed:?}"
+            );
+            let level = runtime.state.repo_image_viewer.zoom.level();
+            let expected = format!("{level}%");
+            assert_eq!(
+                element_text(&runtime, "repo-explorer-image-zoom").as_deref(),
+                Some(expected.as_str()),
+                "{size:?}"
+            );
+
+            // A drag on a zoomed picture pans it without changing the zoom.
+            let surface = keyed_rect(&runtime, "repo-explorer-image-viewport");
+            let (cx, cy) = (surface[0] + surface[2] / 2.0, surface[1] + surface[3] / 2.0);
+            runtime.pointer_move(cx, cy);
+            runtime.pointer_down(cx, cy);
+            runtime.frame(0.0);
+            runtime.pointer_move(cx + 12.0, cy + 6.0);
+            runtime.frame(0.0);
+            runtime.pointer_up(cx + 12.0, cy + 6.0);
+            runtime.frame(0.0);
+            assert_ne!(
+                runtime.state.repo_image_viewer.zoom.offset(),
+                [0.0, 0.0],
+                "a drag pans the zoomed picture at {size:?}"
+            );
+
+            // A trackpad pinch zooms about the pointer through the surface's magnify handler.
+            let before_pinch = runtime.state.repo_image_viewer.zoom.scale();
+            runtime.magnify_event(rune::MagnifyEvent::new(0.3).at(cx, cy));
+            runtime.frame(0.0);
+            assert!(
+                runtime.state.repo_image_viewer.zoom.scale() > before_pinch,
+                "pinch zooms in at {size:?}"
+            );
+
+            // Escape again returns to the capped fit.
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.0);
+            let refit = keyed_rect(&runtime, "repo-explorer-image");
+            assert!(
+                (refit[2] - 256.0).abs() < 1.0,
+                "Escape after pinch fits at {size:?}: {refit:?}"
             );
 
             // A click on the picture zooms to 100% and another fits it, the stage's own
@@ -874,17 +946,55 @@ mod tests {
             runtime.frame(0.0);
             runtime.pointer_up(cx, cy);
             runtime.frame(0.0);
+            let clicked = keyed_rect(&runtime, "repo-explorer-image");
             assert!(
-                (runtime.state.repo_image_viewer.zoom.scale() - 1.0).abs() > 0.001,
-                "a click leaves fit for 100% at {size:?}"
+                (clicked[2] - 64.0).abs() < 1.0,
+                "a click shows 100% at {size:?}: {clicked:?}"
             );
             runtime.pointer_down(cx, cy);
             runtime.frame(0.0);
             runtime.pointer_up(cx, cy);
             runtime.frame(0.0);
+            let clicked = keyed_rect(&runtime, "repo-explorer-image");
             assert!(
-                (runtime.state.repo_image_viewer.zoom.scale() - 1.0).abs() < 0.001,
-                "a second click fits at {size:?}"
+                (clicked[2] - 256.0).abs() < 1.0,
+                "a second click fits at {size:?}: {clicked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_image_large_preview_fills_and_downscales_at_both_sizes() {
+        const LARGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#2f81f7"/></svg>"##;
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut state = State::init();
+            fixtures::repository_image(&mut state);
+            let repo = state.selected_repo_ref().expect("repo").clone();
+            let path = "/assets/catalog-logo.png".to_string();
+            let image = state
+                .load_image_bytes(LARGE_SVG.to_vec())
+                .expect("large image handle");
+            assert!(image.wait().is_ok(), "large image decodes");
+            if let Some(explorer) = state.repo_explorer.get_mut(&repo.key()) {
+                explorer.image = Some(crate::explorer::RepoImage {
+                    path: path.clone(),
+                    image,
+                    bytes: LARGE_SVG.len(),
+                });
+            }
+            state.sync_repo_image_viewer(&repo, &path);
+            let mut runtime = render_state(state, size);
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
+            let surface = keyed_rect(&runtime, "repo-explorer-image-viewport");
+            let image = keyed_rect(&runtime, "repo-explorer-image");
+            assert!(
+                image[2] <= surface[2] - 47.0 + 1.0 && image[3] <= surface[3] - 47.0 + 1.0,
+                "a large image fits inside the pane at {size:?}: {image:?} in {surface:?}"
+            );
+            assert!(
+                image[2] > surface[2] * 0.6 || image[3] > surface[3] * 0.6,
+                "a large image fills the limiting axis at {size:?}: {image:?} in {surface:?}"
             );
         }
     }
@@ -5265,6 +5375,11 @@ mod tests {
                 preview.source.ready().expect("source image").wait(),
                 Ok([64, 40])
             );
+            // The app re-checks the decoded aspect on its poll path; the test drives the same
+            // state update without waiting for a background frame.
+            runtime.update(|s, _| {
+                s.sync_diff_image_viewer();
+            });
             runtime.frame(1.0 / 60.0);
 
             assert!(runtime.find("diff-image-body").is_some(), "{size:?}");
@@ -5322,7 +5437,7 @@ mod tests {
             assert!(runtime.find("diff-image-zoom-fit").is_some(), "{size:?}");
             assert_eq!(
                 element_text(&runtime, "diff-image-zoom-level").as_deref(),
-                Some("100%"),
+                Some("Fit"),
                 "{size:?}"
             );
 
@@ -5336,12 +5451,31 @@ mod tests {
                 base[0] + base[2] <= source[0] + 0.5,
                 "before is left of after: {base:?} {source:?}"
             );
+
+            // A 64×40 pair fits at four times its intrinsic size per pane, not across the pane.
+            let base_image = keyed_rect(&runtime, "diff-image-base-image");
+            let source_image = keyed_rect(&runtime, "diff-image-source-image");
+            assert!(
+                (base_image[2] - 256.0).abs() < 1.0 && (base_image[3] - 160.0).abs() < 1.0,
+                "the base pane is capped at 4× at {size:?}: {base_image:?}"
+            );
+            assert!(
+                (source_image[2] - 256.0).abs() < 1.0 && (source_image[3] - 160.0).abs() < 1.0,
+                "the source pane is capped at 4× at {size:?}: {source_image:?}"
+            );
+            let host = keyed_rect(&runtime, "diff-image-viewer-host");
+            assert!(
+                host[2] <= 520.5 && host[3] <= 160.5,
+                "the comparison host is capped at {size:?}: {host:?}"
+            );
+
             for key in [
                 "diff-image-base",
                 "diff-image-source",
                 "diff-image-base-frame",
                 "diff-image-source-frame",
                 "diff-image-viewer",
+                "diff-image-viewer-host",
             ] {
                 let rect = keyed_rect(&runtime, key);
                 assert!(
@@ -5359,6 +5493,18 @@ mod tests {
     fn diff_image_modes_zoom_and_escape_share_one_ab_camera() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::diff_viewer_image, size);
+            if let Some(preview) = runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.image.as_ref())
+            {
+                preview.base.ready().expect("base image").wait().ok();
+                preview.source.ready().expect("source image").wait().ok();
+            }
+            runtime.update(|s, _| {
+                s.sync_diff_image_viewer();
+            });
             runtime.frame(1.0 / 60.0);
             assert_eq!(
                 runtime.state.diff_image_mode(),
@@ -5368,6 +5514,8 @@ mod tests {
 
             // The split-wipe chip swaps the presentation without replacing the pair or camera.
             click_key(&mut runtime, "diff-image-mode-split");
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
             assert_eq!(
                 runtime.state.diff_image_mode(),
                 rune_kit::ViewerMode::SplitWipe,
@@ -5389,14 +5537,25 @@ mod tests {
                 runtime.find("diff-image-source-image").is_some(),
                 "the source side survives the mode change at {size:?}"
             );
+            let split_host = keyed_rect(&runtime, "diff-image-viewer-host");
+            assert!(
+                (split_host[2] - 256.0).abs() < 1.0 && (split_host[3] - 160.0).abs() < 1.0,
+                "split-wipe shares one 4× host at {size:?}: {split_host:?}"
+            );
 
             // "2" is the library's two-up shortcut; the app keeps it on two-up rather than the
             // viewer's single mode, which would hide the after side.
             press_text(&mut runtime, "2");
+            runtime.frame(1.0 / 60.0);
             assert_eq!(
                 runtime.state.diff_image_mode(),
                 rune_kit::ViewerMode::TwoUp,
                 "{size:?}"
+            );
+            let two_up_host = keyed_rect(&runtime, "diff-image-viewer-host");
+            assert!(
+                (two_up_host[2] - 520.0).abs() < 1.0,
+                "two-up caps each pane at 4× at {size:?}: {two_up_host:?}"
             );
             // The library's "1" (single) is remapped through its mode-change callback while the
             // viewer itself owns focus, so a comparison can never lose the after side.
@@ -5404,6 +5563,7 @@ mod tests {
                 tx.focus("diff-image-viewer", false);
             });
             press_text(&mut runtime, "1");
+            runtime.frame(1.0 / 60.0);
             assert_eq!(
                 runtime.state.diff_image_mode(),
                 rune_kit::ViewerMode::TwoUp,
@@ -5418,7 +5578,7 @@ mod tests {
             assert!(camera.zoom > 1.0, "zoom in moves the camera at {size:?}");
             assert_ne!(
                 element_text(&runtime, "diff-image-zoom-level").as_deref(),
-                Some("100%"),
+                Some("Fit"),
                 "{size:?}"
             );
             let zoomed_base = keyed_rect(&runtime, "diff-image-base-image");
@@ -5427,6 +5587,16 @@ mod tests {
                 zoomed_base[2] > fitted_base[2] + 0.5 && zoomed_source[2] > fitted_source[2] + 0.5,
                 "both slots zoom together at {size:?}: {fitted_base:?}/{fitted_source:?} -> \
                  {zoomed_base:?}/{zoomed_source:?}"
+            );
+
+            // Manual camera zoom is not capped at the 4× fit.
+            for _ in 0..6 {
+                click_key(&mut runtime, "diff-image-zoom-in");
+            }
+            let manual = keyed_rect(&runtime, "diff-image-base-image");
+            assert!(
+                manual[2] > 256.0 + 1.0,
+                "manual zoom exceeds the 4× fit at {size:?}: {manual:?}"
             );
 
             // Escape fits a zoomed comparison first and leaves the workspace open.
@@ -5446,7 +5616,7 @@ mod tests {
             );
             assert_eq!(
                 element_text(&runtime, "diff-image-zoom-level").as_deref(),
-                Some("100%"),
+                Some("Fit"),
                 "{size:?}"
             );
 
@@ -5465,7 +5635,10 @@ mod tests {
             for size in [(1360.0, 860.0), (1040.0, 680.0)] {
                 let mut repo = render_sized_theme(fixtures::repository_image, size, theme);
                 repo.frame(1.0 / 60.0);
-                assert!(repo.find("artifact-stage").is_some(), "{theme:?} {size:?}");
+                assert!(
+                    repo.find("repo-explorer-image-viewport").is_some(),
+                    "{theme:?} {size:?}"
+                );
                 assert!(
                     repo.find("repo-explorer-image").is_some(),
                     "{theme:?} {size:?}"
@@ -5474,7 +5647,7 @@ mod tests {
                     repo.find("repo-explorer-image-zoom").is_some(),
                     "{theme:?} {size:?}"
                 );
-                for key in ["repo-explorer-image-frame", "artifact-stage"] {
+                for key in ["repo-explorer-image-frame", "repo-explorer-image-viewport"] {
                     let rect = keyed_rect(&repo, key);
                     assert!(
                         rect[0] >= -0.5
@@ -5510,6 +5683,60 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn diff_image_large_pair_fills_and_downscales_at_both_sizes() {
+        const LARGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#2f81f7"/></svg>"##;
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut state = State::init();
+            fixtures::diff_viewer_image(&mut state);
+            let base = state
+                .load_image_bytes(LARGE_SVG.to_vec())
+                .expect("large base handle");
+            let source = state
+                .load_image_bytes(LARGE_SVG.to_vec())
+                .expect("large source handle");
+            assert!(base.wait().is_ok() && source.wait().is_ok());
+            let path = "/assets/catalog-logo.png".to_string();
+            {
+                let view = state.diff_view.as_mut().expect("diff view");
+                let preview = view.image.as_mut().expect("image preview");
+                preview.base = crate::state::DiffImageSide {
+                    path: Some(path.clone()),
+                    state: crate::state::DiffImageSideState::Ready {
+                        image: base,
+                        bytes: LARGE_SVG.len(),
+                    },
+                };
+                preview.source = crate::state::DiffImageSide {
+                    path: Some(path),
+                    state: crate::state::DiffImageSideState::Ready {
+                        image: source,
+                        bytes: LARGE_SVG.len(),
+                    },
+                };
+            }
+            state.sync_diff_image_viewer();
+            let mut runtime = render_state(state, size);
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
+            let pane = keyed_rect(&runtime, "diff-image-viewer-pane");
+            let host = keyed_rect(&runtime, "diff-image-viewer-host");
+            let image = keyed_rect(&runtime, "diff-image-base-image");
+            assert!(
+                host[2] > 400.0,
+                "a large pair fills the pane at {size:?}: host {host:?} in {pane:?}"
+            );
+            assert!(
+                host[2] <= pane[2] + 0.5 && host[3] <= pane[3] + 0.5,
+                "the large host stays inside the pane at {size:?}: {host:?} in {pane:?}"
+            );
+            assert!(
+                image[2] > 200.0,
+                "each large pane keeps a usable width at {size:?}: {image:?}"
+            );
         }
     }
 

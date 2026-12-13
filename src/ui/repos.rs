@@ -3,7 +3,7 @@
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, Stage, StageZoom, TextInput,
+    Spinner, TextInput,
 };
 
 use super::components::*;
@@ -1780,7 +1780,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
                 .padding(14.0)
                 .key("repo-explorer-image-error")
         } else if let Some(image) = explorer.image(selected) {
-            explorer_image_body(k, selected, image, &s.repo_image_viewer.zoom)
+            explorer_image_body(k, selected, image, &s.repo_image_viewer)
         } else {
             compact_notice(
                 k,
@@ -1823,15 +1823,34 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
-/// A centred, bounded raster preview with Rune's `Stage`: fit and 100% modes, wheel/pinch zoom,
-/// drag pan, click/double-click toggling and the preview's zoom bar. The stage measures its pane
-/// every frame, so the image can never escape the card at 1040x680. Decoding stays on Rune's
+/// The capped initial fit for a raster preview. A tiny logo fits at up to four times its
+/// intrinsic size rather than stretching across the pane; a large image fits inside the pane.
+/// `virtual` is the capped content plus the 24 pt stage padding per side, and `origin` centres
+/// that capped stage in the full-pane zoom viewport.
+fn repo_fit_geometry(viewport: [f32; 2], natural: [f32; 2]) -> (f32, [f32; 2], [f32; 2]) {
+    let natural = [natural[0].max(1.0), natural[1].max(1.0)];
+    let fit = ((viewport[0] - 48.0).max(1.0) / natural[0])
+        .min((viewport[1] - 48.0).max(1.0) / natural[1])
+        .clamp(f32::EPSILON, 4.0);
+    let content = [natural[0] * fit, natural[1] * fit];
+    let virtual_size = [content[0] + 48.0, content[1] + 48.0];
+    let origin = [
+        ((viewport[0] - virtual_size[0]) / 2.0).max(0.0),
+        ((viewport[1] - virtual_size[1]) / 2.0).max(0.0),
+    ];
+    (fit, virtual_size, origin)
+}
+
+/// A centred, bounded raster preview driven by `StageZoom`. Fit is capped at 4× the intrinsic
+/// size so a small logo is not blown across the pane; 100% and manual zoom are not capped. The
+/// full-pane surface keeps wheel/pinch zoom, drag pan, click-to-100%/fit and Escape/Fit useful
+/// while the initial content stays within `min(pane, natural × 4)`. Decoding stays on Rune's
 /// worker: a pending handle shows a calm spinner and a failed handle shows the decode error.
 fn explorer_image_body(
     k: &Kit,
     path: &str,
     image: &crate::explorer::RepoImage,
-    zoom: &StageZoom,
+    viewer: &crate::state::RepoImageViewer,
 ) -> El {
     let name = path.rsplit('/').next().unwrap_or(path);
     let mut frame = col()
@@ -1847,26 +1866,71 @@ fn explorer_image_body(
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted);
     if let Some([width, height]) = image.image.size() {
+        let natural = [width as f32, height as f32];
+        let viewport = {
+            let measured = viewer.viewport.get();
+            if measured[0] > 1.0 && measured[1] > 1.0 {
+                measured
+            } else {
+                // The layout callback replaces this on the next frame, before the first visible
+                // frame in the app. Keep the fallback inside both supported window sizes.
+                [520.0, 360.0]
+            }
+        };
+        let (_fit, virtual_size, origin) = repo_fit_geometry(viewport, natural);
+        let zoom = &viewer.zoom;
+        let [x, y, draw_w, draw_h] = zoom.measure(virtual_size, natural, true);
+        let cursor = match (zoom.zoomed(), zoom.panning()) {
+            (true, true) => Cursor::Grabbing,
+            (true, false) => Cursor::Grab,
+            _ => Cursor::Default,
+        };
         let description = format!(
             "{name} · {width}×{height} · {}",
             diff::human_size(image.bytes)
         );
         let picture = el()
             .key("repo-explorer-image")
-            .w_full()
-            .h_full()
+            .absolute(origin[0] + x, origin[1] + y)
+            .size(draw_w, draw_h)
+            .live_offset(zoom.pan_live())
+            .cursor(cursor)
+            .instant_changes()
             .pixels_fit(image.image.pixels(), SurfaceFit::Fit)
             .role("img")
             .label(name.to_string())
-            .description(description);
-        let viewer = Stage::new(
-            |s: &mut State| &mut s.repo_image_viewer.zoom,
-            [width as f32, height as f32],
-            picture,
-        )
-        .grows(true)
-        .labels("Zoom in", "Zoom out", "Fit (Esc)", "Image zoom controls")
-        .build_auto(zoom, k);
+            .description(description)
+            .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut rune::Tx| {
+                s.repo_image_viewer.zoom.drag(drag, tx);
+            });
+        let surface = el()
+            .key("repo-explorer-image-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(k.c.layer_01)
+            .clip_soft(0.0)
+            .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut rune::Tx| {
+                s.repo_image_layout(rect, tx);
+            })
+            .on_wheel(
+                move |s: &mut State, mut ev: rune::WheelEvent, tx: &mut rune::Tx| {
+                    // `StageZoom` works in the virtual stage's coordinates; the stage is centred
+                    // inside the full-pane surface.
+                    ev.x -= origin[0];
+                    ev.y -= origin[1];
+                    s.repo_image_viewer.zoom.wheel(ev, tx)
+                },
+            )
+            .on_magnify(
+                move |s: &mut State, mut ev: rune::MagnifyEvent, tx: &mut rune::Tx| {
+                    ev.x -= origin[0];
+                    ev.y -= origin[1];
+                    s.repo_image_viewer.zoom.magnify(ev, tx)
+                },
+            )
+            .child(picture)
+            .child(repo_image_controls(k));
         frame = frame
             .child(
                 row()
@@ -1890,11 +1954,11 @@ fn explorer_image_body(
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .key("repo-explorer-image-zoom")
-                        .help("Scale of the image's natural size; Fit returns to the pane"),
+                        .help("Scale of the image's natural size; Fit returns to the capped fit"),
                     )
                     .key("repo-explorer-image-meta"),
             )
-            .child(viewer);
+            .child(surface);
     } else if let Some(error) = image.image.error() {
         frame = frame.w(420.0).h(160.0).child(
             banner(
@@ -1930,6 +1994,75 @@ fn explorer_image_body(
         .padding(16.0)
         .center()
         .child(frame)
+}
+
+/// The image preview's zoom bar: out, 100%, in, fit. `StageZoom::actual_size` and `reset` are
+/// relative to the capped fit, so 100% is always intrinsic pixels and Fit returns to the cap.
+fn repo_image_controls(k: &Kit) -> El {
+    let divider = || {
+        el().size(0.5, k.text_size(20.0))
+            .mx(4.0)
+            .fill(k.c.border_base)
+            .a11y_hidden()
+    };
+    row()
+        .key("repo-explorer-image-controls")
+        .role("group")
+        .label("Image zoom controls")
+        .padding(4.0)
+        .gap(2.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .pin(None, None, Some(12.0), Some(12.0))
+        .child(
+            IconButton::new(&rune_kit::glyphs::MINUS)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Zoom out")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.repo_image_viewer.zoom.zoom_out(tx);
+                })
+                .build(k)
+                .key("repo-explorer-image-zoom-out"),
+        )
+        .child(divider())
+        .child(
+            Button::new("100%")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Show the image at its intrinsic pixel size")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.repo_image_viewer.zoom.actual_size(tx);
+                })
+                .build(k)
+                .key("repo-explorer-image-actual"),
+        )
+        .child(divider())
+        .child(
+            IconButton::new(&rune_kit::glyphs::PLUS)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Zoom in")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.repo_image_viewer.zoom.zoom_in(tx);
+                })
+                .build(k)
+                .key("repo-explorer-image-zoom-in"),
+        )
+        .child(divider())
+        .child(
+            Button::new("Fit")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Fit the image to the pane (Esc)")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.repo_image_viewer.zoom.reset(tx);
+                })
+                .build(k)
+                .key("repo-explorer-image-fit"),
+        )
 }
 
 fn explorer_file_meta(k: &Kit, content: &FileContent, size: Option<u64>) -> El {
@@ -3989,5 +4122,36 @@ fn repo_pr_section_label(status: RepoPrStatus) -> &'static str {
         RepoPrStatus::Open => "Open",
         RepoPrStatus::Merged => "Recently merged",
         RepoPrStatus::Abandoned => "Abandoned",
+    }
+}
+
+#[cfg(test)]
+mod image_fit_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_previews_fit_at_four_times_and_large_ones_fill_the_pane() {
+        for viewport in [[760.0, 540.0], [500.0, 360.0]] {
+            let (fit, virtual_size, origin) = repo_fit_geometry(viewport, [64.0, 40.0]);
+            assert!(
+                (fit - 4.0).abs() < 0.001,
+                "tiny fit is capped: {viewport:?}"
+            );
+            assert!(
+                (virtual_size[0] - 304.0).abs() < 0.5 && (virtual_size[1] - 208.0).abs() < 0.5,
+                "tiny content stays 256×160: {viewport:?} {virtual_size:?}"
+            );
+            assert!(
+                origin[0] >= 0.0 && origin[1] >= 0.0,
+                "the capped stage is centred inside the pane: {origin:?}"
+            );
+
+            let (fit, virtual_size, _) = repo_fit_geometry(viewport, [1600.0, 1200.0]);
+            assert!(fit < 1.0, "large images downscale: {viewport:?}");
+            assert!(
+                virtual_size[0] <= viewport[0] + 0.5 && virtual_size[1] <= viewport[1] + 0.5,
+                "large images stay inside the pane: {viewport:?} {virtual_size:?}"
+            );
+        }
     }
 }
