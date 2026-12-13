@@ -59,6 +59,7 @@ fn main() {
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
+            ("repository-code-search", fixtures::repository_code_search),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -1624,6 +1625,7 @@ mod tests {
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
+            ("repository-code-search", fixtures::repository_code_search),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -16928,6 +16930,218 @@ mod tests {
             press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(runtime.find("repo-explorer-ref-picker").is_none());
         }
+    }
+
+    #[test]
+    fn repository_code_search_renders_the_toggle_and_results_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_code_search, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let code = runtime
+                .state
+                .repo_code_search(&repo)
+                .expect("code search fixture");
+            assert_eq!(
+                code.mode,
+                crate::explorer::RepoCodeSearchMode::Code,
+                "{size:?}"
+            );
+            assert_eq!(code.query.text, "health");
+            assert_eq!(code.results.len(), 3);
+
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let results = keyed_rect(&runtime, "repo-code-results");
+            for key in [
+                "repo-files-mode-toggle",
+                "repo-files-mode-files",
+                "repo-files-mode-code",
+                "repo-code-search-input",
+                "repo-code-count",
+                "repo-explorer-refresh",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= card[0] - 1.0
+                        && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                        && rect[1] >= card[1] - 1.0
+                        && rect[1] < results[1],
+                    "{key} belongs to the Files toolbar above the results at {size:?}: {rect:?} vs {card:?}/{results:?}"
+                );
+            }
+            assert!(
+                results[0] >= card[0] - 1.0 && results[0] + results[2] <= card[0] + card[2] + 1.0,
+                "the results pane fits the card at {size:?}: {results:?} vs {card:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-tree").is_none(),
+                "Code mode replaces the tree at {size:?}"
+            );
+            for path in [
+                "/src/Catalog.Api/Startup.cs",
+                "/src/Catalog.Core/HealthChecks.cs",
+                "/docs/architecture.md",
+            ] {
+                let key = format!("repo-code-match-{path}");
+                let rect = keyed_rect(&runtime, &key);
+                assert!(
+                    rect[0] + rect[2] <= size.0 && rect[2] <= results[2],
+                    "{key} stays inside the result pane at {size:?}: {rect:?} vs {results:?}"
+                );
+            }
+            assert!(runtime.find("repo-code-end").is_some());
+            assert!(
+                runtime.find("repo-code-results-scroll").is_some(),
+                "the list owns its own viewport at {size:?}"
+            );
+            assert!(runtime.find("repo-code-search-input").is_some());
+        }
+    }
+
+    #[test]
+    fn repository_code_search_toggle_keeps_the_cached_list_and_starts_nothing() {
+        let mut runtime = render(fixtures::repository_code_search);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        click(&mut runtime, "repo-files-mode-files");
+        assert_eq!(
+            runtime.state.repo_code_search(&repo).expect("code").mode,
+            crate::explorer::RepoCodeSearchMode::Files
+        );
+        assert!(runtime.find("repo-explorer-tree").is_some());
+        assert!(runtime.find("repo-code-results").is_none());
+        assert!(
+            runtime.find("repo-explorer-search").is_some(),
+            "the tree-name search is back"
+        );
+
+        click(&mut runtime, "repo-files-mode-code");
+        assert!(
+            runtime
+                .find("repo-code-match-/src/Catalog.Api/Startup.cs")
+                .is_some(),
+            "the previous matches are still cached"
+        );
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "a mode toggle never starts a worker"
+        );
+    }
+
+    #[test]
+    fn repository_code_search_result_click_opens_the_file_and_seeds_find() {
+        let mut runtime = render(fixtures::repository_code_search);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        click(&mut runtime, "repo-code-match-/src/Catalog.Api/Startup.cs");
+        let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(
+            explorer.selected.as_deref(),
+            Some("/src/Catalog.Api/Startup.cs")
+        );
+        assert!(explorer.find.open, "the in-file find opens");
+        assert_eq!(explorer.find.query.text, "health", "the query is seeded");
+        assert!(
+            runtime.find("repo-find-input").is_some(),
+            "the existing find bar is reused"
+        );
+        assert!(
+            runtime.find("repo-explorer-preview-text").is_some(),
+            "the read-only preview still shows the file"
+        );
+        assert!(
+            runtime.elements().iter().any(|el| el
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("repo-find-hit-"))),
+            "the seeded matches are painted in the preview"
+        );
+        assert_eq!(
+            runtime.state.repo_code_search(&repo).expect("code").mode,
+            crate::explorer::RepoCodeSearchMode::Code,
+            "opening a result keeps Code mode"
+        );
+    }
+
+    #[test]
+    fn repository_code_search_escape_clears_then_leaves_code_mode() {
+        let mut runtime = render(fixtures::repository_code_search);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        // The fixture already has focusable results; focus the code field so Escape is handled
+        // while a text input owns it.
+        click(&mut runtime, "repo-code-search-input");
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(
+            !runtime
+                .state
+                .repo_explorer(&repo)
+                .expect("explorer")
+                .find
+                .open,
+            "an open find bar owns the first Escape"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        {
+            let code = runtime.state.repo_code_search(&repo).expect("code");
+            assert!(
+                code.query.text.is_empty(),
+                "the next Escape clears the query"
+            );
+            assert_eq!(code.mode, crate::explorer::RepoCodeSearchMode::Code);
+        }
+        assert!(runtime.find("repo-code-hint").is_some());
+        assert!(runtime.find("repo-code-results").is_some());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert_eq!(
+            runtime.state.repo_code_search(&repo).expect("code").mode,
+            crate::explorer::RepoCodeSearchMode::Files,
+            "the following Escape returns to the file tree"
+        );
+        assert!(runtime.find("repo-explorer-tree").is_some());
+        assert!(runtime.find("repo-code-search-input").is_none());
+    }
+
+    #[test]
+    fn repository_code_search_notes_that_tags_are_not_indexed() {
+        let mut state = State::init();
+        fixtures::repository_code_search(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+        code.reference = Some(crate::explorer::RepoRef::new(
+            crate::explorer::RepoRefKind::Tag,
+            "v1.10.2",
+        ));
+        let runtime = render_state(state, (1360.0, 860.0));
+        assert!(runtime.find("repo-code-ref-note").is_some());
+    }
+
+    #[test]
+    fn repository_code_search_states_are_actionable_and_never_search_on_render() {
+        let mut state = State::init();
+        fixtures::repository_code_search(&mut state);
+        state.backend = None;
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+        code.results.clear();
+        code.loaded = true;
+        code.unavailable = true;
+        code.unavailable_message = Some("Code search is unavailable for this organization.".into());
+
+        let mut runtime = render_state(state, (1040.0, 680.0));
+        assert!(runtime.find("repo-code-unavailable").is_some());
+        assert!(runtime.find("repo-code-retry").is_some());
+        assert!(runtime.find("repo-code-back-to-files").is_some());
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "an unavailable pane never retries by itself"
+        );
+
+        runtime.update(|state, _| {
+            let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+            code.unavailable = false;
+            code.unavailable_message = None;
+            code.loaded = true;
+            code.results.clear();
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("repo-code-empty").is_some());
     }
 
     #[test]

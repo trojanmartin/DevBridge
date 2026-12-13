@@ -692,6 +692,279 @@ impl RepoBranchesState {
     }
 }
 
+/// The repository Files toolbar's two search modes. `Files` filters the loaded tree by name and
+/// keeps the existing behaviour; `Code` asks Azure DevOps Search for file contents and replaces
+/// the tree pane with the result list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoCodeSearchMode {
+    #[default]
+    Files,
+    Code,
+}
+
+impl RepoCodeSearchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoCodeSearchMode::Files => "Files",
+            RepoCodeSearchMode::Code => "Code",
+        }
+    }
+}
+
+/// A code query must be at least this long before it reaches the Search service. One character
+/// would match most of the repository and is not a useful request.
+pub const CODE_SEARCH_MIN_QUERY_CHARS: usize = 2;
+/// One Search page. The service trims `$top` when it is larger, so keep the page modest.
+pub const CODE_SEARCH_PAGE_SIZE: usize = 50;
+/// The result list stops here even when the service has more matches. The footer says so.
+pub const MAX_CODE_SEARCH_RESULTS: usize = 200;
+/// Debounce for a typed code query. The timer is armed by `poll`, never by render.
+pub const CODE_SEARCH_DEBOUNCE_SECS: f64 = 0.25;
+
+/// One matched file from the Search service. Only the fields the result row renders are kept; the
+/// snippet, facets and content ids are dropped before they reach the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoCodeMatch {
+    /// Normalized path with a leading slash, for example `/src/main.rs`.
+    pub path: String,
+    pub name: String,
+    pub project: String,
+    pub repository: String,
+    /// The first branch the result was found on. Empty when the service omitted it.
+    pub branch: String,
+    /// Number of content hits in this file.
+    pub matches: usize,
+}
+
+impl RepoCodeMatch {
+    /// The directory portion of the path, without the file name. Root files return `/`.
+    pub fn directory(&self) -> String {
+        let path = self.path.trim_end_matches('/');
+        match path.rsplit_once('/') {
+            Some(("", _)) | None => "/".to_string(),
+            Some((parent, _)) => parent.to_string(),
+        }
+    }
+}
+
+/// One parsed Search response, before it is placed in the state cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoCodeSearchPage {
+    pub matches: Vec<RepoCodeMatch>,
+    /// Total matched files the service reported, bounded for display.
+    pub total: usize,
+    /// A non-zero `infoCode` explained for the reader, for example while an index is rebuilt.
+    pub info: Option<String>,
+}
+
+/// Why a code search did not return results. Unavailable is a session capability answer (the
+/// endpoint is off, unindexed or forbidden) and gets a muted, actionable message; Error is a
+/// transient failure the reader can retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoCodeSearchFailure {
+    Unavailable(String),
+    Error(String),
+}
+
+/// The Code mode for one repository: a debounced query, a bounded result list and paging. The
+/// state layer owns the workers; this struct only stores and applies results. Every reply carries
+/// the generation it was requested under, so a late answer for an older query or ref is dropped.
+#[derive(Clone, Debug, Default)]
+pub struct RepoCodeSearchState {
+    pub mode: RepoCodeSearchMode,
+    pub query: TextEdit,
+    /// The ref the query and results belong to. A ref switch clears the list.
+    pub reference: Option<RepoRef>,
+    pub results: Vec<RepoCodeMatch>,
+    pub loading: bool,
+    /// At least one page has landed for the current query.
+    pub loaded: bool,
+    pub error: Option<String>,
+    /// The service refused the endpoint; retry resets it once the reader asks again.
+    pub unavailable: bool,
+    pub unavailable_message: Option<String>,
+    /// A muted note for a non-zero `infoCode`.
+    pub note: Option<String>,
+    /// Total matched files reported by the service for the current query.
+    pub total: usize,
+    /// The trimmed query the current results or in-flight request belong to.
+    pub active_query: String,
+    /// Debounce deadline; armed by the change action, consumed by `poll`.
+    pub due: Option<f64>,
+    /// Generation for query/ref changes. Every reply carries it back.
+    pub request: u64,
+    /// Offset of the next page.
+    pub next_skip: usize,
+    /// Offset of the page currently in flight, so a mismatched reply is dropped.
+    pub requested_skip: usize,
+    pub exhausted: bool,
+}
+
+impl RepoCodeSearchState {
+    pub fn new(reference: Option<RepoRef>) -> RepoCodeSearchState {
+        RepoCodeSearchState {
+            reference,
+            ..RepoCodeSearchState::default()
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: RepoCodeSearchMode) {
+        self.mode = mode;
+    }
+
+    /// The trimmed query, when it is long enough to search.
+    pub fn ready_query(&self) -> Option<String> {
+        let query = self.query.text.trim();
+        (query.chars().count() >= CODE_SEARCH_MIN_QUERY_CHARS).then(|| query.to_string())
+    }
+
+    /// Arm the debounce for a changed query. The previous results are dropped immediately and the
+    /// generation is bumped, so an in-flight reply for the old text cannot land.
+    pub fn query_changed(&mut self, now: f64) {
+        self.request = self.request.wrapping_add(1);
+        self.results.clear();
+        self.loading = false;
+        self.loaded = false;
+        self.error = None;
+        self.note = None;
+        self.total = 0;
+        self.next_skip = 0;
+        self.requested_skip = 0;
+        self.exhausted = false;
+        self.active_query.clear();
+        self.due = self.ready_query().map(|_| now + CODE_SEARCH_DEBOUNCE_SECS);
+    }
+
+    /// Drop the armed debounce without touching the loaded results.
+    pub fn cancel_pending(&mut self) {
+        self.due = None;
+    }
+
+    /// Clear the typed query and every result. The cached capability answer is kept.
+    pub fn clear_query(&mut self) {
+        self.query = TextEdit::default();
+        self.request = self.request.wrapping_add(1);
+        self.results.clear();
+        self.loading = false;
+        self.loaded = false;
+        self.error = None;
+        self.note = None;
+        self.total = 0;
+        self.next_skip = 0;
+        self.requested_skip = 0;
+        self.exhausted = false;
+        self.active_query.clear();
+        self.due = None;
+    }
+
+    /// Switch the ref. Results belong to one ref, so they are dropped and a reply for the old ref
+    /// is ignored. The query text is kept: the caller can re-run it against the new ref.
+    pub fn set_reference(&mut self, reference: Option<RepoRef>) {
+        if self.reference == reference {
+            return;
+        }
+        self.reference = reference;
+        self.request = self.request.wrapping_add(1);
+        self.results.clear();
+        self.loading = false;
+        self.loaded = false;
+        self.error = None;
+        self.note = None;
+        self.total = 0;
+        self.next_skip = 0;
+        self.requested_skip = 0;
+        self.exhausted = false;
+        self.active_query.clear();
+        self.due = None;
+    }
+
+    /// Reserve the page at `skip`. Returns the generation to carry in the worker message.
+    pub fn begin_load(&mut self, skip: usize) -> Option<u64> {
+        if self.loading
+            || (skip > 0
+                && (self.exhausted
+                    || self.results.len() >= MAX_CODE_SEARCH_RESULTS
+                    || self.due.is_some()))
+        {
+            return None;
+        }
+        let query = self.ready_query()?;
+        self.loading = true;
+        self.error = None;
+        self.due = None;
+        self.requested_skip = skip;
+        self.active_query = query;
+        Some(self.request)
+    }
+
+    /// Apply one page. A stale generation or an offset other than the one in flight is ignored.
+    pub fn apply_page(&mut self, request: u64, skip: usize, page: RepoCodeSearchPage) -> bool {
+        if request != self.request || skip != self.requested_skip {
+            return false;
+        }
+        self.loading = false;
+        self.error = None;
+        self.unavailable = false;
+        self.unavailable_message = None;
+        self.loaded = true;
+        let returned = page.matches.len();
+        if skip == 0 {
+            self.results.clear();
+        }
+        let mut seen: HashSet<String> = self.results.iter().map(|m| m.path.clone()).collect();
+        for item in page.matches {
+            if item.path.is_empty() || !seen.insert(item.path.clone()) {
+                continue;
+            }
+            self.results.push(item);
+            if self.results.len() >= MAX_CODE_SEARCH_RESULTS {
+                break;
+            }
+        }
+        self.total = page.total.max(self.results.len());
+        self.note = page.info;
+        self.next_skip = skip.saturating_add(returned);
+        self.exhausted =
+            returned < CODE_SEARCH_PAGE_SIZE || self.results.len() >= MAX_CODE_SEARCH_RESULTS;
+        true
+    }
+
+    pub fn apply_failure(&mut self, request: u64, failure: RepoCodeSearchFailure) -> bool {
+        if request != self.request {
+            return false;
+        }
+        self.loading = false;
+        match failure {
+            RepoCodeSearchFailure::Unavailable(message) => {
+                self.unavailable = true;
+                self.unavailable_message = Some(message);
+                self.error = None;
+            }
+            RepoCodeSearchFailure::Error(message) => {
+                self.error = Some(message);
+            }
+        }
+        true
+    }
+
+    /// Drop the remembered failure so an explicit retry can ask again. Loaded results are kept.
+    pub fn clear_failure(&mut self) {
+        self.unavailable = false;
+        self.unavailable_message = None;
+        self.error = None;
+        self.loading = false;
+    }
+
+    /// Whether the stopped list can load another page.
+    pub fn can_load_more(&self) -> bool {
+        !self.loading
+            && self.loaded
+            && !self.unavailable
+            && !self.exhausted
+            && self.results.len() < MAX_CODE_SEARCH_RESULTS
+    }
+}
+
 /// One file or folder in a repository tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoTreeEntry {
@@ -2169,5 +2442,199 @@ mod tests {
         assert!(state.stats.is_empty());
         assert!(state.stats_failed.is_empty());
         assert_eq!(state.stats_cursor, 0);
+    }
+
+    fn code_match(path: &str, matches: usize) -> RepoCodeMatch {
+        RepoCodeMatch {
+            path: path.into(),
+            name: item_name(path).to_string(),
+            project: "Platform".into(),
+            repository: "Catalog".into(),
+            branch: "main".into(),
+            matches,
+        }
+    }
+
+    fn code_page(matches: Vec<RepoCodeMatch>, total: usize) -> RepoCodeSearchPage {
+        RepoCodeSearchPage {
+            matches,
+            total,
+            info: None,
+        }
+    }
+
+    #[test]
+    fn code_search_mode_arms_a_debounce_only_for_a_usable_query() {
+        let mut state = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        assert_eq!(state.mode, RepoCodeSearchMode::Files);
+
+        state.query = TextEdit::new("a");
+        state.query_changed(10.0);
+        assert!(state.due.is_none());
+        assert!(state.ready_query().is_none());
+        assert!(
+            state.begin_load(0).is_none(),
+            "one character never reaches the service"
+        );
+
+        state.query = TextEdit::new("  he ");
+        state.query_changed(20.0);
+        assert_eq!(state.due, Some(20.0 + CODE_SEARCH_DEBOUNCE_SECS));
+        assert_eq!(state.ready_query().as_deref(), Some("he"));
+
+        state.set_mode(RepoCodeSearchMode::Code);
+        assert_eq!(state.mode, RepoCodeSearchMode::Code);
+        state.cancel_pending();
+        assert!(state.due.is_none());
+    }
+
+    #[test]
+    fn code_search_pages_dedupe_and_cap() {
+        let mut state = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        state.query = TextEdit::new("health");
+        state.query_changed(0.0);
+
+        let request = state.begin_load(0).expect("first page");
+        assert_eq!(state.active_query, "health");
+        assert!(state.loading);
+        let first: Vec<RepoCodeMatch> = (0..CODE_SEARCH_PAGE_SIZE)
+            .map(|index| code_match(&format!("/src/file-{index:03}.rs"), 1))
+            .collect();
+        assert!(state.apply_page(request, 0, code_page(first, 120)));
+        assert_eq!(state.results.len(), CODE_SEARCH_PAGE_SIZE);
+        assert_eq!(state.next_skip, CODE_SEARCH_PAGE_SIZE);
+        assert_eq!(state.total, 120);
+        assert!(!state.exhausted);
+        assert!(state.loaded);
+        assert!(!state.loading);
+
+        let request = state
+            .begin_load(CODE_SEARCH_PAGE_SIZE)
+            .expect("second page");
+        assert!(state.apply_page(
+            request,
+            CODE_SEARCH_PAGE_SIZE,
+            code_page(
+                vec![
+                    code_match("/src/file-000.rs", 9),
+                    code_match("/src/new.rs", 2),
+                ],
+                120
+            )
+        ));
+        assert_eq!(
+            state.results.len(),
+            CODE_SEARCH_PAGE_SIZE + 1,
+            "a path already in the list is not added twice"
+        );
+        assert_eq!(
+            state.next_skip,
+            CODE_SEARCH_PAGE_SIZE + 2,
+            "the service offset advances by the returned rows"
+        );
+        assert!(state.exhausted, "a short page ends the list");
+
+        // Pages continue until the hard cap, then the footer stops offering more.
+        let mut state = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        state.query = TextEdit::new("health");
+        state.query_changed(0.0);
+        let mut offset = 0;
+        while let Some(request) = state.begin_load(offset) {
+            let page: Vec<RepoCodeMatch> = (0..CODE_SEARCH_PAGE_SIZE)
+                .map(|index| code_match(&format!("/src/{offset}-{index:03}.rs"), 1))
+                .collect();
+            assert!(state.apply_page(request, offset, code_page(page, 1_000)));
+            offset += CODE_SEARCH_PAGE_SIZE;
+            if offset > 10_000 {
+                panic!("the page loop must stop at the result cap");
+            }
+        }
+        assert_eq!(state.results.len(), MAX_CODE_SEARCH_RESULTS);
+        assert!(state.exhausted);
+        assert!(!state.can_load_more());
+    }
+
+    #[test]
+    fn stale_code_search_replies_are_ignored() {
+        let mut state = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        state.query = TextEdit::new("health");
+        state.query_changed(0.0);
+        let request = state.begin_load(0).expect("page");
+        assert!(
+            !state.apply_page(
+                request,
+                CODE_SEARCH_PAGE_SIZE,
+                code_page(vec![code_match("/src/skip.rs", 1)], 1)
+            ),
+            "a reply for another offset is dropped"
+        );
+        assert!(state.results.is_empty());
+
+        state.query = TextEdit::new("healthy");
+        state.query_changed(1.0);
+        assert!(
+            !state.apply_page(request, 0, code_page(vec![code_match("/src/old.rs", 1)], 1)),
+            "a reply for the previous query is dropped"
+        );
+        assert!(state.results.is_empty());
+
+        state.query = TextEdit::new("health");
+        state.query_changed(2.0);
+        let request = state.begin_load(0).expect("page");
+        state.set_reference(Some(RepoRef::new(RepoRefKind::Tag, "v2.0.0")));
+        assert_eq!(
+            state.reference,
+            Some(RepoRef::new(RepoRefKind::Tag, "v2.0.0"))
+        );
+        assert!(
+            !state.apply_page(request, 0, code_page(vec![code_match("/src/old.rs", 1)], 1)),
+            "a reply for the previous ref is dropped"
+        );
+        assert_eq!(
+            state.query.text, "health",
+            "the query survives a ref switch so it can be re-run"
+        );
+    }
+
+    #[test]
+    fn code_search_unavailable_and_error_states_stay_actionable() {
+        let mut state = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        state.query = TextEdit::new("health");
+        state.query_changed(0.0);
+        let request = state.begin_load(0).expect("page");
+        assert!(state.apply_failure(
+            request,
+            RepoCodeSearchFailure::Unavailable("Search is off for this organization.".into())
+        ));
+        assert!(state.unavailable);
+        assert!(state.error.is_none());
+        assert!(!state.loading);
+
+        state.clear_failure();
+        assert!(!state.unavailable);
+        assert!(state.unavailable_message.is_none());
+
+        let request = state.begin_load(0).expect("retry page");
+        assert!(state.apply_failure(
+            request,
+            RepoCodeSearchFailure::Error("Could not reach Azure DevOps.".into())
+        ));
+        assert!(!state.unavailable);
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Could not reach Azure DevOps.")
+        );
+        assert!(!state.can_load_more());
+
+        state.query = TextEdit::new("");
+        state.clear_query();
+        assert!(state.results.is_empty());
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn code_match_directory_is_the_path_without_the_file_name() {
+        assert_eq!(code_match("/src/api/Startup.cs", 2).directory(), "/src/api");
+        assert_eq!(code_match("/README.md", 0).directory(), "/");
     }
 }

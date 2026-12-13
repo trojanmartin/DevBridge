@@ -8,7 +8,7 @@
 //!
 //! See [`AuthMethod::token_source`] for the short version of that policy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -31,8 +31,8 @@ use crate::diff::{
     self, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration,
 };
 use crate::explorer::{
-    BranchStats, MAX_TREE_ENTRIES_PER_DIR, RepoCommit, RepoCommitChange, RepoRefKind,
-    RepoTreeEntry, RepoTreePage, item_name, normalize_item_path,
+    BranchStats, MAX_TREE_ENTRIES_PER_DIR, RepoCodeMatch, RepoCodeSearchPage, RepoCommit,
+    RepoCommitChange, RepoRefKind, RepoTreeEntry, RepoTreePage, item_name, normalize_item_path,
 };
 use crate::model::{
     IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun, Policy, PrAutoComplete,
@@ -288,12 +288,30 @@ pub struct AzRest {
     client: Option<Client>,
     /// Azure DevOps identity ids, cached per organization for the life of the process.
     user_ids: Arc<Mutex<HashMap<String, String>>>,
+    /// Organizations where the Search service answered 400/401/403/404. Code search is a separate
+    /// service that can be disabled, unindexed or outside the credential's scope; remembering the
+    /// answer keeps a typed query from repeating a request that cannot succeed. An explicit retry
+    /// clears it for that organization.
+    code_search_off: Arc<Mutex<HashSet<String>>>,
 }
 
 struct RawResponse {
     content_type: String,
     body: Vec<u8>,
     truncated: bool,
+}
+
+/// One bounded code-search page. The Search service is a separate host, so the request also
+/// carries the organization URL the page is scoped to.
+#[derive(Clone, Copy, Debug)]
+pub struct RepoCodeSearchRequest<'a> {
+    pub org_url: &'a str,
+    pub project: &'a str,
+    pub repository: &'a str,
+    pub reference: &'a str,
+    pub query: &'a str,
+    pub top: u32,
+    pub skip: u32,
 }
 
 /// One bounded commits page request. The paging values are explicit so the state layer keeps
@@ -338,6 +356,9 @@ pub enum AzRestError {
         url: String,
         retry_after: Option<u64>,
     },
+    /// The Azure DevOps Search service refused this organization: the endpoint is disabled,
+    /// still indexing, or the credential cannot read code. The Files browser keeps working.
+    CodeSearchUnavailable(String),
     Command(String),
     Io(String),
 }
@@ -380,6 +401,21 @@ impl AzRestError {
             },
             AzRestError::Command(m) => m.clone(),
             AzRestError::Io(m) => format!("Could not start the Azure CLI. {m}"),
+            AzRestError::CodeSearchUnavailable(m) => m.clone(),
+        }
+    }
+
+    /// Whether this failure means the Search service cannot be used for the organization at all.
+    /// The state layer turns it into a muted, actionable message and stops asking until the
+    /// reader retries.
+    pub fn code_search_unavailable(&self) -> bool {
+        match self {
+            AzRestError::CodeSearchUnavailable(_) => true,
+            AzRestError::Http { status, .. } => matches!(status, 400 | 401 | 403 | 404),
+            AzRestError::NotLoggedIn(_) | AzRestError::PatMissing | AzRestError::PatRejected(_) => {
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -405,6 +441,7 @@ impl AzRest {
         AzRest {
             client,
             user_ids: Arc::new(Mutex::new(HashMap::new())),
+            code_search_off: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -644,6 +681,67 @@ impl AzRest {
         let url = repo_tree_url(org_url, project, repository, &scope, reference, kind);
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_repo_tree(&value, &scope))
+    }
+
+    /// One bounded page of code search results from the Azure DevOps Search service.
+    ///
+    /// The Search service lives on its own host (`almsearch.dev.azure.com`), so the URL is
+    /// absolute; authentication, timeouts, the single 401 retry and the HTML sign-in guard are
+    /// shared with every other REST request. The service is optional for an organization: a
+    /// 400/401/403/404 answer (or a missing credential) means it cannot be used, which the session
+    /// remembers so a typed query never repeats a doomed request.
+    pub fn code_search(
+        &self,
+        request: RepoCodeSearchRequest<'_>,
+    ) -> Result<RepoCodeSearchPage, AzRestError> {
+        let Some(url) = code_search_url(request.org_url, request.project) else {
+            return Err(AzRestError::CodeSearchUnavailable(
+                CODE_SEARCH_DISABLED_MESSAGE.into(),
+            ));
+        };
+        let org = code_search_org(request.org_url);
+        if self.code_search_is_off(&org) {
+            return Err(AzRestError::CodeSearchUnavailable(
+                CODE_SEARCH_DISABLED_MESSAGE.into(),
+            ));
+        }
+        let body = code_search_body(&request);
+        let value = match self.request(Method::POST, &url, Some(&body)) {
+            Ok(value) => value,
+            Err(error) if error.code_search_unavailable() => {
+                self.mark_code_search_off(&org);
+                let message = match &error {
+                    AzRestError::NotLoggedIn(_)
+                    | AzRestError::PatMissing
+                    | AzRestError::PatRejected(_) => error.message(),
+                    _ => CODE_SEARCH_DISABLED_MESSAGE.to_string(),
+                };
+                return Err(AzRestError::CodeSearchUnavailable(message));
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(parse_code_search(&value))
+    }
+
+    fn code_search_is_off(&self, org: &str) -> bool {
+        self.code_search_off
+            .lock()
+            .map(|off| off.contains(org))
+            .unwrap_or(false)
+    }
+
+    fn mark_code_search_off(&self, org: &str) {
+        if let Ok(mut off) = self.code_search_off.lock() {
+            off.insert(org.to_string());
+        }
+    }
+
+    /// Forget a remembered "code search unavailable" answer so an explicit retry asks again.
+    pub fn reset_code_search_capability(&self, org_url: &str) {
+        let org = code_search_org(org_url);
+        if let Ok(mut off) = self.code_search_off.lock() {
+            off.remove(&org);
+        }
     }
 
     pub fn pull_requests(
@@ -2105,6 +2203,167 @@ fn repo_tree_url(
             kind.version_type()
         ),
     )
+}
+
+/// The muted explanation for an organization whose Search service cannot be used. Shown once per
+/// session in the Code pane; the Files browser is unaffected.
+pub const CODE_SEARCH_DISABLED_MESSAGE: &str = "Code search is unavailable for this organization. The Search service may be disabled or still indexing, or the token may lack the Code (read) scope. The Files browser still works.";
+
+/// The Search service host name. It is a separate service from the organization's git REST API.
+const CODE_SEARCH_HOST: &str = "almsearch.dev.azure.com";
+
+/// The organization name the Search host uses. [`org_name_from_url`] also accepts arbitrary hosts,
+/// which the Search service cannot serve, so only Azure DevOps hosts qualify; everything else
+/// reports no URL and becomes an unavailable capability instead of a doomed request.
+fn code_search_org(org_url: &str) -> String {
+    let trimmed = org_url.trim().trim_end_matches('/');
+    let authority = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    let azure_devops = host == "dev.azure.com" || host.ends_with(".visualstudio.com");
+    if azure_devops {
+        org_name_from_url(org_url).to_ascii_lowercase()
+    } else {
+        String::new()
+    }
+}
+
+/// The absolute code-search URL. The project segment is optional: an organization-wide query is
+/// valid, and the project filter still scopes the results.
+fn code_search_url(org_url: &str, project: &str) -> Option<String> {
+    let org = code_search_org(org_url);
+    if org.is_empty() {
+        return None;
+    }
+    let base = format!("https://{CODE_SEARCH_HOST}/{}", encode_component(&org));
+    let project = project.trim();
+    Some(if project.is_empty() {
+        format!("{base}/_apis/search/codesearchresults?api-version=7.1")
+    } else {
+        format!(
+            "{base}/{}/_apis/search/codesearchresults?api-version=7.1",
+            encode_component(project)
+        )
+    })
+}
+
+/// The request body. `filters` is the Search API's facet map; the project, repository and branch
+/// arrays scope one page to the repository and ref the reader is browsing. Relevance order is
+/// requested explicitly with a null `$orderBy`, and snippets are off because the result rows show
+/// a match count, not code.
+fn code_search_body(request: &RepoCodeSearchRequest<'_>) -> Value {
+    json!({
+        "searchText": request.query.trim(),
+        "$skip": request.skip,
+        "$top": request.top,
+        "filters": {
+            "Project": [request.project],
+            "Repository": [request.repository],
+            "Branch": [request.reference],
+        },
+        "$orderBy": null,
+        "includeSnippet": false,
+    })
+}
+
+/// A non-zero `infoCode` explained for the reader. Only the codes that change what the results
+/// mean are surfaced; the rest stay quiet.
+fn code_search_info(code: i64) -> Option<String> {
+    match code {
+        1 | 7 => {
+            Some("The code search index is being rebuilt, so results may be incomplete.".into())
+        }
+        2 | 6 => Some("This organization's code search index is still being built.".into()),
+        8 => Some("Azure DevOps trimmed the page to its maximum result count.".into()),
+        3 => Some("Azure DevOps rejected the code search request.".into()),
+        4 => Some("Azure DevOps does not support a wildcard prefix in code search.".into()),
+        5 => Some("Azure DevOps does not combine several words with a code-type filter.".into()),
+        9 => Some("Branches are still being indexed, so results may be incomplete.".into()),
+        10 => Some("Faceting is not enabled for this organization.".into()),
+        11 => Some("Work items are not accessible to this token.".into()),
+        19 => Some("Azure DevOps does not combine phrase queries with code-type filters.".into()),
+        20 => Some("Azure DevOps does not combine wildcard queries with code-type filters.".into()),
+        _ => None,
+    }
+}
+
+/// Parse one `CodeSearchResponse`. Missing fields are tolerated: a result without a path or file
+/// name is dropped, and a missing match dictionary simply reports zero hits.
+fn parse_code_search(value: &Value) -> RepoCodeSearchPage {
+    let total = value
+        .get("count")
+        .and_then(Value::as_i64)
+        .unwrap_or_default()
+        .max(0) as usize;
+    let info = value
+        .get("infoCode")
+        .and_then(Value::as_i64)
+        .and_then(code_search_info);
+    let mut matches = Vec::new();
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for item in results {
+        let raw_path = s(item, "path");
+        if raw_path.trim().is_empty() {
+            continue;
+        }
+        let path = normalize_item_path(&raw_path);
+        let file_name = s(item, "fileName");
+        let name = if file_name.trim().is_empty() {
+            item_name(&path).to_string()
+        } else {
+            file_name
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let branch = item
+            .get("versions")
+            .and_then(Value::as_array)
+            .and_then(|versions| {
+                versions
+                    .iter()
+                    .find_map(|version| opt_s(version, "branchName"))
+            })
+            .unwrap_or_default();
+        let matches_count = item
+            .get("matches")
+            .and_then(|matches| matches.get("content"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        matches.push(RepoCodeMatch {
+            path,
+            name,
+            project: item
+                .get("project")
+                .and_then(|project| opt_s(project, "name"))
+                .unwrap_or_default(),
+            repository: item
+                .get("repository")
+                .and_then(|repository| opt_s(repository, "name"))
+                .unwrap_or_default(),
+            branch,
+            matches: matches_count,
+        });
+    }
+    RepoCodeSearchPage {
+        matches,
+        total,
+        info,
+    }
 }
 
 /// The rendered README for a root listing. README.md wins, then other Markdown variants, then a
@@ -5036,5 +5295,187 @@ mod tests {
         let fallback = parse_branch_stats(&json!({ "name": "" }), "main").expect("fallback name");
         assert_eq!(fallback.name, "main");
         assert_eq!(fallback.ahead, 0);
+    }
+
+    #[test]
+    fn code_search_url_uses_the_search_host_and_encodes_every_scope() {
+        assert_eq!(
+            code_search_url("https://dev.azure.com/Contoso/", "Catalog Api").as_deref(),
+            Some(
+                "https://almsearch.dev.azure.com/contoso/Catalog%20Api/_apis/search/codesearchresults?api-version=7.1"
+            )
+        );
+        assert_eq!(
+            code_search_url(
+                "https://contoso.visualstudio.com/DefaultCollection",
+                "Platform"
+            )
+            .as_deref(),
+            Some(
+                "https://almsearch.dev.azure.com/contoso/Platform/_apis/search/codesearchresults?api-version=7.1"
+            )
+        );
+        assert_eq!(
+            code_search_url("https://dev.azure.com/contoso", "").as_deref(),
+            Some(
+                "https://almsearch.dev.azure.com/contoso/_apis/search/codesearchresults?api-version=7.1"
+            )
+        );
+        assert!(
+            code_search_url("https://example.test/contoso", "Platform").is_none(),
+            "an arbitrary host cannot serve the Search API"
+        );
+        assert_eq!(code_search_org("https://dev.azure.com/Contoso"), "contoso");
+        assert_eq!(
+            code_search_org("https://contoso.visualstudio.com"),
+            "contoso"
+        );
+        assert_eq!(code_search_org("https://example.test/contoso"), "");
+    }
+
+    #[test]
+    fn code_search_body_scopes_the_project_repository_and_branch() {
+        let body = code_search_body(&RepoCodeSearchRequest {
+            org_url: "https://dev.azure.com/contoso",
+            project: "Platform",
+            repository: "Catalog",
+            reference: "release/2.4",
+            query: "  health  ",
+            top: 50,
+            skip: 100,
+        });
+        assert_eq!(body["searchText"], "health");
+        assert_eq!(body["$top"], 50);
+        assert_eq!(body["$skip"], 100);
+        assert_eq!(body["filters"]["Project"], json!(["Platform"]));
+        assert_eq!(body["filters"]["Repository"], json!(["Catalog"]));
+        assert_eq!(body["filters"]["Branch"], json!(["release/2.4"]));
+        assert!(
+            body["filters"].get("Path").is_none(),
+            "the Path filter stays out unless the reader narrows a folder"
+        );
+        assert!(body["$orderBy"].is_null(), "relevance order is explicit");
+        assert_eq!(body["includeSnippet"], false);
+    }
+
+    #[test]
+    fn code_search_parser_keeps_paths_hits_and_branch() {
+        let value = json!({
+            "count": 2,
+            "infoCode": 0,
+            "results": [
+                {
+                    "fileName": "Startup.cs",
+                    "path": "/src/Catalog.Api/Startup.cs",
+                    "project": { "name": "Platform" },
+                    "repository": { "name": "Catalog" },
+                    "versions": [{ "branchName": "main", "changeId": "abc" }],
+                    "matches": {
+                        "content": [
+                            { "charOffset": 12, "length": 6 },
+                            { "charOffset": 88, "length": 6 }
+                        ],
+                        "fileName": [{ "charOffset": 0, "length": -1 }]
+                    }
+                },
+                {
+                    "fileName": "architecture.md",
+                    "path": "/docs/architecture.md",
+                    "versions": [],
+                    "matches": {}
+                }
+            ]
+        });
+        let page = parse_code_search(&value);
+        assert_eq!(page.total, 2);
+        assert!(page.info.is_none());
+        assert_eq!(page.matches.len(), 2);
+        let first = &page.matches[0];
+        assert_eq!(first.path, "/src/Catalog.Api/Startup.cs");
+        assert_eq!(first.name, "Startup.cs");
+        assert_eq!(first.directory(), "/src/Catalog.Api");
+        assert_eq!(first.project, "Platform");
+        assert_eq!(first.repository, "Catalog");
+        assert_eq!(first.branch, "main");
+        assert_eq!(first.matches, 2);
+        let second = &page.matches[1];
+        assert_eq!(second.branch, "");
+        assert_eq!(second.matches, 0);
+        assert_eq!(second.project, "");
+    }
+
+    #[test]
+    fn code_search_parser_tolerates_missing_fields_and_explains_info_codes() {
+        let value = json!({
+            "results": [
+                { "path": "/src/main.rs" },
+                {},
+                { "path": "", "fileName": "ghost.cs" }
+            ]
+        });
+        let page = parse_code_search(&value);
+        assert_eq!(page.matches.len(), 1, "only a result with a path is kept");
+        assert_eq!(
+            page.matches[0].name, "main.rs",
+            "the file name falls back to the path"
+        );
+        assert_eq!(page.total, 0, "a missing count is not invented");
+
+        assert!(parse_code_search(&json!({})).matches.is_empty());
+        assert!(parse_code_search(&json!(null)).matches.is_empty());
+
+        assert!(code_search_info(0).is_none());
+        assert!(code_search_info(1).is_some_and(|info| info.contains("rebuilt")));
+        assert!(code_search_info(2).is_some_and(|info| info.contains("built")));
+        assert!(code_search_info(8).is_some_and(|info| info.contains("maximum")));
+        assert!(code_search_info(99).is_none());
+        let page = parse_code_search(&json!({ "infoCode": 6, "results": [] }));
+        assert!(page.info.is_some(), "an indexing account is explained once");
+    }
+
+    #[test]
+    fn search_refusals_are_classified_as_an_unavailable_capability() {
+        for status in [400u16, 401, 403, 404] {
+            let error = AzRestError::Http {
+                status,
+                url: "https://almsearch.dev.azure.com/contoso/_apis/search/codesearchresults"
+                    .into(),
+                body: String::new(),
+            };
+            assert!(
+                error.code_search_unavailable(),
+                "HTTP {status} is unavailable"
+            );
+        }
+        assert!(
+            !AzRestError::Http {
+                status: 500,
+                url: "u".into(),
+                body: String::new(),
+            }
+            .code_search_unavailable(),
+            "a server failure stays retryable"
+        );
+        assert!(AzRestError::PatMissing.code_search_unavailable());
+        assert!(AzRestError::PatRejected("denied".into()).code_search_unavailable());
+        assert!(!AzRestError::Timeout("slow".into()).code_search_unavailable());
+        assert!(AzRestError::CodeSearchUnavailable("off".into()).code_search_unavailable());
+    }
+
+    #[test]
+    fn the_code_search_capability_is_remembered_per_organization() {
+        let rest = AzRest::new();
+        assert!(!rest.code_search_is_off("contoso"));
+        rest.mark_code_search_off("contoso");
+        assert!(rest.code_search_is_off("contoso"));
+        assert!(
+            !rest.code_search_is_off("fabrikam"),
+            "another organization is unaffected"
+        );
+        rest.reset_code_search_capability("https://dev.azure.com/Contoso");
+        assert!(
+            !rest.code_search_is_off("contoso"),
+            "an explicit retry forgets the answer"
+        );
     }
 }

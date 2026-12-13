@@ -28,10 +28,11 @@ use crate::diff::{
     PrDiffFiles, PrIteration, changed_file_tree, prefetch_candidates,
 };
 use crate::explorer::{
-    BRANCH_STATS_BATCH, BranchStats, COMMITS_PAGE_SIZE, MAX_BRANCH_STATS_IN_FLIGHT,
-    MAX_SEARCH_IN_FLIGHT, MAX_VISIBLE_ROWS, RepoBranchesState, RepoBranchesTab, RepoCommit,
-    RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind, RepoSearchTarget,
-    RepoTreePage, VisibleTree, normalize_item_path,
+    BRANCH_STATS_BATCH, BranchStats, CODE_SEARCH_PAGE_SIZE, COMMITS_PAGE_SIZE,
+    MAX_BRANCH_STATS_IN_FLIGHT, MAX_SEARCH_IN_FLIGHT, MAX_VISIBLE_ROWS, RepoBranchesState,
+    RepoBranchesTab, RepoCodeSearchFailure, RepoCodeSearchMode, RepoCodeSearchPage,
+    RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState,
+    RepoRef, RepoRefKind, RepoSearchTarget, RepoTreePage, VisibleTree, normalize_item_path,
 };
 use crate::find::{FindHits, FindState};
 use crate::jira::{
@@ -3183,6 +3184,13 @@ pub enum Msg {
         branch: String,
         result: Result<BranchStats, String>,
     },
+    /// One bounded code-search page for a repository's Files/Code mode.
+    RepoCodeSearch {
+        repo_key: String,
+        request: u64,
+        skip: usize,
+        result: Result<RepoCodeSearchPage, RepoCodeSearchFailure>,
+    },
     Releases(Result<Vec<ReleaseManifest>, String>),
     ReleaseTrackerChecked(Result<usize, String>),
     ReleaseDetail {
@@ -3470,6 +3478,9 @@ pub struct State {
     /// Read-only commit history per repository, keyed by `Repo::key()`. Memory only; entering
     /// the mode or an explicit action loads a bounded page.
     pub repo_commits: HashMap<String, RepoCommitsState>,
+    /// Files/Code mode, debounced query and bounded code-search results per repository, keyed by
+    /// `Repo::key()`. Memory only; a ref or repository switch clears the list.
+    pub repo_code_search: HashMap<String, RepoCodeSearchState>,
     /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
     /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
     pub repo_branch_lists: HashMap<String, RepoBranchesState>,
@@ -4116,6 +4127,7 @@ impl State {
             repo_branches: HashMap::new(),
             repo_explorer: HashMap::new(),
             repo_commits: HashMap::new(),
+            repo_code_search: HashMap::new(),
             repo_branch_lists: HashMap::new(),
             repo_mode: RepoMode::Overview,
             repo_overview: HashMap::new(),
@@ -13152,6 +13164,7 @@ impl State {
         self.repo_branches.clear();
         self.repo_explorer.clear();
         self.repo_commits.clear();
+        self.repo_code_search.clear();
         self.repo_branch_lists.clear();
         self.repo_overview.clear();
         self.expanded_projects.clear();
@@ -14268,6 +14281,7 @@ impl State {
             if let Some(repo_key) = &repo_key {
                 self.repo_explorer.remove(repo_key);
                 self.repo_overview.remove(repo_key);
+                self.repo_code_search.remove(repo_key);
             }
             if self.selected_repo.as_deref() == repo_key.as_deref() {
                 self.selected_repo = None;
@@ -14443,6 +14457,7 @@ impl State {
         // Commit history and branch stats belong to the repository that was open. Dropping the
         // per-repository mode caches on a switch keeps the new workspace from showing stale rows.
         self.repo_commits.clear();
+        self.repo_code_search.clear();
         self.repo_branch_lists.clear();
         self.begin_navigation(false);
         self.selected_repo = Some(key);
@@ -15038,6 +15053,7 @@ impl State {
         self.ensure_repo_explorer(repo)
             .set_reference(Some(RepoRef::new(kind, name)));
         self.load_repo_explorer_dir(repo, "/");
+        self.sync_repo_code_search_ref(repo);
     }
 
     /// Expand or collapse a folder and select its row. Expanding loads only that directory.
@@ -15313,6 +15329,247 @@ impl State {
             return false;
         }
         self.toggle_repo_explorer_folder(repo, &path);
+        true
+    }
+
+    /// The Files toolbar's Code mode for a repository, if it has been opened.
+    pub fn repo_code_search(&self, repo: &crate::model::Repo) -> Option<&RepoCodeSearchState> {
+        self.repo_code_search.get(&repo.key())
+    }
+
+    /// Create the Files/Code state for a repository, following the explorer's current ref.
+    pub fn ensure_repo_code_search(
+        &mut self,
+        repo: &crate::model::Repo,
+    ) -> &mut RepoCodeSearchState {
+        let key = repo.key();
+        let reference = self
+            .repo_explorer
+            .get(&key)
+            .and_then(|explorer| explorer.reference.clone());
+        let state = self
+            .repo_code_search
+            .entry(key)
+            .or_insert_with(|| RepoCodeSearchState::new(reference.clone()));
+        if state.reference.is_none() {
+            state.reference = reference;
+        }
+        state
+    }
+
+    /// Switch the Files toolbar between name filtering and code search. Neither direction
+    /// fetches: leaving Code cancels an armed debounce, and cached results survive the round trip
+    /// because they still describe the same repository and ref.
+    pub fn set_repo_files_mode(&mut self, repo: &crate::model::Repo, mode: RepoCodeSearchMode) {
+        let state = self.ensure_repo_code_search(repo);
+        if state.mode == mode {
+            return;
+        }
+        state.set_mode(mode);
+        if mode == RepoCodeSearchMode::Files {
+            state.cancel_pending();
+        }
+    }
+
+    /// A typed code query only arms the debounce; the worker starts from `poll`. This is the
+    /// search field's change action, never a render path.
+    pub fn update_repo_code_search(&mut self, repo: &crate::model::Repo) {
+        let now = self.last_poll;
+        self.ensure_repo_code_search(repo).query_changed(now);
+    }
+
+    /// Escape in Code mode: clear the query first, then return to Files mode. Returns whether the
+    /// key was consumed.
+    pub fn clear_repo_code_search(&mut self, repo: &crate::model::Repo) -> bool {
+        let Some(state) = self.repo_code_search.get_mut(&repo.key()) else {
+            return false;
+        };
+        if state.mode != RepoCodeSearchMode::Code {
+            return false;
+        }
+        if !state.query.text.is_empty() {
+            state.clear_query();
+            return true;
+        }
+        state.set_mode(RepoCodeSearchMode::Files);
+        true
+    }
+
+    /// Explicit retry after an unavailable or failed search. The session's capability answer is
+    /// forgotten first so the request is actually attempted again.
+    pub fn retry_repo_code_search(&mut self, repo: &crate::model::Repo) {
+        if let Some(backend) = self.backend.clone() {
+            backend.reset_code_search_capability(&repo.org_url);
+        }
+        let skip = {
+            let state = self.ensure_repo_code_search(repo);
+            state.clear_failure();
+            if state.ready_query().is_none() {
+                return;
+            }
+            if state.results.is_empty() {
+                0
+            } else {
+                state.next_skip
+            }
+        };
+        self.start_repo_code_search(repo, skip);
+    }
+
+    /// The "Load more results" footer action. It is an explicit click, so it starts at once.
+    pub fn load_more_repo_code_search(&mut self, repo: &crate::model::Repo) {
+        let Some(state) = self.repo_code_search.get(&repo.key()) else {
+            return;
+        };
+        if !state.can_load_more() {
+            return;
+        }
+        let skip = state.next_skip;
+        self.start_repo_code_search(repo, skip);
+    }
+
+    /// Re-scope the code search to the explorer's current ref and re-run a ready query. Used by
+    /// the explicit branch/tag selection, so switching refs never keeps old results.
+    fn sync_repo_code_search_ref(&mut self, repo: &crate::model::Repo) {
+        let key = repo.key();
+        let reference = self
+            .repo_explorer
+            .get(&key)
+            .and_then(|explorer| explorer.reference.clone());
+        let Some(state) = self.repo_code_search.get_mut(&key) else {
+            return;
+        };
+        if state.reference == reference {
+            return;
+        }
+        state.set_reference(reference);
+        let rerun = state.mode == RepoCodeSearchMode::Code && state.ready_query().is_some();
+        if !rerun {
+            return;
+        }
+        self.start_repo_code_search(repo, 0);
+    }
+
+    /// Start one bounded code-search page for the current query, ref and repository.
+    fn start_repo_code_search(&mut self, repo: &crate::model::Repo, skip: usize) {
+        let key = repo.key();
+        let backend = self.backend.clone();
+        let (request, query, reference) = {
+            let state = self.ensure_repo_code_search(repo);
+            let Some(request) = state.begin_load(skip) else {
+                return;
+            };
+            let Some(reference) = state.reference.clone() else {
+                state.loading = false;
+                state.error = Some("Choose a branch or tag to search code.".into());
+                return;
+            };
+            (request, state.active_query.clone(), reference)
+        };
+        let Some(backend) = backend else {
+            if let Some(state) = self.repo_code_search.get_mut(&key) {
+                state.apply_failure(
+                    request,
+                    RepoCodeSearchFailure::Error("No Azure DevOps provider is available.".into()),
+                );
+            }
+            return;
+        };
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let shared = Arc::clone(&self.shared);
+        let msg_key = key.clone();
+        let reference_name = reference.name.clone();
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-code-search".into())
+            .spawn(move || {
+                let result = backend
+                    .code_search(crate::az_rest::RepoCodeSearchRequest {
+                        org_url: &org_url,
+                        project: &project,
+                        repository: &repository,
+                        reference: &reference_name,
+                        query: &query,
+                        top: CODE_SEARCH_PAGE_SIZE as u32,
+                        skip: skip as u32,
+                    })
+                    .map_err(|error| {
+                        if error.code_search_unavailable() {
+                            RepoCodeSearchFailure::Unavailable(error.message())
+                        } else {
+                            RepoCodeSearchFailure::Error(error.message())
+                        }
+                    });
+                shared.post(Msg::RepoCodeSearch {
+                    repo_key: msg_key,
+                    request,
+                    skip,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(state) = self.repo_code_search.get_mut(&key)
+        {
+            state.apply_failure(
+                request,
+                RepoCodeSearchFailure::Error("Could not start the code-search worker.".into()),
+            );
+        }
+    }
+
+    /// Consume a debounce deadline. Poll-only: render never starts a search.
+    fn poll_repo_code_search(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.screen != Screen::Repositories || self.repo_mode != RepoMode::Files {
+            return false;
+        }
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return false;
+        };
+        let key = repo.key();
+        let due = self
+            .repo_code_search
+            .get(&key)
+            .filter(|state| state.mode == RepoCodeSearchMode::Code)
+            .and_then(|state| state.due);
+        let Some(due) = due else {
+            return false;
+        };
+        if now < due {
+            tx.wake_at(due);
+            return false;
+        }
+        let Some(state) = self.repo_code_search.get_mut(&key) else {
+            return false;
+        };
+        state.cancel_pending();
+        if state.ready_query().is_none() {
+            return false;
+        }
+        self.start_repo_code_search(&repo, 0);
+        true
+    }
+
+    /// Open one code-search hit in the existing read-only preview and seed the in-file find with
+    /// the same query, so the matches are visible without a second search.
+    pub fn open_repo_code_match(&mut self, repo: &crate::model::Repo, path: &str) -> bool {
+        let query = self
+            .repo_code_search
+            .get(&repo.key())
+            .map(|state| state.query.text.trim().to_string())
+            .unwrap_or_default();
+        if path.trim().is_empty() {
+            return false;
+        }
+        self.select_repo_explorer_file(repo, path);
+        if !query.is_empty() {
+            let explorer = self.ensure_repo_explorer(repo);
+            explorer.find.open = true;
+            explorer.find.query = TextEdit::new(query);
+            explorer.sync_find();
+        }
         true
     }
 
@@ -18699,6 +18956,20 @@ impl State {
                 }
                 applied
             }
+            Msg::RepoCodeSearch {
+                repo_key,
+                request,
+                skip,
+                result,
+            } => {
+                let Some(state) = self.repo_code_search.get_mut(&repo_key) else {
+                    return false;
+                };
+                match result {
+                    Ok(page) => state.apply_page(request, skip, page),
+                    Err(failure) => state.apply_failure(request, failure),
+                }
+            }
             Msg::AdoLink { request, result } => {
                 if !self.link_form.open || !self.link_form.busy || self.link_form.request != request
                 {
@@ -19270,6 +19541,7 @@ impl State {
         }
 
         changed |= self.poll_mentions(now, tx);
+        changed |= self.poll_repo_code_search(now, tx);
 
         if !self.scheme_applied {
             tx.set_color_scheme(self.theme.scheme());
@@ -20287,6 +20559,290 @@ mod tests {
                 .dirs
                 .get("/")
                 .is_none_or(|dir| dir.entries.is_empty())
+        );
+    }
+
+    fn code_search_page(
+        paths: &[(&str, usize)],
+        total: usize,
+    ) -> crate::explorer::RepoCodeSearchPage {
+        crate::explorer::RepoCodeSearchPage {
+            matches: paths
+                .iter()
+                .map(|(path, hits)| crate::explorer::RepoCodeMatch {
+                    path: (*path).into(),
+                    name: path.rsplit('/').next().unwrap_or(path).into(),
+                    project: "Platform".into(),
+                    repository: "Catalog".into(),
+                    branch: "main".into(),
+                    matches: *hits,
+                })
+                .collect(),
+            total,
+            info: None,
+        }
+    }
+
+    #[test]
+    fn repository_code_search_is_debounced_and_started_from_poll() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_files(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Code);
+        state.ensure_repo_code_search(&repo).query = TextEdit::new("health");
+        state.last_poll = 5.0;
+        state.update_repo_code_search(&repo);
+        assert_eq!(
+            state
+                .repo_code_search(&repo)
+                .expect("code search")
+                .due
+                .expect("debounce"),
+            5.0 + crate::explorer::CODE_SEARCH_DEBOUNCE_SECS
+        );
+        assert!(
+            state
+                .repo_code_search(&repo)
+                .expect("code")
+                .results
+                .is_empty(),
+            "typing alone never searches"
+        );
+
+        let mut tx = Tx::default();
+        state.poll(5.1, &mut tx);
+        assert_eq!(
+            state.repo_code_search(&repo).expect("code").due,
+            Some(5.0 + crate::explorer::CODE_SEARCH_DEBOUNCE_SECS),
+            "a poll before the deadline only re-arms the timer"
+        );
+        assert!(state.repo_code_search(&repo).expect("code").error.is_none());
+
+        state.poll(5.3, &mut tx);
+        let code = state.repo_code_search(&repo).expect("code");
+        assert!(code.due.is_none(), "the deadline is consumed once");
+        assert_eq!(code.active_query, "health");
+        assert_eq!(
+            code.error.as_deref(),
+            Some("No Azure DevOps provider is available."),
+            "the debounced search reached the worker path exactly once"
+        );
+    }
+
+    #[test]
+    fn repository_code_search_applies_current_pages_and_drops_stale_ones() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let mut code = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        code.set_mode(RepoCodeSearchMode::Code);
+        code.query = TextEdit::new("health");
+        code.query_changed(0.0);
+        let request = code.begin_load(0).expect("page");
+        state.repo_code_search.insert(repo.key(), code);
+
+        assert!(state.apply(Msg::RepoCodeSearch {
+            repo_key: repo.key(),
+            request,
+            skip: 0,
+            result: Ok(code_search_page(&[("/src/Startup.cs", 2)], 1)),
+        }));
+        let code = state.repo_code_search(&repo).expect("code");
+        assert_eq!(code.results.len(), 1);
+        assert_eq!(code.results[0].matches, 2);
+        assert!(code.loaded);
+
+        let mut code = state.repo_code_search(&repo).expect("code").clone();
+        code.query = TextEdit::new("healthy");
+        code.query_changed(1.0);
+        let newer = code.begin_load(0).expect("page");
+        state.repo_code_search.insert(repo.key(), code);
+        assert!(
+            !state.apply(Msg::RepoCodeSearch {
+                repo_key: repo.key(),
+                request,
+                skip: 0,
+                result: Ok(code_search_page(&[("/src/old.rs", 1)], 1)),
+            }),
+            "a reply for an older query is ignored"
+        );
+        assert!(
+            state
+                .repo_code_search(&repo)
+                .expect("code")
+                .results
+                .is_empty()
+        );
+
+        assert!(state.apply(Msg::RepoCodeSearch {
+            repo_key: repo.key(),
+            request: newer,
+            skip: 0,
+            result: Err(RepoCodeSearchFailure::Unavailable(
+                "Code search is unavailable for this organization.".into()
+            )),
+        }));
+        let code = state.repo_code_search(&repo).expect("code");
+        assert!(code.unavailable);
+        assert_eq!(
+            code.unavailable_message.as_deref(),
+            Some("Code search is unavailable for this organization.")
+        );
+        assert!(!code.loading);
+    }
+
+    #[test]
+    fn repository_code_search_ref_switch_clears_results_and_reruns_a_ready_query() {
+        let mut state = State::init();
+        state.backend = None;
+        state.screen = Screen::Repositories;
+        state.repo_mode = RepoMode::Files;
+        let repo = explorer_repo();
+        state.selected_repo = Some(repo.key());
+        state.ensure_repo_explorer(&repo);
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Code);
+        {
+            let code = state.ensure_repo_code_search(&repo);
+            code.query = TextEdit::new("health");
+            code.query_changed(0.0);
+            let request = code.begin_load(0).expect("page");
+            assert!(code.apply_page(request, 0, code_search_page(&[("/src/Startup.cs", 2)], 1)));
+        }
+
+        state.select_repo_explorer_ref(&repo, RepoRefKind::Tag, "v2.0.0");
+        let code = state.repo_code_search(&repo).expect("code");
+        assert_eq!(
+            code.reference,
+            Some(RepoRef::new(RepoRefKind::Tag, "v2.0.0")),
+            "the query is scoped to the new ref"
+        );
+        assert!(
+            code.results.is_empty(),
+            "old results never survive a ref switch"
+        );
+        assert_eq!(
+            code.query.text, "health",
+            "the query is kept for the re-run"
+        );
+        assert_eq!(
+            code.error.as_deref(),
+            Some("No Azure DevOps provider is available."),
+            "the ready query was re-run against the new ref"
+        );
+    }
+
+    #[test]
+    fn opening_a_code_match_loads_the_preview_and_seeds_the_in_file_find() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let path = "/src/Catalog.Api/Startup.cs";
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.selected = Some("/README.md".into());
+        explorer.find.query = TextEdit::new("stale");
+        explorer.find.open = true;
+        state.repo_explorer.insert(repo.key(), explorer);
+        let generation = state.repo_explorer(&repo).expect("explorer").generation;
+        let mut code = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        code.set_mode(RepoCodeSearchMode::Code);
+        code.query = TextEdit::new("health");
+        state.repo_code_search.insert(repo.key(), code);
+
+        assert!(state.open_repo_code_match(&repo, path));
+        {
+            let explorer = state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(explorer.selected.as_deref(), Some(path));
+            assert!(explorer.find.open, "the in-file find is opened");
+            assert_eq!(explorer.find.query.text, "health", "the query is seeded");
+            assert!(
+                explorer.is_loading_file(path) || explorer.file_error(path).is_some(),
+                "the bounded preview load is requested"
+            );
+            assert!(
+                explorer.entry(path).is_none(),
+                "the tree never had to load the result's folder"
+            );
+        }
+        assert!(state.apply(Msg::RepoExplorerFile {
+            repo_key: repo.key(),
+            generation,
+            path: path.into(),
+            result: Ok(FileContent::text(
+                "services.AddHealthChecks();\napp.MapHealthChecks(\"/health\");\n"
+            )),
+        }));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        let hits = explorer.find_hits();
+        assert_eq!(
+            hits.hits.len(),
+            3,
+            "the seeded find matches the preview text"
+        );
+        assert!(
+            explorer.find.active.is_some(),
+            "the nearest match is selected"
+        );
+    }
+
+    #[test]
+    fn escape_clears_the_code_query_then_leaves_code_mode() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        state.ensure_repo_explorer(&repo);
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Code);
+        state.ensure_repo_code_search(&repo).query = TextEdit::new("health");
+
+        assert!(state.clear_repo_code_search(&repo));
+        {
+            let code = state.repo_code_search(&repo).expect("code");
+            assert!(code.query.text.is_empty());
+            assert_eq!(
+                code.mode,
+                RepoCodeSearchMode::Code,
+                "the first press stays in Code"
+            );
+        }
+        assert!(state.clear_repo_code_search(&repo));
+        assert_eq!(
+            state.repo_code_search(&repo).expect("code").mode,
+            RepoCodeSearchMode::Files,
+            "the second press returns to the file tree"
+        );
+        assert!(
+            !state.clear_repo_code_search(&repo),
+            "Files mode leaves Escape to the tree search"
+        );
+    }
+
+    #[test]
+    fn repository_code_search_modes_keep_results_and_never_fetch_from_a_toggle() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        state.ensure_repo_explorer(&repo);
+        {
+            let code = state.ensure_repo_code_search(&repo);
+            assert_eq!(code.mode, RepoCodeSearchMode::Files, "Files is the default");
+            code.query = TextEdit::new("health");
+            code.query_changed(0.0);
+            let request = code.begin_load(0).expect("page");
+            assert!(code.apply_page(request, 0, code_search_page(&[("/src/a.rs", 1)], 1)));
+        }
+
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Code);
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Files);
+        let code = state.repo_code_search(&repo).expect("code");
+        assert_eq!(code.mode, RepoCodeSearchMode::Files);
+        assert_eq!(
+            code.results.len(),
+            1,
+            "the cached list is still there for the way back"
+        );
+        assert!(
+            state.shared.drain().is_empty(),
+            "switching modes never starts a worker"
         );
     }
 

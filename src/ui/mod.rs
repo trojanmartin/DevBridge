@@ -211,6 +211,23 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             && s.screen == Screen::Repositories
             && s.repo_mode == RepoMode::Files
             && let Some(repo) = s.selected_repo_ref().cloned()
+            && s.clear_repo_code_search(&repo)
+        {
+            // Clearing the query keeps the field focused so the next search is one keystroke
+            // away; leaving Code mode drops focus because the field is gone.
+            let still_code = s
+                .repo_code_search(&repo)
+                .is_some_and(|state| state.mode == crate::explorer::RepoCodeSearchMode::Code);
+            if !still_code {
+                tx.blur();
+            }
+            return true;
+        }
+        if ev.key == rune::Key::Escape
+            && !pr_nav_blocked(s)
+            && s.screen == Screen::Repositories
+            && s.repo_mode == RepoMode::Files
+            && let Some(repo) = s.selected_repo_ref().cloned()
             && s.repo_explorer(&repo)
                 .is_some_and(|explorer| !explorer.search.text.is_empty())
         {
@@ -1418,6 +1435,18 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // With no element focused, the element preview chain never runs, so Code mode claims Escape
+    // here too: clear the query, then leave Code on the next press.
+    if ev.key == rune::Key::Escape
+        && !pr_nav_blocked(s)
+        && s.screen == Screen::Repositories
+        && s.repo_mode == RepoMode::Files
+        && let Some(repo) = s.selected_repo_ref().cloned()
+        && s.clear_repo_code_search(&repo)
+    {
+        return true;
+    }
+
     // The diff workspace is an ordinary location, not a modal. It only claims the keys that
     // mean something inside it; palette, settings, links and screen shortcuts still work.
     if s.diff_view_open() && !pr_nav_blocked(s) {
@@ -1624,8 +1653,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let tree_row_focused = tx.focused().is_some_and(|key| {
         key.starts_with("repo-explorer-file-") || key.starts_with("repo-explorer-folder-")
     });
+    let files_code_mode = s
+        .selected_repo_ref()
+        .and_then(|repo| s.repo_code_search(repo))
+        .is_some_and(|state| state.mode == crate::explorer::RepoCodeSearchMode::Code);
     if s.screen == Screen::Repositories
         && s.repo_mode == RepoMode::Files
+        && !files_code_mode
         && (tx.focused().is_none() || tree_row_focused)
         && ev.mods == rune::Mods::default()
         && let Some(repo) = s.selected_repo_ref().cloned()

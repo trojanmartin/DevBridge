@@ -15,9 +15,9 @@ use crate::diff::{
     DiffLine, DiffLineKind, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrIteration,
 };
 use crate::explorer::{
-    BranchStats, RepoBranchesState, RepoBranchesTab, RepoCommit, RepoCommitChange,
-    RepoCommitsState, RepoExplorerState, RepoImage, RepoRef, RepoRefKind, RepoTreeEntry,
-    RepoTreePage,
+    BranchStats, RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode,
+    RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState,
+    RepoImage, RepoRef, RepoRefKind, RepoTreeEntry, RepoTreePage,
 };
 use crate::jira::{JiraIssue, JiraProjectMetadata};
 use crate::model::RepoTag;
@@ -1969,7 +1969,56 @@ pub fn repository_files(s: &mut State) {
     s.repo_explorer.insert(repo.key(), explorer);
 }
 
-/// Repository detail with the explicit New pull request form filled from cached branches.
+/// The Files toolbar in Code mode with a completed, matched code search. The results and the
+/// seeded in-file find are populated directly so rendering never calls Azure DevOps.
+pub fn repository_code_search(s: &mut State) {
+    repository_files(s);
+    s.repo_mode = RepoMode::Files;
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let reference = RepoRef::new(RepoRefKind::Branch, repo.default_branch.clone());
+    let mut code = RepoCodeSearchState::new(Some(reference.clone()));
+    code.set_mode(RepoCodeSearchMode::Code);
+    code.query = rune::TextEdit::new("health");
+    code.active_query = "health".into();
+    code.loaded = true;
+    code.total = 3;
+    code.exhausted = true;
+    code.results = vec![
+        RepoCodeMatch {
+            path: "/src/Catalog.Api/Startup.cs".into(),
+            name: "Startup.cs".into(),
+            project: repo.project.clone(),
+            repository: repo.name.clone(),
+            branch: reference.name.clone(),
+            matches: 2,
+        },
+        RepoCodeMatch {
+            path: "/src/Catalog.Core/HealthChecks.cs".into(),
+            name: "HealthChecks.cs".into(),
+            project: repo.project.clone(),
+            repository: repo.name.clone(),
+            branch: reference.name.clone(),
+            matches: 1,
+        },
+        RepoCodeMatch {
+            path: "/docs/architecture.md".into(),
+            name: "architecture.md".into(),
+            project: repo.project.clone(),
+            repository: repo.name.clone(),
+            branch: reference.name.clone(),
+            matches: 1,
+        },
+    ];
+    s.repo_code_search.insert(repo.key(), code);
+    if let Some(explorer) = s.repo_explorer.get_mut(&repo.key()) {
+        explorer.find.open = true;
+        explorer.find.query = rune::TextEdit::new("health");
+        explorer.sync_find();
+    }
+}
+
 /// The Catalog repository's commit history with a selected commit and its changed files. The
 /// state is populated directly so rendering never has to call Azure DevOps.
 /// Repository Files mode with a decoded raster image selected. The image is placed directly so a

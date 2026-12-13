@@ -4,10 +4,12 @@
 //! used by [`AzRest`] to mint a short-lived OAuth bearer token. A saved personal access token is
 //! the alternate credential.
 
-use crate::az_rest::{AzRest, AzRestError, RepoCommitsRequest};
+use crate::az_rest::{AzRest, AzRestError, RepoCodeSearchRequest, RepoCommitsRequest};
 use crate::comments::{self, PrThread, ThreadStatus, ThreadTarget};
 use crate::diff::{FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration};
-use crate::explorer::{BranchStats, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage};
+use crate::explorer::{
+    BranchStats, RepoCodeSearchPage, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage,
+};
 use crate::model::{
     IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy, Project, PullRequest,
     Repo, RepoTag, Reviewer, RunDetail, Snapshot,
@@ -244,6 +246,19 @@ impl Backend {
     ) -> Result<RepoTreePage, AzRestError> {
         self.rest
             .repo_tree(org_url, project, repository, scope_path, reference, kind)
+    }
+
+    /// One bounded page of read-only code search results for a repository at a ref.
+    pub fn code_search(
+        &self,
+        request: RepoCodeSearchRequest<'_>,
+    ) -> Result<RepoCodeSearchPage, AzRestError> {
+        self.rest.code_search(request)
+    }
+
+    /// Forget a remembered "code search unavailable" answer before an explicit retry.
+    pub fn reset_code_search_capability(&self, org_url: &str) {
+        self.rest.reset_code_search_capability(org_url);
     }
 
     /// One read-only file at a branch or tag for the repository explorer.

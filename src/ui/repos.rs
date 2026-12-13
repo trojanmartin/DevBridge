@@ -11,9 +11,9 @@ use super::find as find_ui;
 use super::prs::activity_tone;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
-    BranchStats, ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES, RepoBranchesState,
-    RepoBranchesTab, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef,
-    RepoRefKind,
+    BranchStats, CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES,
+    RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode, RepoCodeSearchState,
+    RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind,
 };
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
@@ -538,13 +538,14 @@ fn repo_files_height(viewport_height: f32) -> f32 {
 
 fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
     let explorer = s.repo_explorer(repo);
+    let code_search = s.repo_code_search(repo);
     let mut card = padded_card(k).w_full().gap(10.0).key("repo-explorer");
 
     let Some(explorer) = explorer else {
         return card.child(loading_state(k, "Loading repository files…"));
     };
 
-    card = card.child(repo_files_toolbar(k, repo, explorer, compact));
+    card = card.child(repo_files_toolbar(k, repo, explorer, code_search, compact));
     if explorer.picker_open {
         card = card.child(repo_ref_picker(
             s,
@@ -558,33 +559,99 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
 
     let height = repo_files_height(viewport_height);
     let tree_width = if compact { 260.0 } else { 340.0 };
+    // Code mode replaces only the left pane: the preview keeps the same read-only file view, so
+    // a result click opens the file where the reader already is.
+    let left = match code_search.filter(|state| state.mode == RepoCodeSearchMode::Code) {
+        Some(state) => explorer_code_results(k, repo, state),
+        None => explorer_tree(k, repo, explorer),
+    };
     card.child(
         row()
             .w_full()
             .h(height)
             .items_stretch()
-            .child(explorer_tree(k, repo, explorer).w(tree_width))
+            .child(left.w(tree_width))
             .child(explorer_preview(k, repo, explorer).grow(1.0).min_w(0.0)),
     )
 }
 
-/// The Files-mode toolbar owns the branch/tag picker, file search, visible count and refresh
-/// action. It replaces the old repository tab row; the tree and preview keep the master-detail
-/// layout below it.
-fn repo_files_toolbar(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compact: bool) -> El {
+/// The Files-mode toolbar owns the branch/tag picker, the Files/Code toggle, the active search
+/// field, the visible count and the refresh action. It replaces the old repository tab row; the
+/// tree (or code results) and preview keep the master-detail layout below it.
+fn repo_files_toolbar(
+    k: &Kit,
+    repo: &Repo,
+    explorer: &RepoExplorerState,
+    code_search: Option<&RepoCodeSearchState>,
+    compact: bool,
+) -> El {
+    let code_mode = code_search.is_some_and(|state| state.mode == RepoCodeSearchMode::Code);
     let query = explorer.search.text.trim().to_ascii_lowercase();
     let tree = explorer.visible_rows_matching(&query);
     let count = tree.rows.iter().filter(|row| row.selectable()).count();
-    let repo_key = repo.key();
-    let search_repo = repo.clone();
     let mut bar = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .key("repo-files-toolbar")
-        .child(section_label(k, "Files"))
-        .child(explorer_ref_trigger(k, repo, explorer, compact))
-        .child(
+        .child(repo_files_mode_toggle(k, repo, code_mode))
+        .child(explorer_ref_trigger(k, repo, explorer, compact));
+    if let Some(code) = code_search.filter(|_| code_mode) {
+        let edit_key = repo.key();
+        let action_key = repo.key();
+        let query_repo = repo.clone();
+        bar = bar.child(
+            el().grow(1.0).min_w(100.0).child(
+                TextInput::new(&code.query)
+                    .label("Search code")
+                    .placeholder("Search code…")
+                    .leading_icon(&icons::SEARCH)
+                    .clear_button()
+                    .width(None)
+                    .height(28.0)
+                    .on_edit(move |s: &mut State| {
+                        &mut s
+                            .repo_code_search
+                            .entry(edit_key.clone())
+                            .or_default()
+                            .query
+                    })
+                    .on_change(move |s: &mut State, _: &mut rune::Tx| {
+                        // Typing only arms the debounce; the worker starts from `poll`.
+                        s.update_repo_code_search(&query_repo);
+                    })
+                    .on_action(move |s: &mut State, _: &mut rune::Tx| {
+                        if let Some(state) = s.repo_code_search.get_mut(&action_key) {
+                            state.clear_query();
+                        }
+                    })
+                    .build(k)
+                    .key("repo-code-search-input"),
+            ),
+        );
+        bar = bar.child(
+            text(format!(
+                "{} {}",
+                code.results.len(),
+                if code.results.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .max_w(90.0)
+            .truncate()
+            .key("repo-code-count"),
+        );
+        if code.loading || code.due.is_some() {
+            bar = bar.child(Spinner::new().size(11.0).build(k));
+        }
+    } else {
+        let repo_key = repo.key();
+        let search_repo = repo.clone();
+        bar = bar.child(
             el().grow(1.0).min_w(100.0).child(
                 TextInput::new(&explorer.search)
                     .label("Search files")
@@ -604,8 +671,8 @@ fn repo_files_toolbar(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compac
                     .build(k)
                     .key("repo-explorer-search"),
             ),
-        )
-        .child(
+        );
+        bar = bar.child(
             text(format!(
                 "{count} {}",
                 if count == 1 { "item" } else { "items" }
@@ -616,8 +683,9 @@ fn repo_files_toolbar(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compac
             .truncate()
             .key("repo-explorer-count"),
         );
-    if explorer.root().is_some_and(|root| root.loading) || explorer.search_is_searching() {
-        bar = bar.child(Spinner::new().size(11.0).build(k));
+        if explorer.root().is_some_and(|root| root.loading) || explorer.search_is_searching() {
+            bar = bar.child(Spinner::new().size(11.0).build(k));
+        }
     }
     bar.child(
         IconButton::new(&icons::REFRESH)
@@ -631,6 +699,39 @@ fn repo_files_toolbar(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compac
             .build(k)
             .key("repo-explorer-refresh"),
     )
+}
+
+/// The compact `Files / Code` segmented toggle beside the search field. Both segments keep stable
+/// keys and their labels fit at the 1040 minimum without truncation.
+fn repo_files_mode_toggle(k: &Kit, repo: &Repo, code_mode: bool) -> El {
+    let files_repo = repo.clone();
+    let code_repo = repo.clone();
+    segmented_compact(k)
+        .key("repo-files-mode-toggle")
+        .child(
+            segment_button(
+                k,
+                RepoCodeSearchMode::Files.label(),
+                !code_mode,
+                "repo-files-mode-files",
+                move |s: &mut State| {
+                    s.set_repo_files_mode(&files_repo, RepoCodeSearchMode::Files);
+                },
+            )
+            .help("Filter the file tree by name"),
+        )
+        .child(
+            segment_button(
+                k,
+                RepoCodeSearchMode::Code.label(),
+                code_mode,
+                "repo-files-mode-code",
+                move |s: &mut State| {
+                    s.set_repo_files_mode(&code_repo, RepoCodeSearchMode::Code);
+                },
+            )
+            .help("Search file contents with Azure DevOps code search"),
+        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1237,6 +1338,336 @@ fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
             .child(el().w_full().grow(1.0).min_h(0.0).child(body)),
         "Repository files",
     )
+}
+
+/// The Code mode's left pane: a bounded, scrollable result list with explicit loading, hint, empty,
+/// unavailable and error states. Building it never fetches; a query's worker starts from `poll`
+/// and its reply lands through the message drain.
+fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> El {
+    let ready = state.ready_query().is_some();
+    let mut body = col().w_full().gap(0.0);
+    if let Some(note) = &state.note {
+        body = body.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(7.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .key("repo-code-note")
+                .child(icon(&icons::INFO, 11.0).color(k.c.info.fg))
+                .child(
+                    text(note.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .wrap(),
+                ),
+        );
+    }
+    let mut content = col().w_full();
+    if state
+        .reference
+        .as_ref()
+        .is_some_and(|reference| reference.kind != RepoRefKind::Branch)
+    {
+        // The Search service indexes branch contents. A tag name is sent as the branch filter,
+        // but the index usually has no tag refs, so say why the list may stay empty.
+        body = body.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(7.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .key("repo-code-ref-note")
+                .child(icon(&icons::INFO, 11.0).color(k.c.info.fg))
+                .child(
+                    text(
+                        "Azure DevOps code search indexes branches. This tag may return no matches.",
+                    )
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        );
+    }
+    if state.unavailable {
+        let message = state
+            .unavailable_message
+            .clone()
+            .unwrap_or_else(|| "Code search is unavailable for this organization.".into());
+        let retry_repo = repo.clone();
+        let files_repo = repo.clone();
+        content = content.child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .key("repo-code-unavailable")
+                .child(banner(
+                    k,
+                    Tone::Info,
+                    "Code search unavailable",
+                    &message,
+                    None,
+                ))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Button::new("Retry")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut State| {
+                                    s.retry_repo_code_search(&retry_repo)
+                                })
+                                .build(k)
+                                .key("repo-code-retry"),
+                        )
+                        .child(
+                            text_action(
+                                k,
+                                "Browse files",
+                                k.c.text_accent,
+                                move |s: &mut State| {
+                                    s.set_repo_files_mode(&files_repo, RepoCodeSearchMode::Files);
+                                },
+                            )
+                            .key("repo-code-back-to-files")
+                            .focusable(true)
+                            .press_on_return()
+                            .focus_fill(k.c.hover)
+                            .no_focus_ring(),
+                        ),
+                ),
+        );
+    } else if let Some(error) = &state.error {
+        let retry_repo = repo.clone();
+        content = content.child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .key("repo-code-error")
+                .child(banner(k, Tone::Danger, "Code search failed", error, None))
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.retry_repo_code_search(&retry_repo))
+                        .build(k)
+                        .key("repo-code-retry"),
+                ),
+        );
+    } else if !ready {
+        content = content.child(
+            col().w_full().key("repo-code-hint").child(compact_notice(
+                k,
+                "Search code",
+                &format!(
+                    "Type at least {CODE_SEARCH_MIN_QUERY_CHARS} characters to search this repository's contents at the selected branch or tag."
+                ),
+            )),
+        );
+    } else if (state.loading || state.due.is_some()) && state.results.is_empty() {
+        content = content.child(
+            row()
+                .w_full()
+                .padding(14.0)
+                .gap(9.0)
+                .center_y()
+                .key("repo-code-loading")
+                .child(Spinner::new().size(13.0).build(k))
+                .child(
+                    text("Searching code…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if state.loaded && state.results.is_empty() {
+        content = content.child(col().w_full().key("repo-code-empty").child(compact_notice(
+            k,
+            "No code matches",
+            &format!(
+                "No file at this ref matches “{}”. Try a shorter or different search.",
+                state.active_query
+            ),
+        )));
+    } else if !state.results.is_empty() {
+        let mut rows = col().w_full().gap(0.0).py(4.0);
+        for item in &state.results {
+            rows = rows.child(explorer_code_result_row(k, repo, state, item));
+        }
+        if state.loading {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(7.0)
+                    .center_y()
+                    .key("repo-code-loading-more")
+                    .child(Spinner::new().size(11.0).build(k))
+                    .child(
+                        text("Loading more results…")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                    ),
+            );
+        } else if state.can_load_more() {
+            let more_repo = repo.clone();
+            rows = rows.child(
+                row().w_full().px(8.0).py(6.0).child(
+                    Button::new("Load more results")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.load_more_repo_code_search(&more_repo))
+                        .build(k)
+                        .key("repo-code-load-more"),
+                ),
+            );
+        } else if state.exhausted {
+            let label = if state.total > state.results.len() {
+                format!(
+                    "Showing {} of {} matched files.",
+                    state.results.len(),
+                    state.total
+                )
+            } else {
+                "End of results.".to_string()
+            };
+            rows = rows.child(
+                text(label)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .padding(10.0)
+                    .key("repo-code-end"),
+            );
+        }
+        content = content.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(10.0)
+                .child(rows)
+                .scroll_bar(k)
+                .key("repo-code-results-scroll"),
+        );
+    }
+    focus_list(
+        col()
+            .key("repo-code-results")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
+            .child(body)
+            .child(el().w_full().grow(1.0).min_h(0.0).child(content)),
+        "Code search results",
+    )
+}
+
+/// One matched file. It mirrors the tree row's height and selection tokens so switching modes does
+/// not reshuffle the pane; the full path is the tooltip because the directory truncates.
+fn explorer_code_result_row(
+    k: &Kit,
+    repo: &Repo,
+    state: &RepoCodeSearchState,
+    item: &RepoCodeMatch,
+) -> El {
+    let branch = if item.branch.trim().is_empty() {
+        state
+            .reference
+            .as_ref()
+            .map(|reference| reference.name.clone())
+            .unwrap_or_default()
+    } else {
+        item.branch.clone()
+    };
+    let path = item.path.clone();
+    let help = item.path.clone();
+    let name = item.name.clone();
+    let directory = item.directory();
+    let count_label = if item.matches == 0 {
+        None
+    } else {
+        Some(format!("{}×", item.matches))
+    };
+    let mut title = row().w_full().gap(6.0).center_y().child(
+        text(name)
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .help(help.clone()),
+    );
+    if let Some(label) = count_label {
+        title = title.child(badge(k, label, Tone::Muted));
+    }
+    let row_el = row()
+        .w_full()
+        .min_h(42.0)
+        .py(5.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .child(file_badge(k, &item.path))
+        .child(
+            col().grow(1.0).min_w(0.0).gap(1.0).child(title).child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text(directory)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .help(help.clone()),
+                    )
+                    .child(
+                        text(branch)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .max_w(96.0)
+                            .truncate(),
+                    ),
+            ),
+        );
+    let press_repo = repo.clone();
+    let press_path = path.clone();
+    let focus_repo = repo.clone();
+    let focus_path = path.clone();
+    k.interactive(row_el)
+        .key(format!("repo-code-match-{path}"))
+        .help(format!("Open {path}"))
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            if s.open_repo_code_match(&press_repo, &press_path) {
+                tx.focus("repo-find-input", false);
+            }
+        })
+        .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
+            // Arrow-key focus previews the hit exactly like the tree previews a focused file.
+            if focused {
+                s.select_repo_explorer_file(&focus_repo, &focus_path);
+            }
+        })
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
 }
 
 fn explorer_tree_row(k: &Kit, repo: &Repo, item: &ExplorerRow, selected: bool) -> El {
