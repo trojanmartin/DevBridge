@@ -2543,7 +2543,7 @@ fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Opt
         );
     } else if state.stats_remaining() > 0 && !state.loading {
         footer = footer.child(
-            text_action(k, "Load more ahead/behind", k.c.text_accent, {
+            text_action(k, "Load more branch stats", k.c.text_accent, {
                 let repo = repo.clone();
                 move |s: &mut State| s.load_more_repo_branch_stats(&repo)
             })
@@ -2743,12 +2743,15 @@ fn branch_row(k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) ->
         .radius(k.radius.sm)
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(title).child(meta))
         .child(row_actions(k, repo, name, RepoRefKind::Branch));
+    let browse_repo = repo.clone();
+    let browse_name = name.clone();
     k.interactive(content)
         .key(format!("repo-branch-{name}"))
-        .help(format!("Branch {name}"))
+        .help(format!("Branch {name} · press to browse its files"))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
+        .on_press(move |s: &mut State| s.browse_repo_branch(&browse_repo, &browse_name))
 }
 
 fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El {
@@ -2802,12 +2805,15 @@ fn tag_row(k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El
                 ),
         )
         .child(row_actions(k, repo, &tag.name, RepoRefKind::Tag));
+    let browse_repo = repo.clone();
+    let browse_tag = tag.name.clone();
     k.interactive(content)
         .key(format!("repo-tag-{}", tag.name))
-        .help(format!("Tag {}", tag.name))
+        .help(format!("Tag {} · press to browse its files", tag.name))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
+        .on_press(move |s: &mut State| s.browse_repo_tag(&browse_repo, &browse_tag))
 }
 
 /// Per-row actions shared by branches and tags: browse files at the ref, copy the name and open

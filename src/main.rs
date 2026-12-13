@@ -20646,4 +20646,54 @@ mod tests {
         assert!(runtime.state.pr_action_menu.is_none());
         assert!(runtime.state.db.load_followed_prs().unwrap().is_empty());
     }
+
+    #[test]
+    fn repository_branch_rows_browse_on_press_and_copy_stays_in_place() {
+        let mut runtime = render_sized(fixtures::repository_branches, (1040.0, 680.0));
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+
+        click(&mut runtime, "repo-branch-copy-feature/catalog-cache");
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Branches);
+        assert_eq!(
+            clipboard
+                .text()
+                .map(|text| text.to_string())
+                .unwrap_or_default(),
+            "feature/catalog-cache"
+        );
+
+        click(&mut runtime, "repo-branch-feature/catalog-cache");
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        assert_eq!(
+            runtime
+                .state
+                .repo_explorer(&repo)
+                .and_then(|explorer| explorer.reference.clone()),
+            Some(crate::explorer::RepoRef::new(
+                crate::explorer::RepoRefKind::Branch,
+                "feature/catalog-cache"
+            ))
+        );
+    }
+
+    #[test]
+    fn repository_tag_rows_browse_on_press() {
+        let mut runtime = render_sized(fixtures::repository_branches, (1040.0, 680.0));
+        click(&mut runtime, "repo-branches-tab-tags");
+        click(&mut runtime, "repo-tag-v2.4.0");
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        assert_eq!(
+            runtime
+                .state
+                .repo_explorer(&repo)
+                .and_then(|explorer| explorer.reference.clone()),
+            Some(crate::explorer::RepoRef::new(
+                crate::explorer::RepoRefKind::Tag,
+                "v2.4.0"
+            ))
+        );
+    }
 }
