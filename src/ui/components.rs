@@ -874,6 +874,20 @@ pub(crate) fn find_highlights(
     active: Option<FindAnchor>,
     key_prefix: &str,
 ) -> Vec<TextHighlight> {
+    find_highlights_in(k, hits, active, None, key_prefix)
+}
+
+/// [`find_highlights`] for a view that draws the whole file as one selectable text (the kit's
+/// `CodeView`). Hits keep their line-relative offsets, and `line_starts` maps each hit's rendered
+/// line to the byte offset where that line begins in the text. The active match keeps the same
+/// `FindHit::key` as the per-line renderer, so the find bar's scroll target is unchanged.
+pub(crate) fn find_highlights_in(
+    k: &Kit,
+    hits: &[FindHit],
+    active: Option<FindAnchor>,
+    line_starts: Option<&[usize]>,
+    key_prefix: &str,
+) -> Vec<TextHighlight> {
     let bg = if k.dark {
         k.alpha(k.c.warning.icon, 0.30)
     } else {
@@ -885,17 +899,25 @@ pub(crate) fn find_highlights(
         k.alpha(k.c.warning.icon, 0.56)
     };
     hits.iter()
-        .map(|hit| {
+        .filter_map(|hit| {
+            let start = match line_starts {
+                Some(starts) => starts.get(hit.line)?.checked_add(hit.start)?,
+                None => hit.start,
+            };
+            let end = match line_starts {
+                Some(starts) => starts.get(hit.line)?.checked_add(hit.end)?,
+                None => hit.end,
+            };
             let is_active = active.is_some_and(|active| {
                 active.part == hit.part && active.line == hit.line && active.start == hit.start
             });
-            if is_active {
-                TextHighlight::new(hit.start..hit.end, active_bg)
+            Some(if is_active {
+                TextHighlight::new(start..end, active_bg)
                     .ring(k.c.warning.icon, 1.2)
                     .key(hit.key(key_prefix))
             } else {
-                TextHighlight::new(hit.start..hit.end, bg)
-            }
+                TextHighlight::new(start..end, bg)
+            })
         })
         .collect()
 }

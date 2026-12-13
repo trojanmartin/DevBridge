@@ -1,9 +1,10 @@
 //! Unified repository explorer with favourites and a detail pane.
 
-use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{Color, Cursor, Drag, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune_kit::syntax::lang_for_path;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, SplitPane, TextInput,
+    Button, ButtonVariant, CodeView, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit,
+    ScrollBar, Spinner, SplitPane, TextInput,
 };
 
 use super::components::*;
@@ -2151,30 +2152,20 @@ fn code_preview(
     find_hits: &crate::find::FindHits,
     find_state: &crate::find::FindState,
 ) -> El {
-    let find_lines = find_ui::line_map(&find_hits.hits, 0);
-    let find = SourceFind {
-        hits: &find_lines,
-        active: if find_state.open {
+    let preview = preview_source(source);
+    let highlights = find_highlights_in(
+        k,
+        &find_hits.hits,
+        if find_state.open {
             find_state.active
         } else {
             None
         },
-        key_prefix: "repo-find-hit",
-    };
-    let (lines, truncated) = source_text_lines_with_annotations(
-        k,
-        path,
-        source,
-        false,
-        "",
-        |_| None,
-        |_| None,
-        Some(&find),
+        Some(&preview.line_starts),
+        "repo-find-hit",
     );
-    let lines = lines.key("repo-explorer-preview-text");
-
     let mut panel = col().w_full().h_full().min_h(0.0);
-    if truncated {
+    if preview.truncated {
         panel = panel.child(
             banner(
                 k,
@@ -2190,6 +2181,20 @@ fn code_preview(
             .mt(8.0),
         );
     }
+    let view = CodeView::new(&preview.text)
+        .language_opt(lang_for_path(path).map(str::to_string))
+        .line_numbers(true)
+        .gutter_width(REPO_PREVIEW_GUTTER)
+        .selectable(true)
+        .wrap(true)
+        .wrap_anywhere(true)
+        .padding(4.0, 6.0)
+        .plain()
+        .internal_scroll(false)
+        .by_line(true)
+        .text_highlights(highlights)
+        .build(k)
+        .key("repo-explorer-preview-text");
     panel.child(
         col()
             .w_full()
@@ -2197,8 +2202,9 @@ fn code_preview(
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(14.0)
+            .selection_group(true)
             .on_scroll_offset(find_state.watch_scroll())
-            .child(lines)
+            .child(view)
             .key("repo-explorer-preview-scroll")
             .scroll_bar_styled(
                 rune_kit::ScrollBarStyle::from_kit(k)
@@ -2209,6 +2215,39 @@ fn code_preview(
                     .thumb_hover(k.c.text_muted),
             ),
     )
+}
+
+/// The source gutter width shared by every repository preview, matching the per-line renderer the
+/// diff still uses.
+const REPO_PREVIEW_GUTTER: f32 = 42.0;
+
+/// The bounded text one repository preview draws, with the same per-line clip the per-line source
+/// renderer applies. `line_starts` holds each rendered line's byte offset inside `text`, so find
+/// hits (which are line-relative) can become whole-text `TextHighlight` ranges.
+struct RepoPreviewSource {
+    text: String,
+    line_starts: Vec<usize>,
+    truncated: bool,
+}
+
+fn preview_source(source: &str) -> RepoPreviewSource {
+    let (preview, truncated) = crate::explorer::preview_slice(source);
+    let mut text = String::with_capacity(preview.len());
+    let mut line_starts = Vec::new();
+    for (index, raw) in preview.split_inclusive('\n').enumerate() {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let (display, _) = crate::find::preview_line_text(line);
+        if index > 0 {
+            text.push('\n');
+        }
+        line_starts.push(text.len());
+        text.push_str(&display);
+    }
+    RepoPreviewSource {
+        text,
+        line_starts,
+        truncated,
+    }
 }
 
 /// The History sub-view uses the Files pane height. Compact layouts stack the list above the
@@ -4161,5 +4200,72 @@ mod image_fit_tests {
                 "large images stay inside the pane: {viewport:?} {virtual_size:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::{FindAnchor, FindHit};
+
+    #[test]
+    fn preview_source_keeps_line_offsets_for_whole_text_highlights() {
+        let source = "alpha\r\nbeta\ngamma\n";
+        let preview = preview_source(source);
+        assert_eq!(preview.text, "alpha\nbeta\ngamma");
+        assert_eq!(preview.line_starts, vec![0, 6, 11]);
+        assert!(!preview.truncated);
+
+        let hit = FindHit {
+            part: 0,
+            line: 2,
+            start: 1,
+            end: 4,
+        };
+        let highlights = find_highlights_in(
+            &Kit::neutral(true),
+            &[hit],
+            Some(FindAnchor {
+                part: 0,
+                line: 2,
+                start: 1,
+            }),
+            Some(&preview.line_starts),
+            "repo-find-hit",
+        );
+        let highlight = highlights.first().expect("one highlight");
+        assert_eq!(
+            (highlight.start, highlight.end),
+            (12, 15),
+            "a line-relative hit moves to its byte range in the whole preview text"
+        );
+        assert_eq!(
+            highlight.key.as_deref(),
+            Some(hit.key("repo-find-hit").as_str()),
+            "the active match keeps the find bar's scroll key"
+        );
+    }
+
+    #[test]
+    fn preview_source_caps_lines_and_clips_long_ones() {
+        let mut source = String::new();
+        for line in 0..(MAX_PREVIEW_LINES + 5) {
+            source.push_str(&format!("line {line}\n"));
+        }
+        let preview = preview_source(&source);
+        assert!(preview.truncated);
+        assert_eq!(preview.text.lines().count(), MAX_PREVIEW_LINES);
+        assert_eq!(preview.line_starts.len(), MAX_PREVIEW_LINES);
+
+        let long = format!("{}\ntail", "x".repeat(crate::diff::MAX_LINE_CHARS + 40));
+        let clipped = preview_source(&long);
+        assert!(!clipped.truncated);
+        let first = clipped.text.lines().next().expect("first line");
+        assert_eq!(
+            first.chars().count(),
+            crate::diff::MAX_LINE_CHARS + 1,
+            "a long line keeps the per-line clip and its ellipsis"
+        );
+        assert!(first.ends_with('…'));
     }
 }

@@ -1579,12 +1579,17 @@ mod tests {
         let selection = runtime.selection().expect("Cmd+A selects the preview");
         assert_eq!(
             selection.texts().len(),
-            expected.lines().count(),
-            "every source line joins the one selection group; the gutter does not"
+            1,
+            "the preview is one selectable source text; the gutter stays out"
         );
         assert!(
             selection.texts().iter().all(|text| text.is_whole()),
-            "Cmd+A takes every line whole"
+            "Cmd+A takes the whole preview"
+        );
+        assert_eq!(
+            selection.text(),
+            expected,
+            "the whole preview is selectable as source text"
         );
 
         runtime.key(command_key('c'));
@@ -1646,6 +1651,39 @@ mod tests {
             expected.contains(copied.as_str()),
             "the copied text is source, not gutter numbers: {copied:?}"
         );
+    }
+
+    #[test]
+    fn repository_file_preview_announces_truncation() {
+        let mut runtime = render(fixtures::repository_files);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        runtime.update(|state, _| {
+            let explorer = state.ensure_repo_explorer(&repo);
+            let selected = explorer.selected.clone().expect("selected file");
+            let mut source = String::new();
+            for line in 0..(crate::explorer::MAX_PREVIEW_LINES + 10) {
+                source.push_str(&format!("filler line {line}\n"));
+            }
+            explorer
+                .files
+                .insert(selected, Arc::new(crate::diff::FileContent::text(source)));
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Preview truncated")),
+            "a capped preview keeps its truncation notice"
+        );
+        let text = element_text(&runtime, "code").expect("preview text");
+        assert_eq!(
+            text.lines().count(),
+            crate::explorer::MAX_PREVIEW_LINES,
+            "the preview stops at its line cap"
+        );
+        assert!(runtime.find("repo-explorer-preview-text").is_some());
     }
 
     #[test]
