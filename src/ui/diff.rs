@@ -3650,7 +3650,8 @@ fn diff_thread_overflow_menu(k: &Kit, view: &DiffView, thread: &PrThread) -> El 
         .min_w(0.0)
         .gap(2.0)
         .center_y()
-        .key(format!("diff-thread-menu-panel-{}", thread.id));
+        .key(format!("diff-thread-menu-panel-{}", thread.id))
+        .child(el().grow(1.0));
     if view.thread_busy == Some(thread.id) {
         return menu;
     }
@@ -3696,7 +3697,7 @@ fn diff_thread_overflow_menu(k: &Kit, view: &DiffView, thread: &PrThread) -> El 
                 ThreadStatus::Closed,
             ));
     }
-    menu.child(el().grow(1.0))
+    menu
 }
 
 fn diff_thread_status_menu_action(k: &Kit, thread_id: i64, status: ThreadStatus) -> El {
@@ -3745,6 +3746,7 @@ fn diff_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
         .gap(2.0)
         .center_y()
         .key(format!("diff-comment-menu-panel-{thread_id}-{comment_id}"))
+        .child(el().grow(1.0))
         .child(
             text_action_tx(k, "Edit", k.c.text_muted, move |s: &mut State, tx| {
                 s.begin_comment_edit(CommentSurface::Diff, thread_id, comment_id, false);
@@ -3761,7 +3763,6 @@ fn diff_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
             .key(format!("diff-comment-menu-delete-{thread_id}-{comment_id}"))
             .help("Delete your comment"),
         )
-        .child(el().grow(1.0))
 }
 
 pub(super) fn thread_status_tone(thread: &PrThread) -> Tone {

@@ -9605,6 +9605,16 @@ mod tests {
                 runtime.state.shared.drain().is_empty(),
                 "{size:?} opening a thread menu starts no worker"
             );
+            let panel = keyed_rect(&runtime, "pr-thread-menu-panel-9103");
+            let last_action = keyed_rect(&runtime, "pr-thread-menu-jump-9103");
+            assert!(
+                last_action[0] > panel[0] + panel[2] * 0.4,
+                "{size:?} thread actions sit on the right half: {last_action:?} in {panel:?}"
+            );
+            assert!(
+                last_action[0] + last_action[2] >= panel[0] + panel[2] - 8.0,
+                "{size:?} thread actions end at the right edge: {last_action:?} in {panel:?}"
+            );
             press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(
                 runtime.find("pr-thread-menu-jump-9103").is_none(),

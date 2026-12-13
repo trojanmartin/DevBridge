@@ -4007,7 +4007,8 @@ fn pr_thread_overflow_menu(k: &Kit, pr: &PullRequest, thread: &PrThread) -> El {
         .gap(2.0)
         .center_y()
         .pt(1.0)
-        .key(format!("pr-thread-menu-panel-{}", thread.id));
+        .key(format!("pr-thread-menu-panel-{}", thread.id))
+        .child(el().grow(1.0));
     if thread.reply_parent().is_some() {
         let thread_id = thread.id;
         menu = menu.child(
@@ -4061,7 +4062,7 @@ fn pr_thread_overflow_menu(k: &Kit, pr: &PullRequest, thread: &PrThread) -> El {
             .help("Open the referenced file in the pull-request diff"),
         );
     }
-    menu.child(el().grow(1.0))
+    menu
 }
 
 fn pr_thread_status_menu_action(k: &Kit, thread_id: i64, status: ThreadStatus) -> El {
@@ -4113,6 +4114,7 @@ fn pr_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
         .center_y()
         .pt(1.0)
         .key(format!("pr-comment-menu-panel-{thread_id}-{comment_id}"))
+        .child(el().grow(1.0))
         .child(
             text_action_tx(k, "Edit", k.c.text_muted, move |s: &mut State, tx| {
                 s.begin_comment_edit(
@@ -4139,7 +4141,6 @@ fn pr_comment_overflow_menu(k: &Kit, thread_id: i64, comment_id: i64) -> El {
             .key(format!("pr-comment-menu-delete-{thread_id}-{comment_id}"))
             .help("Delete your comment"),
         )
-        .child(el().grow(1.0))
 }
 
 fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
