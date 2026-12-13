@@ -13572,6 +13572,45 @@ mod tests {
     }
 
     #[test]
+    fn diff_review_cluster_sits_on_the_scope_bar_and_fits_both_sizes() {
+        for scene in [
+            fixtures::diff_viewer_files,
+            fixtures::diff_viewer_all_viewed,
+            fixtures::diff_viewer_hide_viewed,
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized(scene, size);
+                let bar = keyed_rect(&runtime, "diff-scope-bar");
+                for key in [
+                    "diff-next-unreviewed",
+                    "diff-hide-viewed",
+                    "diff-auto-advance",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= bar[0] - 0.5
+                            && rect[0] + rect[2] <= bar[0] + bar[2] + 0.5
+                            && rect[1] >= bar[1] - 0.5
+                            && rect[1] + rect[3] <= bar[1] + bar[3] + 0.5,
+                        "{key} leaves the scope bar at {size:?}: {rect:?} vs {bar:?}"
+                    );
+                    assert!(
+                        rect[0] >= -0.5
+                            && rect[1] >= -0.5
+                            && rect[0] + rect[2] <= size.0 + 0.5
+                            && rect[1] + rect[3] <= size.1 + 0.5,
+                        "{key} overflows {size:?}: {rect:?}"
+                    );
+                }
+                assert!(
+                    runtime.find("diff-files-shown").is_some(),
+                    "the tree header keeps the shown count at {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn diff_viewer_comments_and_viewed_toggles_render() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
         runtime.state.backend = None;

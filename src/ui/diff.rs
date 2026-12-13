@@ -89,7 +89,9 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(0.0);
-    if !view.iterations.is_empty() {
+    // The scope bar also hosts the review cluster, so it stays present for changed-file browsing
+    // even before the iteration list arrives.
+    if !view.iterations.is_empty() || view.list_mode == DiffListMode::Changed {
         workspace = workspace.child(update_scope_controls(k, view, layers));
     }
     col()
@@ -217,6 +219,11 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
     if view.update_loading {
         row_el = row_el.child(Spinner::new().size(11.0).build(k).key("diff-scope-loading"));
     }
+    // Review-workspace chrome lives on the full-width scope bar so the changed-file tree header
+    // stays a calm list header at 1360, where the pane is only ~340 points wide.
+    if view.list_mode == DiffListMode::Changed {
+        row_el = row_el.child(review_controls(k, view, view.unreviewed_count()));
+    }
     let mut bar = col()
         .key("diff-scope-bar")
         .w_full()
@@ -238,7 +245,6 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
     let changed_mode = view.list_mode == DiffListMode::Changed;
     let visible = view.visible_files();
     let filtered = !view.filter.text.trim().is_empty();
-    let remaining = view.unreviewed_count();
     let mark_all = IconButton::new(&icons::CHECK)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -340,21 +346,13 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                     .key("diff-file-search"),
             )
             .child(
-                // Counts and the review cluster share one row: next unreviewed, hide viewed and
-                // auto-advance stay together as a compact control group instead of a new row.
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .wrap()
-                    .child(
-                        text(format!("{} shown", view.displayed_file_count()))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .key("diff-files-shown"),
-                    )
-                    .child(el().grow(1.0))
-                    .child(review_controls(k, view, remaining)),
+                // Counts stay in the tree header; the review cluster lives on the scope bar.
+                row().w_full().center_y().child(
+                    text(format!("{} shown", view.displayed_file_count()))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("diff-files-shown"),
+                ),
             );
         if view.selected_hidden() {
             header = header.child(selected_hidden_hint(k));
@@ -415,9 +413,9 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
     )
 }
 
-/// The compact review cluster in the changed-files header. `Next unreviewed` carries the
+/// The compact review cluster on the full-width diff scope bar. `Next unreviewed` carries the
 /// remaining count, `Hide viewed` and `Auto-advance` are per-view toggles; all three use the
-/// shared chip/button primitives and wrap together if the pane is narrow.
+/// shared chip/button primitives and read as review-workspace chrome rather than tree chrome.
 fn review_controls(k: &Kit, view: &DiffView, remaining: usize) -> El {
     let next_label = if remaining == 0 {
         "All reviewed".to_string()
