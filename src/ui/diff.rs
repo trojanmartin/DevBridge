@@ -1,7 +1,9 @@
 //! Pull-request diff workspace.
 //!
 //! The file list is prefetched with the PR detail and cached per PR; selecting a row lazily loads
-//! just that file's two sides and renders a unified diff. Whole file + Split renders Base and
+//! just that file's two sides and renders a unified diff. Paired removed/added rows carry subtle
+//! word-level highlights; long code lines wrap by default and can be unwrapped into a horizontal
+//! viewport with fixed gutters. Whole file + Split renders Base and
 //! Source side by side in one shared scroll; Unified keeps one selected side. Line-range threads
 //! render inline under the rows they cover in both Diff and Whole file modes; general and
 //! file-level comments live on the PR detail. The inline
@@ -14,9 +16,10 @@
 //! Wide windows show the tree and the code side by side; compact windows are master-detail, with
 //! the full-width file browser taking over until a file is chosen and the code taking it back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, icon, rich, row, text};
+use rune::{Color, El, ScrollSpec, SurfaceFit, TextHighlight, col, el, icon, rich, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Select,
     SelectAppearance, Spinner, TextArea, TextInput,
@@ -61,6 +64,124 @@ const CHANGE_MAP_GAP: f32 = 1.0;
 /// A one-line change would otherwise round away on a long file. Cap the marker count separately
 /// in [`crate::diff::MAX_CHANGE_MAP_MARKERS`] so these minima stay bounded.
 const CHANGE_MAP_MIN_MARKER: f32 = 2.0;
+
+/// The layout width of a scroll viewport from the previous frame. Rows that must keep the pane's
+/// width while unwrapped code scrolls sideways (hunk headers, inline cards) use it; `None` on the
+/// first frame simply falls back to the flow width.
+fn pane_width(key: &str) -> Option<f32> {
+    rune::memo::layout(key)
+        .map(|rect| rect[2])
+        .filter(|width| width.is_finite() && *width > 0.0)
+}
+
+/// The pane width for the diff code viewport. Wrapping rows read the viewport only to keep full
+/// width; unwrapped rows also need it so hunk headers and cards stop at the pane edge.
+fn viewport_width(path: &str, wrap: bool) -> Option<f32> {
+    (!wrap)
+        .then(|| pane_width(&format!("diff-scroll-{path}")))
+        .flatten()
+}
+
+/// Approximate advance of the kit's 12 pt mono face. Unwrapped content needs an explicit width: a
+/// scroll viewport does not derive it from wrapped rows, and the widest line is capped at
+/// [`crate::diff::MAX_LINE_CHARS`], so this stays bounded.
+const MONO_ADVANCE: f32 = 7.4;
+/// Unified gutter: two line numbers, the marker, the comment affordance and the row padding.
+const UNIFIED_GUTTER: f32 = 130.0;
+
+/// The widest line's character count, for the unwrapped content width.
+fn widest_line_chars(lines: &[DiffLine]) -> usize {
+    lines
+        .iter()
+        .map(|line| line.text.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The natural width of unwrapped code. Only computed while wrapping is off: a wrapped diff never
+/// scrolls sideways and needs no explicit content width.
+fn content_width(lines: &[DiffLine], wrap: bool) -> f32 {
+    if wrap {
+        return 0.0;
+    }
+    widest_line_chars(lines) as f32 * MONO_ADVANCE + UNIFIED_GUTTER
+}
+
+/// The natural width of one unwrapped plain-text side (the whole-file preview). The gutter is the
+/// line number plus the changed-line glyph.
+fn preview_content_width(text: &str) -> f32 {
+    let widest = text
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    widest * MONO_ADVANCE + 70.0
+}
+
+/// Word highlights for the whole-file view, keyed by the line number that side displays. Only
+/// added rows paint on the source side and only removed rows on the base side; a context line is
+/// unchanged and has no intraline spans to begin with.
+fn whole_file_intraline(
+    k: &Kit,
+    diff: Option<&FileDiff>,
+    side: FileSide,
+) -> Option<Rc<HashMap<u32, Vec<TextHighlight>>>> {
+    let diff = diff.filter(|diff| !diff.binary && !diff.too_large && !diff.truncated)?;
+    let mut map = HashMap::new();
+    for line in &diff.lines {
+        let number = match (side, line.kind) {
+            (FileSide::Source, DiffLineKind::Added) => line.new_no,
+            (FileSide::Base, DiffLineKind::Removed) => line.old_no,
+            _ => None,
+        };
+        // The whole-file preview keeps tabs as typed while the diff row expands them. Their
+        // byte offsets can differ, so a line with a tab keeps only the line-level tint.
+        if line.text.contains('\t') {
+            continue;
+        }
+        if let Some(number) = number
+            && !line.intraline.is_empty()
+        {
+            map.insert(number, intraline_highlights(k, line));
+        }
+    }
+    (!map.is_empty()).then(|| Rc::new(map))
+}
+
+/// Word-level changes drawn inside an added or removed line. The paint-only highlights leave the
+/// line-level tint in place and never reshape the text, so cursors, find hits and selection copy
+/// keep using the raw line.
+fn intraline_highlights(k: &Kit, line: &DiffLine) -> Vec<TextHighlight> {
+    let tone = match line.kind {
+        DiffLineKind::Added => k.c.success.fg,
+        DiffLineKind::Removed => k.c.danger.fg,
+        _ => return Vec::new(),
+    };
+    let bg = k.alpha(tone, 0.20);
+    line.intraline
+        .iter()
+        .filter(|span| span.start < span.end)
+        .map(|span| {
+            TextHighlight::new(span.start as usize..span.end as usize, bg)
+                .pad(0.5)
+                .vpad(0.0)
+                .radius(2.0)
+        })
+        .collect()
+}
+
+/// Every paint-only highlight on one diff code line, in paint order: word changes first, then the
+/// in-file find matches, so a match always wins over the subtle intraline tint.
+fn line_highlights(
+    k: &Kit,
+    line: &DiffLine,
+    find_hits: &[FindHit],
+    find_active: Option<FindAnchor>,
+) -> Vec<TextHighlight> {
+    let mut highlights = intraline_highlights(k, line);
+    highlights.extend(find_highlights(k, find_hits, find_active, "diff-find-hit"));
+    highlights
+}
 
 /// The diff workspace fills the remaining height of the PR shell. Its tree, code viewport and
 /// file browser scroll independently; the parent bounds the card.
@@ -123,26 +244,42 @@ fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
     }
     row()
         .key("diff-view-controls")
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .child(content_mode_controls(k, view))
         .child(layout_controls(k, view, change))
-        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
         .child(
-            segmented_compact(k).child(
-                segment_button(
-                    k,
-                    "W",
-                    view.ignore_whitespace,
-                    "diff-ignore-whitespace",
-                    |s: &mut State| s.toggle_ignore_whitespace(),
+            segmented_compact(k)
+                .child(
+                    segment_button(
+                        k,
+                        "W",
+                        view.ignore_whitespace,
+                        "diff-ignore-whitespace",
+                        |s: &mut State| s.toggle_ignore_whitespace(),
+                    )
+                    .help(if view.ignore_whitespace {
+                        "Stop ignoring whitespace-only changes"
+                    } else {
+                        "Ignore whitespace-only changes"
+                    }),
                 )
-                .help(if view.ignore_whitespace {
-                    "Stop ignoring whitespace-only changes"
-                } else {
-                    "Ignore whitespace-only changes"
-                }),
-            ),
+                .child(
+                    segment_icon_button(
+                        k,
+                        &icons::WRAP,
+                        "Wrap long lines",
+                        false,
+                        view.wraps(),
+                        "diff-wrap-toggle",
+                        |s: &mut State| s.toggle_diff_wrap(),
+                    )
+                    .help(if view.wraps() {
+                        "Long lines wrap. Turn off to scroll wide code sideways."
+                    } else {
+                        "Long lines scroll sideways. Turn on to wrap them."
+                    }),
+                ),
         )
 }
 
@@ -1340,34 +1477,59 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
             );
         }
         let find_lines = find_ui::line_map(&find_hits.hits, 0);
+        let map = change_map(k, diff, display_lines);
+        let pane_mode = layout == DiffLayout::SideBySide && !view.wraps();
         let lines = if layout == DiffLayout::Unified {
             unified_lines(k, view, &path, compact, display_lines, &inline, &find_lines)
         } else {
-            split_lines(k, view, &path, compact, display_lines, &inline, &find_lines)
+            split_lines(
+                k,
+                view,
+                &path,
+                compact,
+                display_lines,
+                &inline,
+                &find_lines,
+                if pane_mode { map.clone() } else { None },
+            )
         };
-        let mut scroll = col()
-            .key(format!("diff-scroll-{path}"))
-            .w_full()
-            .h_full()
-            .scroll(ScrollSpec::default())
-            .scroll_edge_fade(16.0)
-            .scroll_margin(16.0)
-            .scroll_anchor()
-            .on_scroll_offset(view.find.watch_scroll())
-            .child(lines)
-            .scroll_bar_styled(
-                rune_kit::ScrollBarStyle::from_kit(k)
-                    .always_visible()
-                    .width(5.0)
-                    .hover_width(7.0)
-                    .thumb(k.c.border_strong)
-                    .thumb_hover(k.c.text_muted)
-                    .track(k.c.layer_02),
-            );
-        if let Some(map) = change_map(k, diff, display_lines) {
-            scroll = scroll.child(map);
+        if pane_mode {
+            // Each pane owns a two-axis viewport that fills the pane height, so the row of panes
+            // takes the space the shared scroll would otherwise fill.
+            body = body.child(lines);
+        } else {
+            let mut scroll = col()
+                .key(format!("diff-scroll-{path}"))
+                .w_full()
+                .h_full()
+                .scroll_edge_fade(16.0)
+                .scroll_margin(16.0)
+                .scroll_anchor()
+                .on_scroll_offset(view.find.watch_scroll())
+                .child(lines);
+            let style = rune_kit::ScrollBarStyle::from_kit(k)
+                .always_visible()
+                .width(5.0)
+                .hover_width(7.0)
+                .thumb(k.c.border_strong)
+                .thumb_hover(k.c.text_muted)
+                .track(k.c.layer_02);
+            scroll = if view.wraps() {
+                scroll
+                    .scroll(ScrollSpec::default())
+                    .scroll_bar_styled(style)
+            } else {
+                // Unwrapped code keeps its natural width; the horizontal bar sits at the pane's
+                // bottom edge while the vertical bar stays on the end edge.
+                scroll
+                    .scroll_xy()
+                    .scroll_bars_xy_styled(style, style.horizontal())
+            };
+            if let Some(map) = map {
+                scroll = scroll.child(map);
+            }
+            body = body.child(el().w_full().grow(1.0).min_h(0.0).child(scroll));
         }
-        body = body.child(el().w_full().grow(1.0).min_h(0.0).child(scroll));
     }
     panel.child(body)
 }
@@ -2145,7 +2307,16 @@ fn whole_file_unified_body(
                     active: view.find.active,
                     key_prefix: "diff-find-hit",
                 };
-                let (lines, truncated) = source_text_lines_with_annotations(
+                let wrap = view.wraps();
+                let layout = SourceRowLayout {
+                    wrap,
+                    viewport: (!wrap)
+                        .then(|| pane_width(&format!("diff-whole-file-scroll-{path}")))
+                        .flatten(),
+                    content: preview_content_width(file_text),
+                    highlights: whole_file_intraline(k, view.file.as_deref(), side),
+                };
+                let (lines, truncated) = source_text_lines_with_layout(
                     k,
                     path,
                     file_text,
@@ -2154,6 +2325,7 @@ fn whole_file_unified_body(
                     |line| cursor.as_mut().and_then(|cursor| cursor.marker(line)),
                     &mut annotation,
                     Some(&find),
+                    layout,
                 );
                 if truncated {
                     body = body.child(
@@ -2176,20 +2348,26 @@ fn whole_file_unified_body(
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .scroll(ScrollSpec::default())
                     .scroll_edge_fade(16.0)
                     .scroll_margin(16.0)
                     .on_scroll_offset(view.find.watch_scroll())
-                    .child(lines.key("diff-whole-file-text"))
-                    .scroll_bar_styled(
-                        rune_kit::ScrollBarStyle::from_kit(k)
-                            .always_visible()
-                            .width(5.0)
-                            .hover_width(7.0)
-                            .thumb(k.c.border_strong)
-                            .thumb_hover(k.c.text_muted)
-                            .track(k.c.layer_02),
-                    );
+                    .child(lines.key("diff-whole-file-text"));
+                let style = rune_kit::ScrollBarStyle::from_kit(k)
+                    .always_visible()
+                    .width(5.0)
+                    .hover_width(7.0)
+                    .thumb(k.c.border_strong)
+                    .thumb_hover(k.c.text_muted)
+                    .track(k.c.layer_02);
+                scroll = if wrap {
+                    scroll
+                        .scroll(ScrollSpec::default())
+                        .scroll_bar_styled(style)
+                } else {
+                    scroll
+                        .scroll_xy()
+                        .scroll_bars_xy_styled(style, style.horizontal())
+                };
                 if let Some(map) = change_markers {
                     scroll = scroll.child(map);
                 }
@@ -2409,20 +2587,26 @@ fn whole_file_split_body(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
         .scroll_edge_fade(16.0)
         .scroll_margin(16.0)
         .on_scroll_offset(view.find.watch_scroll())
-        .child(content)
-        .scroll_bar_styled(
-            rune_kit::ScrollBarStyle::from_kit(k)
-                .always_visible()
-                .width(5.0)
-                .hover_width(7.0)
-                .thumb(k.c.border_strong)
-                .thumb_hover(k.c.text_muted)
-                .track(k.c.layer_02),
-        );
+        .child(content);
+    let style = rune_kit::ScrollBarStyle::from_kit(k)
+        .always_visible()
+        .width(5.0)
+        .hover_width(7.0)
+        .thumb(k.c.border_strong)
+        .thumb_hover(k.c.text_muted)
+        .track(k.c.layer_02);
+    scroll = if view.wraps() {
+        scroll
+            .scroll(ScrollSpec::default())
+            .scroll_bar_styled(style)
+    } else {
+        scroll
+            .scroll_xy()
+            .scroll_bars_xy_styled(style, style.horizontal())
+    };
     if let Some(map) = change_markers {
         scroll = scroll.child(map);
     }
@@ -2539,6 +2723,7 @@ fn whole_file_split_column(
                 view,
                 path,
                 compact,
+                side,
                 text,
                 column.marks.as_ref(),
                 &column.threads,
@@ -2884,17 +3069,37 @@ fn whole_file_split_lines(
     } else {
         INLINE_THREAD_CAP
     };
+    let wrap = view.wraps();
+    // The two whole-file columns share one vertical scroll and one row grid, so unwrapped code is
+    // clipped at the pane edge instead of scrolling each side separately. Whole-file unified owns
+    // a single code pane and scrolls sideways normally.
+    let content = if wrap {
+        0.0
+    } else {
+        pane_width(&format!("diff-whole-file-scroll-{path}")).unwrap_or(0.0)
+    };
+    // Annotation cards stay half the viewport so they remain readable under wide code.
+    let card_width = (!wrap)
+        .then(|| pane_width(&format!("diff-whole-file-scroll-{path}")))
+        .flatten()
+        .map(|width| ((width - 1.0) / 2.0).max(1.0));
+    let base_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Base);
+    let source_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Source);
     let mut shown_threads = 0usize;
     let mut show_all_added = false;
     let preferred_side = view.split_copy_side;
     let mut rendered = col()
-        .w_full()
         .gap(0.0)
         .py(6.0)
         .selection_group(true)
         .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
         .on_selection_change(note_split_selection_side)
         .key("diff-whole-file-split-lines");
+    rendered = if wrap {
+        rendered.w_full()
+    } else {
+        rendered.min_w(content)
+    };
     for (index, (left, right)) in rows.iter().copied().enumerate() {
         let left_mark =
             left.and_then(|line| left_cursor.as_mut().and_then(|cursor| cursor.marker(line)));
@@ -2910,6 +3115,7 @@ fn whole_file_split_lines(
                 FileSide::Base,
                 line,
                 cap,
+                card_width,
                 &mut shown_threads,
                 &mut show_all_added,
             )
@@ -2924,6 +3130,7 @@ fn whole_file_split_lines(
                 FileSide::Source,
                 line,
                 cap,
+                card_width,
                 &mut shown_threads,
                 &mut show_all_added,
             )
@@ -2936,33 +3143,36 @@ fn whole_file_split_lines(
             .and_then(|line| source_find.get(&(line as usize - 1)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        rendered = rendered.child(
-            row()
-                .key(format!("diff-whole-file-split-row-{index}"))
-                .w_full()
-                .items_start()
-                .child(whole_file_split_cell(
-                    k,
-                    FileSide::Base,
-                    &mut left_preview,
-                    left,
-                    left_mark,
-                    left_annotation,
-                    left_hits,
-                    view.find.active,
-                ))
-                .child(el().w(1.0).h_full().fill(k.c.border_muted))
-                .child(whole_file_split_cell(
-                    k,
-                    FileSide::Source,
-                    &mut right_preview,
-                    right,
-                    right_mark,
-                    right_annotation,
-                    right_hits,
-                    view.find.active,
-                )),
-        );
+        let mut row = row()
+            .key(format!("diff-whole-file-split-row-{index}"))
+            .items_start()
+            .child(whole_file_split_cell(
+                k,
+                FileSide::Base,
+                &mut left_preview,
+                left,
+                left_mark,
+                left_annotation,
+                left_hits,
+                view.find.active,
+                wrap,
+                base_highlights.as_deref(),
+            ))
+            .child(el().w(1.0).h_full().fill(k.c.border_muted))
+            .child(whole_file_split_cell(
+                k,
+                FileSide::Source,
+                &mut right_preview,
+                right,
+                right_mark,
+                right_annotation,
+                right_hits,
+                view.find.active,
+                wrap,
+                source_highlights.as_deref(),
+            ));
+        row = if wrap { row.w_full() } else { row.w(content) };
+        rendered = rendered.child(row);
     }
     (rendered, truncated)
 }
@@ -2977,6 +3187,7 @@ fn whole_file_split_annotation(
     side: FileSide,
     line_no: u32,
     cap: usize,
+    card_width: Option<f32>,
     shown_threads: &mut usize,
     show_all_added: &mut bool,
 ) -> Option<El> {
@@ -2985,6 +3196,9 @@ fn whole_file_split_annotation(
         "diff-whole-file-split-inline-{}-{line_no}",
         side.action_key()
     ));
+    if let Some(width) = card_width {
+        block = block.w(width);
+    }
     for thread in threads {
         if *shown_threads < cap {
             block = block.child(inline_thread_card(k, view, thread, compact));
@@ -3007,8 +3221,15 @@ fn whole_file_split_cell(
     annotation: Option<El>,
     find_hits: &[FindHit],
     active: Option<FindAnchor>,
+    wrap: bool,
+    highlights: Option<&HashMap<u32, Vec<TextHighlight>>>,
 ) -> El {
     let mut cell = col().grow(1.0).min_w(0.0);
+    if !wrap {
+        // The shared row grid keeps both columns aligned; unwrapped code is cut at the pane
+        // rather than spilling over the other side.
+        cell = cell.clip_rounded(0.0);
+    }
     let Some(line_no) = line_no else {
         return cell.child(row().w_full().min_h(18.0));
     };
@@ -3049,11 +3270,18 @@ fn whole_file_split_cell(
     let mut code = rich(display, spans)
         .font(k.ty.mono)
         .color(k.c.text_base)
-        .wrap_anywhere()
-        .grow(1.0)
         .selectable(true)
         .selection_color(k.selection());
+    code = if wrap {
+        code.wrap_anywhere().grow(1.0)
+    } else {
+        code.nowrap()
+    };
+    if let Some(highlights) = highlights.and_then(|highlights| highlights.get(&line_no)) {
+        code = code.text_highlights(highlights.iter().cloned());
+    }
     if !find_hits.is_empty() {
+        // Painted after the paired word highlights, so a find match wins.
         code = code.text_highlights(find_highlights(k, find_hits, active, "diff-find-hit"));
     }
     let code = code
@@ -3080,6 +3308,7 @@ fn whole_file_text_lines(
     view: &DiffView,
     path: &str,
     compact: bool,
+    side: FileSide,
     file_text: &str,
     marks: Option<&WholeFileMarks<'_>>,
     threads: &BTreeMap<u32, Vec<&PrThread>>,
@@ -3119,7 +3348,18 @@ fn whole_file_text_lines(
         active: view.find.active,
         key_prefix: "diff-find-hit",
     };
-    source_text_lines_with_annotations(
+    let wrap = view.wraps();
+    let pane = (!wrap)
+        .then(|| pane_width(&format!("diff-whole-file-scroll-{path}")))
+        .flatten()
+        .map(|width| ((width - 1.0) / 2.0).max(1.0));
+    let layout = SourceRowLayout {
+        wrap,
+        viewport: pane,
+        content: pane.unwrap_or_else(|| preview_content_width(file_text)),
+        highlights: whole_file_intraline(k, view.file.as_deref(), side),
+    };
+    source_text_lines_with_layout(
         k,
         path,
         file_text,
@@ -3128,6 +3368,7 @@ fn whole_file_text_lines(
         |line| cursor.as_mut().and_then(|cursor| cursor.marker(line)),
         &mut annotation,
         Some(&find),
+        layout,
     )
 }
 
@@ -4038,65 +4279,167 @@ fn unified_lines(
     inline: &InlineLayout<'_>,
     find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
 ) -> El {
+    let wrap = view.wraps();
+    let width = viewport_width(path, wrap);
+    let content = content_width(lines, wrap);
     let mut rendered = col()
-        .w_full()
         .gap(0.0)
         .py(6.0)
         .selection_group(true)
         .selection_copy(|selection| copy_with_blank_lines(selection.text()))
         .key("diff-lines");
+    // Wrapped rows fill the pane. Unwrapped rows keep the code's natural width so the viewport
+    // scrolls sideways; hunk headers and cards are capped to the pane instead.
+    rendered = if wrap {
+        rendered.w_full()
+    } else {
+        rendered.min_w(content)
+    };
+    let sticky_hunks = inline.total == 0;
     let cap = if view.show_all_inline_threads {
         usize::MAX
     } else {
         INLINE_THREAD_CAP
     };
-    let mut shown_threads = 0usize;
-    let mut show_all_added = false;
-    let sticky_hunks = inline.total == 0;
-    let draft_range = view.draft_line_range();
-    for (index, line) in lines.iter().enumerate() {
-        let range_covered = draft_range.is_some_and(|(side, start, end)| {
-            line_anchor(line).is_some_and(|(line_side, line_no)| {
-                line_side == side && start <= line_no && line_no <= end
-            })
-        });
-        rendered = rendered.child(diff_line(
+    let plans = thread_plans(
+        (0..lines.len()).map(|index| inline.rows[index].len()),
+        inline.total,
+        cap,
+    );
+    for (index, plan) in plans.iter().enumerate().take(lines.len()) {
+        rendered = rendered.child(unified_row(
             k,
-            line,
-            view.selected_line,
-            inline.counts[index],
+            view,
+            path,
+            compact,
+            lines,
+            inline,
+            find_lines,
+            index,
             sticky_hunks,
-            !view.comments_hidden,
-            find_lines.get(&index).map(Vec::as_slice).unwrap_or(&[]),
-            view.find.active,
-            range_covered,
+            wrap,
+            width,
+            content,
+            *plan,
         ));
-        if !view.comments_hidden
-            && let Some((side, line_no)) = line_anchor(line)
-            && let Some(composer) = new_line_composer(view, path, side, line_no)
-        {
-            rendered = rendered.child(inline_composer_block(k, composer, compact));
-        }
-        let Some(threads) = inline.rows.get(index).filter(|threads| !threads.is_empty()) else {
-            continue;
+    }
+    rendered
+}
+
+/// How many inline cards a row may show, and whether it carries the single "show all" affordance.
+/// The plan is computed once per file so the row builder stays a pure function of its row index
+/// and the file-wide cap keeps a heavily reviewed diff from becoming an unbounded wall.
+#[derive(Clone, Copy, Default)]
+struct ThreadPlan {
+    shown: usize,
+    show_all_remaining: Option<usize>,
+}
+
+fn thread_plans(counts: impl Iterator<Item = usize>, total: usize, cap: usize) -> Vec<ThreadPlan> {
+    let mut plans = Vec::new();
+    let mut shown = 0usize;
+    let mut show_all_added = false;
+    for count in counts {
+        let cards = count.min(cap.saturating_sub(shown));
+        shown += cards;
+        let show_all_remaining = if cards < count && !show_all_added {
+            show_all_added = true;
+            Some(total.saturating_sub(shown))
+        } else {
+            None
         };
+        plans.push(ThreadPlan {
+            shown: cards,
+            show_all_remaining,
+        });
+    }
+    plans
+}
+
+/// One unified-diff row: the code line plus, underneath it, the open composer and the line
+/// threads it anchors. The row is index-addressed and pure, so the follow-up virtualization
+/// phase can build only the visible rows with `El::virtual_rows`; hunk rows are sticky headers.
+#[allow(clippy::too_many_arguments)]
+fn unified_row(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    lines: &[DiffLine],
+    inline: &InlineLayout<'_>,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+    index: usize,
+    sticky_hunks: bool,
+    wrap: bool,
+    width: Option<f32>,
+    content: f32,
+    plan: ThreadPlan,
+) -> El {
+    let line = &lines[index];
+    let range_covered = view.draft_line_range().is_some_and(|(side, start, end)| {
+        line_anchor(line).is_some_and(|(line_side, line_no)| {
+            line_side == side && start <= line_no && line_no <= end
+        })
+    });
+    let line_el = diff_line(
+        k,
+        line,
+        view.selected_line,
+        inline.counts[index],
+        sticky_hunks,
+        !view.comments_hidden,
+        find_lines.get(&index).map(Vec::as_slice).unwrap_or(&[]),
+        view.find.active,
+        range_covered,
+        wrap,
+        width,
+        content,
+    );
+    let composer = (!view.comments_hidden)
+        .then(|| line_anchor(line))
+        .flatten()
+        .and_then(|(side, line_no)| new_line_composer(view, path, side, line_no))
+        .map(|composer| inline_composer_block(k, composer, compact));
+    let threads = inline.rows.get(index).filter(|threads| !threads.is_empty());
+    if composer.is_none() && threads.is_none() {
+        return line_el;
+    }
+    let mut row = col().gap(0.0).min_w(0.0).child(line_el);
+    if wrap {
+        row = row.w_full();
+    }
+    if let Some(composer) = composer {
+        row = row.child(constrain_pane_width(composer, width));
+    }
+    if let Some(threads) = threads {
         let mut block = col()
-            .w_full()
             .gap(4.0)
             .py(2.0)
             .key(format!("diff-inline-row-{index}"));
-        for thread in threads {
-            if shown_threads < cap {
-                block = block.child(inline_thread_card(k, view, thread, compact));
-                shown_threads += 1;
-            } else if !show_all_added {
-                block = block.child(inline_show_all(k, inline.total - shown_threads));
-                show_all_added = true;
-            }
+        block = if wrap {
+            block.w_full()
+        } else {
+            block.min_w(0.0)
+        };
+        for thread in threads.iter().take(plan.shown) {
+            block = block.child(inline_thread_card(k, view, thread, compact));
         }
-        rendered = rendered.child(block);
+        if let Some(remaining) = plan.show_all_remaining {
+            block = block.child(inline_show_all(k, remaining));
+        }
+        row = row.child(constrain_pane_width(block, width));
     }
-    rendered
+    row
+}
+
+/// Keep a full-width part of an unwrapped row (a hunk header, an inline card) at the pane's width
+/// and pinned to its left edge, instead of stretching to the wide code. `sticky_left` means it
+/// stays readable while the code under it scrolls sideways.
+fn constrain_pane_width(el: El, width: Option<f32>) -> El {
+    match width {
+        Some(width) => el.w(width).sticky_left(0.0),
+        None => el,
+    }
 }
 
 struct SplitRow<'a> {
@@ -4206,6 +4549,8 @@ fn split_side_row(
     find_hits: &[FindHit],
     find_active: Option<FindAnchor>,
     range: Option<(CommentSide, u32, u32)>,
+    wrap: bool,
+    pane: Option<f32>,
 ) -> El {
     let kind = line.map_or(DiffLineKind::Context, |line| line.kind);
     let anchor = line.and_then(|line| split_line_anchor(line, new_side));
@@ -4307,19 +4652,24 @@ fn split_side_row(
                 s.start_diff_line_comment(side, line_no);
             });
     }
-    row()
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .items_start()
-        .fill(if selected {
-            k.c.bg_accent.alpha(0.16)
-        } else if range_covered {
-            k.c.bg_accent.alpha(0.09)
-        } else {
-            fill
-        })
-        .child(gutter)
+    let row_fill = if selected {
+        k.c.bg_accent.alpha(0.16)
+    } else if range_covered {
+        k.c.bg_accent.alpha(0.09)
+    } else {
+        fill
+    };
+    let mut gutter = gutter;
+    if pane.is_some() {
+        gutter = gutter
+            .fill(opaque_over(k.c.bg_base, row_fill))
+            .sticky_left(0.0);
+    }
+    let mut row = row().min_w(0.0).items_start().fill(row_fill);
+    if pane.is_none() {
+        row = row.w_full().grow(1.0);
+    }
+    row.child(gutter)
         .child({
             let mut code = text(
                 line.map(|line| selectable_line_text(&line.text))
@@ -4327,18 +4677,13 @@ fn split_side_row(
             )
             .font(k.ty.mono)
             .color(fg)
-            .wrap_anywhere()
-            .grow(1.0)
             .selectable(true)
             .selection_color(k.selection());
-            if !find_hits.is_empty() {
-                code = code.text_highlights(find_highlights(
-                    k,
-                    find_hits,
-                    find_active,
-                    "diff-find-hit",
-                ));
-            }
+            code = if wrap {
+                code.wrap_anywhere().grow(1.0)
+            } else {
+                code.nowrap()
+            };
             if let Some((side, line_no)) = anchor {
                 code = code
                     .key(format!(
@@ -4357,6 +4702,12 @@ fn split_side_row(
                             view.split_copy_side = Some(side);
                         }
                     });
+            }
+            if let Some(line) = line {
+                let highlights = line_highlights(k, line, find_hits, find_active);
+                if !highlights.is_empty() {
+                    code = code.text_highlights(highlights);
+                }
             }
             code
         })
@@ -4491,6 +4842,7 @@ fn split_selection_copy(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn split_lines(
     k: &Kit,
     view: &DiffView,
@@ -4499,40 +4851,152 @@ fn split_lines(
     lines: &[DiffLine],
     inline: &InlineLayout<'_>,
     find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+    change_map: Option<El>,
 ) -> El {
+    let wrap = view.wraps();
+    if !wrap {
+        return split_panes(
+            k, view, path, compact, lines, inline, find_lines, change_map,
+        );
+    }
     let preferred_side = view.split_copy_side;
     let mut rendered = col()
-        .w_full()
         .gap(0.0)
         .py(6.0)
         .selection_group(true)
         .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
         .on_selection_change(note_split_selection_side)
         .key("diff-lines");
+    rendered = rendered.w_full();
+    let rows = split_rows(lines);
+    let row_threads: Vec<Vec<&PrThread>> = rows
+        .iter()
+        .map(|row| {
+            let mut threads: Vec<&PrThread> = Vec::new();
+            for index in &row.indices {
+                for thread in &inline.rows[*index] {
+                    if !threads.iter().any(|existing| existing.id == thread.id) {
+                        threads.push(thread);
+                    }
+                }
+            }
+            threads
+        })
+        .collect();
     let cap = if view.show_all_inline_threads {
         usize::MAX
     } else {
         INLINE_THREAD_CAP
     };
+    let plans = thread_plans(row_threads.iter().map(Vec::len), inline.total, cap);
     let draft_range = view.draft_line_range();
-    let mut shown_threads = 0usize;
-    let mut show_all_added = false;
-    for (row_index, split_row) in split_rows(lines).iter().enumerate() {
+    for (row_index, split_row) in rows.iter().enumerate() {
+        rendered = rendered.child(split_row_el(
+            k,
+            view,
+            path,
+            compact,
+            inline,
+            find_lines,
+            row_index,
+            split_row,
+            &row_threads[row_index],
+            plans[row_index],
+            draft_range,
+            wrap,
+            None,
+        ));
+    }
+    rendered
+}
+
+fn pane_unit_height(key: &str) -> f32 {
+    rune::memo::layout(key)
+        .map(|rect| rect[3])
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn pane_hunk(k: &Kit, hunk: &DiffLine, key: Option<String>, pane: Option<f32>) -> El {
+    let mut row = row().px(12.0).py(3.0).fill(k.c.layer_02);
+    if let Some(width) = pane {
+        row = row.w(width).sticky_left(0.0);
+    }
+    row = row.sticky_top(0.0);
+    if let Some(key) = key {
+        row = row.key(key);
+    }
+    row.child(
+        text(hunk.text.clone())
+            .font(k.ty.mono)
+            .color(k.c.text_faint)
+            .wrap_anywhere(),
+    )
+}
+
+/// Unwrapped split: one horizontal viewport per pane, each with its own fixed gutter. The panes
+/// share a vertical offset through [`crate::state::SplitPaneScroll`] and a small spacer keeps the
+/// paired rows level when a card or composer makes one side taller. Full-width inline cards keep
+/// the existing look without making either pane as wide as the widest line.
+#[allow(clippy::too_many_arguments)]
+fn split_panes(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    lines: &[DiffLine],
+    inline: &InlineLayout<'_>,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+    change_map: Option<El>,
+) -> El {
+    let key = format!("diff-scroll-{path}");
+    let total = pane_width(&key);
+    let pane = total.map(|width| ((width - 1.0) / 2.0).max(1.0));
+    let rows = split_rows(lines);
+    let mut side_threads: Vec<[Vec<&PrThread>; 2]> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut sides: [Vec<&PrThread>; 2] = [Vec::new(), Vec::new()];
+        for index in &row.indices {
+            for thread in &inline.rows[*index] {
+                let side = thread
+                    .anchor_range()
+                    .map_or(CommentSide::Right, |(side, _, _)| side);
+                let bucket = match side {
+                    CommentSide::Left => &mut sides[0],
+                    CommentSide::Right => &mut sides[1],
+                };
+                if !bucket.iter().any(|existing| existing.id == thread.id) {
+                    bucket.push(thread);
+                }
+            }
+        }
+        side_threads.push(sides);
+    }
+    let cap = if view.show_all_inline_threads {
+        usize::MAX
+    } else {
+        INLINE_THREAD_CAP
+    };
+    let plans = thread_plans(
+        side_threads
+            .iter()
+            .flat_map(|sides| sides.iter().map(Vec::len)),
+        inline.total,
+        cap,
+    );
+    let draft_range = view.draft_line_range();
+    let preferred_side = view.split_copy_side;
+    let mut left_col = col().min_w(0.0);
+    let mut right_col = col().min_w(0.0);
+    for (row_index, split_row) in rows.iter().enumerate() {
         if let Some(hunk) = split_row.hunk {
-            rendered = rendered.child(
-                row()
-                    .key(format!("diff-split-hunk-{row_index}"))
-                    .w_full()
-                    .px(12.0)
-                    .py(3.0)
-                    .fill(k.c.layer_02)
-                    .child(
-                        text(hunk.text.clone())
-                            .font(k.ty.mono)
-                            .color(k.c.text_faint)
-                            .wrap_anywhere(),
-                    ),
-            );
+            left_col = left_col.child(pane_hunk(
+                k,
+                hunk,
+                Some(format!("diff-split-hunk-{row_index}")),
+                pane,
+            ));
+            right_col = right_col.child(pane_hunk(k, hunk, None, pane));
             continue;
         }
         let left_count = split_row
@@ -4552,43 +5016,39 @@ fn split_lines(
             .and_then(|index| find_lines.get(&index))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        // A context row renders the same diff line in both panes. Key the active highlight on the
-        // left pane only, so `scroll_center_in` has exactly one target; the ring still marks it.
         let left_active = active.filter(|active| split_row.left_index == Some(active.line));
         let right_active = active.filter(|active| {
             split_row.right_index == Some(active.line)
                 && split_row.left_index != split_row.right_index
         });
-        let line_row = row()
-            .key(format!("diff-split-row-{row_index}"))
-            .w_full()
-            .items_start()
-            .child(split_side_row(
-                k,
-                path,
-                split_row.left,
-                view.selected_line,
-                left_count,
-                false,
-                !view.comments_hidden,
-                left_hits,
-                left_active,
-                draft_range,
-            ))
-            .child(el().w(1.0).h_full().fill(k.c.border_muted))
-            .child(split_side_row(
-                k,
-                path,
-                split_row.right,
-                view.selected_line,
-                right_count,
-                true,
-                !view.comments_hidden,
-                right_hits,
-                right_active,
-                draft_range,
-            ));
-        rendered = rendered.child(line_row);
+        let mut left_unit = col().min_w(0.0).child(split_side_row(
+            k,
+            path,
+            split_row.left,
+            view.selected_line,
+            left_count,
+            false,
+            !view.comments_hidden,
+            left_hits,
+            left_active,
+            draft_range,
+            false,
+            pane,
+        ));
+        let mut right_unit = col().min_w(0.0).child(split_side_row(
+            k,
+            path,
+            split_row.right,
+            view.selected_line,
+            right_count,
+            true,
+            !view.comments_hidden,
+            right_hits,
+            right_active,
+            draft_range,
+            false,
+            pane,
+        ));
         if !view.comments_hidden
             && let Some((side, line_no)) = split_row
                 .left
@@ -4600,39 +5060,268 @@ fn split_lines(
                 })
             && let Some(composer) = new_line_composer(view, path, side, line_no)
         {
-            rendered = rendered.child(inline_composer_block(k, composer, compact));
-        }
-        let mut threads = Vec::new();
-        for index in &split_row.indices {
-            for thread in &inline.rows[*index] {
-                if !threads
-                    .iter()
-                    .any(|existing: &&PrThread| existing.id == thread.id)
-                {
-                    threads.push(*thread);
-                }
+            let block = constrain_pane_width(inline_composer_block(k, composer, compact), pane);
+            match side {
+                CommentSide::Left => left_unit = left_unit.child(block),
+                CommentSide::Right => right_unit = right_unit.child(block),
             }
         }
-        if threads.is_empty() {
-            continue;
+        for (side_index, side) in [CommentSide::Left, CommentSide::Right]
+            .into_iter()
+            .enumerate()
+        {
+            let threads = &side_threads[row_index][side_index];
+            if threads.is_empty() {
+                continue;
+            }
+            let plan = plans[row_index * 2 + side_index];
+            let mut block = col().gap(4.0).py(2.0).key(format!(
+                "diff-inline-row-{row_index}-{}",
+                if side == CommentSide::Left {
+                    "old"
+                } else {
+                    "new"
+                }
+            ));
+            block = constrain_pane_width(block, pane);
+            for thread in threads.iter().take(plan.shown) {
+                block = block.child(inline_thread_card(k, view, thread, compact));
+            }
+            if let Some(remaining) = plan.show_all_remaining {
+                block = block.child(inline_show_all(k, remaining));
+            }
+            match side {
+                CommentSide::Left => left_unit = left_unit.child(block),
+                CommentSide::Right => right_unit = right_unit.child(block),
+            }
         }
+        let left_key = format!("diff-split-row-{row_index}");
+        let right_key = format!("diff-split-unit-{row_index}-new");
+        let left_height = pane_unit_height(&left_key);
+        let right_height = pane_unit_height(&right_key);
+        left_col = left_col.child(left_unit.key(left_key));
+        right_col = right_col.child(right_unit.key(right_key));
+        // A card or composer only grows one pane. Match its measured height on the other side so
+        // the next paired row and hunk header still line up; a new card settles one frame later.
+        if left_height > right_height + 0.5 {
+            right_col = right_col.child(el().h(left_height - right_height));
+        } else if right_height > left_height + 0.5 {
+            left_col = left_col.child(el().h(right_height - left_height));
+        }
+    }
+
+    let style = rune_kit::ScrollBarStyle::from_kit(k)
+        .always_visible()
+        .width(5.0)
+        .hover_width(7.0)
+        .thumb(k.c.border_strong)
+        .thumb_hover(k.c.text_muted)
+        .track(k.c.layer_02);
+    let sync_left = Rc::clone(&view.split_scroll);
+    let sync_right = Rc::clone(&view.split_scroll);
+    let left_pane = col()
+        .key(format!("diff-pane-scroll-{path}-old"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll_xy()
+        .scroll_anchor()
+        .scroll_edge_fade(16.0)
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            record_split_scroll(&sync_left, 0, pos);
+        })
+        .child(left_col)
+        .scroll_bars_xy_styled(style, style.horizontal());
+    let mut right_pane = col()
+        .key(format!("diff-pane-scroll-{path}-new"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll_xy()
+        .scroll_anchor()
+        .scroll_edge_fade(16.0)
+        .on_scroll_offset(view.find.watch_scroll())
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            record_split_scroll(&sync_right, 1, pos);
+        })
+        .child(right_col)
+        .scroll_bars_xy_styled(style, style.horizontal());
+    if let Some(map) = change_map {
+        right_pane = right_pane.child(map);
+    }
+    row()
+        .key(key)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .items_start()
+        .selection_group(true)
+        .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
+        .on_selection_change(note_split_selection_side)
+        .child(left_pane)
+        .child(el().w(1.0).h_full().fill(k.c.border_muted))
+        .child(right_pane)
+}
+
+/// Record one pane's scroll for [`State::sync_split_pane_scroll`](crate::state::State). A
+/// programmatic mirror only updates the stored offset; it never becomes the leader, so the two
+/// panes cannot chase each other.
+fn record_split_scroll(
+    sync: &Rc<std::cell::Cell<crate::state::SplitPaneScroll>>,
+    side: usize,
+    pos: rune::ScrollPos,
+) {
+    let mut state = sync.get();
+    state.y[side] = pos.offset[1];
+    // A hand scroll always leads. A programmatic move also leads when it lands somewhere the
+    // other pane isn't (an initial reveal, a rebuild); a mirrored request that already matches
+    // the other pane is ignored, so the two panes cannot chase each other.
+    let differs = (state.y[side] - state.y[1 - side]).abs() > 0.5;
+    if pos.source != rune::ScrollSource::Programmatic || differs {
+        state.leader = Some(side);
+        state.seq = state.seq.wrapping_add(1);
+    }
+    sync.set(state);
+}
+
+/// One side-by-side row: a hunk header, or the paired old/new line cells plus the composer and
+/// thread cards that belong under them. Index-addressed and free of file-wide counters, so a
+/// later virtualization pass can build one visible row at a time.
+#[allow(clippy::too_many_arguments)]
+fn split_row_el(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    inline: &InlineLayout<'_>,
+    find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+    row_index: usize,
+    split_row: &SplitRow<'_>,
+    threads: &[&PrThread],
+    plan: ThreadPlan,
+    draft_range: Option<(CommentSide, u32, u32)>,
+    wrap: bool,
+    width: Option<f32>,
+) -> El {
+    if let Some(hunk) = split_row.hunk {
+        let mut hunk_row = row()
+            .key(format!("diff-split-hunk-{row_index}"))
+            .px(12.0)
+            .py(3.0)
+            .fill(k.c.layer_02);
+        hunk_row = if wrap {
+            hunk_row.w_full()
+        } else {
+            constrain_pane_width(hunk_row, width)
+        };
+        return hunk_row.child(
+            text(hunk.text.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .wrap_anywhere(),
+        );
+    }
+    let left_count = split_row
+        .left_index
+        .map_or(0, |index| inline.left_counts[index]);
+    let right_count = split_row
+        .right_index
+        .map_or(0, |index| inline.right_counts[index]);
+    let active = view.find.active.filter(|active| active.part == 0);
+    let left_hits = split_row
+        .left_index
+        .and_then(|index| find_lines.get(&index))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let right_hits = split_row
+        .right_index
+        .and_then(|index| find_lines.get(&index))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    // A context row renders the same diff line in both panes. Key the active highlight on the
+    // left pane only, so `scroll_center_in` has exactly one target; the ring still marks it.
+    let left_active = active.filter(|active| split_row.left_index == Some(active.line));
+    let right_active = active.filter(|active| {
+        split_row.right_index == Some(active.line) && split_row.left_index != split_row.right_index
+    });
+    let mut line_row = row()
+        .key(format!("diff-split-row-{row_index}"))
+        .items_start()
+        .child(split_side_row(
+            k,
+            path,
+            split_row.left,
+            view.selected_line,
+            left_count,
+            false,
+            !view.comments_hidden,
+            left_hits,
+            left_active,
+            draft_range,
+            wrap,
+            None,
+        ))
+        .child(el().w(1.0).h_full().fill(k.c.border_muted))
+        .child(split_side_row(
+            k,
+            path,
+            split_row.right,
+            view.selected_line,
+            right_count,
+            true,
+            !view.comments_hidden,
+            right_hits,
+            right_active,
+            draft_range,
+            wrap,
+            None,
+        ));
+    line_row = line_row.w_full();
+    let composer = (!view.comments_hidden)
+        .then(|| {
+            split_row
+                .left
+                .and_then(|line| split_line_anchor(line, false))
+                .or_else(|| {
+                    split_row
+                        .right
+                        .and_then(|line| split_line_anchor(line, true))
+                })
+        })
+        .flatten()
+        .and_then(|(side, line_no)| new_line_composer(view, path, side, line_no))
+        .map(|composer| inline_composer_block(k, composer, compact));
+    if composer.is_none() && threads.is_empty() {
+        return line_row;
+    }
+    let mut row = col().gap(0.0).min_w(0.0).child(line_row);
+    if wrap {
+        row = row.w_full();
+    }
+    if let Some(composer) = composer {
+        row = row.child(constrain_pane_width(composer, width));
+    }
+    if !threads.is_empty() {
         let mut block = col()
-            .w_full()
             .gap(4.0)
             .py(2.0)
             .key(format!("diff-inline-row-{row_index}"));
-        for thread in threads {
-            if shown_threads < cap {
-                block = block.child(inline_thread_card(k, view, thread, compact));
-                shown_threads += 1;
-            } else if !show_all_added {
-                block = block.child(inline_show_all(k, inline.total - shown_threads));
-                show_all_added = true;
-            }
+        block = if wrap {
+            block.w_full()
+        } else {
+            block.min_w(0.0)
+        };
+        for thread in threads.iter().take(plan.shown) {
+            block = block.child(inline_thread_card(k, view, thread, compact));
         }
-        rendered = rendered.child(block);
+        if let Some(remaining) = plan.show_all_remaining {
+            block = block.child(inline_show_all(k, remaining));
+        }
+        row = row.child(constrain_pane_width(block, width));
     }
-    rendered
+    row
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4646,9 +5335,17 @@ fn diff_line(
     find_hits: &[FindHit],
     find_active: Option<FindAnchor>,
     range_covered: bool,
+    wrap: bool,
+    width: Option<f32>,
+    content: f32,
 ) -> El {
     if line.kind == DiffLineKind::Hunk {
-        let mut hunk = row().w_full().px(12.0).py(3.0).fill(k.c.layer_02);
+        let mut hunk = row().px(12.0).py(3.0).fill(k.c.layer_02);
+        hunk = if wrap {
+            hunk.w_full()
+        } else {
+            constrain_pane_width(hunk, width)
+        };
         if sticky_hunks {
             hunk = hunk.sticky_top(0.0);
         }
@@ -4666,6 +5363,13 @@ fn diff_line(
         DiffLineKind::Added => (k.c.success.fg.alpha(0.09), k.c.text_base, "+"),
         DiffLineKind::Removed => (k.c.danger.fg.alpha(0.09), k.c.text_base, "−"),
         _ => (Color::TRANSPARENT, k.c.text_muted, " "),
+    };
+    let row_fill = if selected {
+        k.c.bg_accent.alpha(0.16)
+    } else if range_covered {
+        k.c.bg_accent.alpha(0.09)
+    } else {
+        fill
     };
     let indicator = if !comments_visible {
         el().w(26.0)
@@ -4757,45 +5461,45 @@ fn diff_line(
                 s.start_diff_line_comment(side, line_no);
             });
     }
-    row()
-        .w_full()
-        .items_start()
-        .px(4.0)
-        .fill(if selected {
-            k.c.bg_accent.alpha(0.16)
-        } else if range_covered {
-            k.c.bg_accent.alpha(0.09)
+    if !wrap {
+        // Unwrapped code scrolls under an opaque gutter that holds to the pane's left edge, so
+        // the line numbers and the comment affordance stay in sight.
+        gutter = gutter
+            .fill(opaque_over(k.c.bg_base, row_fill))
+            .sticky_left(0.0);
+    }
+    let mut line_row = row().items_start().px(4.0).fill(row_fill);
+    line_row = if wrap {
+        line_row.w_full()
+    } else {
+        line_row.w(content)
+    };
+    line_row.child(gutter).child({
+        let mut code = text(selectable_line_text(&line.text))
+            .font(k.ty.mono)
+            .color(fg)
+            .selectable(true)
+            .selection_color(k.selection());
+        code = if wrap {
+            code.wrap_anywhere().grow(1.0)
         } else {
-            fill
-        })
-        .child(gutter)
-        .child({
-            let mut code = text(selectable_line_text(&line.text))
-                .font(k.ty.mono)
-                .color(fg)
-                .wrap_anywhere()
-                .grow(1.0)
-                .selectable(true)
-                .selection_color(k.selection());
-            if !find_hits.is_empty() {
-                code = code.text_highlights(find_highlights(
-                    k,
-                    find_hits,
-                    find_active,
-                    "diff-find-hit",
-                ));
-            }
-            if let Some((side, line_no)) = anchor {
-                code = code.key(format!(
-                    "diff-code-{}-{line_no}",
-                    match side {
-                        CommentSide::Left => "left",
-                        CommentSide::Right => "right",
-                    }
-                ));
-            }
-            code
-        })
+            code.nowrap()
+        };
+        if let Some((side, line_no)) = anchor {
+            code = code.key(format!(
+                "diff-code-{}-{line_no}",
+                match side {
+                    CommentSide::Left => "left",
+                    CommentSide::Right => "right",
+                }
+            ));
+        }
+        let highlights = line_highlights(k, line, find_hits, find_active);
+        if !highlights.is_empty() {
+            code = code.text_highlights(highlights);
+        }
+        code
+    })
 }
 
 /// The row an added, removed or context line can receive a click on.
@@ -4992,7 +5696,109 @@ mod tests {
             old_no: old,
             new_no: new,
             text: String::new(),
+            intraline: Vec::new(),
         }
+    }
+
+    #[test]
+    fn line_highlights_paint_word_changes_under_find_matches() {
+        let k = Kit::neutral(false);
+        let mut changed = line(DiffLineKind::Added, None, Some(1));
+        changed.text = "let value = new;".into();
+        changed.intraline = vec![crate::diff::DiffSpan { start: 12, end: 15 }];
+        let hits = [FindHit {
+            part: 0,
+            line: 0,
+            start: 4,
+            end: 9,
+        }];
+        let highlights = line_highlights(&k, &changed, &hits, None);
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].range(), 12..15, "word change first");
+        assert_eq!(highlights[1].range(), 4..9, "find match paints over it");
+
+        // A context line has no word changes, so only the find match remains.
+        let context = line(DiffLineKind::Context, Some(1), Some(1));
+        let highlights = line_highlights(&k, &context, &hits, None);
+        assert_eq!(highlights.len(), 1);
+        assert_eq!(highlights[0].range(), 4..9);
+    }
+
+    #[test]
+    fn intraline_highlights_use_success_and_danger_only_on_changes() {
+        let k = Kit::neutral(false);
+        let mut removed = line(DiffLineKind::Removed, Some(1), None);
+        removed.text = "old".into();
+        removed.intraline = vec![crate::diff::DiffSpan { start: 0, end: 3 }];
+        let mut added = removed.clone();
+        added.kind = DiffLineKind::Added;
+        let removed_highlights = intraline_highlights(&k, &removed);
+        let added_highlights = intraline_highlights(&k, &added);
+        assert_eq!(removed_highlights.len(), 1);
+        assert_eq!(added_highlights.len(), 1);
+        assert_ne!(removed_highlights[0].range(), 0..0);
+        assert_ne!(
+            removed_highlights[0].bg, added_highlights[0].bg,
+            "removed and added runs keep the danger and success tones"
+        );
+        assert!(
+            intraline_highlights(&k, &line(DiffLineKind::Context, Some(1), Some(1))).is_empty()
+        );
+    }
+
+    #[test]
+    fn whole_file_intraline_maps_each_side_to_its_own_lines() {
+        let k = Kit::neutral(false);
+        let mut diff = FileDiff {
+            path: "src/app.rs".into(),
+            ..FileDiff::default()
+        };
+        let mut removed = line(DiffLineKind::Removed, Some(2), None);
+        removed.text = "old value".into();
+        removed.intraline = vec![crate::diff::DiffSpan { start: 0, end: 3 }];
+        let mut added = line(DiffLineKind::Added, None, Some(3));
+        added.text = "new value".into();
+        added.intraline = vec![crate::diff::DiffSpan { start: 0, end: 3 }];
+        diff.lines = vec![removed, added];
+
+        let base = whole_file_intraline(&k, Some(&diff), FileSide::Base).expect("base spans");
+        assert!(base.contains_key(&2));
+        assert!(!base.contains_key(&3), "an added line never paints on Base");
+        let source = whole_file_intraline(&k, Some(&diff), FileSide::Source).expect("source spans");
+        assert!(source.contains_key(&3));
+        assert!(
+            !source.contains_key(&2),
+            "a removed line never paints on Source"
+        );
+
+        let truncated = FileDiff {
+            truncated: true,
+            ..diff.clone()
+        };
+        assert!(
+            whole_file_intraline(&k, Some(&truncated), FileSide::Base).is_none(),
+            "a partial diff is not trusted for line numbers"
+        );
+    }
+
+    #[test]
+    fn thread_plans_keep_one_file_wide_cap_and_one_show_all() {
+        let plans = thread_plans([10usize, 10, 10].into_iter(), 30, 24);
+        assert_eq!(plans[0].shown, 10);
+        assert_eq!(plans[0].show_all_remaining, None);
+        assert_eq!(plans[1].shown, 10);
+        assert_eq!(plans[1].show_all_remaining, None);
+        assert_eq!(plans[2].shown, 4);
+        assert_eq!(plans[2].show_all_remaining, Some(6));
+        assert_eq!(plans.iter().map(|plan| plan.shown).sum::<usize>(), 24);
+
+        let expanded = thread_plans([10usize, 10, 10].into_iter(), 30, usize::MAX);
+        assert!(
+            expanded
+                .iter()
+                .all(|plan| plan.show_all_remaining.is_none())
+        );
+        assert_eq!(expanded.iter().map(|plan| plan.shown).sum::<usize>(), 30);
     }
 
     fn thread(id: i64, path: Option<&str>, side: CommentSide, start: u32, end: u32) -> PrThread {

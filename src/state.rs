@@ -3,8 +3,9 @@
 //! The UI only reads this state and calls the action helpers. Every Azure DevOps REST request
 //! runs on a worker thread and reports back through a shared inbox drained by `poll`.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -142,6 +143,7 @@ const DIFF_CONTENT_MODE_PREF: &str = "diff_content_mode";
 const DIFF_LAYOUT_PREF: &str = "diff_layout";
 const DIFF_IGNORE_WHITESPACE_PREF: &str = "diff_ignore_whitespace";
 const DIFF_AUTO_ADVANCE_PREF: &str = "diff_auto_advance";
+const DIFF_WRAP_PREF: &str = "diff_wrap";
 /// One-time notice shown when the first diff toolbar control is changed in a view.
 const DIFF_DEFAULTS_HINT_PREF: &str = "diff_defaults_hint_seen";
 /// Update checks use the public GitHub Releases API. Only these small preferences are stored;
@@ -2143,6 +2145,8 @@ pub struct DiffDefaults {
     /// Marking the open file viewed selects the next unreviewed file. On by default; the per-view
     /// toggle follows this value when a diff opens.
     pub auto_advance: bool,
+    /// Wrap long code lines. On by default, matching the viewer's long-standing behavior.
+    pub wrap: bool,
 }
 
 impl Default for DiffDefaults {
@@ -2152,6 +2156,7 @@ impl Default for DiffDefaults {
             layout: DiffLayout::default(),
             ignore_whitespace: false,
             auto_advance: true,
+            wrap: true,
         }
     }
 }
@@ -2556,6 +2561,21 @@ fn decode_diff_image_side(
     DiffImageSide { path, state }
 }
 
+/// Side-by-side unwrapped scrolling shares its vertical offset between the two panes. The
+/// scroll handler records the pane that moved, and `poll` mirrors that offset onto the other
+/// pane with a programmatic request, so the paired rows and hunk headers stay aligned. This is
+/// live scroll state, not a preference: nothing here is persisted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplitPaneScroll {
+    /// Last reported vertical offset per pane, old then new.
+    pub y: [f32; 2],
+    /// Pane whose scroll is waiting to be mirrored.
+    pub leader: Option<usize>,
+    /// Bumped by that scroll; `applied` records the mirrored request.
+    pub seq: u64,
+    pub applied: u64,
+}
+
 /// The pull-request diff workspace. The file list comes from the detail prefetch or a
 /// background load; each remaining file's diff is fetched lazily and cached for the lifetime of
 /// the open view.
@@ -2675,6 +2695,12 @@ pub struct DiffView {
     pub split_copy_side: Option<CommentSide>,
     /// Hide whitespace-only removed/added pairs in the presentation.
     pub ignore_whitespace: bool,
+    /// Wrap long code lines inside the pane. Seeded from the remembered default when a diff
+    /// opens; `None` (a default-constructed view in a fixture or test) means the on default, so
+    /// today's wrapping behavior is preserved.
+    pub wrap: Option<bool>,
+    /// Shared vertical offset for the two unwrapped split panes. Live scroll state only.
+    pub split_scroll: Rc<Cell<SplitPaneScroll>>,
     /// Bumped whenever the file list or folder expansion changes.
     pub(crate) tree_revision: u64,
     pub(crate) tree_builds: std::cell::Cell<u64>,
@@ -2796,6 +2822,12 @@ impl DiffView {
     pub fn whole_file_split(&self) -> bool {
         self.content_mode == DiffContentMode::File
             && self.effective_layout() == DiffLayout::SideBySide
+    }
+
+    /// Whether long code lines wrap in this view. A default-constructed view (fixtures, tests)
+    /// keeps today's wrapping behavior.
+    pub fn wraps(&self) -> bool {
+        self.wrap.unwrap_or(true)
     }
 
     /// Whole-file sides the current content mode and layout show, in load order. Unified keeps
@@ -4156,8 +4188,8 @@ pub(crate) fn load_sidebar_collapsed(db: &Store) -> bool {
     db.pref(SIDEBAR_COLLAPSED_PREF).ok().flatten().as_deref() == Some("1")
 }
 
-/// Remembered pull-request diff defaults. Missing or unknown values fall back to Diff, Unified
-/// and whitespace visible, matching [`DiffView::default`].
+/// Remembered pull-request diff defaults. Missing or unknown values fall back to Diff, Unified,
+/// whitespace visible and wrapping on, matching [`DiffView::default`].
 fn load_diff_defaults(db: &Store) -> DiffDefaults {
     DiffDefaults {
         content_mode: db
@@ -4179,6 +4211,8 @@ fn load_diff_defaults(db: &Store) -> DiffDefaults {
             .as_deref()
             == Some("1"),
         auto_advance: db.pref(DIFF_AUTO_ADVANCE_PREF).ok().flatten().as_deref() != Some("0"),
+        // Only an explicit saved "0" turns wrapping off; a missing preference keeps the default.
+        wrap: db.pref(DIFF_WRAP_PREF).ok().flatten().as_deref() != Some("0"),
     }
 }
 
@@ -9054,6 +9088,7 @@ impl State {
             diff_layout: defaults.layout,
             ignore_whitespace: defaults.ignore_whitespace,
             auto_advance: defaults.auto_advance,
+            wrap: Some(defaults.wrap),
             me_unique,
             ..DiffView::default()
         });
@@ -10763,6 +10798,7 @@ impl State {
                 view.show_all_inline_threads = false;
                 view.find.reset();
                 view.reset_file_content(default_side);
+                view.split_scroll.set(SplitPaneScroll::default());
                 load_content = view.content_mode == DiffContentMode::File && !is_image;
             }
             view.selected = Some(path.clone());
@@ -10921,6 +10957,11 @@ impl State {
                 if defaults.auto_advance { "1" } else { "0" },
             );
         }
+        if self.diff_defaults.wrap != defaults.wrap {
+            let _ = self
+                .db
+                .set_pref(DIFF_WRAP_PREF, if defaults.wrap { "1" } else { "0" });
+        }
         self.diff_defaults = defaults;
     }
 
@@ -10950,6 +10991,13 @@ impl State {
     pub fn set_diff_default_auto_advance(&mut self, enabled: bool) {
         self.remember_diff_defaults(DiffDefaults {
             auto_advance: enabled,
+            ..self.diff_defaults
+        });
+    }
+
+    pub fn set_diff_default_wrap(&mut self, wrap: bool) {
+        self.remember_diff_defaults(DiffDefaults {
+            wrap,
             ..self.diff_defaults
         });
     }
@@ -10987,6 +11035,7 @@ impl State {
             return;
         }
         view.diff_layout = layout;
+        view.split_scroll.set(SplitPaneScroll::default());
         view.sync_find();
         let whole_file = view.content_mode == DiffContentMode::File;
         self.note_diff_defaults_hint();
@@ -11000,6 +11049,19 @@ impl State {
             return;
         };
         view.ignore_whitespace = !view.ignore_whitespace;
+        view.sync_find();
+        self.note_diff_defaults_hint();
+    }
+
+    /// Toggle wrapping for the open view only. Settings owns the remembered default; the same
+    /// once-per-install hint as the other toolbar controls points there.
+    pub fn toggle_diff_wrap(&mut self) {
+        let Some(view) = self.diff_view.as_mut() else {
+            return;
+        };
+        let wrap = !view.wraps();
+        view.wrap = Some(wrap);
+        view.split_scroll.set(SplitPaneScroll::default());
         view.sync_find();
         self.note_diff_defaults_hint();
     }
@@ -12487,6 +12549,44 @@ impl State {
         mention.results.clear();
         mention.error = None;
         was_open
+    }
+
+    /// Mirror a hand scroll from one unwrapped split pane onto the other so the paired rows and
+    /// hunk headers stay aligned. The handler cannot issue scroll requests, so it records the
+    /// leader and this runs from `poll`. A mirrored programmatic report that already matches the
+    /// other pane does not lead, so the mirror cannot loop.
+    fn sync_split_pane_scroll(&mut self, tx: &mut Tx) {
+        let Some(view) = self.diff_view.as_ref() else {
+            return;
+        };
+        if view.effective_layout() != DiffLayout::SideBySide
+            || view.wraps()
+            || view.content_mode != DiffContentMode::Diff
+        {
+            return;
+        }
+        let Some(path) = view.selected_change().map(PrChange::display_path) else {
+            return;
+        };
+        let scroll = view.split_scroll.get();
+        let Some(leader) = scroll.leader else {
+            return;
+        };
+        if scroll.seq == scroll.applied {
+            return;
+        }
+        let other = 1 - leader.min(1);
+        let side = if other == 0 { "old" } else { "new" };
+        tx.scroll_to_y(
+            format!("diff-pane-scroll-{path}-{side}"),
+            scroll.y[leader.min(1)],
+        );
+        let cell = Rc::clone(&view.split_scroll);
+        cell.set(SplitPaneScroll {
+            applied: scroll.seq,
+            leader: None,
+            ..scroll
+        });
     }
 
     /// Advance the debounced `@mention` search for both composers. Poll-only: render never starts a
@@ -20690,6 +20790,7 @@ impl State {
 
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.last_poll = now;
+        self.sync_split_pane_scroll(tx);
         let mut changed = false;
         if self.pending_external_url.is_some() {
             self.flush_pending_external_url(tx);
@@ -29015,7 +29116,7 @@ parameters:
     }
 
     #[test]
-    fn diff_defaults_without_preferences_are_diff_unified_and_show_whitespace() {
+    fn diff_defaults_without_preferences_are_diff_unified_show_whitespace_and_wrap() {
         let state = State::init();
         assert_eq!(
             state.diff_defaults,
@@ -29024,6 +29125,7 @@ parameters:
                 layout: DiffLayout::Unified,
                 ignore_whitespace: false,
                 auto_advance: true,
+                wrap: true,
             }
         );
         for pref in [
@@ -29031,6 +29133,7 @@ parameters:
             DIFF_LAYOUT_PREF,
             DIFF_IGNORE_WHITESPACE_PREF,
             DIFF_AUTO_ADVANCE_PREF,
+            DIFF_WRAP_PREF,
         ] {
             assert_eq!(state.db.pref(pref).unwrap(), None, "{pref} is unset");
         }
@@ -29099,6 +29202,17 @@ parameters:
             None,
             "the whitespace control never writes the saved default"
         );
+
+        state.toggle_diff_wrap();
+        let view = state.diff_view.as_ref().expect("diff open");
+        assert!(!view.wraps(), "the open view stops wrapping");
+        assert_eq!(view.wrap, Some(false));
+        assert!(state.diff_defaults.wrap, "the saved default stays wrapped");
+        assert_eq!(
+            state.db.pref(DIFF_WRAP_PREF).unwrap(),
+            None,
+            "the wrap control never writes the saved default"
+        );
     }
 
     #[test]
@@ -29110,6 +29224,7 @@ parameters:
         state.set_diff_default_content_mode(DiffContentMode::File);
         state.set_diff_default_layout(DiffLayout::SideBySide);
         state.set_diff_default_ignore_whitespace(true);
+        state.set_diff_default_wrap(false);
 
         assert_eq!(
             state.diff_defaults,
@@ -29118,6 +29233,7 @@ parameters:
                 layout: DiffLayout::SideBySide,
                 ignore_whitespace: true,
                 auto_advance: true,
+                wrap: false,
             }
         );
         assert_eq!(
@@ -29136,11 +29252,13 @@ parameters:
                 .as_deref(),
             Some("1")
         );
+        assert_eq!(state.db.pref(DIFF_WRAP_PREF).unwrap().as_deref(), Some("0"));
 
         let view = state.diff_view.as_ref().expect("diff stays open");
         assert_eq!(view.content_mode, DiffContentMode::Diff);
         assert_eq!(view.diff_layout, DiffLayout::Unified);
         assert!(!view.ignore_whitespace);
+        assert!(view.wraps(), "settings never change the open view");
         assert!(state.toast.is_none());
         assert_eq!(state.db.pref(DIFF_DEFAULTS_HINT_PREF).unwrap(), None);
     }
@@ -29151,6 +29269,7 @@ parameters:
         state.set_diff_default_content_mode(DiffContentMode::File);
         state.set_diff_default_layout(DiffLayout::SideBySide);
         state.set_diff_default_ignore_whitespace(true);
+        state.set_diff_default_wrap(false);
 
         let pr = diff_pr();
         state.enter_diff_view(&pr);
@@ -29158,6 +29277,8 @@ parameters:
         assert_eq!(view.content_mode, DiffContentMode::File);
         assert_eq!(view.diff_layout, DiffLayout::SideBySide);
         assert!(view.ignore_whitespace);
+        assert!(!view.wraps());
+        assert_eq!(view.wrap, Some(false));
 
         state.close_diff_view();
         state.enter_diff_view(&pr);
@@ -29165,6 +29286,7 @@ parameters:
         assert_eq!(view.content_mode, DiffContentMode::File);
         assert_eq!(view.diff_layout, DiffLayout::SideBySide);
         assert!(view.ignore_whitespace);
+        assert!(!view.wraps());
     }
 
     #[test]
@@ -29182,6 +29304,7 @@ parameters:
             store.set_pref(DIFF_CONTENT_MODE_PREF, "file").unwrap();
             store.set_pref(DIFF_LAYOUT_PREF, "split").unwrap();
             store.set_pref(DIFF_IGNORE_WHITESPACE_PREF, "1").unwrap();
+            store.set_pref(DIFF_WRAP_PREF, "0").unwrap();
         }
         let store = Store::open(&path).expect("reopen temp store");
         assert_eq!(
@@ -29191,6 +29314,7 @@ parameters:
                 layout: DiffLayout::SideBySide,
                 ignore_whitespace: true,
                 auto_advance: true,
+                wrap: false,
             }
         );
         assert_eq!(DiffContentMode::parse("unknown"), DiffContentMode::Diff);

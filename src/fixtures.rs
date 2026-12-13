@@ -3154,11 +3154,12 @@ fn diff_line(kind: DiffLineKind, old: Option<u32>, new: Option<u32>, text: &str)
         old_no: old,
         new_no: new,
         text: text.into(),
+        intraline: Vec::new(),
     }
 }
 
 fn catalog_diff() -> FileDiff {
-    FileDiff {
+    let mut diff = FileDiff {
         path: "src/Catalog.Api/Program.cs".into(),
         old_path: None,
         change_type: "edit".into(),
@@ -3244,7 +3245,11 @@ fn catalog_diff() -> FileDiff {
             diff_line(DiffLineKind::Context, Some(113), Some(116), "app.Run();"),
         ],
         ..FileDiff::default()
-    }
+    };
+    // The fixture goes through the same pairing the real builder applies, so screenshots and
+    // render tests show the changed words inside the paired edit lines.
+    crate::diff::apply_intraline_spans(&mut diff.lines);
+    diff
 }
 
 fn gastro_module_diff() -> FileDiff {

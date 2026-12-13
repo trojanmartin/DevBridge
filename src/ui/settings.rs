@@ -443,6 +443,34 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                         .build(k)
                         .key("settings-diff-auto-advance"),
                 ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Wrap long lines"))
+                        .child(
+                            text("Wrap code to the pane width. Turn this off to scroll wide code horizontally instead.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.diff_defaults.wrap)
+                        .label("Wrap long lines")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| s.set_diff_default_wrap(!s.diff_defaults.wrap))
+                        .build(k)
+                        .key("settings-diff-wrap"),
+                ),
         );
     col()
         .w_full()

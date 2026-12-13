@@ -2936,6 +2936,14 @@ mod tests {
             .unwrap_or_else(|| panic!("missing keyed element {key}"))
     }
 
+    fn element_info(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .unwrap_or_else(|| panic!("missing keyed element {key}"))
+    }
+
     fn keyed_prefix_elements(runtime: &Runtime<State>, prefix: &str) -> Vec<rune::ElementInfo> {
         runtime
             .elements()
@@ -8902,6 +8910,416 @@ mod tests {
     }
 
     #[test]
+    fn diff_intraline_spans_render_on_changed_words_in_unified_and_split() {
+        for scene in [fixtures::diff_viewer, fixtures::diff_viewer_split] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized(scene, size);
+                let view = runtime.state.diff_view.as_ref().expect("diff view");
+                let file = view.file.as_ref().expect("loaded diff");
+                let mut painted = 0usize;
+                for line in &file.lines {
+                    if line.intraline.is_empty() {
+                        continue;
+                    }
+                    painted += 1;
+                    let key = match line.kind {
+                        crate::diff::DiffLineKind::Added => {
+                            format!("diff-code-right-{}", line.new_no.expect("new line"))
+                        }
+                        crate::diff::DiffLineKind::Removed => {
+                            format!("diff-code-left-{}", line.old_no.expect("old line"))
+                        }
+                        _ => unreachable!("only paired change rows carry word spans"),
+                    };
+                    assert!(
+                        runtime.find(&key).is_some(),
+                        "{key} renders at {size:?} with {scene:?}"
+                    );
+                    assert_eq!(
+                        element_text(&runtime, &key).as_deref(),
+                        Some(line.text.as_str()),
+                        "word highlights never rewrite the copied line"
+                    );
+                    for span in &line.intraline {
+                        assert!(
+                            line.text.is_char_boundary(span.start as usize)
+                                && line.text.is_char_boundary(span.end as usize),
+                            "{key} has UTF-8-safe spans"
+                        );
+                    }
+                }
+                assert_eq!(painted, 4, "two removed and two added rows are paired");
+            }
+        }
+    }
+
+    #[test]
+    fn diff_find_hits_paint_over_intraline_word_changes() {
+        let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        press(&mut runtime, command_key('f'));
+        type_text(&mut runtime, "Gastro");
+        assert!(
+            !keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty(),
+            "a word inside a paired added line is found"
+        );
+        let view = runtime.state.diff_view.as_ref().expect("diff view");
+        let file = view.file.as_ref().expect("loaded diff");
+        let added = file
+            .lines
+            .iter()
+            .find(|line| {
+                line.kind == crate::diff::DiffLineKind::Added && !line.intraline.is_empty()
+            })
+            .expect("paired added line");
+        let key = format!("diff-code-right-{}", added.new_no.expect("new line"));
+        assert_eq!(
+            element_text(&runtime, &key).as_deref(),
+            Some(added.text.as_str()),
+            "find highlighting keeps the raw text"
+        );
+    }
+
+    #[test]
+    fn diff_wrap_off_scrolls_sideways_under_a_fixed_gutter() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let path = "src/Catalog.Api/Program.cs";
+            let long = format!("let value = {};", "abcdefghij".repeat(30));
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.wrap = Some(true);
+                    view.file = Some(Arc::new(crate::diff::FileDiff {
+                        path: path.into(),
+                        lines: vec![crate::diff::DiffLine {
+                            kind: crate::diff::DiffLineKind::Context,
+                            old_no: Some(1),
+                            new_no: Some(1),
+                            text: long.clone(),
+                            intraline: Vec::new(),
+                        }],
+                        ..crate::diff::FileDiff::default()
+                    }));
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            let scroll_key = format!("diff-scroll-{path}");
+            assert_eq!(
+                element_info(&runtime, &scroll_key).scroll_axes,
+                [false, true],
+                "a wrapped diff keeps one vertical viewport at {size:?}"
+            );
+            assert!(
+                element_info(&runtime, "diff-code-right-1").wrap,
+                "the long line wraps by default at {size:?}"
+            );
+
+            click(&mut runtime, "diff-wrap-toggle");
+            settle(&mut runtime);
+            assert_eq!(
+                element_info(&runtime, &scroll_key).scroll_axes,
+                [true, true],
+                "wrap off adds a horizontal viewport at {size:?}"
+            );
+            assert!(
+                !element_info(&runtime, "diff-code-right-1").wrap,
+                "the long line no longer wraps at {size:?}"
+            );
+            let view = runtime.state.diff_view.as_ref().expect("diff view");
+            assert_eq!(view.wrap, Some(false));
+            assert!(runtime.state.diff_defaults.wrap, "the default stays on");
+
+            let code_before = keyed_rect(&runtime, "diff-code-right-1");
+            let gutter_before = keyed_rect(&runtime, "diff-line-right-1");
+            let scroll = keyed_rect(&runtime, &scroll_key);
+            let (x, y) = (scroll[0] + scroll[2] / 2.0, scroll[1] + scroll[3] / 2.0);
+            runtime.pointer_move(x, y);
+            for dx in [-420.0, 420.0] {
+                runtime.wheel_xy(x, y, dx, 0.0);
+                for _ in 0..8 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                if (keyed_rect(&runtime, "diff-code-right-1")[0] - code_before[0]).abs() > 20.0 {
+                    break;
+                }
+            }
+            let code_after = keyed_rect(&runtime, "diff-code-right-1");
+            assert!(
+                (code_after[0] - code_before[0]).abs() > 20.0,
+                "unwrapped code scrolls sideways at {size:?}: {code_before:?} -> {code_after:?}"
+            );
+            let gutter_after = keyed_rect(&runtime, "diff-line-right-1");
+            let viewport = keyed_rect(&runtime, &scroll_key);
+            assert!(
+                (gutter_after[0] - gutter_before[0]).abs() < 6.0,
+                "the gutter holds its place at {size:?}: {gutter_before:?} -> {gutter_after:?}"
+            );
+            assert!(
+                gutter_after[0] >= viewport[0] - 1.0 && gutter_after[0] <= viewport[0] + 6.0,
+                "the gutter sticks to the pane's left edge at {size:?}: {gutter_after:?} in {viewport:?}"
+            );
+            assert!(
+                element_info(&runtime, "diff-line-right-1").stuck > 0.5,
+                "the gutter is stuck to the pane's left edge at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_file_wrap_toggle_reaches_both_whole_file_layouts() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for split in [false, true] {
+                let long = format!("let value = {};", "abcdefghij".repeat(30));
+                let text = format!("{long}\nsecond line\n");
+                let path = "src/Catalog.Api/Program.cs";
+                let mut runtime = render_sized(fixtures::diff_viewer_file, size);
+                runtime.update(|s, _| {
+                    if let Some(view) = s.diff_view.as_mut() {
+                        view.wrap = Some(true);
+                        view.diff_layout = if split {
+                            state::DiffLayout::SideBySide
+                        } else {
+                            state::DiffLayout::Unified
+                        };
+                        view.file_contents.insert(
+                            crate::diff::FileSide::Source,
+                            Arc::new(crate::diff::FileContent::text(text.clone())),
+                        );
+                        view.file_contents.insert(
+                            crate::diff::FileSide::Base,
+                            Arc::new(crate::diff::FileContent::text(text.clone())),
+                        );
+                    }
+                });
+                runtime.frame(1.0 / 60.0);
+                let scroll_key = format!("diff-whole-file-scroll-{path}");
+                assert_eq!(
+                    element_info(&runtime, &scroll_key).scroll_axes,
+                    [false, true],
+                    "whole-file rows wrap at {size:?} (split {split})"
+                );
+                let code_key = if split {
+                    "diff-whole-file-code-right-1"
+                } else {
+                    "diff-whole-file-text"
+                };
+                let wrapped = if split {
+                    element_info(&runtime, code_key).wrap
+                } else {
+                    runtime
+                        .elements()
+                        .into_iter()
+                        .filter(|element| {
+                            !element.exiting && element.text.as_deref() == Some(long.as_str())
+                        })
+                        .all(|element| element.wrap)
+                };
+                assert!(wrapped, "the long line wraps at {size:?} (split {split})");
+
+                click(&mut runtime, "diff-wrap-toggle");
+                settle(&mut runtime);
+                assert_eq!(
+                    element_info(&runtime, &scroll_key).scroll_axes,
+                    [true, true],
+                    "wrap off adds a horizontal whole-file viewport at {size:?} (split {split})"
+                );
+                if split {
+                    assert!(
+                        !element_info(&runtime, "diff-whole-file-code-right-1").wrap,
+                        "the split whole-file cell stops wrapping at {size:?}"
+                    );
+                } else {
+                    assert!(
+                        runtime
+                            .elements()
+                            .into_iter()
+                            .filter(|element| {
+                                !element.exiting && element.text.as_deref() == Some(long.as_str())
+                            })
+                            .all(|element| !element.wrap),
+                        "the unified whole-file line stops wrapping at {size:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_no_wrap_gives_each_pane_its_own_sideways_scroll() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let path = "src/Catalog.Api/Program.cs";
+            let long = format!("let value = {};", "abcdefghij".repeat(30));
+            let mut runtime = render_sized(fixtures::diff_viewer_split, size);
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.wrap = Some(false);
+                    let mut lines = Vec::new();
+                    for number in 1..=80u32 {
+                        lines.push(crate::diff::DiffLine {
+                            kind: crate::diff::DiffLineKind::Context,
+                            old_no: Some(number),
+                            new_no: Some(number),
+                            text: if number == 1 {
+                                long.clone()
+                            } else {
+                                format!("line {number} of a long reviewed file")
+                            },
+                            intraline: Vec::new(),
+                        });
+                    }
+                    view.file = Some(Arc::new(crate::diff::FileDiff {
+                        path: path.into(),
+                        lines,
+                        ..crate::diff::FileDiff::default()
+                    }));
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
+            let old_scroll = format!("diff-pane-scroll-{path}-old");
+            let new_scroll = format!("diff-pane-scroll-{path}-new");
+            assert_eq!(
+                element_info(&runtime, &old_scroll).scroll_axes,
+                [true, true],
+                "old pane scrolls both ways at {size:?}"
+            );
+            assert_eq!(
+                element_info(&runtime, &new_scroll).scroll_axes,
+                [true, true],
+                "new pane scrolls both ways at {size:?}"
+            );
+            let old_pane = keyed_rect(&runtime, &old_scroll);
+            let new_pane = keyed_rect(&runtime, &new_scroll);
+            assert!(
+                old_pane[0] + old_pane[2] <= new_pane[0] + 1.0,
+                "the two panes sit side by side at {size:?}: {old_pane:?} {new_pane:?}"
+            );
+
+            let old_code = keyed_rect(&runtime, "diff-code-left-1");
+            let new_code = keyed_rect(&runtime, "diff-code-right-1");
+            let old_gutter = keyed_rect(&runtime, "diff-line-left-1");
+            let (x, y) = (old_pane[0] + old_pane[2] / 2.0, old_pane[1] + 40.0);
+            runtime.pointer_move(x, y);
+            for dx in [-320.0, 320.0] {
+                runtime.wheel_xy(x, y, dx, 0.0);
+                for _ in 0..8 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                if (keyed_rect(&runtime, "diff-code-left-1")[0] - old_code[0]).abs() > 20.0 {
+                    break;
+                }
+            }
+            let old_code_after = keyed_rect(&runtime, "diff-code-left-1");
+            let new_code_after = keyed_rect(&runtime, "diff-code-right-1");
+            assert!(
+                (old_code_after[0] - old_code[0]).abs() > 20.0,
+                "the old pane scrolls sideways at {size:?}"
+            );
+            assert!(
+                (new_code_after[0] - new_code[0]).abs() < 1.0,
+                "the new pane keeps its own horizontal position at {size:?}"
+            );
+            let old_gutter_after = keyed_rect(&runtime, "diff-line-left-1");
+            assert!(
+                (old_gutter_after[0] - old_gutter[0]).abs() < 6.0,
+                "the old gutter holds its place at {size:?}"
+            );
+            assert!(
+                element_info(&runtime, "diff-line-left-1").stuck > 0.5,
+                "the old gutter sticks to its pane at {size:?}"
+            );
+
+            // A vertical scroll in one pane is mirrored to the other on the next poll, keeping
+            // the paired rows level.
+            let old_row = keyed_rect(&runtime, "diff-split-row-4");
+            let (x, y) = (old_pane[0] + 40.0, old_pane[1] + old_pane[3] / 2.0);
+            runtime.pointer_move(x, y);
+            runtime.wheel(x, y, -160.0);
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            runtime.update(|s, tx| {
+                s.poll(0.1, tx);
+            });
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let old_after = keyed_rect(&runtime, "diff-split-row-4");
+            let new_after = keyed_rect(&runtime, "diff-split-unit-4-new");
+            assert!(
+                (old_after[1] - old_row[1]).abs() > 10.0,
+                "the old pane scrolls vertically at {size:?}"
+            );
+            assert!(
+                (new_after[1] - old_after[1]).abs() < 1.5,
+                "the new pane follows the vertical offset at {size:?}: {old_after:?} {new_after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_no_wrap_keeps_inline_cards_inside_their_pane_and_rows_level() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_comments, size);
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.wrap = Some(false);
+                    view.diff_layout = state::DiffLayout::SideBySide;
+                }
+            });
+            for _ in 0..30 {
+                runtime.frame(1.0 / 60.0);
+            }
+            // The composer reveals itself in the new pane on mount; one poll mirrors that
+            // programmatic offset onto the old pane.
+            runtime.update(|s, tx| {
+                s.poll(0.1, tx);
+            });
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let path = "src/Catalog.Api/Program.cs";
+            let old_pane = keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-old"));
+            let new_pane = keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-new"));
+            let card = keyed_rect(&runtime, "diff-inline-9101");
+            assert!(
+                card[0] >= new_pane[0] - 0.5
+                    && card[0] + card[2] <= new_pane[0] + new_pane[2] + 0.5,
+                "the card stays inside the new pane at {size:?}: {card:?} in {new_pane:?}"
+            );
+            assert!(
+                card[2] <= new_pane[2] + 0.5,
+                "the card keeps the pane width, not the wide code width at {size:?}: {card:?} in {new_pane:?}"
+            );
+            let card_bottom = card[1] + card[3];
+            let mut checked = 0usize;
+            for index in 0..24 {
+                let Some((old_rect, _)) = runtime.presented(&format!("diff-split-row-{index}"))
+                else {
+                    continue;
+                };
+                let Some((new_rect, _)) =
+                    runtime.presented(&format!("diff-split-unit-{index}-new"))
+                else {
+                    continue;
+                };
+                if old_rect[1] < card_bottom {
+                    continue;
+                }
+                assert!(
+                    (old_rect[1] - new_rect[1]).abs() < 1.5,
+                    "row {index} stays level below a card at {size:?}: {old_rect:?} {new_rect:?}"
+                );
+                checked += 1;
+            }
+            assert!(checked > 0, "a row below the card was checked at {size:?}");
+            assert!(
+                old_pane[0] + old_pane[2] <= new_pane[0] + 1.0,
+                "the panes stay side by side at {size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn diff_change_map_is_bounded_for_large_files() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
         runtime.update(|s, _| {
@@ -8913,12 +9331,14 @@ mod tests {
                         old_no: Some(index * 4 + 1),
                         new_no: None,
                         text: format!("old {index}"),
+                        intraline: Vec::new(),
                     });
                     lines.push(crate::diff::DiffLine {
                         kind: crate::diff::DiffLineKind::Added,
                         new_no: Some(index * 4 + 2),
                         old_no: None,
                         text: format!("new {index}"),
+                        intraline: Vec::new(),
                     });
                 }
                 view.file = Some(Arc::new(crate::diff::FileDiff {
@@ -11151,7 +11571,7 @@ mod tests {
             let controls = keyed_rect(&runtime, "diff-view-controls");
             assert!(
                 controls[0] >= header[0] && controls[0] + controls[2] <= header[0] + header[2],
-                "{size:?} right-side controls stay inside the file header"
+                "{size:?} right-side controls stay inside the file header: {controls:?} in {header:?}"
             );
             assert!(
                 header[0] + header[2] - (controls[0] + controls[2]) < 40.0,
@@ -11630,12 +12050,14 @@ mod tests {
                             old_no: Some(1),
                             new_no: None,
                             text: "let answer = 1;".into(),
+                            intraline: Vec::new(),
                         },
                         crate::diff::DiffLine {
                             kind: crate::diff::DiffLineKind::Added,
                             old_no: None,
                             new_no: Some(1),
                             text: "  let   answer = 1;".into(),
+                            intraline: Vec::new(),
                         },
                     ],
                     ..crate::diff::FileDiff::default()
@@ -11765,6 +12187,7 @@ mod tests {
                                 old_no: Some(1),
                                 new_no: None,
                                 text: "public sealed class GastroLegacyClient { }".into(),
+                                intraline: Vec::new(),
                             }],
                             ..crate::diff::FileDiff::default()
                         }),
@@ -14057,6 +14480,7 @@ mod tests {
                     old_no: Some(number),
                     new_no: Some(number),
                     text: format!("line {number} of a long reviewed file"),
+                    intraline: Vec::new(),
                 })
                 .collect();
             if let Some(view) = &mut s.diff_view {
@@ -15045,7 +15469,7 @@ mod tests {
             }
             assert!(
                 controls[0] >= header[0] && controls[0] + controls[2] <= header[0] + header[2],
-                "{size:?} controls stay inside the header"
+                "{size:?} controls stay inside the header: {controls:?} in {header:?}"
             );
             assert!(
                 header[0] + header[2] - (controls[0] + controls[2]) < 40.0,
@@ -15392,6 +15816,7 @@ mod tests {
                 "settings-diff-layout-split",
                 "settings-diff-ignore-whitespace",
                 "settings-diff-auto-advance",
+                "settings-diff-wrap",
             ] {
                 assert!(
                     runtime.find(key).is_some(),
@@ -15453,6 +15878,13 @@ mod tests {
                 .pref("diff_auto_advance")
                 .unwrap()
                 .as_deref(),
+            Some("0")
+        );
+
+        click(&mut runtime, "settings-diff-wrap");
+        assert!(!runtime.state.diff_defaults.wrap);
+        assert_eq!(
+            runtime.state.db.pref("diff_wrap").unwrap().as_deref(),
             Some("0")
         );
         assert!(
