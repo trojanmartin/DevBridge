@@ -913,6 +913,18 @@ struct Location {
     pr_author: Option<String>,
 }
 
+/// Restore an optional enum leniently: a value that no longer parses (an unknown or removed
+/// view/sort/group) falls back to `None`, and the field's default applies, instead of rejecting
+/// the whole saved workspace.
+fn deserialize_lenient_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value::<T>(value).ok()))
+}
+
 /// The small slice of UI state that is worth restoring on the next launch.
 ///
 /// Everything here is optional so an older or partially written payload still loads. Transient
@@ -926,12 +938,35 @@ struct UiSession {
     scope_org: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope_project: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_enum"
+    )]
     pr_view: Option<PrView>,
+    /// Project filter for the global inbox, as `Project::key()`. Validated against the loaded
+    /// projects on restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr_author: Option<String>,
+    /// Inbox ordering, grouping and the Following chip. Unknown values fall back to the defaults.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_enum"
+    )]
+    pr_sort: Option<PrSort>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_enum"
+    )]
+    pr_group: Option<PrGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_followed_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4401,8 +4436,12 @@ impl State {
             scope_org: self.scope_org.clone(),
             scope_project: self.scope_project.clone(),
             pr_view: Some(self.pr_view),
+            pr_project: self.pr_project.clone(),
             pr_repo: self.pr_repo.clone(),
             pr_author: self.pr_author.clone(),
+            pr_sort: Some(self.pr_sort),
+            pr_group: Some(self.pr_group),
+            pr_followed_only: Some(self.pr_followed_only),
             selected_repo: self.selected_repo.clone(),
             selected_pipeline: self.selected_pipeline.clone(),
             selected_pr: self.selected_pr.clone(),
@@ -4451,8 +4490,12 @@ impl State {
         self.scope_org = session.scope_org.clone();
         self.scope_project = session.scope_project.clone();
         self.pr_view = session.pr_view.unwrap_or(PrView::Open);
+        self.pr_project = session.pr_project.clone();
         self.pr_repo = session.pr_repo.clone();
         self.pr_author = session.pr_author.clone();
+        self.pr_sort = session.pr_sort.unwrap_or_default();
+        self.pr_group = session.pr_group.unwrap_or_default();
+        self.pr_followed_only = session.pr_followed_only.unwrap_or(false);
         self.selected_repo = session.selected_repo.clone();
         self.selected_pipeline = session.selected_pipeline.clone();
         self.repo_mode = session.repo_mode.unwrap_or(match session.repo_pr_list {
@@ -19931,6 +19974,52 @@ fn validate_session(
         session.repo_pr_list = None;
     }
 
+    // The inbox filters are only meaningful while their project, repository and author still
+    // exist in the loaded set. A stale value is dropped rather than restoring an impossible
+    // filter that would hide every row; the other saved filters stay exactly as the user left
+    // them.
+    let project_exists = |key: &str| {
+        projects
+            .iter()
+            .any(|project| project.key() == key && selected.contains(&project.key()))
+    };
+    if session
+        .pr_project
+        .as_deref()
+        .is_some_and(|key| !project_exists(key))
+    {
+        session.pr_project = None;
+    }
+    let repo_named = |name: &str| {
+        snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .any(|repo| repo.name == name)
+    };
+    if session
+        .pr_repo
+        .as_deref()
+        .is_some_and(|name| !repo_named(name))
+    {
+        session.pr_repo = None;
+    }
+    let author_exists = |unique: &str| {
+        snapshots.values().any(|snapshot| {
+            snapshot
+                .prs_open
+                .iter()
+                .chain(snapshot.prs_merged.iter())
+                .any(|pr| pr.author_unique.eq_ignore_ascii_case(unique))
+        })
+    };
+    if session
+        .pr_author
+        .as_deref()
+        .is_some_and(|unique| !author_exists(unique))
+    {
+        session.pr_author = None;
+    }
+
     let pipeline_exists = |key: &str| {
         snapshots
             .values()
@@ -22021,8 +22110,12 @@ mod tests {
             scope_org: Some(org().url),
             scope_project: Some("Platform".into()),
             pr_view: Some(PrView::Review),
+            pr_project: None,
             pr_repo: Some("GatewayApi".into()),
             pr_author: Some("alex@contoso.com".into()),
+            pr_sort: None,
+            pr_group: None,
+            pr_followed_only: None,
             selected_repo: Some("https://dev.azure.com/contoso|Platform|repo-1".into()),
             selected_pipeline: Some("https://dev.azure.com/contoso|Platform|101".into()),
             selected_pr: Some("https://dev.azure.com/contoso|Platform|7".into()),
@@ -22148,8 +22241,12 @@ mod tests {
             scope_org: Some(org.url.clone()),
             scope_project: Some("Platform".into()),
             pr_view: Some(PrView::Merged),
+            pr_project: None,
             pr_repo: Some("GatewayApi".into()),
             pr_author: Some("alex@contoso.com".into()),
+            pr_sort: None,
+            pr_group: None,
+            pr_followed_only: None,
             selected_repo: Some(repo_key.into()),
             selected_pipeline: Some(pipeline_key.into()),
             selected_pr: Some(merged_key.into()),
@@ -22251,6 +22348,168 @@ mod tests {
             state.db.pref(SESSION_PREF).unwrap().as_deref(),
             Some("sentinel")
         );
+    }
+
+    #[test]
+    fn the_inbox_filter_set_survives_a_relaunch() {
+        let snapshot_key = Snapshot::key(&org().url, "Platform");
+        let mut first = State::init();
+        seed(&mut first);
+        first
+            .snapshots
+            .get_mut(&snapshot_key)
+            .expect("seeded snapshot")
+            .prs_open[0]
+            .author_unique = "alex@contoso.com".into();
+        first.screen = Screen::PullRequests;
+        first.pr_view = PrView::Review;
+        first.pr_project = Some(project().key());
+        first.pr_repo = Some("GatewayApi".into());
+        first.pr_author = Some("alex@contoso.com".into());
+        first.pr_sort = PrSort::Number;
+        first.pr_group = PrGroup::Repository;
+        first.pr_followed_only = true;
+        // Transient inbox state must never reach the payload.
+        first.search = TextEdit::new("typed filter");
+        first
+            .pr_project_filter
+            .step(rune_kit::ComboboxEvent::Toggle { current: None });
+        assert!(first.pr_project_filter.is_open());
+        first.pr_cursor = Some("pr-row".into());
+        first.pr_inbox_scrolled = true;
+
+        first.persist_session();
+        let payload = first.db.pref(SESSION_PREF).unwrap().expect("session pref");
+        for transient in [
+            "typed filter",
+            "pr_project_filter",
+            "pr_cursor",
+            "pr_inbox_scrolled",
+            "pr_presets",
+        ] {
+            assert!(
+                !payload.contains(transient),
+                "the session never stores transient inbox state ({transient}): {payload}"
+            );
+        }
+
+        // Relaunch: a fresh state with the same caches and the saved payload.
+        let mut second = State::init();
+        seed(&mut second);
+        second
+            .snapshots
+            .get_mut(&snapshot_key)
+            .expect("seeded snapshot")
+            .prs_open[0]
+            .author_unique = "alex@contoso.com".into();
+        second.restore_session(serde_json::from_str(&payload).expect("saved session"));
+        assert_eq!(second.screen, Screen::PullRequests);
+        assert_eq!(second.pr_view, PrView::Review);
+        assert_eq!(second.pr_project.as_deref(), Some(project().key().as_str()));
+        assert_eq!(second.pr_repo.as_deref(), Some("GatewayApi"));
+        assert_eq!(second.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(second.pr_sort, PrSort::Number);
+        assert_eq!(second.pr_group, PrGroup::Repository);
+        assert!(second.pr_followed_only);
+        assert_eq!(
+            second.sync.in_flight, 0,
+            "restoring the filters starts no refresh"
+        );
+        assert!(
+            second.shared.drain().is_empty(),
+            "restoring the filters starts no worker"
+        );
+        assert!(!second.pr_inbox_history.loading);
+        assert_eq!(second.pr_cursor, None);
+        assert!(!second.pr_project_filter.is_open());
+    }
+
+    #[test]
+    fn old_or_unknown_session_filters_fall_back_to_defaults() {
+        // Older payloads carry only the view/repo/author fields.
+        let old: UiSession =
+            serde_json::from_str(r#"{"pr_view":"review","pr_repo":"GatewayApi"}"#).unwrap();
+        assert_eq!(old.pr_view, Some(PrView::Review));
+        assert_eq!(old.pr_project, None);
+        assert_eq!(old.pr_sort, None);
+        assert_eq!(old.pr_group, None);
+        assert_eq!(old.pr_followed_only, None);
+
+        let mut state = State::init();
+        seed(&mut state);
+        state.pr_sort = PrSort::Title;
+        state.pr_group = PrGroup::None;
+        state.pr_followed_only = true;
+        state.restore_session(old);
+        assert_eq!(state.pr_view, PrView::Review);
+        assert_eq!(state.pr_repo.as_deref(), Some("GatewayApi"));
+        assert_eq!(state.pr_project, None);
+        assert_eq!(
+            state.pr_sort,
+            PrSort::Updated,
+            "old payloads use the default"
+        );
+        assert_eq!(state.pr_group, PrGroup::Project);
+        assert!(!state.pr_followed_only);
+
+        // A removed view, sort or group degrades to its default instead of rejecting the
+        // workspace payload.
+        let unknown: UiSession = serde_json::from_str(
+            r#"{"screen":"pull_requests","pr_view":"galaxy","pr_sort":"sideways","pr_group":"moon"}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.screen, Some(Screen::PullRequests));
+        assert_eq!(unknown.pr_view, None);
+        assert_eq!(unknown.pr_sort, None);
+        assert_eq!(unknown.pr_group, None);
+        let mut state = State::init();
+        seed(&mut state);
+        state.restore_session(unknown);
+        assert_eq!(state.pr_view, PrView::Open);
+        assert_eq!(state.pr_sort, PrSort::Updated);
+        assert_eq!(state.pr_group, PrGroup::Project);
+    }
+
+    #[test]
+    fn stale_restored_inbox_filters_are_dropped_and_the_rest_stay() {
+        let org = org();
+        let snapshot = snapshot();
+        let snapshots = HashMap::from([(
+            Snapshot::key(&snapshot.org_url, &snapshot.project),
+            snapshot,
+        )]);
+        let orgs = vec![org.clone()];
+        let projects = vec![project()];
+        let selected: HashSet<String> = [project().key()].into_iter().collect();
+
+        let stale = UiSession {
+            screen: Some(Screen::PullRequests),
+            pr_view: Some(PrView::Mine),
+            pr_project: Some("https://dev.azure.com/contoso|Gone".into()),
+            pr_repo: Some("GhostRepo".into()),
+            pr_author: Some("nobody@contoso.com".into()),
+            pr_sort: Some(PrSort::Title),
+            pr_group: Some(PrGroup::None),
+            pr_followed_only: Some(true),
+            ..UiSession::default()
+        };
+        let kept = validate_session(stale, &orgs, &projects, &selected, &snapshots);
+        assert_eq!(kept.pr_project, None, "the project no longer exists");
+        assert_eq!(kept.pr_repo, None, "the repository no longer exists");
+        assert_eq!(kept.pr_author, None, "the author has no cached PRs");
+        assert_eq!(kept.pr_view, Some(PrView::Mine), "valid filters are kept");
+        assert_eq!(kept.pr_sort, Some(PrSort::Title));
+        assert_eq!(kept.pr_group, Some(PrGroup::None));
+        assert_eq!(kept.pr_followed_only, Some(true));
+
+        let valid = UiSession {
+            pr_project: Some(project().key()),
+            pr_repo: Some("GatewayApi".into()),
+            ..UiSession::default()
+        };
+        let kept = validate_session(valid, &orgs, &projects, &selected, &snapshots);
+        assert_eq!(kept.pr_project.as_deref(), Some(project().key().as_str()));
+        assert_eq!(kept.pr_repo.as_deref(), Some("GatewayApi"));
     }
 
     #[test]
