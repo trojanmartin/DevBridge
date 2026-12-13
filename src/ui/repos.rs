@@ -1551,8 +1551,6 @@ fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) 
     let name = path.rsplit('/').next().unwrap_or(path);
     let mut frame = el()
         .key("repo-explorer-image-frame")
-        .w_full()
-        .h_full()
         .max_w(880.0)
         .max_h(620.0)
         .padding(10.0)
@@ -1564,19 +1562,18 @@ fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) 
             "{name} · {width}×{height} · {}",
             diff::human_size(image.bytes)
         );
-        frame = frame.child(
+        let (draw_w, draw_h) = image_draw_size([width, height], 680.0, 440.0, 4.0);
+        frame = frame.w(draw_w + 20.0).h(draw_h + 20.0).child(
             el().key("repo-explorer-image")
-                .w_full()
-                .h_full()
-                .min_w(0.0)
-                .min_h(0.0)
+                .w(draw_w)
+                .h(draw_h)
                 .pixels_fit(image.image.pixels(), SurfaceFit::Fit)
                 .role("img")
                 .label(name.to_string())
                 .description(description),
         );
     } else if let Some(error) = image.image.error() {
-        frame = frame.child(
+        frame = frame.w(420.0).h(160.0).child(
             banner(
                 k,
                 Tone::Danger,
@@ -1587,7 +1584,7 @@ fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) 
             .key("repo-explorer-image-decode-error"),
         );
     } else {
-        frame = frame.child(
+        frame = frame.w(420.0).h(160.0).child(
             row()
                 .key("repo-explorer-image-decoding")
                 .gap(8.0)

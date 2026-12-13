@@ -1487,16 +1487,17 @@ fn diff_image_side_panel(
                         .map(crate::diff::human_size)
                         .unwrap_or_else(|| "image".to_string())
                 );
+                let (draw_w, draw_h) = image_draw_size([width, height], 400.0, 280.0, 4.0);
                 frame = frame.child(
-                    el().key(format!("{key}-image"))
-                        .w_full()
-                        .h_full()
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                        .role("img")
-                        .label(name.to_string())
-                        .description(description),
+                    col().w_full().h_full().min_h(0.0).center().child(
+                        el().key(format!("{key}-image"))
+                            .w(draw_w)
+                            .h(draw_h)
+                            .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                            .role("img")
+                            .label(name.to_string())
+                            .description(description),
+                    ),
                 );
             } else if let Some(error) = image.error() {
                 frame = frame.child(
