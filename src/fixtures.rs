@@ -33,11 +33,12 @@ use crate::release_tracker::{
 use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, DashboardChecks, DiffContentMode, DiffImagePreview,
     DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode, DiffStats, DiffView, MergeForm,
-    OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrTab, PrUpdatesState,
-    PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
-    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState, RunLog,
-    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
-    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrFilterPreset, PrGroup,
+    PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState, ReleaseJiraGapState,
+    ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack,
+    RepoReadmeState, RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup,
+    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
+    WelcomeState,
 };
 use crate::updater;
 
@@ -2521,6 +2522,89 @@ pub fn pull_requests(s: &mut State) {
 pub fn pull_requests_inbox(s: &mut State) {
     pull_requests(s);
     s.close_pr();
+}
+
+/// The inbox with a handful of saved views held in memory. The third preset exactly matches the
+/// opening state, so the chip strip shows an active view; nothing is written to the DB pref.
+pub fn pull_requests_saved_views(s: &mut State) {
+    pull_requests_inbox(s);
+    let platform = s
+        .projects
+        .iter()
+        .find(|project| project.name == "Platform")
+        .map(Project::key)
+        .expect("fixture Platform project");
+    s.pr_presets = vec![
+        PrFilterPreset {
+            name: "Review queue".into(),
+            view: PrView::Review,
+            project: None,
+            repo: None,
+            author: None,
+            sort: PrSort::Updated,
+            group: PrGroup::Project,
+        },
+        PrFilterPreset {
+            name: "My merged work".into(),
+            view: PrView::Merged,
+            project: Some(platform.clone()),
+            repo: None,
+            author: Some("alex@contoso.com".into()),
+            sort: PrSort::Created,
+            group: PrGroup::None,
+        },
+        PrFilterPreset {
+            name: "Catalog open PRs".into(),
+            view: PrView::Open,
+            project: Some(platform),
+            repo: Some("Catalog".into()),
+            author: None,
+            sort: PrSort::Title,
+            group: PrGroup::Repository,
+        },
+        PrFilterPreset {
+            name: "All open · by project".into(),
+            view: PrView::Open,
+            project: None,
+            repo: None,
+            author: None,
+            sort: PrSort::Updated,
+            group: PrGroup::Project,
+        },
+        PrFilterPreset {
+            name: "Everything waiting on my review across Platform and Web".into(),
+            view: PrView::Review,
+            project: None,
+            repo: None,
+            author: None,
+            sort: PrSort::Updated,
+            group: PrGroup::Repository,
+        },
+        PrFilterPreset {
+            name: "Recent activity".into(),
+            view: PrView::Updated,
+            project: None,
+            repo: None,
+            author: None,
+            sort: PrSort::Updated,
+            group: PrGroup::Project,
+        },
+    ];
+    s.pr_view = PrView::Open;
+    s.pr_project = None;
+    s.pr_repo = None;
+    s.pr_author = None;
+    s.pr_sort = PrSort::Updated;
+    s.pr_group = PrGroup::Project;
+    s.pr_followed_only = false;
+    s.pr_presets_open = false;
+    s.pr_preset_name = rune::TextEdit::default();
+}
+
+/// The saved-view inbox in the light theme, used for UX screenshots.
+pub fn pull_requests_saved_views_light(s: &mut State) {
+    pull_requests_saved_views(s);
+    s.theme = ThemeChoice::Light;
 }
 
 /// Older completed pull requests already loaded past the recent snapshot, shown with the lazy

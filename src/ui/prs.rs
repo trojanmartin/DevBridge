@@ -649,6 +649,88 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
     .on_press(|s: &mut State| s.toggle_pr_presets())
 }
 
+/// One saved-view chip. The star/check glyph marks the preset that exactly matches the current
+/// inbox; pressing it applies that view in place. Deletion stays in the **Views** popover so a
+/// stray chip press can never lose a saved view.
+fn pr_saved_view_chip(
+    s: &State,
+    k: &Kit,
+    index: usize,
+    preset: &crate::state::PrFilterPreset,
+) -> El {
+    let active = s.pr_preset_matches(preset);
+    let name = preset.name.clone();
+    let summary = pr_preset_summary(preset);
+    let fg = if active {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    };
+    k.interactive(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .gap(6.0)
+            .center()
+            .radius(13.0)
+            .border(
+                1.0,
+                if active {
+                    k.c.border_active
+                } else {
+                    k.c.border_base
+                },
+            )
+            .fill(if active {
+                k.c.bg_accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
+            .child(
+                text(name.clone())
+                    .font(k.ty.small_medium)
+                    .color(fg)
+                    .truncate()
+                    .max_w(170.0)
+                    .key(format!("pr-saved-view-{index}-label"))
+                    .help_when_truncated(name.clone()),
+            ),
+    )
+    .key(format!("pr-saved-view-{index}"))
+    .role("button")
+    .label(format!("Apply saved view {name}"))
+    .help(summary)
+    .focusable(true)
+    .press_on_return()
+    .on_press(move |s: &mut State| s.apply_pr_preset(index))
+}
+
+/// The saved-view strip below the inbox filters. The **Views** trigger stays pinned at the leading
+/// edge; the preset chips scroll beside it in one row so 20 saved views never push the list down.
+/// It only exists while at least one view is saved.
+fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
+    let mut chips = row().gap(6.0).center_y();
+    for (index, preset) in s.pr_presets.iter().enumerate() {
+        chips = chips.child(pr_saved_view_chip(s, k, index, preset));
+    }
+    row()
+        .key("pr-saved-views")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(pr_views_trigger(s, k))
+        .child(el().w(1.0).h(16.0).fill(k.c.border_muted))
+        .child(
+            el().key("pr-saved-view-strip")
+                .min_w(0.0)
+                .grow(1.0)
+                .scroll_x()
+                .scroll_edge_fade(16.0)
+                .child(chips),
+        )
+}
+
 fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
     let mut parts = vec![preset.view.short().to_string()];
     if let Some(project) = preset
@@ -1190,26 +1272,37 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             );
         }
 
+        let has_saved_views = !s.pr_presets.is_empty();
         if compact {
-            // At the minimum width the filter controls need two rows anyway, so the Views and
-            // Following chips join the Sort/Group row instead of taking a third row of their own.
-            filters = filters
-                .child(pr_views_trigger(s, k).mt(22.0))
-                .child(pr_following_chip(s, k).mt(22.0));
+            // At the minimum width the filter controls need two rows anyway, so the Following chip
+            // joins the Sort/Group row instead of taking a row of its own. Saved views get the
+            // one dedicated row below it, which is the only extra row they ever add.
+            if !has_saved_views {
+                filters = filters.child(pr_views_trigger(s, k).mt(22.0));
+            }
+            filters = filters.child(pr_following_chip(s, k).mt(22.0));
             for chip in trailing {
                 filters = filters.child(chip.mt(22.0));
             }
             page = page.child(filters);
+            if has_saved_views {
+                page = page.child(pr_saved_views_strip(s, k));
+            }
         } else {
             page = page.child(filters);
+            if has_saved_views {
+                page = page.child(pr_saved_views_strip(s, k));
+            }
             let mut chip_row = row()
                 .key("pr-filter-summary")
                 .w_full()
                 .gap(12.0)
                 .center_y()
-                .flex_wrap()
-                .child(pr_views_trigger(s, k))
-                .child(pr_following_chip(s, k));
+                .flex_wrap();
+            if !has_saved_views {
+                chip_row = chip_row.child(pr_views_trigger(s, k));
+            }
+            chip_row = chip_row.child(pr_following_chip(s, k));
             for chip in trailing {
                 chip_row = chip_row.child(chip);
             }

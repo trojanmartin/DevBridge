@@ -62,6 +62,14 @@ fn main() {
             ("repository-diff", fixtures::repository_diff),
             ("pull-requests", fixtures::pull_requests),
             ("pull-requests-inbox", fixtures::pull_requests_inbox),
+            (
+                "pull-requests-saved-views",
+                fixtures::pull_requests_saved_views,
+            ),
+            (
+                "pull-requests-saved-views-light",
+                fixtures::pull_requests_saved_views_light,
+            ),
             ("pull-requests-history", fixtures::pull_requests_history),
             ("pull-requests-review", fixtures::pull_requests_review),
             ("pr-activity", fixtures::pr_activity),
@@ -2000,6 +2008,14 @@ mod tests {
             ("repository-diff", fixtures::repository_diff),
             ("pull-requests", fixtures::pull_requests),
             ("pull-requests-inbox", fixtures::pull_requests_inbox),
+            (
+                "pull-requests-saved-views",
+                fixtures::pull_requests_saved_views,
+            ),
+            (
+                "pull-requests-saved-views-light",
+                fixtures::pull_requests_saved_views_light,
+            ),
             ("pull-requests-history", fixtures::pull_requests_history),
             ("pull-requests-review", fixtures::pull_requests_review),
             ("pr-activity", fixtures::pr_activity),
@@ -25319,6 +25335,285 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} saved views start no worker work"
             );
             assert_eq!(runtime.state.selected_pr, None, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_saved_view_chips_render_apply_and_follow_active_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // No saved views means no strip: the Views trigger keeps its old place.
+            let empty = render_sized(fixtures::pull_requests_inbox, size);
+            assert!(
+                empty.find("pr-saved-views").is_none(),
+                "{size:?} no strip without saved views"
+            );
+            assert!(
+                empty.find("pr-saved-view-strip").is_none(),
+                "{size:?} no strip viewport without saved views"
+            );
+            assert!(
+                empty.find("pr-preset-trigger").is_some(),
+                "{size:?} the Views trigger stays available"
+            );
+
+            let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
+            assert!(runtime.find("pr-saved-views").is_some(), "{size:?}");
+            assert!(runtime.find("pr-saved-view-strip").is_some(), "{size:?}");
+            assert!(runtime.find("pr-preset-trigger").is_some(), "{size:?}");
+            assert_eq!(runtime.state.pr_presets.len(), 6, "{size:?}");
+            for index in 0..6 {
+                assert!(
+                    runtime.find(&format!("pr-saved-view-{index}")).is_some(),
+                    "{size:?} chip {index}"
+                );
+            }
+            assert_eq!(
+                element_label(&runtime, "pr-saved-view-1").as_deref(),
+                Some("Apply saved view My merged work"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_info(&runtime, "pr-saved-view-1").help.as_deref(),
+                Some("Merged · Platform · alex@contoso.com · Created · None"),
+                "{size:?} chips carry the popover summary as help"
+            );
+
+            // The preset that describes the opening state is marked; the others are not. This is
+            // independent of the active-filter chips.
+            assert!(
+                element_info(&runtime, "pr-saved-view-3").fill.a > 0.0,
+                "{size:?} the matching preset is active"
+            );
+            for index in [0usize, 1, 2, 4, 5] {
+                assert_eq!(
+                    element_info(&runtime, &format!("pr-saved-view-{index}"))
+                        .fill
+                        .a,
+                    0.0,
+                    "{size:?} chip {index} is not active"
+                );
+            }
+
+            runtime.state.shared.drain();
+            let in_flight = runtime.state.sync.in_flight;
+            runtime.update(|s, _| s.pr_cursor = Some("stale".into()));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-saved-view-1");
+            assert_eq!(
+                runtime.state.pr_view,
+                state::PrView::Merged,
+                "{size:?} chip applies its view"
+            );
+            assert_eq!(
+                runtime.state.pr_sort,
+                state::PrSort::Created,
+                "{size:?} chip applies its sort"
+            );
+            assert_eq!(
+                runtime.state.pr_group,
+                state::PrGroup::None,
+                "{size:?} chip applies its grouping"
+            );
+            assert_eq!(
+                runtime.state.pr_project.as_deref(),
+                Some(project_key(&runtime.state, "Platform").as_str()),
+                "{size:?} chip applies its project"
+            );
+            assert_eq!(
+                runtime.state.pr_author.as_deref(),
+                Some("alex@contoso.com"),
+                "{size:?} chip applies its author"
+            );
+            assert!(runtime.state.pr_repo.is_none(), "{size:?}");
+            assert_ne!(
+                runtime.state.pr_cursor.as_deref(),
+                Some("stale"),
+                "{size:?} applying a chip resets the list cursor"
+            );
+            assert!(!runtime.state.pr_presets_open, "{size:?}");
+            settle(&mut runtime);
+            assert!(
+                element_info(&runtime, "pr-saved-view-1").fill.a > 0.0,
+                "{size:?} the selected chip becomes active"
+            );
+            assert_eq!(
+                element_info(&runtime, "pr-saved-view-3").fill.a,
+                0.0,
+                "{size:?} the previous chip clears"
+            );
+
+            // A manual filter change that matches no preset clears every active chip, and choosing
+            // another chip marks it instead.
+            runtime.update(|s, _| {
+                s.pr_view = state::PrView::Review;
+                s.pr_author = None;
+                s.pr_project = None;
+                s.pr_sort = state::PrSort::Number;
+            });
+            runtime.frame(1.0 / 60.0);
+            settle(&mut runtime);
+            for index in 0..6 {
+                assert_eq!(
+                    element_info(&runtime, &format!("pr-saved-view-{index}"))
+                        .fill
+                        .a,
+                    0.0,
+                    "{size:?} chip {index} follows the current state"
+                );
+            }
+            click(&mut runtime, "pr-saved-view-0");
+            settle(&mut runtime);
+            assert_eq!(runtime.state.pr_view, state::PrView::Review, "{size:?}");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Updated, "{size:?}");
+            assert_eq!(runtime.state.pr_group, state::PrGroup::Project, "{size:?}");
+            assert!(
+                element_info(&runtime, "pr-saved-view-0").fill.a > 0.0,
+                "{size:?} selecting another chip updates the active state"
+            );
+
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} applying a chip starts no worker work"
+            );
+            assert_eq!(
+                runtime.state.sync.in_flight, in_flight,
+                "{size:?} applying a chip starts no sync"
+            );
+            assert!(
+                !runtime.state.pr_inbox_history.loading,
+                "{size:?} applying a chip loads no history page"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_saved_view_chips_activate_with_enter_and_space() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
+            assert!(
+                element_info(&runtime, "pr-saved-view-1").focusable,
+                "{size:?} saved-view chips are focusable"
+            );
+
+            runtime.update(|_, tx| tx.focus("pr-saved-view-1", false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-1"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert_eq!(runtime.state.pr_view, state::PrView::Merged, "{size:?}");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Created, "{size:?}");
+
+            runtime.update(|_, tx| tx.focus("pr-saved-view-0", false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-0"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+            assert_eq!(runtime.state.pr_view, state::PrView::Review, "{size:?}");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Updated, "{size:?}");
+            assert_eq!(runtime.state.pr_group, state::PrGroup::Project, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_saved_view_strip_scrolls_twenty_long_names_in_one_row() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.update(|s, _| {
+                s.pr_presets = (0..state::PR_FILTER_PRESET_LIMIT)
+                    .map(|index| state::PrFilterPreset {
+                        name: format!(
+                            "Environment review {index:02} · every project, repository and author"
+                        ),
+                        view: state::PrView::Open,
+                        project: None,
+                        repo: None,
+                        author: None,
+                        sort: state::PrSort::Updated,
+                        group: state::PrGroup::Project,
+                    })
+                    .collect();
+            });
+            runtime.frame(1.0 / 60.0);
+            runtime.state.shared.drain();
+            let in_flight = runtime.state.sync.in_flight;
+
+            let shell = keyed_rect(&runtime, "shell");
+            let row_rect = keyed_rect(&runtime, "pr-saved-views");
+            let strip = keyed_rect(&runtime, "pr-saved-view-strip");
+            let trigger = keyed_rect(&runtime, "pr-preset-trigger");
+            assert!(
+                row_rect[0] >= shell[0] && row_rect[0] + row_rect[2] <= shell[0] + shell[2],
+                "{size:?} the strip stays inside the page: {row_rect:?} {shell:?}"
+            );
+            assert!(
+                trigger[0] >= row_rect[0] && trigger[0] + trigger[2] <= strip[0],
+                "{size:?} the Views trigger leads the strip: {trigger:?} {strip:?}"
+            );
+
+            let rects: Vec<[f32; 4]> = (0..state::PR_FILTER_PRESET_LIMIT)
+                .map(|index| keyed_rect(&runtime, &format!("pr-saved-view-{index}")))
+                .collect();
+            assert!(
+                rects.iter().all(|rect| (rect[1] - rects[0][1]).abs() < 0.5),
+                "{size:?} all twenty chips stay on one row"
+            );
+            let last = rects[state::PR_FILTER_PRESET_LIMIT - 1];
+            assert!(
+                last[0] + last[2] > strip[0] + strip[2],
+                "{size:?} the last chip overflows the viewport instead of wrapping: {last:?} {strip:?}"
+            );
+
+            // The horizontal viewport scrolls to reveal the last chip while the trigger stays put.
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(format!(
+                    "pr-saved-view-{}",
+                    state::PR_FILTER_PRESET_LIMIT - 1
+                ))
+            });
+            settle(&mut runtime);
+            let scrolled = keyed_rect(
+                &runtime,
+                &format!("pr-saved-view-{}", state::PR_FILTER_PRESET_LIMIT - 1),
+            );
+            assert!(
+                scrolled[0] >= strip[0] - 0.5
+                    && scrolled[0] + scrolled[2] <= strip[0] + strip[2] + 0.5,
+                "{size:?} the strip scrolls to the last chip: {scrolled:?} {strip:?}"
+            );
+            assert_eq!(
+                keyed_rect(&runtime, "pr-preset-trigger"),
+                trigger,
+                "{size:?} the Views trigger stays pinned at the leading edge"
+            );
+            assert!(
+                keyed_rect(&runtime, "pr-saved-views")[1] == row_rect[1],
+                "{size:?} scrolling adds no row"
+            );
+
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} rendering and scrolling start no worker work"
+            );
+            assert_eq!(
+                runtime.state.sync.in_flight, in_flight,
+                "{size:?} rendering and scrolling start no sync"
+            );
+            assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .is_none(),
+                "{size:?} fixture presets stay in memory"
+            );
         }
     }
 
