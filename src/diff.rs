@@ -13,6 +13,9 @@ use similar::{ChangeTag, TextDiff};
 /// Refuse to download or parse files larger than this. Large generated files are common in the
 /// repositories DevBridge opens, and the diff viewer must stay responsive.
 pub const MAX_FILE_BYTES: usize = 1_500_000;
+/// Raster previews get their own hard cap, independent of the text cap. An image has to fit in
+/// memory and decode comfortably, and the provider stops reading as soon as the cap is crossed.
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Refuse files with more lines than this, even when their byte size is small.
 pub const MAX_FILE_LINES: usize = 8_000;
 /// Render at most this many unified-diff rows per file. Statistics still describe the full diff.
@@ -716,6 +719,71 @@ pub fn is_binary_path(path: &str) -> bool {
     )
 }
 
+/// Raster formats the repository preview and the PR image viewer can decode. SVG is deliberately
+/// excluded: it is text, may reference external resources, and already has a text preview.
+pub fn is_image_path(path: &str) -> bool {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    )
+}
+
+/// The short format badge for an image path, for example `PNG` or `WebP`.
+pub fn image_format_label(path: &str) -> Option<&'static str> {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    Some(match extension.as_str() {
+        "png" => "PNG",
+        "jpg" | "jpeg" => "JPEG",
+        "gif" => "GIF",
+        "webp" => "WebP",
+        "bmp" => "BMP",
+        _ => return None,
+    })
+}
+
+/// A cheap magic-byte check for the raster formats Rune decodes. It rejects an HTML sign-in page,
+/// a JSON error body or a text file that happened to arrive under a `.png` path before the bytes
+/// reach the image cache.
+pub fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"BM")
+}
+
+/// Bounded raster bytes read from Azure DevOps for one image side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageBytes {
+    pub bytes: Vec<u8>,
+    /// The response content type when the body was served raw; `None` for a JSON wrapper.
+    pub content_type: Option<String>,
+}
+
+/// One image read: bytes for an existing file, or a missing file at that version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageFetch {
+    Bytes(ImageBytes),
+    Missing,
+}
+
+/// The two sides the PR image viewer may read. `None` means the side does not exist for this
+/// change (an added file has no base, a deleted file has no source). A failed side keeps its
+/// message so the other side can still render.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrImageSides {
+    pub base: Option<Result<ImageFetch, String>>,
+    pub source: Option<Result<ImageFetch, String>>,
+}
+
 /// Content that is not valid, printable text should not enter the diff engine.
 pub fn looks_binary(text: &str) -> bool {
     if text.contains('\0') {
@@ -1188,6 +1256,55 @@ mod tests {
         assert!(is_binary_path("image.PNG"));
         assert!(is_binary_path("archive.tar.gz"));
         assert!(!is_binary_path("src/main.rs"));
+    }
+
+    #[test]
+    fn raster_extensions_are_previewable_and_svg_is_not() {
+        for path in [
+            "logo.png",
+            "/assets/Cover.JPG",
+            "photo.jpeg",
+            "anim.gif",
+            "shot.webp",
+            "old.bmp",
+        ] {
+            assert!(is_image_path(path), "{path}");
+        }
+        for path in [
+            "icon.svg",
+            "icon.SVGZ",
+            "photo.ico",
+            "notes.txt",
+            "Makefile",
+            "",
+        ] {
+            assert!(!is_image_path(path), "{path}");
+        }
+        assert_eq!(image_format_label("logo.PNG"), Some("PNG"));
+        assert_eq!(image_format_label("photo.jpeg"), Some("JPEG"));
+        assert_eq!(image_format_label("shot.webp"), Some("WebP"));
+        assert_eq!(image_format_label("icon.svg"), None);
+    }
+
+    #[test]
+    fn image_magic_rejects_text_and_accepts_common_raster_headers() {
+        assert!(looks_like_image(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00
+        ]));
+        assert!(looks_like_image(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(looks_like_image(b"GIF89a...."));
+        assert!(looks_like_image(b"RIFF\x00\x00\x00\x00WEBPVP8 "));
+        assert!(looks_like_image(b"BM\x00\x00"));
+        assert!(!looks_like_image(b"<!doctype html>"));
+        assert!(!looks_like_image(b"{\"message\":\"denied\"}"));
+        assert!(!looks_like_image(b""));
+    }
+
+    #[test]
+    fn image_previews_are_not_text_prefetched() {
+        let image = change("/assets/logo.png", "edit", None);
+        assert!(is_image_path(&image.path));
+        assert!(prefetch_candidates(std::slice::from_ref(&image), 8).is_empty());
     }
 
     #[test]

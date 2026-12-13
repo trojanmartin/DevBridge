@@ -57,6 +57,11 @@ const DIFF_CHANGES_PAGE: usize = 2_000;
 const README_RENDER_CHARS: usize = 40_000;
 /// JSON responses escape newlines, so the transport cap is a few times the file cap.
 const MAX_ITEM_RESPONSE_BYTES: usize = diff::MAX_FILE_BYTES * 3 + 65_536;
+/// The transport cap for a raster preview. It is the diff image cap plus a small JSON wrapper
+/// allowance; the decoded bytes are checked against the same cap again.
+const MAX_IMAGE_RESPONSE_BYTES: usize = diff::MAX_IMAGE_BYTES + 65_536;
+/// The Accept header for a raster read. Azure DevOps streams the raw blob for octet-stream.
+const IMAGE_ACCEPT: &str = "application/octet-stream";
 
 /// How DevBridge authenticates to Azure DevOps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1039,6 +1044,100 @@ impl AzRest {
             path,
             reference,
             kind.version_type(),
+        )
+    }
+
+    /// Read one raster image at a branch or tag for the read-only repository explorer. The read is
+    /// GET-only and bounded by [`diff::MAX_IMAGE_BYTES`]; a missing file is reported as
+    /// [`diff::ImageFetch::Missing`], never as an error.
+    pub fn repo_file_bytes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        reference: &str,
+        kind: RepoRefKind,
+    ) -> Result<diff::ImageFetch, AzRestError> {
+        self.file_bytes_at(
+            org_url,
+            project,
+            repository,
+            path,
+            reference,
+            kind.version_type(),
+        )
+    }
+
+    /// Read one raster image at a fixed commit. The PR image viewer uses this for both sides.
+    pub fn commit_file_bytes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        commit: &str,
+    ) -> Result<diff::ImageFetch, AzRestError> {
+        self.file_bytes_at(org_url, project, repository, path, commit, "commit")
+    }
+
+    /// Read the before/after sides of one changed raster image. Added files have no base and
+    /// deleted files have no source; each side's failure stays local so the other side renders.
+    pub fn pr_image_sides(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        change: &PrChange,
+        iteration: &PrIteration,
+    ) -> diff::PrImageSides {
+        let mut sides = diff::PrImageSides::default();
+        if let Some((path, commit)) = diff::file_content_request(change, iteration, FileSide::Base)
+        {
+            sides.base = Some(
+                self.commit_file_bytes(org_url, project, repository, path, commit)
+                    .map_err(|err| err.message()),
+            );
+        }
+        if let Some((path, commit)) =
+            diff::file_content_request(change, iteration, FileSide::Source)
+        {
+            sides.source = Some(
+                self.commit_file_bytes(org_url, project, repository, path, commit)
+                    .map_err(|err| err.message()),
+            );
+        }
+        sides
+    }
+
+    /// The shared bounded raster read. `version_type` is `commit`, `branch` or `tag`.
+    fn file_bytes_at(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        version: &str,
+        version_type: &str,
+    ) -> Result<diff::ImageFetch, AzRestError> {
+        if !diff::is_image_path(path) {
+            return Err(AzRestError::Command(format!(
+                "{path} is not a previewable image. Only PNG, JPEG, GIF, WebP and BMP are supported."
+            )));
+        }
+        let url = repo_file_bytes_url(org_url, project, repository, path, version, version_type);
+        let response = match self.request_limited(&url, IMAGE_ACCEPT, MAX_IMAGE_RESPONSE_BYTES) {
+            Ok(response) => response,
+            Err(AzRestError::Http { status, .. }) if status == 404 || status == 400 => {
+                return Ok(diff::ImageFetch::Missing);
+            }
+            Err(err) => return Err(err),
+        };
+        parse_image_body(
+            path,
+            &response.content_type,
+            &response.body,
+            response.truncated,
         )
     }
 
@@ -2061,6 +2160,29 @@ fn repo_file_url(
     )
 }
 
+/// The same Items endpoint, asked for raw octet-stream bytes instead of a JSON GitItem wrapper.
+/// Azure DevOps honours `$format=octet-stream` by streaming the blob directly.
+fn repo_file_bytes_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    path: &str,
+    version: &str,
+    version_type: &str,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/items?path={}&versionDescriptor.version={}&versionDescriptor.versionType={}&$format=octet-stream&api-version=7.1",
+            encode_component(repository),
+            encode_component(path),
+            encode_component(version),
+            encode_component(version_type)
+        ),
+    )
+}
+
 /// One commits page at a branch or tag. The item path narrows the history to one file, which is
 /// how the Files preview opens a file's history without a separate endpoint.
 fn repo_commits_url(request: &RepoCommitsRequest<'_>) -> String {
@@ -2637,6 +2759,102 @@ fn parse_changes(value: &Value) -> Vec<PrChange> {
         });
     }
     out
+}
+
+/// Turn one bounded Items response into raster bytes. Azure DevOps normally streams the blob, but
+/// some proxies or configured repositories wrap it in a GitItem JSON object with base64 `content`.
+/// Non-image content types and bodies are rejected before they reach the image cache.
+fn parse_image_body(
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    truncated: bool,
+) -> Result<diff::ImageFetch, AzRestError> {
+    if truncated {
+        return Err(AzRestError::Command(format!(
+            "{path} is larger than {} and was not loaded.",
+            diff::human_size(diff::MAX_IMAGE_BYTES)
+        )));
+    }
+    if body.is_empty() {
+        return Ok(diff::ImageFetch::Missing);
+    }
+    let first_content = body.iter().position(|byte| !byte.is_ascii_whitespace());
+    let starts_with_json = first_content
+        .map(|index| body[index] == b'{')
+        .unwrap_or(false);
+    if content_type.contains("application/json") || starts_with_json {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(value) => {
+                if value
+                    .get("isFolder")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || value
+                        .get("gitObjectType")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("tree"))
+                {
+                    return Ok(diff::ImageFetch::Missing);
+                }
+                return match value.get("content") {
+                    Some(Value::String(content)) => {
+                        let decoded = STANDARD
+                            .decode(content.trim())
+                            .or_else(|_| URL_SAFE.decode(content.trim()))
+                            .map_err(|err| {
+                                AzRestError::Malformed(format!(
+                                    "the image content for {path} was not valid base64: {err}"
+                                ))
+                            })?;
+                        if decoded.len() > diff::MAX_IMAGE_BYTES {
+                            return Err(AzRestError::Command(format!(
+                                "{path} is larger than {} and was not loaded.",
+                                diff::human_size(diff::MAX_IMAGE_BYTES)
+                            )));
+                        }
+                        if !diff::looks_like_image(&decoded) {
+                            return Err(AzRestError::Command(format!(
+                                "Azure DevOps returned data that is not a supported raster image for {path}."
+                            )));
+                        }
+                        Ok(diff::ImageFetch::Bytes(diff::ImageBytes {
+                            bytes: decoded,
+                            content_type: None,
+                        }))
+                    }
+                    Some(Value::Null) | None => Ok(diff::ImageFetch::Missing),
+                    Some(_) => Err(AzRestError::Malformed(format!(
+                        "the image content for {path} was not text"
+                    ))),
+                };
+            }
+            Err(err) if content_type.contains("application/json") => {
+                return Err(AzRestError::Malformed(format!(
+                    "invalid image content from {path}: {err}"
+                )));
+            }
+            // A binary blob whose first byte happens to be `{` is not JSON; fall through.
+            Err(_) => {}
+        }
+    }
+    if !content_type.is_empty()
+        && !content_type.starts_with("image/")
+        && !content_type.contains("application/octet-stream")
+    {
+        return Err(AzRestError::Command(format!(
+            "Azure DevOps returned {content_type} instead of image data for {path}."
+        )));
+    }
+    if !diff::looks_like_image(body) {
+        return Err(AzRestError::Command(format!(
+            "The response for {path} is not a supported raster image."
+        )));
+    }
+    Ok(diff::ImageFetch::Bytes(diff::ImageBytes {
+        bytes: body.to_vec(),
+        content_type: Some(content_type.to_string()).filter(|value| !value.is_empty()),
+    }))
 }
 
 fn parse_file_content(value: &Value, path: &str) -> FileContent {
@@ -3528,6 +3746,126 @@ mod tests {
         assert_eq!(readme_path(&mixed).as_deref(), Some("/readme.txt"));
         let none = vec![entry("/docs", true), entry("/Catalog.sln", false)];
         assert_eq!(readme_path(&none), None);
+    }
+
+    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFUlEQVR42mP4z2DznwGE//8HETb/AUjJCOnJEx7YAAAAAElFTkSuQmCC";
+
+    fn tiny_png() -> Vec<u8> {
+        STANDARD.decode(TINY_PNG_BASE64).expect("tiny PNG fixture")
+    }
+
+    #[test]
+    fn repo_file_bytes_url_requests_octet_stream() {
+        let url = repo_file_bytes_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            "/assets/Logo Mark.PNG",
+            "refs/heads/main",
+            "branch",
+        );
+        assert!(url.contains("path=%2Fassets%2FLogo%20Mark.PNG"));
+        assert!(url.contains("versionDescriptor.version=refs%2Fheads%2Fmain"));
+        assert!(url.contains("versionDescriptor.versionType=branch"));
+        assert!(url.contains("$format=octet-stream"));
+        assert!(!url.contains("includeContent=true"));
+        assert!(url.ends_with("api-version=7.1"));
+        assert_eq!(IMAGE_ACCEPT, "application/octet-stream");
+    }
+
+    #[test]
+    fn parse_image_body_accepts_raw_and_octet_stream_bodies() {
+        let png = tiny_png();
+        let raw =
+            parse_image_body("/assets/logo.png", "image/png", &png, false).expect("raw image");
+        match raw {
+            diff::ImageFetch::Bytes(bytes) => {
+                assert_eq!(bytes.bytes, png);
+                assert_eq!(bytes.content_type.as_deref(), Some("image/png"));
+            }
+            diff::ImageFetch::Missing => panic!("raw body must not be missing"),
+        }
+        let streamed =
+            parse_image_body("/assets/logo.png", "application/octet-stream", &png, false)
+                .expect("streamed image");
+        assert!(matches!(streamed, diff::ImageFetch::Bytes(_)));
+        let unknown = parse_image_body("/assets/logo.png", "", &png, false)
+            .expect("empty content type is tolerated for a valid image");
+        assert!(matches!(unknown, diff::ImageFetch::Bytes(_)));
+    }
+
+    #[test]
+    fn parse_image_body_decodes_the_json_base64_wrapper() {
+        let png = tiny_png();
+        let wrapped = json!({
+            "path": "/assets/logo.png",
+            "gitObjectType": "blob",
+            "content": STANDARD.encode(&png),
+        });
+        let body = serde_json::to_vec(&wrapped).expect("json body");
+        let parsed = parse_image_body("/assets/logo.png", "application/json", &body, false)
+            .expect("wrapped image");
+        match parsed {
+            diff::ImageFetch::Bytes(bytes) => {
+                assert_eq!(bytes.bytes, png);
+                assert_eq!(bytes.content_type, None);
+            }
+            diff::ImageFetch::Missing => panic!("wrapped body must not be missing"),
+        }
+
+        let null = json!({ "content": null });
+        let body = serde_json::to_vec(&null).expect("json body");
+        assert_eq!(
+            parse_image_body("/assets/logo.png", "application/json", &body, false)
+                .expect("null content"),
+            diff::ImageFetch::Missing
+        );
+    }
+
+    #[test]
+    fn parse_image_body_rejects_text_truncation_and_bad_wrappers() {
+        let html = b"<!doctype html><html></html>";
+        let error = parse_image_body("/assets/logo.png", "image/png", html, false)
+            .expect_err("text bytes are not an image");
+        assert!(error.message().contains("not a supported raster image"));
+
+        let error = parse_image_body("/assets/logo.png", "text/plain", &tiny_png(), false)
+            .expect_err("wrong content type");
+        assert!(error.message().contains("text/plain"));
+
+        let error = parse_image_body("/assets/logo.png", "image/png", &tiny_png(), true)
+            .expect_err("oversized read");
+        assert!(error.message().contains("larger than"));
+
+        let error = parse_image_body("/assets/logo.png", "application/json", b"not json", false)
+            .expect_err("a JSON content type must parse");
+        assert!(error.message().contains("invalid image content"));
+
+        let bad = json!({ "content": "not base64!" });
+        let body = serde_json::to_vec(&bad).expect("json body");
+        let error = parse_image_body("/assets/logo.png", "application/json", &body, false)
+            .expect_err("bad base64");
+        assert!(error.message().contains("base64"));
+
+        let too_big = json!({ "content": STANDARD.encode(vec![0u8; diff::MAX_IMAGE_BYTES + 1]) });
+        let body = serde_json::to_vec(&too_big).expect("json body");
+        let error = parse_image_body("/assets/logo.png", "application/json", &body, false)
+            .expect_err("decoded wrapper cap");
+        assert!(error.message().contains("larger than"));
+    }
+
+    #[test]
+    fn parse_image_body_treats_empty_and_folder_bodies_as_missing() {
+        assert_eq!(
+            parse_image_body("/assets/logo.png", "image/png", b"", false).expect("empty body"),
+            diff::ImageFetch::Missing
+        );
+        let folder = json!({ "isFolder": true });
+        let body = serde_json::to_vec(&folder).expect("json body");
+        assert_eq!(
+            parse_image_body("/assets", "application/json", &body, false).expect("folder body"),
+            diff::ImageFetch::Missing
+        );
     }
 
     #[test]

@@ -2198,6 +2198,79 @@ struct ViewedFiles {
     files: HashMap<String, String>,
 }
 
+/// One side of a PR image preview. `Absent` means the change has no such side (an added file has
+/// no base, a deleted file no source); `Missing` is a side that exists but could not be read.
+#[derive(Clone, Debug, Default)]
+pub struct DiffImageSide {
+    pub path: Option<String>,
+    pub state: DiffImageSideState,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum DiffImageSideState {
+    #[default]
+    Absent,
+    Missing,
+    Ready {
+        image: rune::Image,
+        bytes: usize,
+    },
+    Unavailable(String),
+}
+
+impl DiffImageSide {
+    pub fn ready(&self) -> Option<&rune::Image> {
+        match &self.state {
+            DiffImageSideState::Ready { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(&self) -> Option<usize> {
+        match &self.state {
+            DiffImageSideState::Ready { bytes, .. } => Some(*bytes),
+            _ => None,
+        }
+    }
+}
+
+/// The decoded before/after pair for one selected image change.
+#[derive(Clone, Debug, Default)]
+pub struct DiffImagePreview {
+    pub path: String,
+    pub base: DiffImageSide,
+    pub source: DiffImageSide,
+}
+
+/// Decode one bounded provider side through Rune's cache. `None` means the change has no such side.
+fn decode_diff_image_side(
+    cache: Option<&rune::ImageCache>,
+    result: Option<Result<crate::diff::ImageFetch, String>>,
+    path: Option<String>,
+) -> DiffImageSide {
+    let Some(result) = result else {
+        return DiffImageSide::default();
+    };
+    let state = match result {
+        Ok(crate::diff::ImageFetch::Missing) => DiffImageSideState::Missing,
+        Ok(crate::diff::ImageFetch::Bytes(image)) => {
+            let bytes = image.bytes.len();
+            match cache {
+                Some(cache) => DiffImageSideState::Ready {
+                    image: cache.load(image.bytes),
+                    bytes,
+                },
+                None => DiffImageSideState::Unavailable(
+                    "Image preview is unavailable because the image cache was not initialized."
+                        .into(),
+                ),
+            }
+        }
+        Err(error) => DiffImageSideState::Unavailable(error),
+    };
+    DiffImageSide { path, state }
+}
+
 /// The pull-request diff workspace. The file list comes from the detail prefetch or a
 /// background load; each remaining file's diff is fetched lazily and cached for the lifetime of
 /// the open view.
@@ -2249,6 +2322,13 @@ pub struct DiffView {
     pub file_content_queued: Option<FileSide>,
     /// The last whole-file read failure, attached to its side.
     pub file_content_error: Option<(FileSide, String)>,
+    /// The before/after raster preview for the selected image change. At most one decoded side per
+    /// side (base/source); cleared on every selection change so stale images never survive.
+    pub image: Option<DiffImagePreview>,
+    pub image_loading: bool,
+    pub image_error: Option<String>,
+    /// Bumped whenever the selection, ref scope or retry changes. Late image replies are dropped.
+    pub image_request: u64,
     /// Lazily created read-only source browser at the PR source commit.
     pub source: Option<RepoExplorerState>,
     /// Comment threads mapped by normalized file path and line.
@@ -2467,6 +2547,10 @@ impl DiffView {
         self.file_content_queued = None;
         self.file_content_error = None;
         self.file_side = default_side;
+        self.image = None;
+        self.image_loading = false;
+        self.image_error = None;
+        self.image_request = self.image_request.wrapping_add(1);
     }
 
     /// Matches for the content the viewer is currently showing. This is recomputed from the
@@ -2906,6 +2990,21 @@ pub enum Msg {
         side: FileSide,
         result: Result<FileContent, String>,
     },
+    /// One bounded image read for the selected repository file.
+    RepoExplorerImage {
+        repo_key: String,
+        generation: u64,
+        request: u64,
+        path: String,
+        result: Result<crate::diff::ImageFetch, String>,
+    },
+    /// One bounded before/after image read for the selected changed file.
+    DiffImage {
+        key: String,
+        request: u64,
+        path: String,
+        result: Result<crate::diff::PrImageSides, String>,
+    },
     DiffSourceTree {
         key: String,
         generation: u64,
@@ -3288,6 +3387,10 @@ pub struct State {
     /// read-only hint; it never fetches and is dismissed locally.
     pub show_setup_tips: bool,
     pub backend: Option<Backend>,
+    /// Rune's content-addressed image cache. It decodes off the UI thread; the UI only reads the
+    /// shared handle. `State::init` installs a no-op waker for headless tests and fixtures, and
+    /// `AppSpec::setup` replaces it with the app waker.
+    pub image_cache: Option<rune::ImageCache>,
     pub orgs: Vec<Org>,
     pub projects: Vec<Project>,
     pub selected: HashSet<String>,
@@ -3958,6 +4061,7 @@ impl State {
             setup_tips_seen,
             show_setup_tips: false,
             backend,
+            image_cache: Some(rune::ImageCache::new(Arc::new(|| {}))),
             orgs,
             projects,
             selected,
@@ -4192,7 +4296,8 @@ impl State {
     }
 
     pub fn setup(&mut self, waker: Waker) {
-        self.shared.set_waker(waker);
+        self.shared.set_waker(waker.clone());
+        self.set_image_waker(waker);
         // Do not read the Jira credential at startup. The OS credential store can prompt, so
         // wait until a Jira-aware surface actually needs the token; those paths call
         // `load_jira_token` themselves.
@@ -4209,6 +4314,18 @@ impl State {
                 self.load_release_detail(&version, false);
             }
         }
+    }
+
+    /// Install the app waker for image decoding. Called from `State::setup`; fixtures and tests
+    /// keep the no-op waker `State::init` installs and settle decodes with `Image::wait`.
+    pub fn set_image_waker(&mut self, waker: Waker) {
+        self.image_cache = Some(rune::ImageCache::new(waker));
+    }
+
+    /// Decode bounded image bytes through the state's cache. Used by fixtures and tests to place a
+    /// deterministic preview without a worker; the app itself always goes through `poll`.
+    pub(crate) fn load_image_bytes(&self, bytes: Vec<u8>) -> Option<rune::Image> {
+        self.image_cache.as_ref().map(|cache| cache.load(bytes))
     }
 
     /// Build the compact payload that represents the current workspace.
@@ -9753,7 +9870,10 @@ impl State {
             return;
         };
         if view.selected.as_deref() == Some(path.as_str())
-            && (view.file_loading || view.file.is_some())
+            && (view.file_loading
+                || view.file.is_some()
+                || view.image_loading
+                || view.image.is_some())
         {
             let load_content = view.content_mode == DiffContentMode::File;
             self.close_diff_files();
@@ -9775,10 +9895,10 @@ impl State {
         }
         let prefetch_pending = self.prefetch_pending_file(&view.key, &path);
         let selection_changed = view.selected.as_deref() != Some(path.as_str());
-        let default_side = view
-            .files
-            .iter()
-            .find(|change| change.path == path)
+        let selected_change = view.files.iter().find(|change| change.path == path);
+        let is_image = selected_change
+            .is_some_and(|change| !change.is_folder && crate::diff::is_image_path(&change.path));
+        let default_side = selected_change
             .map(PrChange::default_file_side)
             .unwrap_or(FileSide::Source);
 
@@ -9797,13 +9917,18 @@ impl State {
                 view.show_all_inline_threads = false;
                 view.find.reset();
                 view.reset_file_content(default_side);
-                load_content = view.content_mode == DiffContentMode::File;
+                load_content = view.content_mode == DiffContentMode::File && !is_image;
             }
             view.selected = Some(path.clone());
             view.files_open = false;
             view.reveal_path(&path);
             view.file_error = None;
-            if let Some(diff) = view.file_cache.get(&path).cloned() {
+            if is_image {
+                view.file = None;
+                view.file_loading = false;
+                view.image_error = None;
+                view.image_loading = false;
+            } else if let Some(diff) = view.file_cache.get(&path).cloned() {
                 view.file = Some(diff);
                 view.file_loading = false;
             } else {
@@ -9850,6 +9975,10 @@ impl State {
                 }
             }
         }
+        if is_image {
+            self.load_selected_diff_image();
+            return;
+        }
         if load_content
             || self
                 .diff_view
@@ -9857,6 +9986,66 @@ impl State {
                 .is_some_and(|view| view.content_mode == DiffContentMode::File)
         {
             self.load_selected_diff_file_content();
+        }
+    }
+
+    /// Start one bounded before/after read for the selected changed image. The worker reads at
+    /// most the two sides; the reply is applied on the poll path and dropped when the selection,
+    /// image generation or open view changed.
+    fn load_selected_diff_image(&mut self) {
+        let Some(view) = &self.diff_view else {
+            return;
+        };
+        if view.image_loading || view.image.is_some() {
+            return;
+        }
+        let Some(change) = view.selected_change().cloned() else {
+            return;
+        };
+        if change.is_folder || !crate::diff::is_image_path(&change.path) {
+            return;
+        }
+        let key = view.key.clone();
+        let path = change.path.clone();
+        let request = view.image_request;
+        let Some(iteration) = view.iteration.clone() else {
+            if let Some(view) = self.diff_view.as_mut() {
+                view.image_error = Some("The pull-request iteration is not loaded.".into());
+            }
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(view) = self.diff_view.as_mut() {
+                view.image_error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        let pr = view.pr.clone();
+        let shared = Arc::clone(&self.shared);
+        if let Some(view) = self.diff_view.as_mut() {
+            view.image_loading = true;
+            view.image_error = None;
+            view.image = None;
+        }
+        let msg_key = key.clone();
+        let msg_path = path.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-image".into())
+            .spawn(move || {
+                let result =
+                    backend.pr_image_sides(&pr.org_url, &pr.project, &pr.repo, &change, &iteration);
+                shared.post(Msg::DiffImage {
+                    key: msg_key,
+                    request,
+                    path: msg_path,
+                    result: Ok(result),
+                });
+            });
+        if spawned.is_err()
+            && let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key)
+        {
+            view.image_loading = false;
+            view.image_error = Some("Could not start the image worker.".into());
         }
     }
 
@@ -10036,7 +10225,8 @@ impl State {
     }
 
     /// Explicit reload for the selected file: the diff or every visible whole-file side. Split
-    /// whole-file reloads both columns; unified reloads the selected side.
+    /// whole-file reloads both columns; unified reloads the selected side. Images re-read their
+    /// before/after sides instead of a text diff.
     pub fn reload_diff_file(&mut self) {
         let Some(view) = &self.diff_view else {
             return;
@@ -10044,6 +10234,13 @@ impl State {
         let Some(path) = view.selected.clone() else {
             return;
         };
+        if view
+            .selected_change()
+            .is_some_and(|change| crate::diff::is_image_path(&change.path))
+        {
+            self.reload_diff_image();
+            return;
+        }
         match view.content_mode {
             DiffContentMode::File => {
                 let sides = view.whole_file_sides();
@@ -10082,6 +10279,27 @@ impl State {
         }
     }
 
+    /// Explicit retry for the selected image's before/after read. Drops the decoded pair and bumps
+    /// the generation so a late reply from the previous read is ignored.
+    pub fn reload_diff_image(&mut self) {
+        {
+            let Some(view) = self.diff_view.as_mut() else {
+                return;
+            };
+            if !view
+                .selected_change()
+                .is_some_and(|change| crate::diff::is_image_path(&change.path))
+            {
+                return;
+            }
+            view.image = None;
+            view.image_loading = false;
+            view.image_error = None;
+            view.image_request = view.image_request.wrapping_add(1);
+        }
+        self.load_selected_diff_image();
+    }
+
     /// Explicit retry for one column's whole-file read. The other side stays cached.
     pub fn reload_diff_file_side(&mut self, side: FileSide) {
         let Some(view) = self.diff_view.as_mut() else {
@@ -10117,6 +10335,9 @@ impl State {
         let Some(change) = view.selected_change().cloned() else {
             return;
         };
+        if change.is_folder || crate::diff::is_image_path(&change.path) {
+            return;
+        }
         let wanted = view.whole_file_sides();
         let cached = |side: FileSide| view.file_contents.contains_key(&side);
         let failed = |side: FileSide| {
@@ -14835,20 +15056,128 @@ impl State {
         }
     }
 
-    /// Select a file and load its bounded preview on first use. Cached files are immediate.
+    /// Select a file and load its bounded preview on first use. Cached files are immediate. Raster
+    /// images use the image preview path; everything else keeps the text/binary read.
     pub fn select_repo_explorer_file(&mut self, repo: &crate::model::Repo, path: &str) {
         let path = normalize_item_path(path);
+        let image = crate::diff::is_image_path(&path);
+        let mut image_request = None;
         let load = {
             let state = self.ensure_repo_explorer(repo);
             if state.selected.as_deref() != Some(path.as_str()) {
                 state.find.reset();
+                state.image = None;
+                state.image_loading = false;
+                state.image_error = None;
+                state.image_request = state.image_request.wrapping_add(1);
+                state.image_requested_path = None;
             }
             state.selected = Some(path.clone());
             state.file_errors.remove(&path);
-            state.content(&path).is_none() && !state.is_loading_file(&path)
+            if image {
+                image_request = state.begin_image(&path);
+                false
+            } else {
+                state.clear_image();
+                state.content(&path).is_none() && !state.is_loading_file(&path)
+            }
         };
-        if load {
+        if let Some(request) = image_request {
+            self.load_repo_explorer_image(repo, &path, request);
+        } else if load {
             self.load_repo_explorer_file(repo, &path);
+        }
+    }
+
+    /// Reload the selected file without changing the ref. Explicit refresh/retry actions call this;
+    /// render never does. Both the text and the image caches are dropped for the path.
+    pub fn reload_repo_explorer_file(&mut self, repo: &crate::model::Repo, path: &str) {
+        let path = normalize_item_path(path);
+        if let Some(state) = self.repo_explorer.get_mut(&repo.key()) {
+            state.files.remove(&path);
+            state.file_errors.remove(&path);
+            state.loading_files.remove(&path);
+            state.image = None;
+            state.image_loading = false;
+            state.image_error = None;
+            state.image_request = state.image_request.wrapping_add(1);
+            state.image_requested_path = None;
+        }
+        self.select_repo_explorer_file(repo, &path);
+    }
+
+    /// Start one bounded image read for the selected repository file. The reply carries the
+    /// explorer generation and the image generation so a ref switch or a different selection
+    /// silently drops it.
+    fn load_repo_explorer_image(&mut self, repo: &crate::model::Repo, path: &str, request: u64) {
+        let key = repo.key();
+        let backend = self.backend.clone();
+        let shared = Arc::clone(&self.shared);
+        let (reference, generation) = {
+            let state = self.ensure_repo_explorer(repo);
+            let Some(reference) = state.reference.clone() else {
+                state.apply_image(
+                    path,
+                    request,
+                    crate::explorer::RepoImageOutcome::Error(
+                        "Select a branch or tag before previewing an image.".into(),
+                    ),
+                );
+                return;
+            };
+            (reference, state.generation)
+        };
+        let Some(backend) = backend else {
+            if let Some(state) = self.repo_explorer.get_mut(&key) {
+                state.apply_image(
+                    path,
+                    request,
+                    crate::explorer::RepoImageOutcome::Error(
+                        "No Azure DevOps provider is available.".into(),
+                    ),
+                );
+            }
+            return;
+        };
+        let (org_url, project, repository) = (
+            repo.org_url.clone(),
+            repo.project.clone(),
+            repo.name.clone(),
+        );
+        let msg_key = key.clone();
+        let msg_path = path.to_string();
+        let worker_path = path.to_string();
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-image".into())
+            .spawn(move || {
+                let result = backend
+                    .repo_file_bytes(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_path,
+                        &reference.name,
+                        reference.kind,
+                    )
+                    .map_err(|err| err.message());
+                shared.post(Msg::RepoExplorerImage {
+                    repo_key: msg_key,
+                    generation,
+                    request,
+                    path: msg_path,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(state) = self.repo_explorer.get_mut(&key)
+        {
+            state.apply_image(
+                path,
+                request,
+                crate::explorer::RepoImageOutcome::Error(
+                    "Could not start the image worker.".into(),
+                ),
+            );
         }
     }
 
@@ -18234,6 +18563,87 @@ impl State {
                     return false;
                 }
                 state.apply_file_result(&path, result);
+                true
+            }
+            Msg::RepoExplorerImage {
+                repo_key,
+                generation,
+                request,
+                path,
+                result,
+            } => {
+                let outcome = match result {
+                    Ok(crate::diff::ImageFetch::Bytes(image)) => {
+                        let bytes = image.bytes.len();
+                        match self.image_cache.as_ref() {
+                            Some(cache) => crate::explorer::RepoImageOutcome::Ready {
+                                image: cache.load(image.bytes),
+                                bytes,
+                            },
+                            None => crate::explorer::RepoImageOutcome::Error(
+                                "Image preview is unavailable because the image cache was not \
+                                 initialized."
+                                    .into(),
+                            ),
+                        }
+                    }
+                    Ok(crate::diff::ImageFetch::Missing) => {
+                        crate::explorer::RepoImageOutcome::Missing
+                    }
+                    Err(error) => crate::explorer::RepoImageOutcome::Error(error),
+                };
+                let Some(state) = self.repo_explorer.get_mut(&repo_key) else {
+                    return false;
+                };
+                if state.generation != generation {
+                    return false;
+                }
+                state.apply_image(&path, request, outcome)
+            }
+            Msg::DiffImage {
+                key,
+                request,
+                path,
+                result,
+            } => {
+                let Some(view) = self.diff_view.as_ref() else {
+                    return false;
+                };
+                if view.key != key
+                    || view.selected.as_deref() != Some(path.as_str())
+                    || view.image_request != request
+                {
+                    return false;
+                }
+                let side_paths = match (view.selected_change(), view.iteration.as_ref()) {
+                    (Some(change), Some(iteration)) => (
+                        crate::diff::file_content_request(change, iteration, FileSide::Base)
+                            .map(|(path, _)| path.to_string()),
+                        crate::diff::file_content_request(change, iteration, FileSide::Source)
+                            .map(|(path, _)| path.to_string()),
+                    ),
+                    _ => (None, None),
+                };
+                let (preview, error) = match result {
+                    Ok(sides) => {
+                        let cache = self.image_cache.as_ref();
+                        (
+                            Some(DiffImagePreview {
+                                path: path.clone(),
+                                base: decode_diff_image_side(cache, sides.base, side_paths.0),
+                                source: decode_diff_image_side(cache, sides.source, side_paths.1),
+                            }),
+                            None,
+                        )
+                    }
+                    Err(error) => (None, Some(error)),
+                };
+                let Some(view) = self.diff_view.as_mut() else {
+                    return false;
+                };
+                view.image_loading = false;
+                view.image = preview;
+                view.image_error = error;
                 true
             }
             Msg::RepoCommits {

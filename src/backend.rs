@@ -260,6 +260,33 @@ impl Backend {
             .repo_file_content(org_url, project, repository, path, reference, kind)
     }
 
+    /// One bounded raster image at a branch, tag or commit. GET-only.
+    pub fn repo_file_bytes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        reference: &str,
+        kind: RepoRefKind,
+    ) -> Result<crate::diff::ImageFetch, AzRestError> {
+        self.rest
+            .repo_file_bytes(org_url, project, repository, path, reference, kind)
+    }
+
+    /// The before/after image sides for one changed file. The provider reads at most two blobs.
+    pub fn pr_image_sides(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        change: &crate::diff::PrChange,
+        iteration: &crate::diff::PrIteration,
+    ) -> crate::diff::PrImageSides {
+        self.rest
+            .pr_image_sides(org_url, project, repository, change, iteration)
+    }
+
     pub fn run_detail(
         &self,
         org_url: &str,

@@ -729,6 +729,22 @@ pub struct RepoSearchTarget {
     pub project: String,
     pub repository: String,
 }
+/// A decoded raster preview for one selected repository file. The image is shared and only
+/// decodes once; `bytes` is the encoded size Azure DevOps returned, used for the meta line.
+#[derive(Clone, Debug)]
+pub struct RepoImage {
+    pub path: String,
+    pub image: rune::Image,
+    pub bytes: usize,
+}
+
+/// The outcome of one bounded image read, applied on the poll path.
+#[derive(Clone, Debug)]
+pub enum RepoImageOutcome {
+    Ready { image: rune::Image, bytes: usize },
+    Missing,
+    Error(String),
+}
 
 /// A bounded breadth-first walk that loads unopened folders for one search query. The plan is
 /// pure tree state: starting it and taking requests never performs I/O. The state layer turns
@@ -776,6 +792,16 @@ pub struct RepoExplorerState {
     /// File loads currently in flight.
     pub loading_files: HashSet<String>,
     pub file_errors: HashMap<String, String>,
+    /// The decoded raster preview for the selected image path, when one has been read. Text and
+    /// folders keep this empty, so switching between a text file and an image only keeps one.
+    pub image: Option<RepoImage>,
+    pub image_loading: bool,
+    pub image_error: Option<String>,
+    /// Bumped on every image request and every text selection, so late image replies are dropped.
+    pub image_request: u64,
+    /// The path whose image read is in flight, so a repeated selection of the same path does not
+    /// start a second worker.
+    pub image_requested_path: Option<String>,
     /// The inline ref picker is transient; it is not persisted.
     pub picker_open: bool,
     pub picker_filter: TextEdit,
@@ -816,6 +842,7 @@ impl RepoExplorerState {
         self.picker_filter = TextEdit::default();
         self.search = TextEdit::default();
         self.search_plan = RepoSearchPlan::default();
+        self.clear_image();
         self.find.reset();
     }
 
@@ -832,6 +859,7 @@ impl RepoExplorerState {
         self.file_errors.clear();
         self.tree_entries = 0;
         self.search_plan = RepoSearchPlan::default();
+        self.clear_image();
         self.find.reset();
     }
 
@@ -895,6 +923,70 @@ impl RepoExplorerState {
 
     pub fn is_loading_file(&self, path: &str) -> bool {
         self.loading_files.contains(&normalize_item_path(path))
+    }
+
+    /// The decoded image for `path`, if the current preview belongs to it.
+    pub fn image(&self, path: &str) -> Option<&RepoImage> {
+        self.image
+            .as_ref()
+            .filter(|image| image.path == normalize_item_path(path))
+    }
+
+    /// Start (or reuse) the raster preview for `path`. The returned generation travels with the
+    /// worker reply; a cached image and a request already in flight start no new read.
+    pub fn begin_image(&mut self, path: &str) -> Option<u64> {
+        let path = normalize_item_path(path);
+        if self.image.as_ref().is_some_and(|image| image.path == path) {
+            self.image_loading = false;
+            self.image_requested_path = None;
+            self.image_error = None;
+            return None;
+        }
+        if self.image_loading && self.image_requested_path.as_deref() == Some(path.as_str()) {
+            return None;
+        }
+        self.image_request = self.image_request.wrapping_add(1);
+        self.image = None;
+        self.image_error = None;
+        self.image_loading = true;
+        self.image_requested_path = Some(path);
+        Some(self.image_request)
+    }
+
+    /// Drop the image preview and invalidate in-flight reads. Selecting a text file or changing
+    /// the ref calls this so the explorer never shows a stale image next to another file.
+    pub fn clear_image(&mut self) {
+        self.image = None;
+        self.image_loading = false;
+        self.image_error = None;
+        self.image_requested_path = None;
+        self.image_request = self.image_request.wrapping_add(1);
+    }
+
+    /// Apply a decoded image result. A stale generation, a different selected path or a reply for
+    /// another image is dropped without touching the current preview.
+    pub fn apply_image(&mut self, path: &str, request: u64, outcome: RepoImageOutcome) -> bool {
+        let path = normalize_item_path(path);
+        if request != self.image_request || self.selected.as_deref() != Some(path.as_str()) {
+            return false;
+        }
+        self.image_loading = false;
+        self.image_requested_path = None;
+        match outcome {
+            RepoImageOutcome::Ready { image, bytes } => {
+                self.image = Some(RepoImage { path, image, bytes });
+                self.image_error = None;
+            }
+            RepoImageOutcome::Missing => {
+                self.image = None;
+                self.image_error = Some("This image is not available at the selected ref.".into());
+            }
+            RepoImageOutcome::Error(error) => {
+                self.image = None;
+                self.image_error = Some(error);
+            }
+        }
+        true
     }
 
     /// Toggle a folder and return whether it is now expanded.
@@ -1364,6 +1456,85 @@ mod tests {
         assert_eq!(RepoRefKind::Commit.version_type(), "commit");
         assert_eq!(RepoRefKind::Branch.version_type(), "branch");
         assert_eq!(RepoRefKind::Tag.version_type(), "tag");
+    }
+
+    #[test]
+    fn image_state_reuses_a_cached_preview_and_drops_stale_replies() {
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let bytes = crate::fixtures::fixture_image_bytes(crate::fixtures::FIXTURE_IMAGE_TINY_B64);
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.selected = Some("/assets/logo.png".into());
+        let request = explorer.begin_image("/assets/logo.png").expect("request");
+        assert!(explorer.image_loading);
+
+        let image = cache.load(bytes);
+        assert_eq!(image.wait(), Ok([2, 2]));
+        assert!(explorer.apply_image(
+            "/assets/logo.png",
+            request,
+            RepoImageOutcome::Ready { image, bytes: 78 },
+        ));
+        assert!(!explorer.image_loading);
+        assert_eq!(
+            explorer.image("/assets/logo.png").map(|image| image.bytes),
+            Some(78)
+        );
+        assert!(
+            explorer.begin_image("/assets/logo.png").is_none(),
+            "a cached image starts no new read"
+        );
+
+        explorer.selected = Some("/assets/other.png".into());
+        let next = explorer
+            .begin_image("/assets/other.png")
+            .expect("next request");
+        assert_ne!(next, request);
+        assert!(
+            !explorer.apply_image(
+                "/assets/logo.png",
+                request,
+                RepoImageOutcome::Ready {
+                    image: cache.load(crate::fixtures::fixture_image_bytes(
+                        crate::fixtures::FIXTURE_IMAGE_TINY_B64
+                    )),
+                    bytes: 78,
+                },
+            ),
+            "a reply for the previous selection is dropped"
+        );
+        assert!(explorer.image.is_none());
+        assert!(explorer.image_loading);
+    }
+
+    #[test]
+    fn image_state_clears_on_refresh_and_text_selection() {
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.selected = Some("/assets/logo.png".into());
+        let request = explorer.begin_image("/assets/logo.png").expect("request");
+        explorer.apply_image(
+            "/assets/logo.png",
+            request,
+            RepoImageOutcome::Ready {
+                image: cache.load(crate::fixtures::fixture_image_bytes(
+                    crate::fixtures::FIXTURE_IMAGE_TINY_B64,
+                )),
+                bytes: 78,
+            },
+        );
+        assert!(explorer.image.is_some());
+        explorer.clear_image();
+        assert!(explorer.image.is_none());
+        assert!(explorer.image_error.is_none());
+        assert!(
+            explorer.begin_image("/assets/logo.png").is_some(),
+            "clearing invalidates the cached image"
+        );
+
+        explorer.refresh();
+        assert!(explorer.image.is_none());
+        assert!(!explorer.image_loading);
+        assert!(explorer.image_requested_path.is_none());
     }
 
     #[test]

@@ -16,7 +16,8 @@ use crate::diff::{
 };
 use crate::explorer::{
     BranchStats, RepoBranchesState, RepoBranchesTab, RepoCommit, RepoCommitChange,
-    RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind, RepoTreeEntry, RepoTreePage,
+    RepoCommitsState, RepoExplorerState, RepoImage, RepoRef, RepoRefKind, RepoTreeEntry,
+    RepoTreePage,
 };
 use crate::jira::{JiraIssue, JiraProjectMetadata};
 use crate::model::RepoTag;
@@ -30,12 +31,12 @@ use crate::release_tracker::{
     ReleaseJiraReference, ReleaseManifest, ReleasePullRequest,
 };
 use crate::state::{
-    AdoLinkForm, BranchState, CommentComposer, DashboardChecks, DiffContentMode, DiffLayout,
-    DiffListMode, DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments,
-    PrCommitsState, PrDetail, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
-    ReleaseJiraGapState, ReleaseListState, RepoMode, RepoOverviewState, RepoTagState, RunLog,
-    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
-    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    AdoLinkForm, BranchState, CommentComposer, DashboardChecks, DiffContentMode, DiffImagePreview,
+    DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode, DiffStats, DiffView, MergeForm,
+    OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrTab, PrUpdatesState,
+    PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoMode, RepoOverviewState,
+    RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State,
+    SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
 };
 use crate::updater;
 
@@ -1835,6 +1836,22 @@ pub fn repository_overview_error(s: &mut State) {
 
 /// A repository with a loaded read-only file tree, an expanded API folder and a selected C#
 /// file. The state is populated directly so rendering never has to call Azure DevOps.
+/// Deterministic PNG fixtures. The bytes are generated once and embedded so scenes need no
+/// external files or network. `repository-image` and `diff-viewer-image` share them.
+pub(crate) const FIXTURE_IMAGE_BASE_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAYAAABOzvzpAAAL4ElEQVR42hXQUQYqCAAAwHeSxxIRERERERERERERERERERERERERERGRjYiIiIiIiIjoMLvTx1xg/vwt/fvfPwQIEiJMhCgx4iRIkiJNhiw58hQoUqJMhSo16jRo0qJNhy49+gwYMmLMhCkz5ixYsmLNhi079hw4cuLMhSs37jx48uLNhy9//pYFECBIiDARosSIkyBJijQZsuTIU6BIiTIVqtSo06BJizYduvToM2DIiDETpsyYs2DJijUbtuzYc+DIiTMXrty48+DJizcfvuVfQEUAAYKECBMhSow4CZKkSJMhS448BYqUKFOhSo06DZq0aNOhS48+A4aMGDNhyow5C5asWLNhy449B46cOHPhyo07D568ePPhW/kFVAUQIEiIMBGixIiTIEmKNBmy5MhToEiJMhWq1KjToEmLNh269OgzYMiIMROmzJizYMmKNRu27Nhz4MiJMxeu3Ljz4MmLNx++1V9ATQABgoQIEyFKjDgJkqRIkyFLjjwFipQoU6FKjToNmrRo06FLjz4DhowYM2HKjDkLlqxYs2HLjj0Hjpw4c+HKjTsPnrx48+Fb+wXUBRAgSIgwEaLEiJMgSYo0GbLkyFOgSIkyFarUqNOgSYs2Hbr06DNgyIgxE6bMmLNgyYo1G7bs2HPgyIkzF67cuPPgyYs3H771X0BDAAGChAgTIUqMOAmSpEiTIUuOPAWKlChToUqNOg2atGjToUuPPgOGjBgzYcqMOQuWrFizYcuOPQeOnDhz4cqNOw+evHjz4dv4BTQFECBIiDARosSIkyBJijQZsuTIU6BIiTIVqtSo06BJizYduvToM2DIiDETpsyYs2DJijUbtuzYc+DIiTMXrty48+DJizcfvs1fQEsAAYKECBMhSow4CZKkSJMhS448BYqUKFOhSo06DZq0aNOhS48+A4aMGDNhyow5C5asWLNhy449B46cOHPhyo07D568ePPh2/oFtAUQIEiIMBGixIiTIEmKNBmy5MhToEiJMhWq1KjToEmLNh269OgzYMiIMROmzJizYMmKNRu27Nhz4MiJMxeu3Ljz4MmLNx++7V9ARwABgoQIEyFKjDgJkqRIkyFLjjwFipQoU6FKjToNmrRo06FLjz4DhowYM2HKjDkLlqxYs2HLjj0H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";
+pub(crate) const FIXTURE_IMAGE_SOURCE_B64: &str = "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";
+/// A 2×2 PNG used by unit and UI tests; production fixtures use the larger pair above.
+#[cfg(test)]
+pub(crate) const FIXTURE_IMAGE_TINY_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFUlEQVR42mP4z2DznwGE//8HETb/AUjJCOnJEx7YAAAAAElFTkSuQmCC";
+
+/// Decode one embedded PNG fixture. Panics only if the checked-in constant is corrupted.
+pub(crate) fn fixture_image_bytes(encoded: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("embedded PNG fixture")
+}
+
 pub fn repository_files(s: &mut State) {
     repositories(s);
     s.repo_mode = RepoMode::Files;
@@ -1850,11 +1867,22 @@ pub fn repository_files(s: &mut State) {
         RepoTreePage {
             entries: vec![
                 tree_entry("/.github", true, None),
+                tree_entry("/assets", true, None),
                 tree_entry("/docs", true, None),
                 tree_entry("/src", true, None),
                 tree_entry("/README.md", false, Some(2_148)),
                 tree_entry("/azure-pipelines.yml", false, Some(1_284)),
                 tree_entry("/Catalog.sln", false, Some(3_902)),
+            ],
+            truncated: false,
+        },
+    );
+    explorer.apply_tree_page(
+        "/assets",
+        RepoTreePage {
+            entries: vec![
+                tree_entry("/assets/catalog-logo.png", false, Some(3_097)),
+                tree_entry("/assets/storefront-hero.webp", false, Some(18_420)),
             ],
             truncated: false,
         },
@@ -1944,6 +1972,33 @@ pub fn repository_files(s: &mut State) {
 /// Repository detail with the explicit New pull request form filled from cached branches.
 /// The Catalog repository's commit history with a selected commit and its changed files. The
 /// state is populated directly so rendering never has to call Azure DevOps.
+/// Repository Files mode with a decoded raster image selected. The image is placed directly so a
+/// headless render never starts a worker; tests wait on the shared handle to settle the decode.
+pub fn repository_image(s: &mut State) {
+    repository_files(s);
+    s.repo_mode = RepoMode::Files;
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let path = "/assets/catalog-logo.png".to_string();
+    let bytes = fixture_image_bytes(FIXTURE_IMAGE_BASE_B64);
+    let image = s.load_image_bytes(bytes.clone());
+    let Some(explorer) = s.repo_explorer.get_mut(&repo.key()) else {
+        return;
+    };
+    explorer.expanded.insert("/assets".into());
+    explorer.selected = Some(path.clone());
+    explorer.image_loading = false;
+    explorer.image_error = None;
+    explorer.image_request = explorer.image_request.wrapping_add(1);
+    explorer.image_requested_path = None;
+    explorer.image = image.map(|image| RepoImage {
+        path,
+        image,
+        bytes: bytes.len(),
+    });
+}
+
 pub fn repository_commits(s: &mut State) {
     repositories(s);
     s.repo_mode = RepoMode::Commits;
@@ -3485,6 +3540,64 @@ pub fn diff_viewer(s: &mut State) {
         ..DiffView::default()
     });
     s.pr_tab = crate::state::PrTab::Diff;
+}
+
+/// Diff viewer with a changed raster image selected, showing its decoded before/after sides.
+/// Like [`repository_image`], the images are placed directly so rendering never fetches.
+pub fn diff_viewer_image(s: &mut State) {
+    diff_viewer(s);
+    let base_bytes = fixture_image_bytes(FIXTURE_IMAGE_BASE_B64);
+    let source_bytes = fixture_image_bytes(FIXTURE_IMAGE_SOURCE_B64);
+    let base_image = s.load_image_bytes(base_bytes.clone());
+    let source_image = s.load_image_bytes(source_bytes.clone());
+    let path = "/assets/catalog-logo.png".to_string();
+    let Some(view) = s.diff_view.as_mut() else {
+        return;
+    };
+    let change = PrChange {
+        path: path.clone(),
+        change_type: "edit".into(),
+        is_binary: Some(true),
+        ..PrChange::default()
+    };
+    if !view.files.iter().any(|file| file.path == path) {
+        view.files.push(change.clone());
+        view.all_files.push(change);
+    }
+    view.selected = Some(path.clone());
+    view.reveal_path(&path);
+    view.selected_line = None;
+    view.composer = None;
+    view.find.reset();
+    view.file = None;
+    view.file_loading = false;
+    view.file_error = None;
+    view.content_mode = DiffContentMode::Diff;
+    view.files_open = false;
+    view.image_loading = false;
+    view.image_error = None;
+    view.image_request = view.image_request.wrapping_add(1);
+    view.image = Some(DiffImagePreview {
+        path: path.clone(),
+        base: DiffImageSide {
+            path: Some(path.clone()),
+            state: base_image.map_or(DiffImageSideState::Missing, |image| {
+                DiffImageSideState::Ready {
+                    image,
+                    bytes: base_bytes.len(),
+                }
+            }),
+        },
+        source: DiffImageSide {
+            path: Some(path),
+            state: source_image.map_or(DiffImageSideState::Missing, |image| {
+                DiffImageSideState::Ready {
+                    image,
+                    bytes: source_bytes.len(),
+                }
+            }),
+        },
+    });
 }
 
 /// Compact diff layout with the changed-file drawer open, used for screenshots and the

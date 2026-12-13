@@ -58,6 +58,7 @@ fn main() {
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
+            ("repository-image", fixtures::repository_image),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -112,6 +113,7 @@ fn main() {
             ("settings-links-confirm", fixtures::settings_links_confirm),
             ("settings-links-enabled", fixtures::settings_links_enabled),
             ("diff-viewer", fixtures::diff_viewer),
+            ("diff-viewer-image", fixtures::diff_viewer_image),
             ("diff-viewer-light", fixtures::diff_viewer_light),
             ("diff-viewer-files", fixtures::diff_viewer_files),
             ("diff-viewer-file", fixtures::diff_viewer_file),
@@ -599,6 +601,133 @@ mod tests {
                 "syntax-highlighted preview at {size:?}"
             );
         }
+    }
+
+    #[test]
+    fn repository_image_preview_renders_at_both_window_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_image, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let image = runtime
+                .state
+                .repo_explorer(&repo)
+                .and_then(|explorer| explorer.image("/assets/catalog-logo.png"))
+                .map(|image| image.image.clone())
+                .expect("fixture image");
+            assert_eq!(image.wait(), Ok([64, 40]), "image decodes at {size:?}");
+
+            // The first frame may show the calm decoding state. A frame after the decode must
+            // paint the image; rendering never waits on the worker.
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("repo-explorer-image-preview").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-image-frame").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.find("repo-explorer-image").is_some(), "{size:?}");
+            assert_eq!(
+                element_role(&runtime, "repo-explorer-image"),
+                Some("img"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_label(&runtime, "repo-explorer-image").as_deref(),
+                Some("catalog-logo.png"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-preview-text").is_none(),
+                "the text preview is replaced at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-image-error").is_none(),
+                "{size:?}"
+            );
+
+            // The bounded frame and the letterboxed image stay inside the window.
+            for key in ["repo-explorer-image-frame", "repo-explorer-image"] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[2] > 0.0 && rect[3] > 0.0,
+                    "{key} at {size:?}: {rect:?}"
+                );
+                assert!(
+                    rect[0] >= -0.5
+                        && rect[1] >= -0.5
+                        && rect[0] + rect[2] <= size.0 + 0.5
+                        && rect[1] + rect[3] <= size.1 + 0.5,
+                    "{key} overflows {size:?}: {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_image_selection_never_fetches_during_render() {
+        let mut state = State::init();
+        fixtures::repository_image(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        {
+            let explorer = state.repo_explorer.get_mut(&repo.key()).expect("explorer");
+            explorer.image = None;
+            explorer.image_loading = false;
+            explorer.image_error = None;
+        }
+        let runtime = render_state(state, (1360.0, 860.0));
+        let explorer = runtime
+            .state
+            .repo_explorer(&repo)
+            .expect("fixture explorer");
+        assert!(explorer.image.is_none(), "render must not decode an image");
+        assert!(
+            !explorer.image_loading,
+            "render must not start an image read"
+        );
+        assert!(runtime.find("repo-explorer-image-empty").is_some());
+    }
+
+    #[test]
+    fn repository_image_stale_reply_is_ignored() {
+        let mut state = State::init();
+        fixtures::repository_image(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let (generation, request) = {
+            let explorer = state.repo_explorer.get_mut(&repo.key()).expect("explorer");
+            explorer.image = None;
+            explorer.image_loading = true;
+            explorer.image_request += 1;
+            explorer.image_requested_path = Some("/assets/catalog-logo.png".into());
+            (explorer.generation, explorer.image_request)
+        };
+        let bytes = crate::fixtures::fixture_image_bytes(crate::fixtures::FIXTURE_IMAGE_TINY_B64);
+        assert!(!state.apply(crate::state::Msg::RepoExplorerImage {
+            repo_key: repo.key(),
+            generation,
+            request: request.wrapping_sub(1),
+            path: "/assets/catalog-logo.png".into(),
+            result: Ok(crate::diff::ImageFetch::Bytes(crate::diff::ImageBytes {
+                bytes,
+                content_type: Some("image/png".into()),
+            })),
+        }));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert!(explorer.image.is_none(), "a stale reply never paints");
+        assert!(explorer.image_loading, "the current read is still pending");
+    }
+
+    #[test]
+    fn image_selection_leaves_text_and_binary_previews_unchanged() {
+        let files = render(fixtures::repository_files);
+        assert!(files.find("repo-explorer-preview-text").is_some());
+        assert!(files.find("repo-explorer-image-preview").is_none());
+
+        let diff = render(fixtures::diff_viewer);
+        assert!(diff.find("diff-content-diff").is_some());
+        assert!(diff.find("diff-image-body").is_none());
+        assert!(diff.find("diff-image-badge").is_none());
     }
 
     #[test]
@@ -1494,6 +1623,7 @@ mod tests {
             ),
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
+            ("repository-image", fixtures::repository_image),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -1548,6 +1678,7 @@ mod tests {
             ("settings-links-confirm", fixtures::settings_links_confirm),
             ("settings-links-enabled", fixtures::settings_links_enabled),
             ("diff-viewer", fixtures::diff_viewer),
+            ("diff-viewer-image", fixtures::diff_viewer_image),
             ("diff-viewer-light", fixtures::diff_viewer_light),
             ("diff-viewer-files", fixtures::diff_viewer_files),
             ("diff-viewer-file", fixtures::diff_viewer_file),
@@ -2769,6 +2900,14 @@ mod tests {
             .into_iter()
             .find(|element| element.key.as_deref() == Some(key))
             .and_then(|element| element.label)
+    }
+
+    fn element_role(runtime: &Runtime<State>, key: &str) -> Option<&'static str> {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.role)
     }
 
     fn element_opacity(runtime: &Runtime<State>, key: &str) -> Option<f32> {
@@ -4693,6 +4832,165 @@ mod tests {
         landing.frame(1.0 / 60.0);
         assert!(landing.find("screen-repositories").is_some());
         assert!(landing.find("search").is_none());
+    }
+
+    #[test]
+    fn diff_image_viewer_compares_before_and_after_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_image, size);
+            let preview = runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.image.as_ref())
+                .cloned()
+                .expect("fixture image preview");
+            assert_eq!(
+                preview.base.ready().expect("base image").wait(),
+                Ok([64, 40])
+            );
+            assert_eq!(
+                preview.source.ready().expect("source image").wait(),
+                Ok([64, 40])
+            );
+            runtime.frame(1.0 / 60.0);
+
+            assert!(runtime.find("diff-image-body").is_some(), "{size:?}");
+            for key in [
+                "diff-image-base",
+                "diff-image-source",
+                "diff-image-base-frame",
+                "diff-image-source-frame",
+                "diff-image-base-image",
+                "diff-image-source-image",
+            ] {
+                assert!(runtime.find(key).is_some(), "{key} at {size:?}");
+            }
+            assert_eq!(
+                element_role(&runtime, "diff-image-base-image"),
+                Some("img"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_role(&runtime, "diff-image-source-image"),
+                Some("img"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_label(&runtime, "diff-image-base-image").as_deref(),
+                Some("catalog-logo.png"),
+                "{size:?}"
+            );
+
+            // The image body replaces the text diff controls and never shows a thread filter for
+            // a raster change.
+            assert!(runtime.find("diff-image-badge").is_some(), "{size:?}");
+            assert!(runtime.find("diff-layout-unified").is_none(), "{size:?}");
+            assert!(runtime.find("diff-content-diff").is_none(), "{size:?}");
+            assert!(
+                keyed_prefix_elements(&runtime, "diff-thread-filter-").is_empty(),
+                "{size:?}"
+            );
+            assert!(runtime.find("diff-image-loading").is_none(), "{size:?}");
+
+            let base = keyed_rect(&runtime, "diff-image-base");
+            let source = keyed_rect(&runtime, "diff-image-source");
+            if size.0 >= 1180.0 {
+                assert!(
+                    (base[1] - source[1]).abs() < 2.0,
+                    "wide sides share a row: {base:?} {source:?}"
+                );
+                assert!(
+                    base[0] + base[2] <= source[0] + 0.5,
+                    "before is left of after: {base:?} {source:?}"
+                );
+            } else {
+                assert!(
+                    base[1] < source[1],
+                    "compact sides stack: {base:?} {source:?}"
+                );
+            }
+            for key in ["diff-image-base", "diff-image-source"] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= -0.5
+                        && rect[1] >= -0.5
+                        && rect[0] + rect[2] <= size.0 + 0.5
+                        && rect[1] + rect[3] <= size.1 + 0.5,
+                    "{key} overflows {size:?}: {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_image_added_and_deleted_files_show_one_side() {
+        for change_type in ["add", "delete"] {
+            let mut state = State::init();
+            fixtures::diff_viewer_image(&mut state);
+            {
+                let view = state.diff_view.as_mut().expect("diff view");
+                let change = view
+                    .files
+                    .iter_mut()
+                    .find(|change| change.path == "/assets/catalog-logo.png")
+                    .expect("image change");
+                change.change_type = change_type.into();
+                let preview = view.image.as_mut().expect("image preview");
+                if change_type == "add" {
+                    preview.base = crate::state::DiffImageSide::default();
+                } else {
+                    preview.source = crate::state::DiffImageSide::default();
+                }
+            }
+            let runtime = render_state(state, (1360.0, 860.0));
+            if change_type == "add" {
+                assert!(runtime.find("diff-image-base-absent").is_some());
+                assert!(runtime.find("diff-image-source-image").is_some());
+            } else {
+                assert!(runtime.find("diff-image-source-absent").is_some());
+                assert!(runtime.find("diff-image-base-image").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn diff_image_loading_state_renders_without_fetching() {
+        let mut state = State::init();
+        fixtures::diff_viewer_image(&mut state);
+        {
+            let view = state.diff_view.as_mut().expect("diff view");
+            view.image = None;
+            view.image_loading = false;
+            view.image_error = None;
+        }
+        let runtime = render_state(state, (1360.0, 860.0));
+        let view = runtime.state.diff_view.as_ref().expect("diff view");
+        assert!(view.image.is_none(), "render must not decode an image");
+        assert!(!view.image_loading, "render must not start an image read");
+        assert!(runtime.find("diff-image-empty").is_some());
+    }
+
+    #[test]
+    fn diff_image_stale_reply_is_ignored() {
+        let mut state = State::init();
+        fixtures::diff_viewer_image(&mut state);
+        let (key, request) = {
+            let view = state.diff_view.as_mut().expect("diff view");
+            view.image = None;
+            view.image_loading = true;
+            view.image_request += 1;
+            (view.key.clone(), view.image_request)
+        };
+        assert!(!state.apply(crate::state::Msg::DiffImage {
+            key,
+            request: request.wrapping_sub(1),
+            path: "/assets/catalog-logo.png".into(),
+            result: Ok(crate::diff::PrImageSides::default()),
+        }));
+        let view = state.diff_view.as_ref().expect("diff view");
+        assert!(view.image.is_none(), "a stale reply never paints");
+        assert!(view.image_loading, "the current read is still pending");
     }
 
     #[test]

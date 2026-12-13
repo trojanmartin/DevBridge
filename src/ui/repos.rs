@@ -1,6 +1,6 @@
 //! Unified repository explorer with favourites and a detail pane.
 
-use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown,
     MarkdownStyle, ScrollBar, Spinner, TextInput,
@@ -1396,6 +1396,7 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
 
     let entry = explorer.entry(selected);
     let is_folder = entry.is_some_and(|entry| entry.is_folder);
+    let is_image = !is_folder && diff::is_image_path(selected);
     let find_hits = explorer.find_hits();
     let mut header = row()
         .w_full()
@@ -1414,12 +1415,39 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
                 .help(selected.to_string()),
         );
     if !is_folder {
-        header = header.child(file_badge(k, selected));
+        header = header.child(if is_image {
+            diff::image_format_label(selected)
+                .map(|label| badge(k, label, Tone::Info))
+                .unwrap_or_else(|| file_badge(k, selected))
+        } else {
+            file_badge(k, selected)
+        });
     }
     let content = explorer.content(selected);
     let size = entry.and_then(|entry| entry.size);
     let mut meta = row().gap(8.0).center_y();
-    if let Some(content) = content {
+    if is_image {
+        if let Some(image) = explorer.image(selected) {
+            if let Some([width, height]) = image.image.size() {
+                meta = meta.child(
+                    text(format!("{width}×{height}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                );
+            }
+            meta = meta.child(
+                text(diff::human_size(image.bytes))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            );
+        } else if let Some(size) = size {
+            meta = meta.child(
+                text(diff::human_size(size as usize))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            );
+        }
+    } else if let Some(content) = content {
         meta = meta.child(explorer_file_meta(k, content, size));
     } else if let Some(size) = size {
         meta = meta.child(
@@ -1451,14 +1479,7 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
                 .on_press({
                     let repo = repo.clone();
                     let path = selected.to_string();
-                    move |s: &mut State| {
-                        if let Some(explorer) = s.repo_explorer.get_mut(&repo.key()) {
-                            explorer.files.remove(&path);
-                            explorer.file_errors.remove(&path);
-                            explorer.loading_files.remove(&path);
-                        }
-                        s.select_repo_explorer_file(&repo, &path);
-                    }
+                    move |s: &mut State| s.reload_repo_explorer_file(&repo, &path)
                 })
                 .build(k)
                 .key("repo-explorer-file-refresh"),
@@ -1471,6 +1492,23 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
             "Folder selected",
             "Choose a file below it to preview its contents.",
         )
+    } else if is_image {
+        if explorer.image_loading {
+            loading_state(k, "Loading image…").key("repo-explorer-image-loading")
+        } else if let Some(error) = &explorer.image_error {
+            banner(k, Tone::Danger, "Could not load this image", error, None)
+                .padding(14.0)
+                .key("repo-explorer-image-error")
+        } else if let Some(image) = explorer.image(selected) {
+            explorer_image_body(k, selected, image)
+        } else {
+            compact_notice(
+                k,
+                "Image not loaded",
+                "Select this file again to load its bounded preview.",
+            )
+            .key("repo-explorer-image-empty")
+        }
     } else if explorer.is_loading_file(selected) {
         loading_state(k, "Loading file…").key("repo-explorer-file-loading")
     } else if let Some(error) = explorer.file_error(selected) {
@@ -1503,6 +1541,72 @@ fn explorer_preview(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
         .child(header)
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+}
+
+/// A centred, bounded raster preview. The dark elevated surface keeps transparent pixels legible
+/// without a checkerboard, and `SurfaceFit::Fit` letterboxes the image inside the frame so it can
+/// never overflow the window at 1040x680. Decoding stays on Rune's worker: a pending handle shows
+/// a calm spinner and a failed handle shows the decode error.
+fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) -> El {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut frame = el()
+        .key("repo-explorer-image-frame")
+        .w_full()
+        .h_full()
+        .max_w(880.0)
+        .max_h(620.0)
+        .padding(10.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted);
+    if let Some([width, height]) = image.image.size() {
+        let description = format!(
+            "{name} · {width}×{height} · {}",
+            diff::human_size(image.bytes)
+        );
+        frame = frame.child(
+            el().key("repo-explorer-image")
+                .w_full()
+                .h_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .pixels_fit(image.image.pixels(), SurfaceFit::Fit)
+                .role("img")
+                .label(name.to_string())
+                .description(description),
+        );
+    } else if let Some(error) = image.image.error() {
+        frame = frame.child(
+            banner(
+                k,
+                Tone::Danger,
+                "Could not decode this image",
+                &error.to_string(),
+                None,
+            )
+            .key("repo-explorer-image-decode-error"),
+        );
+    } else {
+        frame = frame.child(
+            row()
+                .key("repo-explorer-image-decoding")
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Decoding image…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    col()
+        .key("repo-explorer-image-preview")
+        .w_full()
+        .h_full()
+        .padding(16.0)
+        .center()
+        .child(frame)
 }
 
 fn explorer_file_meta(k: &Kit, content: &FileContent, size: Option<u64>) -> El {

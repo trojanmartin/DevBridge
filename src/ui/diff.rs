@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use rune::{Color, El, ScrollSpec, col, el, icon, rich, row, text};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, icon, rich, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Select,
     SelectAppearance, Spinner, TextArea, TextInput,
@@ -38,8 +38,8 @@ use crate::find::{FindAnchor, FindHit, FindHits};
 use crate::icons;
 use crate::model::relative_time;
 use crate::state::{
-    CommentSurface, DiffContentMode, DiffLayout, DiffLineSelection, DiffListMode, DiffView,
-    MentionSurface, State,
+    CommentSurface, DiffContentMode, DiffImageSide, DiffImageSideState, DiffLayout,
+    DiffLineSelection, DiffListMode, DiffView, MentionSurface, State,
 };
 
 /// Inline thread cards are capped per file; a heavily reviewed file offers "Show all" instead of
@@ -107,6 +107,18 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
 /// second row so it stays legible and right-aligned at the 1040x680 minimum. `change` is `None`
 /// for source previews, which have no diff sides.
 fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
+    if change.is_some_and(|change| crate::diff::is_image_path(&change.path)) {
+        return row()
+            .key("diff-view-controls")
+            .gap(8.0)
+            .center_y()
+            .child(badge(k, "Image", Tone::Info).key("diff-image-badge"))
+            .child(
+                text("Before / after")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            );
+    }
     row()
         .key("diff-view-controls")
         .gap(8.0)
@@ -1114,6 +1126,10 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
 
     panel = panel.child(file_header(k, view, change, compact, &find_hits));
 
+    if crate::diff::is_image_path(&change.path) {
+        return panel.child(image_diff_body(k, view, change, compact));
+    }
+
     if view.content_mode == DiffContentMode::File {
         return panel.child(whole_file_body(k, view, change, &path, compact, &find_hits));
     }
@@ -1276,6 +1292,250 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool) -> El {
     panel.child(body)
 }
 
+/// The PR image comparison. The old side is read at the iteration's target commit (using the
+/// original path for renames) and the new side at its source commit. Wide windows compare
+/// side-by-side; compact windows stack the same two bounded panes. Added and deleted files keep
+/// the missing side visible with a one-sided label instead of hiding the comparison.
+fn image_diff_body(k: &Kit, view: &DiffView, change: &PrChange, compact: bool) -> El {
+    let path = change.display_path();
+    if view.image_loading {
+        return loading_state(k, "Loading image…")
+            .padding(18.0)
+            .key("diff-image-loading");
+    }
+    if let Some(error) = &view.image_error {
+        return col()
+            .key("diff-image-error-state")
+            .w_full()
+            .gap(10.0)
+            .padding(18.0)
+            .child(
+                banner(k, Tone::Danger, "Could not load this image", error, None)
+                    .key("diff-image-error"),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.reload_diff_image())
+                    .build(k)
+                    .key("diff-image-retry"),
+            );
+    }
+    let Some(preview) = view
+        .image
+        .as_ref()
+        .filter(|preview| preview.path == change.path)
+    else {
+        return empty_state(
+            k,
+            &icons::WARNING,
+            "Image not loaded",
+            "Select this file again to read its before and after sides.",
+            None,
+        )
+        .key("diff-image-empty");
+    };
+    let base = diff_image_side_panel(k, view, change, FileSide::Base, &preview.base);
+    let source = diff_image_side_panel(k, view, change, FileSide::Source, &preview.source);
+    let body = if compact {
+        col().w_full().grow(1.0).min_h(0.0).gap(8.0)
+    } else {
+        row().w_full().grow(1.0).min_h(0.0).gap(12.0)
+    };
+    col()
+        .key("diff-image-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(12.0)
+        .child(body.child(base).child(source))
+        .description(format!("Image comparison for {path}"))
+}
+
+fn diff_image_side_panel(
+    k: &Kit,
+    view: &DiffView,
+    change: &PrChange,
+    side: FileSide,
+    preview: &DiffImageSide,
+) -> El {
+    let key = format!("diff-image-{}", side.action_key());
+    let title = if side == FileSide::Base {
+        "Before"
+    } else {
+        "After"
+    };
+    let one_sided = match side {
+        FileSide::Base if change.added() => {
+            Some(("Added", "This file is new; there is no previous version."))
+        }
+        FileSide::Source if change.deleted() => {
+            Some(("Deleted", "This file was removed; there is no new version."))
+        }
+        _ => None,
+    };
+    let commit = view
+        .iteration
+        .as_ref()
+        .map(|iteration| iteration.commit_for(side))
+        .unwrap_or_default();
+    let short_commit = short_commit(commit);
+    let mut header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted));
+    if let Some((label, _)) = one_sided {
+        header = header.child(badge(
+            k,
+            label,
+            if label == "Added" {
+                Tone::Success
+            } else {
+                Tone::Danger
+            },
+        ));
+    }
+    if !short_commit.is_empty() {
+        header = header.child(
+            text(short_commit.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    header = header.child(el().grow(1.0));
+    if let Some(bytes) = preview.bytes() {
+        if let Some(image) = preview.ready()
+            && let Some([width, height]) = image.size()
+        {
+            header = header.child(
+                text(format!("{width}×{height}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        }
+        header = header.child(
+            text(crate::diff::human_size(bytes))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    let mut frame = el()
+        .key(format!("{key}-frame"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .max_h(520.0)
+        .padding(10.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted);
+    match &preview.state {
+        DiffImageSideState::Absent => {
+            let reason_text = one_sided
+                .map_or("This side does not exist for the change.", |(_, reason)| {
+                    reason
+                });
+            frame = frame.child(
+                col()
+                    .key(format!("{key}-absent"))
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .child(
+                        text(reason_text.to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        DiffImageSideState::Missing => {
+            frame = frame.child(
+                col()
+                    .key(format!("{key}-missing"))
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .child(
+                        text("Image not available at this commit".to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        DiffImageSideState::Unavailable(error) => {
+            frame = frame.child(
+                banner(k, Tone::Danger, "Could not load this side", error, None)
+                    .key(format!("{key}-error")),
+            );
+        }
+        DiffImageSideState::Ready { image, .. } => {
+            if let Some([width, height]) = image.size() {
+                let name = preview
+                    .path
+                    .as_deref()
+                    .unwrap_or_else(|| change.display_path())
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("image");
+                let description = format!(
+                    "{name} · {width}×{height} · {}",
+                    preview
+                        .bytes()
+                        .map(crate::diff::human_size)
+                        .unwrap_or_else(|| "image".to_string())
+                );
+                frame = frame.child(
+                    el().key(format!("{key}-image"))
+                        .w_full()
+                        .h_full()
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                        .role("img")
+                        .label(name.to_string())
+                        .description(description),
+                );
+            } else if let Some(error) = image.error() {
+                frame = frame.child(
+                    banner(
+                        k,
+                        Tone::Danger,
+                        "Could not decode this image",
+                        &error.to_string(),
+                        None,
+                    )
+                    .key(format!("{key}-decode-error")),
+                );
+            } else {
+                frame = frame.child(
+                    row()
+                        .key(format!("{key}-decoding"))
+                        .gap(8.0)
+                        .center_y()
+                        .child(Spinner::new().size(12.0).build(k))
+                        .child(
+                            text("Decoding image…")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        ),
+                );
+            }
+        }
+    }
+    col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(header)
+        .child(frame)
+}
+
 /// The slim added/removed map drawn inside the code scroll bar's strip. Positions come from the
 /// already loaded diff rows and the file's full line range, so this adds no fetch and no work
 /// outside render. The rail is not a pointer target: presses and wheels fall through to the
@@ -1360,6 +1620,7 @@ fn file_header(
 ) -> El {
     let can_prev = view.diff_file_step_enabled(-1);
     let can_next = view.diff_file_step_enabled(1);
+    let is_image = crate::diff::is_image_path(&change.path);
     let mut header = row()
         .key("diff-file-header")
         .w_full()
@@ -1441,7 +1702,7 @@ fn file_header(
                 .build(k)
                 .key("diff-comments-toggle"),
         );
-    if !view.comments_hidden {
+    if !view.comments_hidden && !is_image {
         let path = change.display_path();
         let counts = crate::comments::thread_filter_counts(
             view.file_threads(path).iter(),
