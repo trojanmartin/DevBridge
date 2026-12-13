@@ -1145,6 +1145,7 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
         "v",
         "View selected pull request changes, or mark the open diff file viewed (no field)",
     ),
+    ("n", "Next unreviewed diff file (no field)"),
 ];
 
 static PALETTE: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+k").expect("valid chord"));
@@ -1509,6 +1510,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && text.eq_ignore_ascii_case("v")
             && s.toggle_selected_diff_viewed()
         {
+            return true;
+        }
+        if ev.mods == rune::Mods::default()
+            && let rune::Key::Text(text) = &ev.key
+            && text.eq_ignore_ascii_case("n")
+        {
+            s.select_next_unreviewed_diff_file();
             return true;
         }
     }

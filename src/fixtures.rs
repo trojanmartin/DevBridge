@@ -3657,6 +3657,7 @@ pub fn diff_viewer(s: &mut State) {
         viewed: viewed_fixture_files(),
         show_all_inline_threads: false,
         files_open: false,
+        auto_advance: true,
         source_user_collapsed: std::collections::HashSet::new(),
         source_auto_expanded: 0,
         source_auto_stopped: false,
@@ -3730,6 +3731,30 @@ pub fn diff_viewer_files(s: &mut State) {
     diff_viewer(s);
     if let Some(view) = &mut s.diff_view {
         view.files_open = true;
+    }
+}
+
+/// Every changed file marked viewed, so the next-unreviewed action is disabled and the header
+/// shows the finished review state without any extra request.
+pub fn diff_viewer_all_viewed(s: &mut State) {
+    diff_viewer(s);
+    s.mark_all_diff_viewed();
+    if let Some(view) = &mut s.diff_view {
+        view.files_open = true;
+    }
+}
+
+/// The hide-viewed filter on with the selected file itself viewed. The detail stays open while
+/// the tree omits viewed rows and shows the selected-hidden hint.
+pub fn diff_viewer_hide_viewed(s: &mut State) {
+    diff_viewer(s);
+    if let Some(view) = &mut s.diff_view {
+        if let Some(selected) = view.selected.clone() {
+            view.set_viewed(&selected, true);
+        }
+        view.hide_viewed = true;
+        view.files_open = true;
+        view.tree_revision = view.tree_revision.wrapping_add(1);
     }
 }
 

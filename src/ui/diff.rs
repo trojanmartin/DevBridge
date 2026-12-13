@@ -238,16 +238,21 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
     let changed_mode = view.list_mode == DiffListMode::Changed;
     let visible = view.visible_files();
     let filtered = !view.filter.text.trim().is_empty();
-    let mark_all = text_action(k, "Mark all viewed", k.c.icon_accent, |s: &mut State| {
-        s.mark_all_diff_viewed()
-    })
-    .key("diff-mark-all-viewed")
-    .help("Mark every changed file in this pull request as viewed");
-    let reset = text_action(k, "Reset", k.c.text_muted, |s: &mut State| {
-        s.reset_diff_viewed()
-    })
-    .key("diff-reset-viewed")
-    .help("Clear every viewed mark for this pull request");
+    let remaining = view.unreviewed_count();
+    let mark_all = IconButton::new(&icons::CHECK)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Mark every changed file in this pull request as viewed")
+        .on_press(|s: &mut State| s.mark_all_diff_viewed())
+        .build(k)
+        .key("diff-mark-all-viewed");
+    let reset = IconButton::new(&icons::REFRESH)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Clear every viewed mark for this pull request")
+        .on_press(|s: &mut State| s.reset_diff_viewed())
+        .build(k)
+        .key("diff-reset-viewed");
 
     let mut title = row().w_full().center_y().gap(4.0);
     if changed_mode {
@@ -269,7 +274,9 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted)
                 .key("diff-files-viewed"),
-            );
+            )
+            .child(mark_all)
+            .child(reset);
     } else {
         let commit = view.short_source_commit().unwrap_or("source");
         title = title
@@ -333,19 +340,25 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                     .key("diff-file-search"),
             )
             .child(
+                // Counts and the review cluster share one row: next unreviewed, hide viewed and
+                // auto-advance stay together as a compact control group instead of a new row.
                 row()
                     .w_full()
                     .center_y()
-                    .gap(4.0)
+                    .gap(6.0)
+                    .wrap()
                     .child(
-                        text(format!("{} shown", visible.len()))
+                        text(format!("{} shown", view.displayed_file_count()))
                             .font(k.ty.small)
-                            .color(k.c.text_faint),
+                            .color(k.c.text_faint)
+                            .key("diff-files-shown"),
                     )
                     .child(el().grow(1.0))
-                    .child(mark_all)
-                    .child(reset),
+                    .child(review_controls(k, view, remaining)),
             );
+        if view.selected_hidden() {
+            header = header.child(selected_hidden_hint(k));
+        }
     }
 
     let mut panel = col().key("diff-file-list").h_full().min_h(0.0);
@@ -400,6 +413,75 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                     .thumb_hover(k.c.text_muted),
             ),
     )
+}
+
+/// The compact review cluster in the changed-files header. `Next unreviewed` carries the
+/// remaining count, `Hide viewed` and `Auto-advance` are per-view toggles; all three use the
+/// shared chip/button primitives and wrap together if the pane is narrow.
+fn review_controls(k: &Kit, view: &DiffView, remaining: usize) -> El {
+    let next_label = if remaining == 0 {
+        "All reviewed".to_string()
+    } else {
+        format!("Next unreviewed · {remaining}")
+    };
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new(next_label)
+                .variant(ButtonVariant::Ghost)
+                .icon(&icons::ARROW_DOWN)
+                .control_size(ControlSize::Small)
+                .disabled(remaining == 0)
+                .help(if remaining == 0 {
+                    "Every changed file is marked viewed"
+                } else {
+                    "Jump to the next file that still needs review (N)"
+                })
+                .on_press(|s: &mut State| {
+                    s.select_next_unreviewed_diff_file();
+                })
+                .build(k)
+                .key("diff-next-unreviewed"),
+        )
+        .child(
+            chip_compact(k, "Hide viewed", view.hide_viewed, |s: &mut State| {
+                s.toggle_diff_hide_viewed()
+            })
+            .key("diff-hide-viewed")
+            .help("Hide viewed files from the changed-file tree"),
+        )
+        .child(
+            chip_compact(k, "Auto-advance", view.auto_advance, |s: &mut State| {
+                s.toggle_diff_auto_advance()
+            })
+            .key("diff-auto-advance")
+            .help("Select the next unreviewed file after marking this one viewed"),
+        )
+}
+
+/// The selected file is still open in the detail pane but hidden from the tree by the reviewed
+/// filter. Keeping the detail avoids yanking code away; the hint offers an explicit way back.
+fn selected_hidden_hint(k: &Kit) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(icon(&icons::INFO, 11.0).color(k.c.text_faint))
+        .child(
+            text("Selected file is hidden")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0),
+        )
+        .child(
+            text_action(k, "Show", k.c.text_accent, |s: &mut State| {
+                s.set_diff_hide_viewed(false)
+            })
+            .key("diff-selected-hidden-show")
+            .help("Show viewed files again"),
+        )
+        .key("diff-selected-hidden-hint")
 }
 
 fn changed_tree_body(k: &Kit, view: &DiffView, visible: &[&PrChange], filtered: bool) -> El {

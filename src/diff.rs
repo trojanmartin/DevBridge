@@ -261,17 +261,32 @@ pub fn folder_contains_path(folder: &str, path: &str) -> bool {
     path == folder || path.starts_with(&format!("{folder}/"))
 }
 
+#[cfg(test)]
 pub fn changed_file_tree(
     files: &[PrChange],
     expanded: &HashSet<String>,
     query: &str,
     max_rows: usize,
 ) -> ChangedTree {
+    changed_file_tree_hiding(files, expanded, query, max_rows, |_| false)
+}
+
+/// Build the changed-file tree while omitting files for which `hidden` is true. A folder whose
+/// descendants are all hidden is omitted too, because folders only exist while a visible file
+/// needs them. Filtering and grouping still apply, and `file_index` keeps pointing at the
+/// original list so a hidden file never shifts the rows the UI resolves.
+pub fn changed_file_tree_hiding(
+    files: &[PrChange],
+    expanded: &HashSet<String>,
+    query: &str,
+    max_rows: usize,
+    hidden: impl Fn(&PrChange) -> bool,
+) -> ChangedTree {
     let query = query.trim().to_ascii_lowercase();
     let auto_expand = !query.is_empty();
     let mut root = ChangedFolder::default();
     for (index, change) in files.iter().enumerate() {
-        if change.is_folder || !change.matches_filter(&query) {
+        if change.is_folder || !change.matches_filter(&query) || hidden(change) {
             continue;
         }
         let display = change.display_path();

@@ -25,7 +25,7 @@ use crate::db::{CacheStats, Store};
 use crate::deep_links::ConfigState;
 use crate::diff::{
     ChangedTree, FileContent, FileDiff, FileSide, MAX_CHANGED_TREE_ROWS, PrChange, PrCommit,
-    PrDiffFiles, PrIteration, changed_file_tree, prefetch_candidates,
+    PrDiffFiles, PrIteration, changed_file_tree_hiding, prefetch_candidates,
 };
 use crate::explorer::{
     BRANCH_STATS_BATCH, BranchStats, CODE_SEARCH_PAGE_SIZE, COMMITS_PAGE_SIZE,
@@ -141,6 +141,7 @@ const VIEWED_PREF_PREFIX: &str = "diff_viewed";
 const DIFF_CONTENT_MODE_PREF: &str = "diff_content_mode";
 const DIFF_LAYOUT_PREF: &str = "diff_layout";
 const DIFF_IGNORE_WHITESPACE_PREF: &str = "diff_ignore_whitespace";
+const DIFF_AUTO_ADVANCE_PREF: &str = "diff_auto_advance";
 /// One-time notice shown when the first diff toolbar control is changed in a view.
 const DIFF_DEFAULTS_HINT_PREF: &str = "diff_defaults_hint_seen";
 /// Update checks use the public GitHub Releases API. Only these small preferences are stored;
@@ -2134,11 +2135,25 @@ impl DiffLayout {
 /// Remembered presentation choices for every newly opened PR diff. They are global, not
 /// per-pull-request overrides: only Settings writes them, and reopening a diff seeds a new
 /// [`DiffView`] from them. The toolbar controls stay local to the open view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffDefaults {
     pub content_mode: DiffContentMode,
     pub layout: DiffLayout,
     pub ignore_whitespace: bool,
+    /// Marking the open file viewed selects the next unreviewed file. On by default; the per-view
+    /// toggle follows this value when a diff opens.
+    pub auto_advance: bool,
+}
+
+impl Default for DiffDefaults {
+    fn default() -> Self {
+        DiffDefaults {
+            content_mode: DiffContentMode::default(),
+            layout: DiffLayout::default(),
+            ignore_whitespace: false,
+            auto_advance: true,
+        }
+    }
 }
 
 /// Which tree fills the diff viewer's left pane.
@@ -2624,6 +2639,12 @@ pub struct DiffView {
     pub composer: Option<CommentComposer>,
     /// Paths marked viewed for this pull request. App-local only; never sent to Azure DevOps.
     pub viewed: HashSet<String>,
+    /// Omit viewed files (and folders with no visible descendant) from the changed-file tree.
+    /// Transient per view; the open file's detail stays visible while it is hidden from the tree.
+    pub hide_viewed: bool,
+    /// Marking the open file viewed advances to the next unreviewed file. Seeded from the
+    /// remembered default when the view opens and adjustable for this view only.
+    pub auto_advance: bool,
     /// Inline line threads are capped per file so a heavily reviewed file does not become an
     /// unbounded wall. "Show all" expands them for this file/selection.
     pub show_all_inline_threads: bool,
@@ -2664,6 +2685,7 @@ pub struct DiffView {
 pub(crate) struct ChangedTreeCache {
     revision: u64,
     filter: String,
+    hide_viewed: bool,
     tree: ChangedTree,
 }
 
@@ -2679,14 +2701,17 @@ impl DiffView {
     }
 
     /// The collapsible changed-file tree for the current filter and expansion set. The result is
-    /// memoized by a revision bumped on folder/file-list changes and by the filter text, so
-    /// rendering a 100+ file PR does not rebuild the tree every frame.
+    /// memoized by a revision bumped on folder/file-list/viewed changes, the filter text and the
+    /// hide-viewed toggle, so rendering a 100+ file PR does not rebuild the tree every frame.
     pub fn changed_tree(&self) -> Ref<'_, ChangedTree> {
         let filter = self.filter.text.trim();
+        let hide_viewed = self.hide_viewed;
         {
             let mut cache = self.changed_tree_cache.borrow_mut();
             let stale = cache.as_ref().is_none_or(|cached| {
-                cached.revision != self.tree_revision || cached.filter != filter
+                cached.revision != self.tree_revision
+                    || cached.filter != filter
+                    || cached.hide_viewed != hide_viewed
             });
             if stale {
                 self.tree_builds
@@ -2694,11 +2719,13 @@ impl DiffView {
                 *cache = Some(ChangedTreeCache {
                     revision: self.tree_revision,
                     filter: filter.to_string(),
-                    tree: changed_file_tree(
+                    hide_viewed,
+                    tree: changed_file_tree_hiding(
                         &self.files,
                         &self.expanded_folders,
                         filter,
                         MAX_CHANGED_TREE_ROWS,
+                        |change| hide_viewed && self.is_viewed(&change.path),
                     ),
                 });
             }
@@ -2993,10 +3020,13 @@ impl DiffView {
         let Some(path) = normalize_path(path) else {
             return;
         };
-        if viewed {
-            self.viewed.insert(path);
+        let changed = if viewed {
+            self.viewed.insert(path)
         } else {
-            self.viewed.remove(&path);
+            self.viewed.remove(&path)
+        };
+        if changed && self.hide_viewed {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
         }
     }
 
@@ -3006,10 +3036,84 @@ impl DiffView {
             .iter()
             .filter_map(|change| normalize_path(&change.path))
             .collect();
+        if self.hide_viewed {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
     }
 
     pub fn reset_viewed(&mut self) {
         self.viewed.clear();
+        if self.hide_viewed {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether a file can be reviewed in the diff viewer. Folders and files Azure DevOps reports
+    /// as binary (or whose extension is known binary) cannot; a loaded diff also rules out an
+    /// oversized or binary result. Unknown sizes stay reviewable until the read says otherwise.
+    pub fn is_reviewable(&self, change: &PrChange) -> bool {
+        if change.is_folder {
+            return false;
+        }
+        if change.is_binary == Some(true) || crate::diff::is_binary_path(&change.path) {
+            return false;
+        }
+        !self
+            .file_cache
+            .get(&change.path)
+            .is_some_and(|diff| diff.binary || diff.too_large)
+    }
+
+    /// Visible unviewed files that can still be reviewed, in changed-file order.
+    pub fn unreviewed_files(&self) -> Vec<&PrChange> {
+        self.visible_files()
+            .into_iter()
+            .filter(|change| !self.is_viewed(&change.path) && self.is_reviewable(change))
+            .collect()
+    }
+
+    pub fn unreviewed_count(&self) -> usize {
+        self.unreviewed_files().len()
+    }
+
+    /// The next file that still needs review after the current selection, wrapping to the first
+    /// visible file. `None` means every visible file is viewed or cannot be reviewed.
+    pub fn next_unreviewed_path(&self) -> Option<String> {
+        let files = self.visible_files();
+        if files.is_empty() {
+            return None;
+        }
+        let start = self
+            .selected
+            .as_deref()
+            .and_then(|path| files.iter().position(|change| change.path == path));
+        let begin = start.map_or(0, |index| index + 1);
+        for offset in 0..files.len() {
+            let change = files[(begin + offset) % files.len()];
+            if !self.is_viewed(&change.path) && self.is_reviewable(change) {
+                return Some(change.path.clone());
+            }
+        }
+        None
+    }
+
+    /// Changed files the tree still shows for the current filter and hide-viewed state, used by
+    /// the header's "shown" count so it matches the visible rows.
+    pub fn displayed_file_count(&self) -> usize {
+        self.visible_files()
+            .into_iter()
+            .filter(|change| !self.hide_viewed || !self.is_viewed(&change.path))
+            .count()
+    }
+
+    /// The selected file is currently omitted from the tree by the hide-viewed toggle. The detail
+    /// pane stays open; the tree offers an explicit "Show" action instead of moving the reader.
+    pub fn selected_hidden(&self) -> bool {
+        self.hide_viewed
+            && self
+                .selected
+                .as_deref()
+                .is_some_and(|path| self.is_viewed(path))
     }
 }
 
@@ -3250,6 +3354,14 @@ pub enum Msg {
     DiffPrefetchDone {
         key: String,
         request: u64,
+    },
+    /// One targeted read of the next unreviewed file after a selection or viewed mark.
+    DiffPrefetchNextFile {
+        key: String,
+        request: u64,
+        iteration_id: i32,
+        path: String,
+        result: Result<FileDiff, String>,
     },
     DiffUpdateFiles {
         key: String,
@@ -3924,6 +4036,10 @@ pub struct State {
     /// response must match before it may touch the cache or an open viewer.
     diff_prefetch_in_flight: HashMap<String, (u64, PullRequest)>,
     diff_prefetch_seq: u64,
+    /// One targeted next-unreviewed file read per (PR, path). Bounded and stale-guarded; it only
+    /// warms the file cache and never changes the selection.
+    pub(crate) diff_next_file_in_flight: HashMap<(String, String), u64>,
+    diff_next_file_seq: u64,
     /// Thread reads are deduplicated too; a late read never overwrites a newer one.
     pr_threads_in_flight: HashMap<String, u64>,
     pr_threads_seq: u64,
@@ -4062,6 +4178,7 @@ fn load_diff_defaults(db: &Store) -> DiffDefaults {
             .flatten()
             .as_deref()
             == Some("1"),
+        auto_advance: db.pref(DIFF_AUTO_ADVANCE_PREF).ok().flatten().as_deref() != Some("0"),
     }
 }
 
@@ -4527,6 +4644,8 @@ impl State {
             diff_prefetch_cache: HashMap::new(),
             diff_prefetch_in_flight: HashMap::new(),
             diff_prefetch_seq: 0,
+            diff_next_file_in_flight: HashMap::new(),
+            diff_next_file_seq: 0,
             pr_threads_in_flight: HashMap::new(),
             pr_threads_seq: 0,
             pr_vote_busy: None,
@@ -8934,6 +9053,7 @@ impl State {
             content_mode: defaults.content_mode,
             diff_layout: defaults.layout,
             ignore_whitespace: defaults.ignore_whitespace,
+            auto_advance: defaults.auto_advance,
             me_unique,
             ..DiffView::default()
         });
@@ -9011,6 +9131,51 @@ impl State {
         };
         self.toggle_diff_viewed(&path);
         true
+    }
+
+    /// Move to the next changed file that still needs review. The order follows the visible
+    /// (filtered) file list, folders are skipped and binary/oversized entries are passed over.
+    /// The last file wraps to the first. When every file is viewed nothing moves and a calm
+    /// notice explains the finished review.
+    pub fn select_next_unreviewed_diff_file(&mut self) -> bool {
+        let Some(view) = &self.diff_view else {
+            return false;
+        };
+        let Some(path) = view.next_unreviewed_path() else {
+            self.toast("All files reviewed", false);
+            return false;
+        };
+        if view.selected.as_deref() == Some(path.as_str()) {
+            return false;
+        }
+        self.select_diff_file(path);
+        true
+    }
+
+    /// Hide or show viewed files in the changed-file tree. The open file's detail is never
+    /// closed; if it is now hidden the tree shows a small hint with an explicit Show action.
+    pub fn set_diff_hide_viewed(&mut self, hide: bool) {
+        if let Some(view) = self.diff_view.as_mut()
+            && view.hide_viewed != hide
+        {
+            view.hide_viewed = hide;
+            view.tree_revision = view.tree_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn toggle_diff_hide_viewed(&mut self) {
+        let hide = self
+            .diff_view
+            .as_ref()
+            .is_some_and(|view| !view.hide_viewed);
+        self.set_diff_hide_viewed(hide);
+    }
+
+    /// Flip auto-advance for this view only. Settings owns the remembered default.
+    pub fn toggle_diff_auto_advance(&mut self) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.auto_advance = !view.auto_advance;
+        }
     }
 
     pub fn selected_pr_ref(&self) -> Option<&PullRequest> {
@@ -10333,6 +10498,86 @@ impl State {
             })
     }
 
+    /// The single next-unreviewed file worth warming, when one request is safe and useful. The
+    /// initial list prefetch and any in-flight targeted read win, so this never duplicates work.
+    pub(crate) fn next_unreviewed_prefetch_candidate(
+        &self,
+    ) -> Option<(String, PrChange, PrIteration)> {
+        let view = self.diff_view.as_ref()?;
+        let key = view.key.as_str();
+        if self.diff_prefetch_in_flight.contains_key(key) {
+            return None;
+        }
+        let path = view.next_unreviewed_path()?;
+        let change = view
+            .files
+            .iter()
+            .find(|change| change.path == path)?
+            .clone();
+        if view.selected.as_deref() == Some(path.as_str()) {
+            return None;
+        }
+        if !view.is_reviewable(&change) || view.file_cache.contains_key(&path) {
+            return None;
+        }
+        if self
+            .diff_prefetch_cache
+            .get(key)
+            .is_some_and(|cached| cached.diffs.contains_key(&path))
+        {
+            return None;
+        }
+        if self
+            .diff_next_file_in_flight
+            .contains_key(&(key.to_string(), path.clone()))
+        {
+            return None;
+        }
+        let iteration = view.iteration.clone()?;
+        Some((path, change, iteration))
+    }
+
+    /// Warm exactly one next-unreviewed file diff after an explicit selection or viewed mark.
+    /// The reply only fills the shared file cache; it never changes the selection.
+    pub(crate) fn prefetch_next_unreviewed_diff(&mut self) {
+        let Some((path, change, iteration)) = self.next_unreviewed_prefetch_candidate() else {
+            return;
+        };
+        let Some(view) = self.diff_view.as_ref() else {
+            return;
+        };
+        let key = view.key.clone();
+        let pr = view.pr.clone();
+        let iteration_id = iteration.id;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.diff_next_file_seq = self.diff_next_file_seq.wrapping_add(1).max(1);
+        let request = self.diff_next_file_seq;
+        self.diff_next_file_in_flight
+            .insert((key.clone(), path.clone()), request);
+        let shared = Arc::clone(&self.shared);
+        let worker_key = key.clone();
+        let worker_path = path.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-diff-next-prefetch".into())
+            .spawn(move || {
+                let result = backend
+                    .diff_file(&pr.org_url, &pr.project, &pr.repo, &change, &iteration)
+                    .map_err(|err| err.message());
+                shared.post(Msg::DiffPrefetchNextFile {
+                    key: worker_key,
+                    request,
+                    iteration_id,
+                    path: worker_path,
+                    result,
+                });
+            });
+        if spawned.is_err() {
+            self.diff_next_file_in_flight.remove(&(key, path));
+        }
+    }
+
     /// Move to the previous or next file in the current filter. The same composer guard as a
     /// click applies, so a draft is never silently moved to another file.
     pub fn select_adjacent_diff_file(&mut self, direction: isize) {
@@ -10576,6 +10821,9 @@ impl State {
                 }
             }
         }
+        // Warm the next unreviewed file only after the explicit selection is in place, and never
+        // while the initial list prefetch or this file's own read is still running.
+        self.prefetch_next_unreviewed_diff();
         if is_image {
             self.load_selected_diff_image();
             return;
@@ -10667,6 +10915,12 @@ impl State {
                 if defaults.ignore_whitespace { "1" } else { "0" },
             );
         }
+        if self.diff_defaults.auto_advance != defaults.auto_advance {
+            let _ = self.db.set_pref(
+                DIFF_AUTO_ADVANCE_PREF,
+                if defaults.auto_advance { "1" } else { "0" },
+            );
+        }
         self.diff_defaults = defaults;
     }
 
@@ -10689,6 +10943,13 @@ impl State {
     pub fn set_diff_default_ignore_whitespace(&mut self, enabled: bool) {
         self.remember_diff_defaults(DiffDefaults {
             ignore_whitespace: enabled,
+            ..self.diff_defaults
+        });
+    }
+
+    pub fn set_diff_default_auto_advance(&mut self, enabled: bool) {
+        self.remember_diff_defaults(DiffDefaults {
+            auto_advance: enabled,
             ..self.diff_defaults
         });
     }
@@ -12491,12 +12752,16 @@ impl State {
         }
     }
 
-    /// Toggle app-local viewed state for one file and persist it for this pull request.
+    /// Toggle app-local viewed state for one file and persist it for this pull request. Only a
+    /// single-file mark of the currently open file can auto-advance; folder and mark-all actions
+    /// run through separate methods and never move the selection.
     pub fn toggle_diff_viewed(&mut self, path: &str) {
         let Some(normalized) = normalize_path(path) else {
             return;
         };
         let mut changed = false;
+        let mut now_viewed = false;
+        let mut advance = false;
         if let Some(view) = self.diff_view.as_mut()
             && view
                 .files
@@ -12505,11 +12770,21 @@ impl State {
         {
             let viewed = !view.is_viewed(&normalized);
             view.set_viewed(&normalized, viewed);
+            now_viewed = viewed;
+            advance = view.auto_advance
+                && view
+                    .selected
+                    .as_deref()
+                    .is_some_and(|selected| selected.trim_start_matches('/') == normalized);
             changed = true;
         }
         if changed {
             self.save_diff_viewed();
             self.remember_diff_progress();
+            let advanced = now_viewed && advance && self.select_next_unreviewed_diff_file();
+            if now_viewed && !advanced {
+                self.prefetch_next_unreviewed_diff();
+            }
         }
     }
 
@@ -13911,6 +14186,7 @@ impl State {
         self.pr_threads_cache.clear();
         self.diff_prefetch_cache.clear();
         self.diff_prefetch_in_flight.clear();
+        self.diff_next_file_in_flight.clear();
         self.pr_threads_in_flight.clear();
         self.confirm_reject = None;
         self.pr_action_menu = None;
@@ -18575,6 +18851,52 @@ impl State {
                         view.file_loading = false;
                     }
                     self.select_diff_file(path);
+                }
+                true
+            }
+            Msg::DiffPrefetchNextFile {
+                key,
+                request,
+                iteration_id,
+                path,
+                result,
+            } => {
+                let tracked = self
+                    .diff_next_file_in_flight
+                    .get(&(key.clone(), path.clone()))
+                    .is_some_and(|id| *id == request);
+                if !tracked {
+                    return true;
+                }
+                self.diff_next_file_in_flight
+                    .remove(&(key.clone(), path.clone()));
+                let Ok(diff) = result else {
+                    // A background warm is best-effort; a failure never becomes a viewer error.
+                    return true;
+                };
+                let diff = Arc::new(diff);
+                if let Some(view) = self.diff_view.as_mut().filter(|view| {
+                    view.key == key
+                        && view
+                            .iteration
+                            .as_ref()
+                            .is_some_and(|iteration| iteration.id == iteration_id)
+                }) {
+                    view.file_cache.insert(path.clone(), diff.clone());
+                    if view.selected.as_deref() == Some(path.as_str())
+                        && view.file.is_none()
+                        && view.file_loading
+                    {
+                        view.file = Some(diff.clone());
+                        view.file_loading = false;
+                        view.file_error = None;
+                        view.sync_find();
+                    }
+                }
+                if let Some(cached) = self.diff_prefetch_cache.get_mut(&key)
+                    && cached.files.iteration.id == iteration_id
+                {
+                    cached.diffs.insert(path, diff);
                 }
                 true
             }
@@ -26255,6 +26577,371 @@ parameters:
         );
     }
 
+    fn review_files() -> Vec<PrChange> {
+        vec![
+            PrChange {
+                path: "/src/One.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Two.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/nested/Three.cs".into(),
+                change_type: "add".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/assets/logo.bin".into(),
+                change_type: "edit".into(),
+                is_binary: Some(true),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Four.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn next_unreviewed_follows_filtered_order_skips_binary_and_wraps() {
+        let mut state = State::init();
+        let pr = diff_pr();
+        let mut view = diff_view(&pr);
+        view.files = review_files();
+        view.selected = Some("/src/One.cs".into());
+        view.set_viewed("/src/One.cs", true);
+        state.diff_view = Some(view);
+
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .next_unreviewed_path()
+                .as_deref(),
+            Some("/src/Two.cs")
+        );
+        state.toggle_diff_viewed("/src/Two.cs");
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .next_unreviewed_path()
+                .as_deref(),
+            Some("/src/nested/Three.cs"),
+            "a viewed file is skipped in the visible order"
+        );
+        state.toggle_diff_viewed("/src/nested/Three.cs");
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .next_unreviewed_path()
+                .as_deref(),
+            Some("/src/Four.cs"),
+            "binary files that cannot be reviewed are passed over"
+        );
+        state.toggle_diff_viewed("/src/Four.cs");
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .next_unreviewed_path()
+                .is_none(),
+            "only the binary file remains"
+        );
+        state.diff_view.as_mut().unwrap().selected = Some("/src/Four.cs".into());
+        assert!(!state.select_next_unreviewed_diff_file());
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/Four.cs"),
+            "a finished review never moves the selection"
+        );
+
+        // Wrap from the last visible file back to the first unreviewed one.
+        state.diff_view.as_mut().unwrap().reset_viewed();
+        state.diff_view.as_mut().unwrap().selected = Some("/src/Four.cs".into());
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .next_unreviewed_path()
+                .as_deref(),
+            Some("/src/One.cs")
+        );
+
+        // The tree filter narrows the order too.
+        state.diff_view.as_mut().unwrap().filter = rune::TextEdit::new("Four");
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .next_unreviewed_path()
+                .as_deref(),
+            Some("/src/Four.cs")
+        );
+    }
+
+    #[test]
+    fn hide_viewed_omits_rows_and_empty_folders_and_composes_with_search() {
+        let pr = diff_pr();
+        let mut view = diff_view(&pr);
+        view.files = review_files();
+        view.expanded_folders.insert("/src".into());
+        view.expanded_folders.insert("/src/nested".into());
+        view.tree_revision = view.tree_revision.wrapping_add(1);
+        view.hide_viewed = true;
+        view.set_viewed("/src/One.cs", true);
+        view.set_viewed("/assets/logo.bin", true);
+        assert_eq!(view.displayed_file_count(), 3);
+        let rows = view.changed_tree().rows.clone();
+        assert!(
+            rows.iter()
+                .all(|row| row.path != "/src/One.cs" && row.path != "/assets")
+        );
+        assert!(rows.iter().any(|row| row.path == "/src/Two.cs"));
+        assert!(
+            rows.iter().any(|row| row.path == "/src/nested"),
+            "a folder with a visible descendant stays"
+        );
+
+        // Search composes with the hidden rows.
+        view.filter = rune::TextEdit::new("Three");
+        view.tree_revision = view.tree_revision.wrapping_add(1);
+        let rows = view.changed_tree().rows.clone();
+        assert!(rows.iter().any(|row| row.path == "/src/nested/Three.cs"));
+        assert!(rows.iter().all(|row| row.path != "/src/Two.cs"));
+
+        // Clearing the toggle restores the viewed rows without losing expansion.
+        view.filter = rune::TextEdit::default();
+        view.hide_viewed = false;
+        view.tree_revision = view.tree_revision.wrapping_add(1);
+        let rows = view.changed_tree().rows.clone();
+        assert!(rows.iter().any(|row| row.path == "/src/One.cs"));
+        assert!(rows.iter().any(|row| row.path == "/assets"));
+        assert_eq!(view.displayed_file_count(), 5);
+        assert!(view.expanded_folders.contains("/src/nested"));
+    }
+
+    #[test]
+    fn opening_a_diff_seeds_auto_advance_from_the_remembered_default() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        state.diff_defaults.auto_advance = false;
+        state.enter_diff_view(&pr);
+        assert!(
+            !state.diff_view.as_ref().unwrap().auto_advance,
+            "the view follows the saved default"
+        );
+        state.diff_view = None;
+        state.diff_defaults.auto_advance = true;
+        state.enter_diff_view(&pr);
+        assert!(state.diff_view.as_ref().unwrap().auto_advance);
+        assert!(state.shared.drain().is_empty(), "no work from opening");
+    }
+
+    #[test]
+    fn auto_advance_only_runs_for_a_single_mark_of_the_open_file() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        let mut view = diff_view(&pr);
+        view.auto_advance = true;
+        state.diff_view = Some(view);
+
+        state.toggle_diff_viewed("/src/Foo.cs");
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/Bar.cs"),
+            "the only other open file is selected"
+        );
+
+        state.diff_view.as_mut().unwrap().selected = Some("/src/Foo.cs".into());
+        state.toggle_diff_viewed("/src/Foo.cs");
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/Foo.cs"),
+            "unmarking never advances"
+        );
+
+        state.diff_view.as_mut().unwrap().auto_advance = false;
+        state.toggle_diff_viewed("/src/Foo.cs");
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/Foo.cs"),
+            "the per-view toggle gates auto-advance"
+        );
+
+        state.diff_view.as_mut().unwrap().auto_advance = true;
+        state.toggle_diff_folder_viewed("/src");
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/Foo.cs"),
+            "folder marks never advance"
+        );
+        state.reset_diff_viewed();
+        state.mark_all_diff_viewed();
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/Foo.cs"),
+            "mark all never advances"
+        );
+    }
+
+    #[test]
+    fn next_unreviewed_prefetch_is_single_bounded_and_stale_safe() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        let mut view = diff_view(&pr);
+        view.files = review_files();
+        view.selected = Some("/src/One.cs".into());
+        state.diff_view = Some(view);
+
+        let candidate = state
+            .next_unreviewed_prefetch_candidate()
+            .expect("next file");
+        assert_eq!(candidate.0, "/src/Two.cs");
+
+        // A cached diff never asks again.
+        state
+            .diff_view
+            .as_mut()
+            .unwrap()
+            .file_cache
+            .insert("/src/Two.cs".into(), Arc::new(FileDiff::default()));
+        assert!(state.next_unreviewed_prefetch_candidate().is_none());
+
+        // An in-flight targeted request is not duplicated.
+        state
+            .diff_view
+            .as_mut()
+            .unwrap()
+            .file_cache
+            .remove("/src/Two.cs");
+        let key = pr.key();
+        state
+            .diff_next_file_in_flight
+            .insert((key.clone(), "/src/Two.cs".into()), 4);
+        assert!(state.next_unreviewed_prefetch_candidate().is_none());
+        state.diff_next_file_in_flight.clear();
+
+        // The initial list prefetch owns the work while it is running.
+        state
+            .diff_prefetch_in_flight
+            .insert(key.clone(), (1, pr.clone()));
+        assert!(state.next_unreviewed_prefetch_candidate().is_none());
+        state.diff_prefetch_in_flight.clear();
+
+        // Binary/oversized next files are passed over by the candidate itself.
+        state.diff_view.as_mut().unwrap().file_cache.insert(
+            "/src/Two.cs".into(),
+            Arc::new(FileDiff {
+                binary: true,
+                ..FileDiff::default()
+            }),
+        );
+        let candidate = state
+            .next_unreviewed_prefetch_candidate()
+            .expect("a reviewable file after the binary one");
+        assert_eq!(candidate.0, "/src/nested/Three.cs");
+        state
+            .diff_view
+            .as_mut()
+            .unwrap()
+            .file_cache
+            .remove("/src/Two.cs");
+
+        // A stale or wrong-iteration reply never fills the cache.
+        let request = 9;
+        state
+            .diff_next_file_in_flight
+            .insert((key.clone(), "/src/Two.cs".into()), request);
+        state.apply(Msg::DiffPrefetchNextFile {
+            key: key.clone(),
+            request: request - 1,
+            iteration_id: 7,
+            path: "/src/Two.cs".into(),
+            result: Ok(FileDiff {
+                path: "src/Two.cs".into(),
+                ..FileDiff::default()
+            }),
+        });
+        assert!(
+            !state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .file_cache
+                .contains_key("/src/Two.cs"),
+            "a stale request id is dropped"
+        );
+        assert!(
+            state
+                .diff_next_file_in_flight
+                .contains_key(&(key.clone(), "/src/Two.cs".into())),
+            "the live request stays tracked"
+        );
+        state.apply(Msg::DiffPrefetchNextFile {
+            key: key.clone(),
+            request,
+            iteration_id: 8,
+            path: "/src/Two.cs".into(),
+            result: Ok(FileDiff {
+                path: "src/Two.cs".into(),
+                ..FileDiff::default()
+            }),
+        });
+        assert!(
+            !state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .file_cache
+                .contains_key("/src/Two.cs"),
+            "a reply for another iteration is dropped"
+        );
+        state
+            .diff_next_file_in_flight
+            .insert((key.clone(), "/src/Two.cs".into()), request);
+        state.apply(Msg::DiffPrefetchNextFile {
+            key,
+            request,
+            iteration_id: 7,
+            path: "/src/Two.cs".into(),
+            result: Ok(FileDiff {
+                path: "src/Two.cs".into(),
+                ..FileDiff::default()
+            }),
+        });
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .file_cache
+                .contains_key("/src/Two.cs"),
+            "the current reply warms the file cache only"
+        );
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/src/One.cs"),
+            "prefetch never changes the selection"
+        );
+    }
+
     fn source_entry(path: &str, is_folder: bool) -> crate::explorer::RepoTreeEntry {
         crate::explorer::RepoTreeEntry {
             path: path.into(),
@@ -28336,12 +29023,14 @@ parameters:
                 content_mode: DiffContentMode::Diff,
                 layout: DiffLayout::Unified,
                 ignore_whitespace: false,
+                auto_advance: true,
             }
         );
         for pref in [
             DIFF_CONTENT_MODE_PREF,
             DIFF_LAYOUT_PREF,
             DIFF_IGNORE_WHITESPACE_PREF,
+            DIFF_AUTO_ADVANCE_PREF,
         ] {
             assert_eq!(state.db.pref(pref).unwrap(), None, "{pref} is unset");
         }
@@ -28428,6 +29117,7 @@ parameters:
                 content_mode: DiffContentMode::File,
                 layout: DiffLayout::SideBySide,
                 ignore_whitespace: true,
+                auto_advance: true,
             }
         );
         assert_eq!(
@@ -28500,6 +29190,7 @@ parameters:
                 content_mode: DiffContentMode::File,
                 layout: DiffLayout::SideBySide,
                 ignore_whitespace: true,
+                auto_advance: true,
             }
         );
         assert_eq!(DiffContentMode::parse("unknown"), DiffContentMode::Diff);

@@ -413,6 +413,36 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                         .build(k)
                         .key("settings-diff-ignore-whitespace"),
                 ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Advance to the next unreviewed file"))
+                        .child(
+                            text("Marking the open file viewed selects the next file that still needs review.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.diff_defaults.auto_advance)
+                        .label("Advance to the next unreviewed file")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_diff_default_auto_advance(!s.diff_defaults.auto_advance)
+                        })
+                        .build(k)
+                        .key("settings-diff-auto-advance"),
+                ),
         );
     col()
         .w_full()

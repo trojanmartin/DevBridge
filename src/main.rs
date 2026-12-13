@@ -120,6 +120,8 @@ fn main() {
             ("diff-viewer-files", fixtures::diff_viewer_files),
             ("diff-viewer-file", fixtures::diff_viewer_file),
             ("diff-viewer-split", fixtures::diff_viewer_split),
+            ("diff-viewer-all-viewed", fixtures::diff_viewer_all_viewed),
+            ("diff-viewer-hide-viewed", fixtures::diff_viewer_hide_viewed),
             ("diff-viewer-comments", fixtures::diff_viewer_comments),
             (
                 "diff-viewer-comments-light",
@@ -1687,6 +1689,8 @@ mod tests {
             ("diff-viewer-files", fixtures::diff_viewer_files),
             ("diff-viewer-file", fixtures::diff_viewer_file),
             ("diff-viewer-split", fixtures::diff_viewer_split),
+            ("diff-viewer-all-viewed", fixtures::diff_viewer_all_viewed),
+            ("diff-viewer-hide-viewed", fixtures::diff_viewer_hide_viewed),
             ("diff-viewer-comments", fixtures::diff_viewer_comments),
             (
                 "diff-viewer-comments-light",
@@ -8977,6 +8981,19 @@ mod tests {
                 .expect("diff open")
                 .is_viewed(path)
         );
+        assert_ne!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .expect("diff open")
+                .selected
+                .as_deref(),
+            Some(path),
+            "marking the open file viewed advances to the next unreviewed file"
+        );
+        // Re-select the original file and unmark it; auto-advance never runs on unmarking.
+        runtime.update(|s, _| s.select_diff_file(path.to_string()));
         press(&mut runtime, plain_key(rune::Key::Text("v".into())));
         assert!(
             !runtime
@@ -8985,6 +9002,17 @@ mod tests {
                 .as_ref()
                 .expect("diff open")
                 .is_viewed(path)
+        );
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .expect("diff open")
+                .selected
+                .as_deref(),
+            Some(path),
+            "unmarking never advances"
         );
         assert!(runtime.state.diff_view_open());
     }
@@ -13305,6 +13333,245 @@ mod tests {
     }
 
     #[test]
+    fn diff_viewer_next_unreviewed_button_and_keyboard_follow_the_order() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_files, size);
+            assert!(runtime.find("diff-next-unreviewed").is_some(), "{size:?}");
+            assert!(!disabled(&runtime, "diff-next-unreviewed"), "{size:?}");
+            assert!(
+                element_label(&runtime, "diff-next-unreviewed")
+                    .or_else(|| element_text(&runtime, "diff-next-unreviewed"))
+                    .unwrap_or_default()
+                    .contains("116"),
+                "{size:?} shows the remaining review count"
+            );
+            assert!(runtime.find("diff-hide-viewed").is_some(), "{size:?}");
+            assert!(runtime.find("diff-auto-advance").is_some(), "{size:?}");
+            click(&mut runtime, "diff-next-unreviewed");
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some("/src/Catalog.Modules/Gastro/GastroModule.cs"),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        // The plain N shortcut does the same and never conflicts with PR J/K/A/M.
+        let mut runtime = render(fixtures::diff_viewer);
+        press(&mut runtime, plain_key(rune::Key::Text("n".into())));
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.selected.as_deref()),
+            Some("/src/Catalog.Modules/Gastro/GastroModule.cs")
+        );
+        assert!(runtime.state.diff_view_open());
+
+        // A finished review disables the action and leaves the selection alone.
+        let mut runtime = render(fixtures::diff_viewer_all_viewed);
+        let selected = runtime
+            .state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.selected.clone());
+        assert!(disabled(&runtime, "diff-next-unreviewed"));
+        press(&mut runtime, plain_key(rune::Key::Text("n".into())));
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.selected.clone()),
+            selected
+        );
+        assert_eq!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .map(|toast| toast.text.as_str()),
+            Some("All files reviewed")
+        );
+    }
+
+    #[test]
+    fn diff_hide_viewed_composes_with_search_and_keeps_the_open_file() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_files, size);
+            runtime.update(|s, _| {
+                if let Some(view) = &mut s.diff_view {
+                    for folder in [
+                        "/Catalog.AppHost",
+                        "/src/Catalog.Modules",
+                        "/src/Catalog.Modules/Gastro",
+                    ] {
+                        view.expanded_folders.insert(folder.into());
+                    }
+                    view.tree_revision = view.tree_revision.wrapping_add(1);
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .find("diff-file-/src/Catalog.Modules/Gastro/GastroEndpoints.cs")
+                    .is_some(),
+                "{size:?}"
+            );
+            let expanded = runtime
+                .state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .expanded_folders
+                .clone();
+
+            click(&mut runtime, "diff-hide-viewed");
+            assert!(runtime.state.diff_view.as_ref().unwrap().hide_viewed);
+            assert!(
+                runtime
+                    .find("diff-file-/src/Catalog.Modules/Gastro/GastroEndpoints.cs")
+                    .is_none(),
+                "{size:?} viewed rows are omitted"
+            );
+            assert!(
+                runtime
+                    .find("diff-file-/Catalog.AppHost/AppHost.cs")
+                    .is_none(),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "diff-files-shown").as_deref(),
+                Some("116 shown"),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().expanded_folders,
+                expanded,
+                "{size:?} hiding never changes expansion"
+            );
+            assert!(
+                runtime.state.diff_view.as_ref().unwrap().file.is_some(),
+                "{size:?} the detail stays open"
+            );
+            if size.0 > 1040.0 {
+                assert!(runtime.find("diff-file-header").is_some(), "{size:?}");
+            }
+
+            // With auto-advance off, marking the open file viewed keeps the detail open and
+            // shows the selected-hidden hint with an explicit Show action.
+            click(&mut runtime, "diff-auto-advance");
+            assert!(!runtime.state.diff_view.as_ref().unwrap().auto_advance);
+            click(&mut runtime, "diff-viewed-/src/Catalog.Api/Program.cs");
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some("/src/Catalog.Api/Program.cs"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("diff-selected-hidden-hint").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.diff_view.as_ref().unwrap().file.is_some(),
+                "{size:?} the detail stays open"
+            );
+            if size.0 > 1040.0 {
+                assert!(runtime.find("diff-file-header").is_some(), "{size:?}");
+            }
+
+            click(&mut runtime, "diff-selected-hidden-show");
+            assert!(!runtime.state.diff_view.as_ref().unwrap().hide_viewed);
+            assert!(
+                runtime
+                    .find("diff-file-/src/Catalog.Api/Program.cs")
+                    .is_some(),
+                "{size:?} cleared filter restores rows"
+            );
+            assert!(runtime.find("diff-selected-hidden-hint").is_none());
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_auto_advance_only_runs_for_the_open_file_toggle() {
+        let mut runtime = render_sized(fixtures::diff_viewer_files, (1040.0, 680.0));
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.auto_advance)
+        );
+        click(&mut runtime, "diff-viewed-/src/Catalog.Api/Program.cs");
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.selected.as_deref()),
+            Some("/src/Catalog.Modules/Gastro/GastroModule.cs"),
+            "marking the open file viewed advances to the next unreviewed file"
+        );
+
+        // Folder and mark-all actions never move the selection. Selecting the next file closed the
+        // compact drawer, so reopen the tree first.
+        click(&mut runtime, "diff-files-toggle");
+        let selected = runtime
+            .state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.selected.clone());
+        click(&mut runtime, "diff-folder-viewed-/src");
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.selected.clone()),
+            selected
+        );
+        click(&mut runtime, "diff-mark-all-viewed");
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.selected.clone()),
+            selected
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn diff_review_controls_never_start_work_from_render_or_search() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_files, size);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(
+                runtime.state.diff_next_file_in_flight.is_empty(),
+                "{size:?} render never warms a file"
+            );
+            click(&mut runtime, "diff-file-search");
+            type_text(&mut runtime, "Gastro");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(
+                runtime.state.diff_next_file_in_flight.is_empty(),
+                "{size:?} search keystrokes never warm a file"
+            );
+        }
+    }
+
+    #[test]
     fn diff_viewer_comments_and_viewed_toggles_render() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
         runtime.state.backend = None;
@@ -13348,6 +13615,8 @@ mod tests {
             3
         );
 
+        // Auto-advance keeps the review going and closes the compact drawer, so reopen it.
+        click(&mut runtime, "diff-files-toggle");
         let (x, y) = runtime.find("diff-mark-all-viewed").expect("mark all");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -15083,6 +15352,7 @@ mod tests {
                 "settings-diff-layout-unified",
                 "settings-diff-layout-split",
                 "settings-diff-ignore-whitespace",
+                "settings-diff-auto-advance",
             ] {
                 assert!(
                     runtime.find(key).is_some(),
@@ -15132,6 +15402,19 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("1")
+        );
+
+        assert!(runtime.state.diff_defaults.auto_advance);
+        click(&mut runtime, "settings-diff-auto-advance");
+        assert!(!runtime.state.diff_defaults.auto_advance);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_auto_advance")
+                .unwrap()
+                .as_deref(),
+            Some("0")
         );
         assert!(
             runtime.state.toast.is_none(),
