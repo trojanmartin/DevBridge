@@ -212,9 +212,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .gap(0.0);
     // The scope bar also hosts the review cluster, so it stays present for changed-file browsing
     // even before the iteration list arrives.
-    if !view.iterations.is_empty() || view.list_mode == DiffListMode::Changed {
-        workspace = workspace.child(update_scope_controls(k, view, layers));
-    }
+    workspace = workspace.child(update_scope_controls(k, view, compact, layers));
     col()
         .key("diff-view")
         .w_full()
@@ -248,38 +246,22 @@ fn view_controls(k: &Kit, view: &DiffView, change: Option<&PrChange>) -> El {
         .center_y()
         .child(content_mode_controls(k, view))
         .child(layout_controls(k, view, change))
+        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
         .child(
-            segmented_compact(k)
-                .child(
-                    segment_button(
-                        k,
-                        "W",
-                        view.ignore_whitespace,
-                        "diff-ignore-whitespace",
-                        |s: &mut State| s.toggle_ignore_whitespace(),
-                    )
-                    .help(if view.ignore_whitespace {
-                        "Stop ignoring whitespace-only changes"
-                    } else {
-                        "Ignore whitespace-only changes"
-                    }),
+            segmented_compact(k).child(
+                segment_button(
+                    k,
+                    "W",
+                    view.ignore_whitespace,
+                    "diff-ignore-whitespace",
+                    |s: &mut State| s.toggle_ignore_whitespace(),
                 )
-                .child(
-                    segment_icon_button(
-                        k,
-                        &icons::WRAP,
-                        "Wrap long lines",
-                        false,
-                        view.wraps(),
-                        "diff-wrap-toggle",
-                        |s: &mut State| s.toggle_diff_wrap(),
-                    )
-                    .help(if view.wraps() {
-                        "Long lines wrap. Turn off to scroll wide code sideways."
-                    } else {
-                        "Long lines scroll sideways. Turn on to wrap them."
-                    }),
-                ),
+                .help(if view.ignore_whitespace {
+                    "Stop ignoring whitespace-only changes"
+                } else {
+                    "Ignore whitespace-only changes"
+                }),
+            ),
         )
 }
 
@@ -309,7 +291,7 @@ fn source_preview_selected(view: &DiffView) -> bool {
 /// The push/update scope chooser. Chips keep the control inline and scrollable without another
 /// popover layer; `All changes` restores the full PR diff and each `Update N` compares that
 /// iteration with the previous push.
-fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
+fn update_scope_controls(k: &Kit, view: &DiffView, compact: bool, layers: &mut Vec<El>) -> El {
     let mut options = vec!["All changes".to_string()];
     let mut details = vec![Some("Every change in the pull request".to_string())];
     for iteration in view.iterations.iter().rev() {
@@ -324,37 +306,46 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
         .selected_update
         .map(|update| format!("Update {update}"))
         .unwrap_or_else(|| "All changes".to_string());
-    let mut row_el = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("Diff for")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .pr(2.0),
-        )
-        .child(
-            Select::new("diff-update-scope", &options)
-                .appearance(SelectAppearance::Field)
-                .width(220.0)
-                .label("Diff scope")
-                .details(&details)
-                .current(Some(&current))
-                .open(view.update_select_open)
-                .on_toggle(|s: &mut State| s.toggle_diff_update_select_open())
-                .on_close(|s: &mut State| s.set_diff_update_select_open(false))
-                .on_choose(|s: &mut State, label: &str, _: &mut rune::Tx| {
-                    let update = label
-                        .strip_prefix("Update ")
-                        .and_then(|id| id.trim().parse::<i32>().ok());
-                    s.select_diff_update(update);
-                })
-                .build(k, layers),
-        )
-        .child(el().grow(1.0));
+    let mut row_el = row().w_full().gap(8.0).center_y();
+    if !view.iterations.is_empty() || view.selected_update.is_some() {
+        row_el = row_el
+            .child(
+                text("Diff for")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .pr(2.0),
+            )
+            .child(
+                Select::new("diff-update-scope", &options)
+                    .appearance(SelectAppearance::Field)
+                    .width(220.0)
+                    .label("Diff scope")
+                    .details(&details)
+                    .current(Some(&current))
+                    .open(view.update_select_open)
+                    .on_toggle(|s: &mut State| s.toggle_diff_update_select_open())
+                    .on_close(|s: &mut State| s.set_diff_update_select_open(false))
+                    .on_choose(|s: &mut State, label: &str, _: &mut rune::Tx| {
+                        let update = label
+                            .strip_prefix("Update ")
+                            .and_then(|id| id.trim().parse::<i32>().ok());
+                        s.select_diff_update(update);
+                    })
+                    .build(k, layers),
+            );
+    }
+    row_el = row_el.child(el().grow(1.0));
     if view.update_loading {
         row_el = row_el.child(Spinner::new().size(11.0).build(k).key("diff-scope-loading"));
+    }
+    // The scope bar is always full width, so the per-view wrap toggle lives here instead of
+    // competing with content/layout/whitespace in the file header's right cluster. Images have
+    // no code to wrap, so they keep the old image-only header without this control.
+    if view
+        .selected_change()
+        .is_none_or(|change| !crate::diff::is_image_path(&change.path))
+    {
+        row_el = row_el.child(wrap_control(k, view, compact));
     }
     // Review-workspace chrome lives on the full-width scope bar so the changed-file tree header
     // stays a calm list header at 1360, where the pane is only ~340 points wide.
@@ -376,6 +367,43 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
         );
     }
     bar
+}
+
+/// The per-view wrap toggle in the scope bar. Compact windows keep the icon only; wider windows
+/// spell out `Wrap`. Both carry the selected state and the same stable key.
+fn wrap_control(k: &Kit, view: &DiffView, compact: bool) -> El {
+    let help = if view.wraps() {
+        "Long lines wrap. Turn off to scroll wide code sideways."
+    } else {
+        "Long lines scroll sideways. Turn on to wrap them."
+    };
+    let group = segmented_compact(k);
+    let group = if compact {
+        group.child(
+            segment_icon_button(
+                k,
+                &icons::WRAP,
+                "Wrap long lines",
+                false,
+                view.wraps(),
+                "diff-wrap-toggle",
+                |s: &mut State| s.toggle_diff_wrap(),
+            )
+            .help(help),
+        )
+    } else {
+        group.child(
+            segment_button(
+                k,
+                "Wrap",
+                view.wraps(),
+                "diff-wrap-toggle",
+                |s: &mut State| s.toggle_diff_wrap(),
+            )
+            .help(help),
+        )
+    };
+    group.key("diff-wrap-control")
 }
 
 fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, primary: bool) -> El {
@@ -2532,6 +2560,47 @@ fn whole_file_split_body(
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
     body = body.child(whole_file_split_header(k, view, &base, &source));
 
+    let both_text = matches!(
+        (base.state.text(), source.state.text()),
+        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty()
+    );
+    if !view.wraps() && both_text {
+        let left = base.state.text().expect("both sides have text");
+        let right = source.state.text().expect("both sides have text");
+        let rows = whole_file_split_rows(trusted_whole_file_diff(view, change), left, right);
+        let (panes, truncated) = whole_file_split_panes(
+            k,
+            view,
+            path,
+            compact,
+            left,
+            right,
+            &rows,
+            &base,
+            &source,
+            &base_find,
+            &source_find,
+            change_markers,
+        );
+        if truncated {
+            body = body.child(
+                banner(
+                    k,
+                    Tone::Info,
+                    "Preview truncated",
+                    &format!(
+                        "Showing up to the first {} lines of each side. The rest is not rendered.",
+                        MAX_PREVIEW_LINES
+                    ),
+                    None,
+                )
+                .mx(12.0)
+                .my(8.0),
+            );
+        }
+        return body.child(panes);
+    }
+
     let (content, truncated) = match (base.state.text(), source.state.text()) {
         (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
             let rows = whole_file_split_rows(trusted_whole_file_diff(view, change), left, right);
@@ -3157,6 +3226,7 @@ fn whole_file_split_lines(
                 view.find.active,
                 wrap,
                 base_highlights.as_deref(),
+                None,
             ))
             .child(el().w(1.0).h_full().fill(k.c.border_muted))
             .child(whole_file_split_cell(
@@ -3170,6 +3240,7 @@ fn whole_file_split_lines(
                 view.find.active,
                 wrap,
                 source_highlights.as_deref(),
+                None,
             ));
         row = if wrap { row.w_full() } else { row.w(content) };
         rendered = rendered.child(row);
@@ -3197,7 +3268,7 @@ fn whole_file_split_annotation(
         side.action_key()
     ));
     if let Some(width) = card_width {
-        block = block.w(width);
+        block = block.w(width).sticky_left(0.0);
     }
     for thread in threads {
         if *shown_threads < cap {
@@ -3223,13 +3294,13 @@ fn whole_file_split_cell(
     active: Option<FindAnchor>,
     wrap: bool,
     highlights: Option<&HashMap<u32, Vec<TextHighlight>>>,
+    pane: Option<f32>,
 ) -> El {
-    let mut cell = col().grow(1.0).min_w(0.0);
-    if !wrap {
-        // The shared row grid keeps both columns aligned; unwrapped code is cut at the pane
-        // rather than spilling over the other side.
-        cell = cell.clip_rounded(0.0);
-    }
+    let mut cell = if pane.is_some() {
+        col().min_w(0.0)
+    } else {
+        col().grow(1.0).min_w(0.0)
+    };
     let Some(line_no) = line_no else {
         return cell.child(row().w_full().min_h(18.0));
     };
@@ -3243,11 +3314,14 @@ fn whole_file_split_cell(
         Some(SourceLineMark::Removed) => ("−", k.c.danger.fg),
         None => ("", k.c.text_faint),
     };
-    let mut line_row = row()
-        .w_full()
+    let row_fill = if mark.is_some() {
+        color.alpha(0.09)
+    } else {
+        Color::TRANSPARENT
+    };
+    let mut gutter = row()
         .min_h(18.0)
         .items_start()
-        .px(4.0)
         .child(
             text(line_no.to_string())
                 .font(k.ty.mono)
@@ -3256,8 +3330,27 @@ fn whole_file_split_cell(
                 .pr(6.0),
         )
         .child(text(glyph).font(k.ty.mono).color(color).w(12.0));
+    if pane.is_some() {
+        // Each unwrapped pane scrolls horizontally under its own fixed gutter.
+        gutter = gutter
+            .key(format!(
+                "diff-whole-file-gutter-{}-{line_no}",
+                match side {
+                    FileSide::Base => "base",
+                    FileSide::Source => "source",
+                }
+            ))
+            .fill(opaque_over(k.c.bg_base, row_fill))
+            .sticky_left(0.0);
+    }
+    let mut line_row = row()
+        .w_full()
+        .min_h(18.0)
+        .items_start()
+        .px(4.0)
+        .child(gutter);
     if mark.is_some() {
-        line_row = line_row.fill(color.alpha(0.09)).key(format!(
+        line_row = line_row.fill(row_fill).key(format!(
             "diff-whole-file-split-{}-changed-{line_no}",
             side.action_key()
         ));
@@ -3298,6 +3391,187 @@ fn whole_file_split_cell(
         cell = cell.child(extra);
     }
     cell
+}
+
+/// Unwrapped whole-file split: one two-axis viewport per side. Both sides keep their own fixed
+/// gutter and can scroll sideways independently; a shared vertical offset (mirrored through
+/// `poll`) and a measured spacer when only one side has a comment keep the paired rows level.
+#[allow(clippy::too_many_arguments)]
+fn whole_file_split_panes(
+    k: &Kit,
+    view: &DiffView,
+    path: &str,
+    compact: bool,
+    left_text: &str,
+    right_text: &str,
+    rows: &[(Option<u32>, Option<u32>)],
+    base: &WholeFileSplitSide<'_>,
+    source: &WholeFileSplitSide<'_>,
+    base_find: &std::collections::HashMap<usize, Vec<FindHit>>,
+    source_find: &std::collections::HashMap<usize, Vec<FindHit>>,
+    change_map: Option<El>,
+) -> (El, bool) {
+    let mut left_preview = SourcePreview::new(k, path, left_text);
+    let mut right_preview = SourcePreview::new(k, path, right_text);
+    let truncated = left_preview.truncated() || right_preview.truncated();
+    let mut left_cursor = base.marks.as_ref().map(WholeFileMarks::cursor);
+    let mut right_cursor = source.marks.as_ref().map(WholeFileMarks::cursor);
+    let cap = if view.show_all_inline_threads {
+        usize::MAX
+    } else {
+        INLINE_THREAD_CAP
+    };
+    let pane =
+        pane_width("diff-whole-file-split-lines").map(|width| ((width - 1.0) / 2.0).max(1.0));
+    let base_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Base);
+    let source_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Source);
+    let mut shown_threads = 0usize;
+    let mut show_all_added = false;
+    let mut left_col = col().min_w(0.0);
+    let mut right_col = col().min_w(0.0);
+    for (index, (left, right)) in rows.iter().copied().enumerate() {
+        let left_mark =
+            left.and_then(|line| left_cursor.as_mut().and_then(|cursor| cursor.marker(line)));
+        let right_mark =
+            right.and_then(|line| right_cursor.as_mut().and_then(|cursor| cursor.marker(line)));
+        let left_annotation = left.and_then(|line| {
+            whole_file_split_annotation(
+                k,
+                view,
+                compact,
+                &base.threads,
+                base.threads_total,
+                FileSide::Base,
+                line,
+                cap,
+                pane,
+                &mut shown_threads,
+                &mut show_all_added,
+            )
+        });
+        let right_annotation = right.and_then(|line| {
+            whole_file_split_annotation(
+                k,
+                view,
+                compact,
+                &source.threads,
+                source.threads_total,
+                FileSide::Source,
+                line,
+                cap,
+                pane,
+                &mut shown_threads,
+                &mut show_all_added,
+            )
+        });
+        let left_hits = left
+            .and_then(|line| base_find.get(&(line as usize - 1)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let right_hits = right
+            .and_then(|line| source_find.get(&(line as usize - 1)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let left_key = format!("diff-whole-file-split-unit-{index}-base");
+        let right_key = format!("diff-whole-file-split-unit-{index}-source");
+        let left_height = pane_unit_height(&left_key);
+        let right_height = pane_unit_height(&right_key);
+        left_col = left_col.child(
+            whole_file_split_cell(
+                k,
+                FileSide::Base,
+                &mut left_preview,
+                left,
+                left_mark,
+                left_annotation,
+                left_hits,
+                view.find.active,
+                false,
+                base_highlights.as_deref(),
+                pane,
+            )
+            .key(left_key),
+        );
+        right_col = right_col.child(
+            whole_file_split_cell(
+                k,
+                FileSide::Source,
+                &mut right_preview,
+                right,
+                right_mark,
+                right_annotation,
+                right_hits,
+                view.find.active,
+                false,
+                source_highlights.as_deref(),
+                pane,
+            )
+            .key(right_key),
+        );
+        if left_height > right_height + 0.5 {
+            right_col = right_col.child(el().h(left_height - right_height));
+        } else if right_height > left_height + 0.5 {
+            left_col = left_col.child(el().h(right_height - left_height));
+        }
+    }
+
+    let style = rune_kit::ScrollBarStyle::from_kit(k)
+        .always_visible()
+        .width(5.0)
+        .hover_width(7.0)
+        .thumb(k.c.border_strong)
+        .thumb_hover(k.c.text_muted)
+        .track(k.c.layer_02);
+    let sync_left = Rc::clone(&view.split_scroll);
+    let sync_right = Rc::clone(&view.split_scroll);
+    let left_pane = col()
+        .key(format!("diff-whole-file-pane-scroll-{path}-base"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll_xy()
+        .scroll_anchor()
+        .scroll_edge_fade(16.0)
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            record_split_scroll(&sync_left, 0, pos);
+        })
+        .child(left_col)
+        .scroll_bars_xy_styled(style, style.horizontal());
+    let mut right_pane = col()
+        .key(format!("diff-whole-file-pane-scroll-{path}-source"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll_xy()
+        .scroll_anchor()
+        .scroll_edge_fade(16.0)
+        .on_scroll_offset(view.find.watch_scroll())
+        .on_scroll_offset(move |pos: rune::ScrollPos| {
+            record_split_scroll(&sync_right, 1, pos);
+        })
+        .child(right_col)
+        .scroll_bars_xy_styled(style, style.horizontal());
+    if let Some(map) = change_map {
+        right_pane = right_pane.child(map);
+    }
+    let preferred_side = view.split_copy_side;
+    (
+        row()
+            .key("diff-whole-file-split-lines")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .items_start()
+            .selection_group(true)
+            .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
+            .on_selection_change(note_split_selection_side)
+            .child(left_pane)
+            .child(el().w(1.0).h_full().fill(k.c.border_muted))
+            .child(right_pane),
+        truncated,
+    )
 }
 
 /// Rows for one whole-file side while the other side is still loading or unavailable. The shared
@@ -3348,15 +3622,13 @@ fn whole_file_text_lines(
         active: view.find.active,
         key_prefix: "diff-find-hit",
     };
-    let wrap = view.wraps();
-    let pane = (!wrap)
-        .then(|| pane_width(&format!("diff-whole-file-scroll-{path}")))
-        .flatten()
-        .map(|width| ((width - 1.0) / 2.0).max(1.0));
+    // The loading/unavailable fallback shares one scroll and has no paired grid to protect, so
+    // it wraps even when the loaded split is in no-wrap mode.
+    let wrap = true;
     let layout = SourceRowLayout {
         wrap,
-        viewport: pane,
-        content: pane.unwrap_or_else(|| preview_content_width(file_text)),
+        viewport: None,
+        content: preview_content_width(file_text),
         highlights: whole_file_intraline(k, view.file.as_deref(), side),
     };
     source_text_lines_with_layout(

@@ -11134,6 +11134,7 @@ impl State {
         if mode == DiffContentMode::Diff {
             view.file_content_queued = None;
         }
+        view.split_scroll.set(SplitPaneScroll::default());
         view.sync_find();
         self.note_diff_defaults_hint();
         if mode == DiffContentMode::File {
@@ -12559,14 +12560,15 @@ impl State {
         let Some(view) = self.diff_view.as_ref() else {
             return;
         };
-        if view.effective_layout() != DiffLayout::SideBySide
-            || view.wraps()
-            || view.content_mode != DiffContentMode::Diff
-        {
+        if view.effective_layout() != DiffLayout::SideBySide || view.wraps() {
             return;
         }
         let Some(path) = view.selected_change().map(PrChange::display_path) else {
             return;
+        };
+        let (prefix, old_side, new_side) = match view.content_mode {
+            DiffContentMode::Diff => ("diff-pane-scroll", "old", "new"),
+            DiffContentMode::File => ("diff-whole-file-pane-scroll", "base", "source"),
         };
         let scroll = view.split_scroll.get();
         let Some(leader) = scroll.leader else {
@@ -12576,11 +12578,8 @@ impl State {
             return;
         }
         let other = 1 - leader.min(1);
-        let side = if other == 0 { "old" } else { "new" };
-        tx.scroll_to_y(
-            format!("diff-pane-scroll-{path}-{side}"),
-            scroll.y[leader.min(1)],
-        );
+        let side = if other == 0 { old_side } else { new_side };
+        tx.scroll_to_y(format!("{prefix}-{path}-{side}"), scroll.y[leader.min(1)]);
         let cell = Rc::clone(&view.split_scroll);
         cell.set(SplitPaneScroll {
             applied: scroll.seq,
