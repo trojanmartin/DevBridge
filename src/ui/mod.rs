@@ -27,7 +27,9 @@ use rune_kit::{
 
 use crate::icons;
 use crate::model::Favorite;
-use crate::state::{FocusTarget, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label};
+use crate::state::{
+    DiffView, FocusTarget, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label,
+};
 use components::*;
 #[cfg(test)]
 pub(crate) use components::{LOOK_UP_MENU_ID, TRANSLATE_MENU_ID};
@@ -1484,6 +1486,16 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.repo_search_scope_open {
         if ev.key == rune::Key::Escape {
             s.close_repo_search_scope();
+        }
+        return true;
+    }
+
+    // The diff toolbar's Review/View/Comments/file menus are modal popovers too. Their focused
+    // rows consume Up/Down/Home/End/Enter before this window handler; everything else stops here
+    // so screen shortcuts, refresh and find never fire behind an open menu.
+    if s.diff_view.as_ref().is_some_and(DiffView::menu_open) {
+        if ev.key == rune::Key::Escape {
+            s.close_diff_menus();
         }
         return true;
     }

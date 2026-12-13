@@ -15793,6 +15793,97 @@ mod tests {
     }
 
     #[test]
+    fn diff_toolbar_menus_traverse_with_arrows_home_end_and_return_focus() {
+        let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        open_diff_view_menu(&mut runtime);
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-layout-unified"),
+            "the checked item takes focus when the menu opens"
+        );
+        assert!(runtime.state.modal_overlay_open());
+        press(&mut runtime, plain_key(rune::Key::End));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-ignore-whitespace"),
+            "End focuses the last item"
+        );
+        press(&mut runtime, plain_key(rune::Key::Home));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-layout-unified"),
+            "Home focuses the first item"
+        );
+        press(&mut runtime, plain_key(rune::Key::Up));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-ignore-whitespace"),
+            "Up wraps to the last item"
+        );
+        press(&mut runtime, plain_key(rune::Key::Down));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-layout-unified"),
+            "Down wraps back to the first item"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(!runtime.state.modal_overlay_open());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-view-menu"),
+            "Escape returns focus to the trigger"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn diff_toolbar_menus_block_global_shortcuts() {
+        type Opener = fn(&mut Runtime<State>);
+        for open in [
+            open_diff_view_menu as Opener,
+            open_diff_review_menu,
+            open_diff_comments_menu,
+            open_diff_file_menu,
+        ] {
+            let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+            let screen = runtime.state.screen;
+            open(&mut runtime);
+            assert!(runtime.state.modal_overlay_open());
+            for key in [
+                command_key('1'),
+                command_key('2'),
+                command_key('r'),
+                command_key('f'),
+                command_key(','),
+            ] {
+                press(&mut runtime, key);
+                assert_eq!(
+                    runtime.state.screen, screen,
+                    "a global shortcut must not navigate behind an open diff menu"
+                );
+                assert!(
+                    runtime.state.diff_view.is_some(),
+                    "a global shortcut must not leave the diff behind an open menu"
+                );
+                assert!(runtime.state.modal_overlay_open());
+            }
+            assert!(!runtime.state.settings_open);
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                !runtime.state.diff_view.as_ref().expect("diff").menu_open(),
+                "Escape still closes the menu after blocked shortcuts"
+            );
+            assert!(!runtime.state.modal_overlay_open());
+            press(&mut runtime, command_key('1'));
+            assert_ne!(
+                runtime.state.screen, screen,
+                "screen shortcuts recover once the menu closes"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
     fn diff_viewer_comments_and_viewed_toggles_render() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
         runtime.state.backend = None;

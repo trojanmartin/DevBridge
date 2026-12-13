@@ -11594,6 +11594,17 @@ impl State {
         self.set_diff_menu_open(DiffMenu::File, false);
     }
 
+    /// Close every diff toolbar menu. The window key guard lands here so no menu flag can survive
+    /// a screen or PR change.
+    pub fn close_diff_menus(&mut self) {
+        if let Some(view) = self.diff_view.as_mut() {
+            view.review_menu_open = false;
+            view.view_menu_open = false;
+            view.comments_menu_open = false;
+            view.file_menu_open = false;
+        }
+    }
+
     fn set_diff_menu_open(&mut self, menu: DiffMenu, open: bool) {
         if let Some(view) = self.diff_view.as_mut() {
             view.review_menu_open = open && menu == DiffMenu::Review;
