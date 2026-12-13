@@ -3,7 +3,7 @@
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit, ScrollBar,
-    Spinner, TextInput,
+    Spinner, Stage, StageZoom, TextInput,
 };
 
 use super::components::*;
@@ -1780,7 +1780,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
                 .padding(14.0)
                 .key("repo-explorer-image-error")
         } else if let Some(image) = explorer.image(selected) {
-            explorer_image_body(k, selected, image)
+            explorer_image_body(k, selected, image, &s.repo_image_viewer.zoom)
         } else {
             compact_notice(
                 k,
@@ -1823,16 +1823,25 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
-/// A centred, bounded raster preview. The dark elevated surface keeps transparent pixels legible
-/// without a checkerboard, and `SurfaceFit::Fit` letterboxes the image inside the frame so it can
-/// never overflow the window at 1040x680. Decoding stays on Rune's worker: a pending handle shows
-/// a calm spinner and a failed handle shows the decode error.
-fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) -> El {
+/// A centred, bounded raster preview with Rune's `Stage`: fit and 100% modes, wheel/pinch zoom,
+/// drag pan, click/double-click toggling and the preview's zoom bar. The stage measures its pane
+/// every frame, so the image can never escape the card at 1040x680. Decoding stays on Rune's
+/// worker: a pending handle shows a calm spinner and a failed handle shows the decode error.
+fn explorer_image_body(
+    k: &Kit,
+    path: &str,
+    image: &crate::explorer::RepoImage,
+    zoom: &StageZoom,
+) -> El {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let mut frame = el()
+    let mut frame = col()
         .key("repo-explorer-image-frame")
+        .w_full()
         .max_w(880.0)
+        .h_full()
         .max_h(620.0)
+        .min_h(0.0)
+        .gap(6.0)
         .padding(10.0)
         .radius(k.radius.md)
         .fill(k.c.layer_02)
@@ -1842,16 +1851,50 @@ fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) 
             "{name} · {width}×{height} · {}",
             diff::human_size(image.bytes)
         );
-        let (draw_w, draw_h) = image_draw_size([width, height], 680.0, 440.0, 4.0);
-        frame = frame.w(draw_w + 20.0).h(draw_h + 20.0).child(
-            el().key("repo-explorer-image")
-                .w(draw_w)
-                .h(draw_h)
-                .pixels_fit(image.image.pixels(), SurfaceFit::Fit)
-                .role("img")
-                .label(name.to_string())
-                .description(description),
-        );
+        let picture = el()
+            .key("repo-explorer-image")
+            .w_full()
+            .h_full()
+            .pixels_fit(image.image.pixels(), SurfaceFit::Fit)
+            .role("img")
+            .label(name.to_string())
+            .description(description);
+        let viewer = Stage::new(
+            |s: &mut State| &mut s.repo_image_viewer.zoom,
+            [width as f32, height as f32],
+            picture,
+        )
+        .grows(true)
+        .labels("Zoom in", "Zoom out", "Fit (Esc)", "Image zoom controls")
+        .build_auto(zoom, k);
+        frame = frame
+            .child(
+                row()
+                    .w_full()
+                    .min_h(22.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(name.to_string())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(if (zoom.scale() - 1.0).abs() <= f32::EPSILON {
+                            "Fit".to_string()
+                        } else {
+                            format!("{}%", zoom.level())
+                        })
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("repo-explorer-image-zoom")
+                        .help("Scale of the image's natural size; Fit returns to the pane"),
+                    )
+                    .key("repo-explorer-image-meta"),
+            )
+            .child(viewer);
     } else if let Some(error) = image.image.error() {
         frame = frame.w(420.0).h(160.0).child(
             banner(
@@ -1881,6 +1924,9 @@ fn explorer_image_body(k: &Kit, path: &str, image: &crate::explorer::RepoImage) 
         .key("repo-explorer-image-preview")
         .w_full()
         .h_full()
+        .max_w_full()
+        .max_h_full()
+        .min_h(0.0)
         .padding(16.0)
         .center()
         .child(frame)

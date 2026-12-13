@@ -1593,20 +1593,3 @@ pub fn screen_crumb(screen: Screen) -> &'static str {
         Screen::Setup => "Connect",
     }
 }
-
-/// Draw size for a raster preview: preserve the source aspect ratio, never exceed the box, and
-/// never upscale past `max_scale` so a small logo is not blown across an entire pane.
-pub(crate) fn image_draw_size(
-    size: [u32; 2],
-    max_w: f32,
-    max_h: f32,
-    max_scale: f32,
-) -> (f32, f32) {
-    let width = size[0].max(1) as f32;
-    let height = size[1].max(1) as f32;
-    let scale = (max_w / width)
-        .min(max_h / height)
-        .min(max_scale)
-        .max(f32::EPSILON);
-    ((width * scale).min(max_w), (height * scale).min(max_h))
-}

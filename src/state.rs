@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use rune::{ClipboardContent, ColorScheme, CopyError, Cx, LiveRegion, TextEdit, Tx, Waker};
 use rune_kit::{
-    ComboboxState, CopyButton, CopyButtonState, SortableHitPolicy, SortableState, TreeModel,
+    AspectRatio, ComboboxState, CopyButton, CopyButtonState, MediaViewerPhase, MediaViewerState,
+    SortableHitPolicy, SortableState, StageZoom, TreeModel, ViewerMode,
 };
 
 use crate::ado_link::AdoPrLink;
@@ -2664,6 +2665,74 @@ pub struct DiffImagePreview {
     pub source: DiffImageSide,
 }
 
+/// Rune's zoom/pan controller for the repository Files image preview. It is state-owned rather
+/// than view-owned because it survives rebuilds; the key records which repository, ref and path
+/// the zoom belongs to so a different image starts fitted. `StageZoom` is not `Clone`, so it
+/// lives here instead of on the clonable explorer snapshot.
+pub struct RepoImageViewer {
+    pub key: Option<String>,
+    pub zoom: StageZoom,
+}
+
+impl Default for RepoImageViewer {
+    fn default() -> RepoImageViewer {
+        RepoImageViewer {
+            key: None,
+            zoom: StageZoom::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RepoImageViewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoImageViewer")
+            .field("key", &self.key)
+            .field("zoom", &self.zoom)
+            .finish()
+    }
+}
+
+/// Rune's aspect-locked A/B media viewer for the PR image diff, plus the selected image key it
+/// was prepared for. `MediaViewerState` is not `Clone`, so it is held on the app state while
+/// `DiffView` stays a clonable snapshot.
+pub struct DiffImageViewer {
+    pub key: Option<String>,
+    pub viewer: MediaViewerState,
+}
+
+impl Default for DiffImageViewer {
+    fn default() -> DiffImageViewer {
+        DiffImageViewer {
+            key: None,
+            viewer: MediaViewerState::new().with_mode(ViewerMode::TwoUp),
+        }
+    }
+}
+
+impl std::fmt::Debug for DiffImageViewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiffImageViewer")
+            .field("key", &self.key)
+            .field("mode", &self.viewer.mode())
+            .field("aspect", &self.viewer.aspect())
+            .field("camera", &self.viewer.camera())
+            .finish()
+    }
+}
+
+/// The aspect the A/B viewer locks both panes to. The source side wins when both decode with
+/// different proportions; `pixels_fit(Fit)` letterboxes the other side without stretching it.
+fn diff_image_pair_aspect(preview: &DiffImagePreview) -> AspectRatio {
+    for side in [&preview.source, &preview.base] {
+        if let Some(image) = side.ready()
+            && let Some([width, height]) = image.size()
+        {
+            return AspectRatio::from_dimensions(width, height);
+        }
+    }
+    AspectRatio::HD_16_9
+}
+
 /// Decode one bounded provider side through Rune's cache. `None` means the change has no such side.
 fn decode_diff_image_side(
     cache: Option<&rune::ImageCache>,
@@ -4017,6 +4086,8 @@ pub struct State {
     /// Read-only repository file trees and previews, keyed by `Repo::key()`. Memory only; a
     /// ref switch clears that repository's tree and every cached file.
     pub repo_explorer: HashMap<String, RepoExplorerState>,
+    /// Fit/zoom/pan for the repository Files image preview, reset when the image key changes.
+    pub repo_image_viewer: RepoImageViewer,
     /// Read-only commit history per repository, keyed by `Repo::key()`. Memory only; entering
     /// the mode or an explicit action loads a bounded page.
     pub repo_commits: HashMap<String, RepoCommitsState>,
@@ -4169,6 +4240,9 @@ pub struct State {
     /// Explicit save outcome for the release-scoped Jira Platform component filter.
     pub jira_components_status: Option<(bool, String)>,
     pub diff_view: Option<DiffView>,
+    /// A/B image comparison controller for the open diff view. Reset when the selected image
+    /// changes; the camera and mode survive normal rebuilds.
+    pub diff_image_viewer: DiffImageViewer,
     /// Review progress remembered per PR after the diff view closes.
     pub diff_stats: HashMap<String, DiffStats>,
     /// Pull-request detail comment surface for the selected PR.
@@ -4700,6 +4774,7 @@ impl State {
             repo_tags: HashMap::new(),
             repo_branches: HashMap::new(),
             repo_explorer: HashMap::new(),
+            repo_image_viewer: RepoImageViewer::default(),
             repo_commits: HashMap::new(),
             repo_code_search: HashMap::new(),
             repo_branch_lists: HashMap::new(),
@@ -4803,6 +4878,7 @@ impl State {
             jira_unlink_request: 0,
             jira_components_status: None,
             diff_view: None,
+            diff_image_viewer: DiffImageViewer::default(),
             diff_stats: HashMap::new(),
             pr_comments: None,
             pr_comments_show_system: false,
@@ -11227,6 +11303,7 @@ impl State {
         // while the initial list prefetch or this file's own read is still running.
         self.prefetch_next_unreviewed_diff();
         if is_image {
+            self.sync_diff_image_viewer();
             self.load_selected_diff_image();
             return;
         }
@@ -11581,6 +11658,75 @@ impl State {
                 self.select_diff_file(path);
             }
         }
+    }
+
+    /// Prepare the A/B image controller for the selected before/after pair. A different image
+    /// starts in two-up at the pair's shared aspect ratio; the same image keeps the user's mode,
+    /// camera and wipe position. Called from selection, fixture and poll paths, never render.
+    pub fn sync_diff_image_viewer(&mut self) {
+        let Some(view) = &self.diff_view else {
+            return;
+        };
+        let Some(preview) = view
+            .image
+            .as_ref()
+            .filter(|preview| view.selected.as_deref() == Some(preview.path.as_str()))
+        else {
+            return;
+        };
+        let key = format!("{}\n{}", view.key, preview.path);
+        let aspect = diff_image_pair_aspect(preview);
+        if self.diff_image_viewer.key.as_deref() != Some(key.as_str()) {
+            self.diff_image_viewer = DiffImageViewer {
+                key: Some(key),
+                viewer: MediaViewerState::new()
+                    .with_mode(ViewerMode::TwoUp)
+                    .with_aspect(aspect),
+            };
+        } else if self.diff_image_viewer.viewer.aspect() != aspect {
+            self.diff_image_viewer.viewer.set_aspect(aspect);
+        }
+    }
+
+    /// Switch the PR image comparison between two-up and split-wipe. Both modes compare the same
+    /// two sides and share one camera.
+    pub fn set_diff_image_mode(&mut self, mode: ViewerMode) {
+        self.diff_image_viewer.viewer.set_mode(mode);
+    }
+
+    pub fn diff_image_mode(&self) -> ViewerMode {
+        self.diff_image_viewer.viewer.mode()
+    }
+
+    /// Step the image comparison camera about the primary pane's centre.
+    pub fn zoom_diff_image_by(&mut self, factor: f32) {
+        let centre = self
+            .diff_image_viewer
+            .viewer
+            .layout()
+            .primary
+            .stage
+            .center();
+        self.diff_image_viewer.viewer.zoom_at(factor, centre);
+    }
+
+    /// Reset the image comparison camera to fit. Returns whether it changed.
+    pub fn fit_diff_image_viewer(&mut self) -> bool {
+        self.diff_image_viewer.viewer.reset_camera()
+    }
+
+    /// The comparison camera as a whole percentage of its fitted size.
+    pub fn diff_image_zoom_percent(&self) -> u32 {
+        (self.diff_image_viewer.viewer.camera().zoom * 100.0).round() as u32
+    }
+
+    /// Whether a pointer gesture (pan, wipe drag, drawing) currently owns the image comparison.
+    /// Escape must let the viewer cancel that gesture before the diff workspace handles the key.
+    pub fn diff_image_interaction_active(&self) -> bool {
+        !matches!(
+            self.diff_image_viewer.viewer.phase(),
+            MediaViewerPhase::Idle
+        )
     }
 
     /// Explicit retry for the selected image's before/after read. Drops the decoded pair and bumps
@@ -16514,6 +16660,48 @@ impl State {
         self.repo_explorer.get(&repo.key())
     }
 
+    /// Whether the selected repository Files row is a raster image, so image-specific keys only
+    /// apply while its preview (or its loading/error state) owns the pane.
+    pub fn repo_image_preview_selected(&self) -> bool {
+        self.selected_repo_ref()
+            .and_then(|repo| self.repo_explorer(repo))
+            .and_then(|explorer| explorer.selected.as_deref())
+            .is_some_and(crate::diff::is_image_path)
+    }
+
+    /// Point the Files image zoom at the selected repository, ref and path. A different key
+    /// starts fitted; the same image keeps its zoom across rebuilds. Called from selection,
+    /// refresh and poll paths only, never from render.
+    pub fn sync_repo_image_viewer(&mut self, repo: &crate::model::Repo, path: &str) {
+        self.sync_repo_image_viewer_key(&repo.key(), path);
+    }
+
+    /// The key-only form used by the image poll reply, which has the repository key but not the
+    /// model value at hand.
+    pub fn sync_repo_image_viewer_key(&mut self, repo_key: &str, path: &str) {
+        let reference = self
+            .repo_explorer
+            .get(repo_key)
+            .and_then(|explorer| explorer.reference.as_ref())
+            .map(crate::explorer::RepoRef::label)
+            .unwrap_or_default();
+        let key = format!("{repo_key}\n{reference}\n{}", normalize_item_path(path));
+        if self.repo_image_viewer.key.as_deref() != Some(key.as_str()) {
+            self.repo_image_viewer.key = Some(key);
+            self.repo_image_viewer.zoom = StageZoom::new();
+        }
+    }
+
+    /// Fit the Files image preview, returning whether it was zoomed or panned away from fit.
+    pub fn fit_repo_image_viewer(&mut self, tx: &mut Tx) -> bool {
+        let zoom = &mut self.repo_image_viewer.zoom;
+        if (zoom.scale() - 1.0).abs() <= f32::EPSILON && zoom.offset() == [0.0, 0.0] {
+            return false;
+        }
+        zoom.fit(tx);
+        true
+    }
+
     /// Create the explorer state with the repository's default branch when needed. Rendering
     /// never calls this; the repository selection and the poll fallback do.
     pub fn ensure_repo_explorer(&mut self, repo: &crate::model::Repo) -> &mut RepoExplorerState {
@@ -16780,6 +16968,9 @@ impl State {
                 state.content(&path).is_none() && !state.is_loading_file(&path)
             }
         };
+        if image {
+            self.sync_repo_image_viewer(repo, &path);
+        }
         if let Some(request) = image_request {
             self.load_repo_explorer_image(repo, &path, request);
         } else if load {
@@ -20689,7 +20880,11 @@ impl State {
                 if state.generation != generation {
                     return false;
                 }
-                state.apply_image(&path, request, outcome)
+                let applied = state.apply_image(&path, request, outcome);
+                if applied {
+                    self.sync_repo_image_viewer_key(&repo_key, &path);
+                }
+                applied
             }
             Msg::DiffImage {
                 key,
@@ -20735,6 +20930,7 @@ impl State {
                 view.image_loading = false;
                 view.image = preview;
                 view.image_error = error;
+                self.sync_diff_image_viewer();
                 true
             }
             Msg::RepoCommits {

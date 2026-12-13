@@ -270,12 +270,36 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             tx.instant();
             return true;
         }
+        // A zoomed repository image fits before the Files workspace, its pickers or the
+        // repository itself own Escape. At fit the key falls through unchanged.
+        if !pr_nav_blocked(s)
+            && ev.key == rune::Key::Escape
+            && s.screen == Screen::Repositories
+            && s.repo_mode == RepoMode::Files
+            && s.repo_files_view == RepoFilesView::Browse
+            && s.repo_image_preview_selected()
+            && s.fit_repo_image_viewer(tx)
+        {
+            return true;
+        }
+        // A zoomed PR image comparison fits before the diff workspace closes. The focused element
+        // path (this preview) and the window fallback both keep this order.
+        if s.diff_view_open()
+            && !pr_nav_blocked(s)
+            && ev.key == rune::Key::Escape
+            && diff_image_selected(s)
+            && !s.diff_image_interaction_active()
+            && s.fit_diff_image_viewer()
+        {
+            return true;
+        }
         // The diff workspace is not modal: global chords still work. File navigation owns
         // Alt+Up/Down even while the topbar filter or a comment field has focus, and Escape
         // must reach the workspace because the focused field would otherwise consume it.
         if s.diff_view_open()
             && !pr_nav_blocked(s)
             && ev.key == rune::Key::Escape
+            && !s.diff_image_interaction_active()
             && leave_diff_on_escape(s, tx)
         {
             return true;
@@ -1205,7 +1229,7 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ),
     (
         "escape",
-        "Close file find, leave pipeline detail, close the diff file drawer, or clear search",
+        "Close file find, fit a zoomed image, leave pipeline detail, close the diff file drawer, or clear search",
     ),
     (
         "Enter",
@@ -1220,6 +1244,12 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
         "View selected pull request changes, or mark the open diff file viewed (no field)",
     ),
     ("n", "Next unreviewed diff file (no field)"),
+    ("1", "PR image comparison: side by side"),
+    ("2", "PR image comparison: side by side"),
+    ("3", "PR image comparison: split wipe"),
+    ("=", "PR image comparison: zoom in"),
+    ("-", "PR image comparison: zoom out"),
+    ("0", "PR image comparison: fit"),
 ];
 
 static PALETTE: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+k").expect("valid chord"));
@@ -1306,6 +1336,15 @@ fn pipeline_folder_scope(collapse_key: &str) -> (Option<String>, String) {
 /// Whether a modal or transient overlay owns the keyboard, so PR navigation must not fire.
 fn pr_nav_blocked(s: &State) -> bool {
     s.modal_overlay_open() || s.update.modal_open
+}
+
+/// Whether the selected diff file is a raster image, so image-specific keys can own Escape and
+/// the zoom shortcuts before the diff workspace closes.
+fn diff_image_selected(s: &State) -> bool {
+    s.diff_view.as_ref().is_some_and(|view| {
+        view.selected_change()
+            .is_some_and(|change| crate::diff::is_image_path(&change.path))
+    })
 }
 
 /// Escape inside the diff workspace: cancel a draft, clear the focused filter, close the compact
@@ -1526,6 +1565,19 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // A zoomed Files image preview fits on Escape before the Files sub-view or the repository
+    // leaves. At fit the key falls through, so Escape still navigates as before.
+    if ev.key == rune::Key::Escape
+        && !pr_nav_blocked(s)
+        && s.screen == Screen::Repositories
+        && s.repo_mode == RepoMode::Files
+        && s.repo_files_view == RepoFilesView::Browse
+        && s.repo_image_preview_selected()
+        && s.fit_repo_image_viewer(tx)
+    {
+        return true;
+    }
+
     // History and Refs dismiss their transient picker or filter first, then return to Browse.
     // The sub-view switch is a location, so Back restores the deeper view.
     if ev.key == rune::Key::Escape
@@ -1573,9 +1625,43 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 _ => {}
             }
         }
+        let image_selected = diff_image_selected(s);
+        if image_selected
+            && ev.mods == rune::Mods::default()
+            && let rune::Key::Text(text) = &ev.key
+        {
+            match text.as_str() {
+                "1" | "2" => {
+                    s.set_diff_image_mode(rune_kit::ViewerMode::TwoUp);
+                    return true;
+                }
+                "3" => {
+                    s.set_diff_image_mode(rune_kit::ViewerMode::SplitWipe);
+                    return true;
+                }
+                "+" | "=" => {
+                    s.zoom_diff_image_by(1.25);
+                    return true;
+                }
+                "-" | "_" => {
+                    s.zoom_diff_image_by(1.0 / 1.25);
+                    return true;
+                }
+                "0" if s.fit_diff_image_viewer() => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if ev.key == rune::Key::Escape {
-            leave_diff_on_escape(s, tx);
-            return true;
+            if image_selected && !s.diff_image_interaction_active() && s.fit_diff_image_viewer() {
+                return true;
+            }
+            if !s.diff_image_interaction_active() {
+                leave_diff_on_escape(s, tx);
+                return true;
+            }
+            return false;
         }
         if ev.mods == rune::Mods::default()
             && let rune::Key::Text(text) = &ev.key

@@ -21,8 +21,8 @@ use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextHighlight, col, el, icon, rich, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Select,
-    SelectAppearance, Spinner, TextArea, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MediaViewer, ScrollBar,
+    Select, SelectAppearance, Spinner, TextArea, TextInput, ViewerMode,
 };
 
 use super::components::*;
@@ -214,7 +214,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     if list_primary {
         body = body.child(file_list(k, view, None, has_file, true));
     } else {
-        body = body.child(file_panel(k, view, compact, queue_open));
+        body = body.child(file_panel(s, k, view, compact, queue_open));
     }
 
     let mut workspace = card(k)
@@ -1365,7 +1365,7 @@ fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
     group
 }
 
-fn file_panel(k: &Kit, view: &DiffView, compact: bool, queue_open: bool) -> El {
+fn file_panel(s: &State, k: &Kit, view: &DiffView, compact: bool, queue_open: bool) -> El {
     let mut panel = col().w_full().grow(1.0).min_w(0.0).h_full().min_h(0.0);
     if view.loading_files {
         return panel.child(
@@ -1442,7 +1442,7 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool, queue_open: bool) -> El {
     ));
 
     if crate::diff::is_image_path(&change.path) {
-        return panel.child(image_diff_body(k, view, change, compact));
+        return panel.child(image_diff_body(k, s, view, change, compact));
     }
 
     if view.content_mode == DiffContentMode::File {
@@ -1632,11 +1632,12 @@ fn file_panel(k: &Kit, view: &DiffView, compact: bool, queue_open: bool) -> El {
     panel.child(body)
 }
 
-/// The PR image comparison. The old side is read at the iteration's target commit (using the
-/// original path for renames) and the new side at its source commit. Wide windows compare
-/// side-by-side; compact windows stack the same two bounded panes. Added and deleted files keep
-/// the missing side visible with a one-sided label instead of hiding the comparison.
-fn image_diff_body(k: &Kit, view: &DiffView, change: &PrChange, compact: bool) -> El {
+/// The PR image comparison, built on Rune's aspect-locked `MediaViewer`. Slot A is the base
+/// commit and slot B the source commit; both panes share one camera, so zooming or panning either
+/// side keeps the before/after pair aligned. Two-up is the default and split-wipe compares the
+/// same pair through an interactive divider. Added and deleted files keep the missing side
+/// visible with a one-sided label instead of hiding the comparison.
+fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compact: bool) -> El {
     let path = change.display_path();
     if view.image_loading {
         return loading_state(k, "Loading image…")
@@ -1676,24 +1677,143 @@ fn image_diff_body(k: &Kit, view: &DiffView, change: &PrChange, compact: bool) -
         )
         .key("diff-image-empty");
     };
-    let base = diff_image_side_panel(k, view, change, FileSide::Base, &preview.base);
-    let source = diff_image_side_panel(k, view, change, FileSide::Source, &preview.source);
-    let body = if compact {
-        col().w_full().grow(1.0).min_h(0.0).gap(8.0)
+    let primary = diff_image_media(k, change, FileSide::Base, &preview.base);
+    let secondary = diff_image_media(k, change, FileSide::Source, &preview.source);
+    // The viewer needs explicit point bounds. Measure its host from the previous frame and keep a
+    // conservative first-frame fallback, then clip so a resize can never paint outside the pane.
+    let fallback = if compact {
+        [700.0, 300.0]
     } else {
-        row().w_full().grow(1.0).min_h(0.0).gap(12.0)
+        [880.0, 380.0]
     };
+    let viewport = rune::memo::layout("diff-image-viewer-host")
+        .map(|rect| [rect[2].max(1.0), rect[3].max(1.0)])
+        .unwrap_or(fallback);
+    let viewer = MediaViewer::new(|s: &mut State| &mut s.diff_image_viewer.viewer, primary)
+        .secondary(secondary)
+        .key("diff-image-viewer")
+        .label(format!("Before and after comparison for {path}"))
+        .primary_badge("Before")
+        .secondary_badge("After")
+        .read_only(true)
+        .on_mode_change(|s: &mut State, mode, tx| {
+            // The library's "1" key selects its single-slot view. A comparison must keep both
+            // sides, so the app maps it back to two-up instead of hiding the after image.
+            if mode == ViewerMode::Single {
+                s.set_diff_image_mode(ViewerMode::TwoUp);
+                tx.instant();
+            }
+        })
+        .build(&s.diff_image_viewer.viewer, viewport, k);
     col()
         .key("diff-image-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .padding(12.0)
-        .child(body.child(base).child(source))
+        .gap(8.0)
+        .child(image_diff_toolbar(k, s))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_stretch()
+                .child(diff_image_side_meta(
+                    k,
+                    view,
+                    change,
+                    FileSide::Base,
+                    &preview.base,
+                ))
+                .child(diff_image_side_meta(
+                    k,
+                    view,
+                    change,
+                    FileSide::Source,
+                    &preview.source,
+                )),
+        )
+        .child(
+            el().key("diff-image-viewer-host")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .max_w_full()
+                .clip_soft(0.0)
+                .child(viewer),
+        )
         .description(format!("Image comparison for {path}"))
 }
 
-fn diff_image_side_panel(
+/// Two-up / split-wipe mode chips and an explicit camera bar. The viewer itself also handles
+/// wheel/pinch, drag pan, keyboard zoom and the wipe handle; these controls keep the same actions
+/// discoverable and keyboard reachable, and the row never wraps into a second permanent row.
+fn image_diff_toolbar(k: &Kit, s: &State) -> El {
+    let mode = s.diff_image_mode();
+    let mut modes = segmented_compact(k).key("diff-image-modes");
+    for (label, key, option) in [
+        ("Side by side", "diff-image-mode-two-up", ViewerMode::TwoUp),
+        ("Split wipe", "diff-image-mode-split", ViewerMode::SplitWipe),
+    ] {
+        modes = modes.child(
+            segment_button(k, label, mode == option, key, move |s: &mut State| {
+                s.set_diff_image_mode(option);
+            })
+            .help(if option == ViewerMode::SplitWipe {
+                "Compare before and after through one draggable divider"
+            } else {
+                "Show before and after side by side"
+            }),
+        );
+    }
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(modes)
+        .child(el().grow(1.0))
+        .child(
+            IconButton::new(&rune_kit::glyphs::MINUS)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Zoom out")
+                .on_press(|s: &mut State| s.zoom_diff_image_by(1.0 / 1.25))
+                .build(k)
+                .key("diff-image-zoom-out"),
+        )
+        .child(
+            text(format!("{}%", s.diff_image_zoom_percent()))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .min_w(42.0)
+                .center()
+                .key("diff-image-zoom-level"),
+        )
+        .child(
+            IconButton::new(&rune_kit::glyphs::PLUS)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Zoom in")
+                .on_press(|s: &mut State| s.zoom_diff_image_by(1.25))
+                .build(k)
+                .key("diff-image-zoom-in"),
+        )
+        .child(
+            Button::new("Fit")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Fit the comparison to the pane (Esc)")
+                .on_press(|s: &mut State| {
+                    s.fit_diff_image_viewer();
+                })
+                .build(k)
+                .key("diff-image-zoom-fit"),
+        )
+}
+
+/// The per-side label, commit, dimensions and bytes above the viewer. This keeps the existing
+/// `diff-image-base` / `diff-image-source` keys and puts the two sides on one bounded row.
+fn diff_image_side_meta(
     k: &Kit,
     view: &DiffView,
     change: &PrChange,
@@ -1707,12 +1827,8 @@ fn diff_image_side_panel(
         "After"
     };
     let one_sided = match side {
-        FileSide::Base if change.added() => {
-            Some(("Added", "This file is new; there is no previous version."))
-        }
-        FileSide::Source if change.deleted() => {
-            Some(("Deleted", "This file was removed; there is no new version."))
-        }
+        FileSide::Base if change.added() => Some(("Added", Tone::Success)),
+        FileSide::Source if change.deleted() => Some(("Deleted", Tone::Danger)),
         _ => None,
     };
     let commit = view
@@ -1721,105 +1837,112 @@ fn diff_image_side_panel(
         .map(|iteration| iteration.commit_for(side))
         .unwrap_or_default();
     let short_commit = short_commit(commit);
-    let mut header = row()
+    let mut heading = row()
         .w_full()
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
-        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted));
-    if let Some((label, _)) = one_sided {
-        header = header.child(badge(
-            k,
-            label,
-            if label == "Added" {
-                Tone::Success
-            } else {
-                Tone::Danger
-            },
-        ));
+        .min_w(0.0)
+        .child(text(title).font(k.ty.small_medium).color(k.c.text_base));
+    if let Some((label, tone)) = one_sided {
+        heading = heading.child(badge(k, label, tone));
     }
     if !short_commit.is_empty() {
-        header = header.child(
+        heading = heading.child(
             text(short_commit.to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint),
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .truncate(),
         );
     }
-    header = header.child(el().grow(1.0));
-    if let Some(bytes) = preview.bytes() {
-        if let Some(image) = preview.ready()
-            && let Some([width, height]) = image.size()
-        {
-            header = header.child(
-                text(format!("{width}×{height}"))
+    let detail = if let Some(image) = preview.ready() {
+        match image.size() {
+            Some([width, height]) => format!(
+                "{width}×{height} · {}",
+                preview
+                    .bytes()
+                    .map(crate::diff::human_size)
+                    .unwrap_or_else(|| "image".to_string())
+            ),
+            None if image.error().is_some() => "Could not decode".to_string(),
+            None => "Decoding…".to_string(),
+        }
+    } else {
+        match &preview.state {
+            DiffImageSideState::Absent => "Not in this change".to_string(),
+            DiffImageSideState::Missing => "Not available at this commit".to_string(),
+            DiffImageSideState::Unavailable(_) => "Could not load this side".to_string(),
+            DiffImageSideState::Ready { .. } => String::new(),
+        }
+    };
+    col()
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(heading)
+        .child(
+            text(detail)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+}
+
+/// One media slot's content. The viewer owns the pane geometry, so the image fills its slot at
+/// the pair's locked aspect ratio; the existing `diff-image-*-frame` and `diff-image-*-image`
+/// keys stay on the nested content for tests and assistive technology.
+fn diff_image_media(k: &Kit, change: &PrChange, side: FileSide, preview: &DiffImageSide) -> El {
+    let key = format!("diff-image-{}", side.action_key());
+    let one_sided = match side {
+        FileSide::Base if change.added() => Some("This file is new; there is no previous version."),
+        FileSide::Source if change.deleted() => {
+            Some("This file was removed; there is no new version.")
+        }
+        _ => None,
+    };
+    let content = match &preview.state {
+        DiffImageSideState::Absent => col()
+            .key(format!("{key}-absent"))
+            .w_full()
+            .h_full()
+            .center()
+            .child(
+                text(
+                    one_sided
+                        .unwrap_or("This side does not exist for the change.")
+                        .to_string(),
+                )
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            ),
+        DiffImageSideState::Missing => col()
+            .key(format!("{key}-missing"))
+            .w_full()
+            .h_full()
+            .center()
+            .child(
+                text("Image not available at this commit".to_string())
                     .font(k.ty.small)
                     .color(k.c.text_muted),
-            );
-        }
-        header = header.child(
-            text(crate::diff::human_size(bytes))
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        );
-    }
-    let mut frame = el()
-        .key(format!("{key}-frame"))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .max_h(520.0)
-        .padding(10.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted);
-    match &preview.state {
-        DiffImageSideState::Absent => {
-            let reason_text = one_sided
-                .map_or("This side does not exist for the change.", |(_, reason)| {
-                    reason
-                });
-            frame = frame.child(
-                col()
-                    .key(format!("{key}-absent"))
-                    .w_full()
-                    .h_full()
-                    .center()
-                    .child(
-                        text(reason_text.to_string())
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
-            );
-        }
-        DiffImageSideState::Missing => {
-            frame = frame.child(
-                col()
-                    .key(format!("{key}-missing"))
-                    .w_full()
-                    .h_full()
-                    .center()
-                    .child(
-                        text("Image not available at this commit".to_string())
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
-            );
-        }
+            ),
         DiffImageSideState::Unavailable(error) => {
-            frame = frame.child(
-                banner(k, Tone::Danger, "Could not load this side", error, None)
-                    .key(format!("{key}-error")),
-            );
+            banner(k, Tone::Danger, "Could not load this side", error, None)
+                .key(format!("{key}-error"))
         }
         DiffImageSideState::Ready { image, .. } => {
+            let name = preview
+                .path
+                .as_deref()
+                .unwrap_or_else(|| change.display_path())
+                .rsplit('/')
+                .next()
+                .unwrap_or("image");
             if let Some([width, height]) = image.size() {
-                let name = preview
-                    .path
-                    .as_deref()
-                    .unwrap_or_else(|| change.display_path())
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("image");
                 let description = format!(
                     "{name} · {width}×{height} · {}",
                     preview
@@ -1827,54 +1950,44 @@ fn diff_image_side_panel(
                         .map(crate::diff::human_size)
                         .unwrap_or_else(|| "image".to_string())
                 );
-                let (draw_w, draw_h) = image_draw_size([width, height], 400.0, 280.0, 4.0);
-                frame = frame.child(
-                    col().w_full().h_full().min_h(0.0).center().child(
-                        el().key(format!("{key}-image"))
-                            .w(draw_w)
-                            .h(draw_h)
-                            .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                            .role("img")
-                            .label(name.to_string())
-                            .description(description),
-                    ),
-                );
+                el().key(format!("{key}-image"))
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                    .role("img")
+                    .label(name.to_string())
+                    .description(description)
             } else if let Some(error) = image.error() {
-                frame = frame.child(
-                    banner(
-                        k,
-                        Tone::Danger,
-                        "Could not decode this image",
-                        &error.to_string(),
-                        None,
-                    )
-                    .key(format!("{key}-decode-error")),
-                );
+                banner(
+                    k,
+                    Tone::Danger,
+                    "Could not decode this image",
+                    &error.to_string(),
+                    None,
+                )
+                .key(format!("{key}-decode-error"))
             } else {
-                frame = frame.child(
-                    row()
-                        .key(format!("{key}-decoding"))
-                        .gap(8.0)
-                        .center_y()
-                        .child(Spinner::new().size(12.0).build(k))
-                        .child(
-                            text("Decoding image…")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        ),
-                );
+                row()
+                    .key(format!("{key}-decoding"))
+                    .w_full()
+                    .h_full()
+                    .gap(8.0)
+                    .center()
+                    .child(Spinner::new().size(12.0).build(k))
+                    .child(
+                        text("Decoding image…")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
             }
         }
-    }
-    col()
-        .key(key)
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .child(header)
-        .child(frame)
+    };
+    el().w_full().h_full().child(
+        el().key(format!("{key}-frame"))
+            .w_full()
+            .h_full()
+            .child(content),
+    )
 }
 
 /// The slim added/removed map drawn inside the code scroll bar's strip. Positions come from the

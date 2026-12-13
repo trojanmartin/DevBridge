@@ -2099,6 +2099,7 @@ pub fn repository_image(s: &mut State) {
         image,
         bytes: bytes.len(),
     });
+    s.sync_repo_image_viewer(&repo, "/assets/catalog-logo.png");
 }
 
 pub fn repository_commits(s: &mut State) {
@@ -3759,6 +3760,7 @@ pub fn diff_viewer_image(s: &mut State) {
             }),
         },
     });
+    s.sync_diff_image_viewer();
 }
 
 /// Compact diff layout with the changed-file drawer open, used for screenshots and the
