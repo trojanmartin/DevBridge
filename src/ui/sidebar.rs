@@ -667,19 +667,44 @@ fn repo_row_el(k: &Kit, data: &RepoRow, grip: El) -> El {
                 .grow(1.0)
                 .truncate(),
         )
-        .child(
-            row()
-                .w(20.0)
-                .justify_end()
-                .help(data.pr_help.clone())
-                .child(if data.open_prs > 0 {
-                    text(data.open_prs.to_string())
-                        .font(k.ty.small)
-                        .color(k.c.text_accent)
-                } else {
-                    el()
-                }),
-        );
+        .child(if data.open_prs > 0 {
+            let open_id = data.id.clone();
+            let count = data.open_prs;
+            k.interactive(
+                row()
+                    .h(18.0)
+                    .px(4.0)
+                    .gap(3.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .hover_fill(k.c.hover)
+                    .child(icon(&icons::PULL_REQUEST, 10.0).color(k.c.icon_accent))
+                    .child(
+                        text(count.to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_accent),
+                    ),
+            )
+            .key(format!("sidebar-repo-prs-{}", data.id))
+            .label(format!(
+                "Open {count} pull request{} for {}",
+                if count == 1 { "" } else { "s" },
+                data.name
+            ))
+            .help(data.pr_help.clone())
+            .role("button")
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .no_focus_ring()
+            .on_press(move |s: &mut State| {
+                if let Some(repo) = s.sidebar_repo_for_id(&open_id).cloned() {
+                    s.open_sidebar_repo_pull_requests(&repo);
+                }
+            })
+        } else {
+            el()
+        });
 
     let favourite = data.favourite;
     let favourite_org = data.org_url.clone();

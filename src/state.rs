@@ -6138,6 +6138,14 @@ impl State {
         self.select_repo(repo);
     }
 
+    /// Open one repository's pull-request queue directly from the sidebar. The row's normal press
+    /// still opens the repository; this shortcut lands on Pull requests in one explicit action.
+    pub fn open_sidebar_repo_pull_requests(&mut self, repo: &Repo) {
+        self.open_sidebar_repo(repo);
+        self.set_repo_mode(RepoMode::PullRequests);
+        self.request_focus(FocusTarget::RepoPrQueue);
+    }
+
     /// Hide a repository from sync using the current project list for the selection payload.
     pub fn sidebar_hide_repo(&mut self, repo: &Repo) {
         let all_repos: Vec<String> = self

@@ -24434,4 +24434,36 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "Down moves the selection and Enter inserts it"
         );
     }
+
+    #[test]
+    fn sidebar_open_pr_count_opens_the_repository_pull_requests() {
+        let mut runtime = render(fixtures::repositories);
+        let repo = runtime
+            .state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .find(|repo| {
+                runtime
+                    .state
+                    .snapshot(&repo.org_url, &repo.project)
+                    .is_some_and(|snapshot| snapshot.open_prs_for_repo(&repo.name) > 0)
+            })
+            .cloned()
+            .expect("fixture repository with an open pull request");
+        let count_key = format!("sidebar-repo-prs-{}", repo.id);
+        runtime.update(|_, tx| tx.scroll_into_view(&count_key));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, &count_key);
+        assert_eq!(runtime.state.screen, state::Screen::Repositories);
+        assert_eq!(
+            runtime.state.selected_repo.as_deref(),
+            Some(repo.key().as_str())
+        );
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+        assert!(
+            runtime.find("repo-pr-queue").is_some(),
+            "the repository PR workspace is open"
+        );
+    }
 }
