@@ -5509,6 +5509,22 @@ mod tests {
             assert!(runtime.find("diff-layout-unified").is_none(), "{size:?}");
             assert!(runtime.find("diff-content-diff").is_none(), "{size:?}");
             assert!(
+                runtime.find("diff-comments-menu").is_none(),
+                "{size:?} image header has no inert comment-filter chevron"
+            );
+            assert!(
+                runtime.find("diff-comments-toggle").is_some(),
+                "{size:?} image header keeps the primary comments toggle"
+            );
+            assert!(
+                runtime.find("diff-file-menu").is_some(),
+                "{size:?} image header keeps the file overflow"
+            );
+            assert!(
+                runtime.find("diff-view-menu").is_none(),
+                "{size:?} image header has no View menu"
+            );
+            assert!(
                 keyed_prefix_elements(&runtime, "diff-thread-filter-").is_empty(),
                 "{size:?}"
             );
@@ -15773,6 +15789,33 @@ mod tests {
             runtime.state.diff_view.as_ref().expect("diff").diff_layout,
             state::DiffLayout::SideBySide,
             "Down/Enter picks Split from the View menu"
+        );
+        assert!(!runtime.state.diff_view.as_ref().unwrap().view_menu_open);
+
+        // Space activates a radio row exactly like Enter; the checked Unified row takes focus.
+        open_diff_view_menu(&mut runtime);
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert_eq!(
+            runtime.state.diff_view.as_ref().expect("diff").diff_layout,
+            state::DiffLayout::Unified,
+            "Space picks Unified from the View menu"
+        );
+        assert!(!runtime.state.diff_view.as_ref().unwrap().view_menu_open);
+
+        // Space also toggles a checkbox row. Unified takes focus, then Down moves to Split and
+        // Wrap.
+        open_diff_view_menu(&mut runtime);
+        press(&mut runtime, plain_key(rune::Key::Down));
+        press(&mut runtime, plain_key(rune::Key::Down));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("diff-wrap-toggle"),
+            "Down reaches the Wrap checkbox"
+        );
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert!(
+            !runtime.state.diff_view.as_ref().expect("diff").wraps(),
+            "Space toggles Wrap exactly once"
         );
         assert!(!runtime.state.diff_view.as_ref().unwrap().view_menu_open);
 

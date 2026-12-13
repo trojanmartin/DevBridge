@@ -253,7 +253,9 @@ fn diff_menu_row(
         .on_press(move |s: &mut State| pointer(s))
         .on_key(
             move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-                if ev.key == rune::Key::Enter {
+                if ev.key == rune::Key::Enter
+                    || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                {
                     keyboard(s);
                     true
                 } else {
@@ -2289,8 +2291,28 @@ fn change_map_column(markers: &[&DiffChangeMarker], tone: &str, color: Color) ->
 
 /// One Comments split control: the primary press shows or hides inline threads, and the attached
 /// chevron opens the All / Unresolved / Mine filter. The menu stays reachable while comments are
-/// hidden, and choosing a filter reveals the cards it filters.
+/// hidden, and choosing a filter reveals the cards it filters. Raster diffs have no inline line
+/// threads, so they keep only the primary toggle and no filter chevron.
 fn comments_control(k: &Kit, view: &DiffView, change: &PrChange, layers: &mut Vec<El>) -> El {
+    let toggle = IconButton::new(&icons::COMMENT)
+        .variant(if view.comments_hidden {
+            IconButtonVariant::Ghost
+        } else {
+            IconButtonVariant::GhostMuted
+        })
+        .control_size(ControlSize::Small)
+        .help(if view.comments_hidden {
+            "Show inline comments"
+        } else {
+            "Hide inline comments"
+        })
+        .on_press(|s: &mut State| s.toggle_diff_comments())
+        .build(k)
+        .key("diff-comments-toggle");
+    // Raster diffs have no inline line threads, so their filter menu has nothing to act on.
+    if crate::diff::is_image_path(&change.path) {
+        return row().gap(1.0).center_y().child(toggle);
+    }
     let path = change.display_path();
     let counts = crate::comments::thread_filter_counts(
         view.file_threads(path).iter(),
@@ -2348,21 +2370,6 @@ fn comments_control(k: &Kit, view: &DiffView, change: &PrChange, layers: &mut Ve
             layers,
         );
     }
-    let toggle = IconButton::new(&icons::COMMENT)
-        .variant(if view.comments_hidden {
-            IconButtonVariant::Ghost
-        } else {
-            IconButtonVariant::GhostMuted
-        })
-        .control_size(ControlSize::Small)
-        .help(if view.comments_hidden {
-            "Show inline comments"
-        } else {
-            "Hide inline comments"
-        })
-        .on_press(|s: &mut State| s.toggle_diff_comments())
-        .build(k)
-        .key("diff-comments-toggle");
     row().gap(1.0).center_y().child(toggle).child(trigger)
 }
 
