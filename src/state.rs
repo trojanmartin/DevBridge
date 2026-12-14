@@ -1549,6 +1549,9 @@ pub struct AdoLinkForm {
     pub pending: Option<AdoPrLink>,
     /// Monotonic request id so a stale background reply cannot open another PR.
     pub request: u64,
+    /// True while an in-app row (not the link form) resolves a PR. The form itself stays closed,
+    /// so a failed direct fetch falls back to the browser instead of showing a modal error.
+    pub background: bool,
 }
 
 impl AdoLinkForm {
@@ -7541,6 +7544,26 @@ impl State {
         }
     }
 
+    /// Open a pull-request URL the app already owns, such as a ReleaseTracker evidence row. The
+    /// link resolves through the same path as a deep link: cached pull requests navigate at once,
+    /// anything else is fetched directly, and the existing filters/focus/selection apply. The
+    /// form stays closed, so an unparseable, unsynced or unfetchable target keeps the browser
+    /// fallback instead of showing an error modal.
+    pub fn open_pull_request_link(&mut self, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return;
+        }
+        match crate::ado_link::parse_deep_link(raw) {
+            Ok(crate::ado_link::AdoLink::PullRequest(link)) => {
+                self.link_form.reset_keeping_request();
+                self.link_form.background = true;
+                self.submit_pull_request_link(link);
+            }
+            _ => self.pending_external_url = Some(raw.to_string()),
+        }
+    }
+
     /// Parse and open the URL currently in the link form. Cached pull requests navigate
     /// immediately; anything else is fetched directly in the background. Pipeline runs and
     /// repositories resolve against the cached workspace and never make a request.
@@ -9285,26 +9308,21 @@ impl State {
     }
 
     pub fn open_settings(&mut self) {
-        self.settings_open = true;
-        self.settings_search = TextEdit::default();
-        self.clear_pending_focus();
-        if matches!(
-            self.settings_category,
-            SettingsCategory::Storage | SettingsCategory::About
-        ) {
-            self.refresh_cache_stats();
-        }
-        if self.jira.enabled && self.jira_token.is_none() && !self.jira_token_checked {
-            self.load_jira_token();
-        }
-        if self.deep_links.enabled || self.settings_category == SettingsCategory::Links {
-            self.probe_deep_links();
-        }
+        self.open_settings_category(self.settings_category);
     }
 
+    /// Open Settings on `category`. Opening from closed also resets the search and focus; while
+    /// Settings is already open (the sidebar switches categories through this same method) the
+    /// current search is preserved. Category-specific side effects still run on every switch.
     pub fn open_settings_category(&mut self, category: SettingsCategory) {
+        let was_open = self.settings_open;
+        self.settings_open = true;
         self.settings_category = category;
-        if category == SettingsCategory::Links {
+        if !was_open {
+            self.settings_search = TextEdit::default();
+            self.clear_pending_focus();
+        }
+        if category == SettingsCategory::Links || (self.deep_links.enabled && !was_open) {
             self.probe_deep_links();
         }
         if matches!(
@@ -9312,6 +9330,9 @@ impl State {
             SettingsCategory::Storage | SettingsCategory::About
         ) {
             self.refresh_cache_stats();
+        }
+        if self.jira.enabled && self.jira_token.is_none() && !self.jira_token_checked {
+            self.load_jira_token();
         }
     }
 
@@ -21159,8 +21180,7 @@ impl State {
                 }
             }
             Msg::AdoLink { request, result } => {
-                if !self.link_form.open || !self.link_form.busy || self.link_form.request != request
-                {
+                if !self.link_form.busy || self.link_form.request != request {
                     return false;
                 }
                 let Some(target) = self.link_form.pending.clone() else {
@@ -21188,6 +21208,10 @@ impl State {
                         self.show_linked_pr(&resolved, &pr);
                     }
                     Err(error) => {
+                        if self.link_form.background {
+                            self.open_link_in_browser(&target.web_url);
+                            return true;
+                        }
                         self.link_form.busy = false;
                         self.link_form.pending = None;
                         self.link_form.error = Some(format!(

@@ -438,6 +438,12 @@ mod tests {
         runtime.take_url_requests()
     }
 
+    /// Flush a browser fallback queued for `poll` and return the requested URLs.
+    fn flush_pending_urls(runtime: &mut Runtime<State>) -> Vec<String> {
+        runtime.update(|state, tx| state.flush_pending_external_url(tx));
+        runtime.take_url_requests()
+    }
+
     fn project_key(state: &State, project: &str) -> String {
         state
             .projects
@@ -15340,13 +15346,73 @@ mod tests {
     }
 
     #[test]
-    fn release_pull_request_evidence_opens_the_browser_with_the_web_override() {
+    fn release_pull_request_evidence_falls_back_to_the_browser_when_it_cannot_resolve() {
+        // No cached snapshot entry and no backend in fixtures: the direct fetch cannot start, so
+        // the click keeps the browser fallback instead of becoming a dead row.
         let mut runtime = render(fixtures::releases_detail);
+        assert!(
+            click_and_take_urls(&mut runtime, "release-service-jira-pr-0-PROJ-41851-29840")
+                .is_empty(),
+            "a release PR row never opens the browser directly"
+        );
+        assert_eq!(runtime.state.screen, Screen::Releases);
         assert_eq!(
-            click_and_take_urls(
-                &mut runtime,
-                "release-service-jira-pr-0-PROJ-41851-29840"
-            ),
+            flush_pending_urls(&mut runtime),
+            vec![
+                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/29840?devbridge=web"
+                    .to_string()
+            ]
+        );
+
+        // A URL that is not an Azure DevOps pull request keeps the same fallback.
+        let mut runtime = render(fixtures::releases_detail);
+        runtime.update(|state, _| {
+            if let Some(detail) = state
+                .release_detail
+                .as_mut()
+                .and_then(|view| view.detail.as_mut())
+                && let Some(pr) = detail.pull_requests.iter_mut().find(|pr| pr.id == 29840)
+            {
+                pr.url = "https://example.com/not-a-pull-request".into();
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            click_and_take_urls(&mut runtime, "release-service-jira-pr-0-PROJ-41851-29840")
+                .is_empty()
+        );
+        assert_eq!(runtime.state.screen, Screen::Releases);
+        assert_eq!(
+            flush_pending_urls(&mut runtime),
+            vec!["https://example.com/not-a-pull-request".to_string()]
+        );
+
+        // An unsynced repository falls back even when the PR is in the cached snapshot.
+        let mut runtime = render(fixtures::releases_detail);
+        let all_repos: Vec<String> = runtime
+            .state
+            .snapshot("https://dev.azure.com/contoso", "Platform")
+            .expect("Platform snapshot")
+            .repos
+            .iter()
+            .map(|repo| repo.name.clone())
+            .collect();
+        runtime.update(|state, _| {
+            state.set_repo_synced(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                false,
+                &all_repos,
+            )
+        });
+        assert!(
+            click_and_take_urls(&mut runtime, "release-service-jira-pr-0-PROJ-41851-29840")
+                .is_empty()
+        );
+        assert_eq!(runtime.state.screen, Screen::Releases);
+        assert_eq!(
+            flush_pending_urls(&mut runtime),
             vec![
                 "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/29840?devbridge=web"
                     .to_string()
@@ -15355,15 +15421,96 @@ mod tests {
     }
 
     #[test]
-    fn release_service_pull_request_link_opens_the_browser_with_the_web_override() {
+    fn release_service_pull_request_link_falls_back_to_the_browser_when_it_cannot_resolve() {
         let mut runtime = render(fixtures::releases_detail);
+        assert!(
+            click_and_take_urls(&mut runtime, "release-service-no-jira-pr-0").is_empty(),
+            "a release PR row never opens the browser directly"
+        );
         assert_eq!(
-            click_and_take_urls(&mut runtime, "release-service-no-jira-pr-0"),
+            flush_pending_urls(&mut runtime),
             vec![
                 "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/29844?devbridge=web"
                     .to_string()
             ]
         );
+    }
+
+    /// Put a release evidence pull request into the Platform snapshot so link resolution finds
+    /// it in the cache instead of falling back to the browser.
+    fn cache_release_pr(state: &mut State, id: i64, repo: &str) {
+        let key = crate::model::Snapshot::key("https://dev.azure.com/contoso", "Platform");
+        let snapshot = state.snapshots.get_mut(&key).expect("Platform snapshot");
+        snapshot.prs_open.retain(|pr| pr.id != id);
+        snapshot.prs_open.push(crate::model::PullRequest {
+            org_url: "https://dev.azure.com/contoso".into(),
+            org_name: "contoso".into(),
+            project: "Platform".into(),
+            project_id: "proj-platform".into(),
+            repo: repo.into(),
+            id,
+            title: format!("Release evidence pull request {id}"),
+            author: "Alex Morgan".into(),
+            author_unique: "alex@contoso.com".into(),
+            source: "feature/release-evidence".into(),
+            target: "main".into(),
+            status: "active".into(),
+            merge_status: "succeeded".into(),
+            web_url: format!("https://dev.azure.com/contoso/Platform/_git/{repo}/pullrequest/{id}"),
+            ..crate::model::PullRequest::default()
+        });
+    }
+
+    #[test]
+    fn release_pull_request_rows_open_inside_devbridge() {
+        // Services tab, Jira-paired evidence row.
+        let mut runtime = render(fixtures::releases_detail);
+        runtime.update(|state, _| cache_release_pr(state, 29840, "Catalog"));
+        assert!(
+            click_and_take_urls(&mut runtime, "release-service-jira-pr-0-PROJ-41851-29840")
+                .is_empty(),
+            "a resolvable release PR navigates instead of opening a browser"
+        );
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+        assert_eq!(runtime.state.pr_view, state::PrView::Open);
+        assert_eq!(runtime.state.repo_pr_filter, state::RepoPrFilter::Open);
+        assert_eq!(runtime.state.scope_project.as_deref(), Some("Platform"));
+        assert_eq!(
+            runtime
+                .state
+                .selected_repo_ref()
+                .map(|repo| repo.name.as_str()),
+            Some("Catalog")
+        );
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some("https://dev.azure.com/contoso|Platform|29840")
+        );
+        assert!(runtime.find("pr-detail").is_some());
+        assert!(runtime.state.pending_external_url.is_none());
+
+        // Services tab, no-Jira evidence row.
+        let mut runtime = render(fixtures::releases_detail);
+        runtime.update(|state, _| cache_release_pr(state, 29844, "Catalog"));
+        assert!(click_and_take_urls(&mut runtime, "release-service-no-jira-pr-0").is_empty());
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some("https://dev.azure.com/contoso|Platform|29844")
+        );
+
+        // Jira tab, nested paired evidence row.
+        let mut runtime = render(fixtures::releases_detail_jira);
+        runtime.update(|state, _| cache_release_pr(state, 29840, "Catalog"));
+        assert!(click_and_take_urls(&mut runtime, "release-jira-pr-PROJ-41851-29840-0").is_empty());
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some("https://dev.azure.com/contoso|Platform|29840")
+        );
+        assert!(runtime.state.pending_external_url.is_none());
     }
 
     #[test]
@@ -17958,6 +18105,56 @@ mod tests {
         assert!(runtime.find("local-cache").is_some());
         click(&mut runtime, "settings-cat-about");
         assert!(runtime.find("about-version").is_some());
+    }
+
+    #[test]
+    fn release_jira_settings_actions_open_settings_on_releases() {
+        let mut runtime = render(fixtures::releases_detail_jira);
+        assert!(!runtime.state.settings_open);
+        click(&mut runtime, "release-jira-platform-settings");
+        assert!(runtime.state.settings_open);
+        assert_eq!(
+            runtime.state.settings_category,
+            state::SettingsCategory::Releases
+        );
+        assert!(runtime.find("settings-modal").is_some());
+        assert!(runtime.find("release-tracker-settings").is_some());
+
+        // Switching categories inside the open modal keeps it open and preserves the search text.
+        runtime.update(|state, _| state.settings_search = rune::TextEdit::new("cache"));
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "settings-cat-storage");
+        assert!(runtime.state.settings_open);
+        assert_eq!(
+            runtime.state.settings_category,
+            state::SettingsCategory::Storage
+        );
+        assert_eq!(runtime.state.settings_search.text, "cache");
+
+        // The Jira not-configured card uses the same path.
+        let mut runtime = render(fixtures::releases_detail_jira);
+        runtime.update(|state, _| state.jira.enabled = false);
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "release-jira-not-configured-settings");
+        assert!(runtime.state.settings_open);
+        assert_eq!(
+            runtime.state.settings_category,
+            state::SettingsCategory::Releases
+        );
+
+        // So does the missing-token card.
+        let mut runtime = render(fixtures::releases_detail_jira);
+        runtime.update(|state, _| {
+            state.jira_token = None;
+            state.jira_token_checked = true;
+        });
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "release-jira-no-token-settings");
+        assert!(runtime.state.settings_open);
+        assert_eq!(
+            runtime.state.settings_category,
+            state::SettingsCategory::Releases
+        );
     }
 
     #[test]
@@ -22771,8 +22968,12 @@ mod tests {
             );
         }
 
+        assert!(
+            click_and_take_urls(&mut runtime, "release-jira-pr-PROJ-41851-29840-0").is_empty(),
+            "the Jira tab PR row never opens the browser directly"
+        );
         assert_eq!(
-            click_and_take_urls(&mut runtime, "release-jira-pr-PROJ-41851-29840-0"),
+            flush_pending_urls(&mut runtime),
             vec![
                 "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/29840?devbridge=web"
                     .to_string()

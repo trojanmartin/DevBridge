@@ -1146,7 +1146,7 @@ fn paired_pr_row(
     let state = pr_state_tag(k, pr);
     let mut state_line = row().gap(4.0).center_y().child(state);
     if !pr.url.is_empty() {
-        state_line = state_line.child(icon(&icons::EXTERNAL, 12.0).color(k.c.text_faint));
+        state_line = state_line.child(icon(&icons::PULL_REQUEST, 12.0).color(k.c.text_faint));
     }
     let core = if compact {
         col().w_full().gap(2.0).child(identity).child(state_line)
@@ -1171,7 +1171,7 @@ fn paired_pr_row(
     let help = if pr.url.is_empty() {
         pr.title.clone()
     } else {
-        format!("Open in Azure DevOps: {}", pr.url)
+        "Open this pull request in DevBridge".to_string()
     };
     let body = body.key(node_key).help(help);
     if pr.url.is_empty() {
@@ -1179,9 +1179,7 @@ fn paired_pr_row(
     } else {
         let url = pr.url.clone();
         k.interactive(body)
-            .on_press(move |_: &mut State, tx: &mut Tx| {
-                open_external(tx, &url);
-            })
+            .on_press(move |s: &mut State| s.open_pull_request_link(&url))
     }
 }
 
@@ -1781,7 +1779,7 @@ fn service_pr_without_jira_row(
         )
         .child(pr_state_tag(k, pr));
     if !pr.url.is_empty() {
-        line = line.child(icon(&icons::EXTERNAL, 12.0).color(k.c.text_faint));
+        line = line.child(icon(&icons::PULL_REQUEST, 12.0).color(k.c.text_faint));
     }
 
     let key = if local_index == 0 {
@@ -1792,15 +1790,13 @@ fn service_pr_without_jira_row(
     let interactive = k.interactive(line).key(key).help(if pr.url.is_empty() {
         pr.title.clone()
     } else {
-        format!("Open in Azure DevOps: {}", pr.url)
+        "Open this pull request in DevBridge".to_string()
     });
     let body = if pr.url.is_empty() {
         interactive
     } else {
         let url = pr.url.clone();
-        interactive.on_press(move |_: &mut State, tx: &mut Tx| {
-            open_external(tx, &url);
-        })
+        interactive.on_press(move |s: &mut State| s.open_pull_request_link(&url))
     };
     col()
         .w_full()
@@ -1919,7 +1915,8 @@ fn jira_view(
                     .on_press(|s: &mut State| {
                         s.open_settings_category(SettingsCategory::Releases)
                     })
-                    .build(k),
+                    .build(k)
+                    .key("release-jira-not-configured-settings"),
             ),
         ));
     }
@@ -1961,7 +1958,8 @@ fn jira_view(
                     .on_press(|s: &mut State| {
                         s.open_settings_category(SettingsCategory::Releases)
                     })
-                    .build(k),
+                    .build(k)
+                    .key("release-jira-no-token-settings"),
             ),
         ));
     }
