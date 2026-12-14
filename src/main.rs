@@ -27137,6 +27137,35 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     }
 
     #[test]
+    fn inbox_pr_keyboard_back_returns_to_the_pull_request_list() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let row = pr_row_key(&runtime.state, "Platform", 31_915);
+            click(&mut runtime, &row);
+            assert!(runtime.state.selected_pr.is_some(), "{size:?}");
+            assert!(runtime.find("pr-view-tabs").is_none(), "{size:?}");
+
+            press(&mut runtime, command_key('['));
+            assert_eq!(
+                runtime.state.screen,
+                state::Screen::PullRequests,
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.selected_pr.is_none(),
+                "{size:?} keyboard Back returns to the inbox list"
+            );
+            assert!(runtime.find("pr-view-tabs").is_some(), "{size:?}");
+
+            press(&mut runtime, command_key(']'));
+            assert!(
+                runtime.state.selected_pr.is_some(),
+                "{size:?} keyboard Forward restores the detail"
+            );
+        }
+    }
+
+    #[test]
     fn pull_request_inbox_action_slots_align_and_detail_hides_list_chrome() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::pull_requests_inbox, size);

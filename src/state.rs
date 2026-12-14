@@ -4548,6 +4548,9 @@ pub struct State {
     history_pending: bool,
     /// A screen change is still accepting its scope/selection follow-ups in the same entry.
     history_merge: bool,
+    /// Overrides whether opening a PR records the list/queue as an intermediate history stop.
+    /// `Some(false)` keeps Dashboard-originated opens merged into the destination screen.
+    pending_pr_list_stop: Option<bool>,
     /// The payload currently in the `ui_session` pref, kept to make saves change-driven.
     last_saved_session: Option<UiSession>,
 }
@@ -5173,6 +5176,7 @@ impl State {
             focus_epoch: 0,
             history_pending: false,
             history_merge: false,
+            pending_pr_list_stop: None,
             last_saved_session: saved_session.clone(),
         };
         if let Some(error) = db_error {
@@ -8733,6 +8737,8 @@ impl State {
     /// Open a PR on the global Pull requests screen in the view that actually contains it.
     /// Shared by the command palette and the sidebar activity inbox.
     pub fn open_pr(&mut self, pr: &PullRequest) {
+        let stop_at_list = self.screen == Screen::PullRequests && self.selected_pr.is_none();
+        self.pending_pr_list_stop = Some(stop_at_list);
         self.set_screen(Screen::PullRequests);
         self.search = TextEdit::default();
         self.select_project(pr.org_url.clone(), pr.project.clone());
@@ -16999,6 +17005,10 @@ impl State {
         let Some(repo) = self.repo_for_pr(pr).cloned() else {
             return false;
         };
+        let stop_at_list = self.screen == Screen::Repositories
+            && self.repo_mode == RepoMode::PullRequests
+            && self.selected_pr.is_none();
+        self.pending_pr_list_stop = Some(stop_at_list);
         self.set_screen(Screen::Repositories);
         self.select_project(pr.org_url.clone(), pr.project.clone());
         self.select_repo(&repo);
@@ -18809,6 +18819,18 @@ impl State {
     }
 
     pub fn select_pr(&mut self, pr: &PullRequest) {
+        // Opening a PR from a list is a real stop: record the list location before the detail
+        // transaction starts so keyboard Back returns to the inbox/queue instead of skipping it.
+        // Dashboard-originated opens explicitly suppress this and stay one merged location.
+        let stop_at_list = self.pending_pr_list_stop.take().unwrap_or_else(|| {
+            self.selected_pr.is_none()
+                && (self.screen == Screen::PullRequests
+                    || (self.screen == Screen::Repositories
+                        && self.repo_mode == RepoMode::PullRequests))
+        });
+        if stop_at_list && self.selected_pr.is_none() {
+            self.commit_navigation();
+        }
         self.begin_navigation(false);
         self.clear_diff_context();
         self.pr_action_menu = None;
@@ -25156,28 +25178,37 @@ mod tests {
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
 
-        // Back to the repository, keeping the forward entry available.
+        // Back to the pull-request list that opened the detail, keeping forward available.
         state.go_back();
-        assert_eq!(state.screen, Screen::Repositories);
-        assert_eq!(state.selected_repo.as_deref(), Some(repo_key.as_str()));
+        assert_eq!(state.screen, Screen::PullRequests);
         assert!(state.selected_pr.is_none());
         assert!(state.pr_detail.is_none());
-        assert_eq!(state.pr_view, PrView::Open);
-        assert!(state.pr_repo.is_none());
-        assert!(state.pr_author.is_none());
+        assert_eq!(state.pr_view, PrView::Review);
+        assert_eq!(state.pr_repo.as_deref(), Some("GatewayApi"));
+        assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
         assert!(state.can_go_back());
         assert!(state.can_go_forward());
 
-        // Back to the starting dashboard.
+        // Back to the repository, then the starting dashboard.
+        state.go_back();
+        assert_eq!(state.screen, Screen::Repositories);
+        assert_eq!(state.selected_repo.as_deref(), Some(repo_key.as_str()));
+        assert_eq!(state.pr_view, PrView::Open);
+        assert!(state.pr_repo.is_none());
+        assert!(state.pr_author.is_none());
         state.go_back();
         assert_eq!(state.screen, Screen::Dashboard);
         assert!(state.selected_repo.is_none());
         assert!(!state.can_go_back());
 
-        // Forward replays both locations, reopening the PR detail through the normal path.
+        // Forward replays the list and then the PR detail.
         state.go_forward();
         assert_eq!(state.screen, Screen::Repositories);
         assert_eq!(state.selected_repo.as_deref(), Some(repo_key.as_str()));
+        state.go_forward();
+        assert_eq!(state.screen, Screen::PullRequests);
+        assert!(state.selected_pr.is_none());
+        assert_eq!(state.pr_view, PrView::Review);
         state.go_forward();
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
@@ -25231,7 +25262,9 @@ mod tests {
         state.pr_detail = None;
         state.recent_lazy_prs.clear();
         state.go_back();
-        assert_eq!(state.screen, Screen::Repositories);
+        assert_eq!(state.screen, Screen::PullRequests);
+        assert!(state.selected_pr.is_none());
+        assert!(state.pr_detail.is_none());
         state.go_forward();
         assert_eq!(state.screen, Screen::PullRequests);
         assert!(state.selected_pr.is_none());
