@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::encode_component;
+use crate::release_tracker::compare_versions;
 
 /// Service name used in the platform credential store.
 pub const CREDENTIAL_SERVICE: &str = "dev.devbridge.jira";
@@ -1269,7 +1270,9 @@ fn parse_project_metadata(components: &Value, versions: &Value) -> JiraProjectMe
                 .collect()
         })
         .unwrap_or_default();
-    fix_versions.sort_by_key(|name| name.to_ascii_lowercase());
+    // Fix-version pickers read newest first. Numeric dotted versions compare numerically
+    // ("1.10.0" after "1.9.0"); non-numeric labels fall back to a descending label sort.
+    fix_versions.sort_by(|a, b| compare_versions(b, a));
     fix_versions.dedup();
 
     JiraProjectMetadata {
@@ -1863,6 +1866,8 @@ mod tests {
               { "id": "201", "name": "1.5.0", "released": false, "archived": false },
               { "id": "202", "name": "1.4.59", "released": true, "archived": false },
               { "id": "203", "name": "0.9.0", "released": true, "archived": true },
+              { "id": "205", "name": "1.10.0", "released": false, "archived": false },
+              { "id": "206", "name": "1.5.0", "released": false, "archived": false },
               { "id": "204", "name": "", "released": false, "archived": false }
             ]"#,
         )
@@ -1874,7 +1879,12 @@ mod tests {
         );
         assert_eq!(
             metadata.fix_versions,
-            vec!["1.4.59".to_string(), "1.5.0".to_string()]
+            vec![
+                "1.10.0".to_string(),
+                "1.5.0".to_string(),
+                "1.4.59".to_string()
+            ],
+            "fix versions are newest first, numeric, deduplicated"
         );
     }
 
