@@ -453,10 +453,19 @@ impl PrSort {
 
     pub fn detail(self) -> &'static str {
         match self {
-            PrSort::Updated => "Most recent activity first",
-            PrSort::Created => "Newest first",
-            PrSort::Number => "Highest PR number first",
-            PrSort::Title => "A to Z",
+            PrSort::Updated => "Activity time",
+            PrSort::Created => "Creation time",
+            PrSort::Number => "Pull-request number",
+            PrSort::Title => "Title",
+        }
+    }
+
+    /// Natural direction when this sort is selected. Dates and numbers read newest/highest first;
+    /// titles read A–Z.
+    pub fn default_direction(self) -> SortDirection {
+        match self {
+            PrSort::Updated | PrSort::Created | PrSort::Number => SortDirection::Desc,
+            PrSort::Title => SortDirection::Asc,
         }
     }
 
@@ -471,6 +480,42 @@ impl PrSort {
 
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|sort| sort.id() == id)
+    }
+}
+
+/// Ascending or descending order for a sortable list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl SortDirection {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortDirection::Asc => "Ascending",
+            SortDirection::Desc => "Descending",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            SortDirection::Asc => "Asc",
+            SortDirection::Desc => "Desc",
+        }
+    }
+
+    pub fn is_desc(self) -> bool {
+        self == SortDirection::Desc
+    }
+
+    pub fn toggled(self) -> SortDirection {
+        match self {
+            SortDirection::Asc => SortDirection::Desc,
+            SortDirection::Desc => SortDirection::Asc,
+        }
     }
 }
 
@@ -531,6 +576,8 @@ pub struct PrFilterPreset {
     pub author: Option<String>,
     #[serde(default)]
     pub sort: PrSort,
+    #[serde(default)]
+    pub sort_direction: Option<SortDirection>,
     #[serde(default)]
     pub group: PrGroup,
 }
@@ -752,6 +799,13 @@ impl RepoPrSort {
         match self {
             RepoPrSort::Recent => RepoPrSort::Title,
             RepoPrSort::Title => RepoPrSort::Recent,
+        }
+    }
+
+    pub fn default_direction(self) -> SortDirection {
+        match self {
+            RepoPrSort::Recent => SortDirection::Desc,
+            RepoPrSort::Title => SortDirection::Asc,
         }
     }
 }
@@ -1031,10 +1085,12 @@ struct Location {
     pr_repo: Option<String>,
     pr_author: Option<String>,
     pr_sort: PrSort,
+    pr_sort_direction: SortDirection,
     pr_group: PrGroup,
     pr_followed_only: bool,
     repo_pr_filter: RepoPrFilter,
     repo_pr_sort: RepoPrSort,
+    repo_pr_sort_direction: SortDirection,
 }
 
 /// Restore an optional enum leniently: a value that no longer parses (an unknown or removed
@@ -1083,6 +1139,12 @@ struct UiSession {
         deserialize_with = "deserialize_lenient_enum"
     )]
     pr_sort: Option<PrSort>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_enum"
+    )]
+    pr_sort_direction: Option<SortDirection>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -4151,6 +4213,7 @@ pub struct State {
     pub pr_view: PrView,
     /// Ordering for the global inbox rows. Transient, like the sort control it backs.
     pub pr_sort: PrSort,
+    pub pr_sort_direction: SortDirection,
     /// Group headers for the global inbox. Project grouping is the default.
     pub pr_group: PrGroup,
     /// Project filter for the global pull-request inbox, as `Project::key()`.
@@ -4233,6 +4296,7 @@ pub struct State {
     pub repo_actions_menu: bool,
     pub repo_pr_filter: RepoPrFilter,
     pub repo_pr_sort: RepoPrSort,
+    pub repo_pr_sort_direction: SortDirection,
     pub repo_pr_search: TextEdit,
     /// Lazy merged/abandoned history for the selected repository. Memory only; never fetched from
     /// render or refresh, only from an explicit filter/footer action.
@@ -4901,6 +4965,7 @@ impl State {
             expanded_orgs,
             pr_view: PrView::Open,
             pr_sort: PrSort::default(),
+            pr_sort_direction: PrSort::default().default_direction(),
             pr_group: PrGroup::default(),
             pr_project: None,
             pr_repo: None,
@@ -4944,6 +5009,7 @@ impl State {
             repo_pr_filter: RepoPrFilter::Open,
             repo_pr_history: RepoPrHistory::default(),
             repo_pr_sort: RepoPrSort::Recent,
+            repo_pr_sort_direction: RepoPrSort::Recent.default_direction(),
             repo_pr_search: TextEdit::default(),
             repo_pr_list_width,
             repo_pr_list_collapsed,
@@ -5167,6 +5233,7 @@ impl State {
             pr_repo: self.pr_repo.clone(),
             pr_author: self.pr_author.clone(),
             pr_sort: Some(self.pr_sort),
+            pr_sort_direction: Some(self.pr_sort_direction),
             pr_group: Some(self.pr_group),
             pr_followed_only: Some(self.pr_followed_only),
             selected_repo: self.selected_repo.clone(),
@@ -5221,6 +5288,9 @@ impl State {
         self.pr_repo = session.pr_repo.clone();
         self.pr_author = session.pr_author.clone();
         self.pr_sort = session.pr_sort.unwrap_or_default();
+        self.pr_sort_direction = session
+            .pr_sort_direction
+            .unwrap_or_else(|| self.pr_sort.default_direction());
         self.pr_group = session.pr_group.unwrap_or_default();
         self.pr_followed_only = session.pr_followed_only.unwrap_or(false);
         self.selected_repo = session.selected_repo.clone();
@@ -5320,10 +5390,12 @@ impl State {
             pr_repo: self.pr_repo.clone(),
             pr_author: self.pr_author.clone(),
             pr_sort: self.pr_sort,
+            pr_sort_direction: self.pr_sort_direction,
             pr_group: self.pr_group,
             pr_followed_only: self.pr_followed_only,
             repo_pr_filter: self.repo_pr_filter,
             repo_pr_sort: self.repo_pr_sort,
+            repo_pr_sort_direction: self.repo_pr_sort_direction,
         }
     }
 
@@ -5565,10 +5637,12 @@ impl State {
         self.pr_repo = location.pr_repo.clone();
         self.pr_author = location.pr_author.clone();
         self.pr_sort = location.pr_sort;
+        self.pr_sort_direction = location.pr_sort_direction;
         self.pr_group = location.pr_group;
         self.pr_followed_only = location.pr_followed_only;
         self.repo_pr_filter = location.repo_pr_filter;
         self.repo_pr_sort = location.repo_pr_sort;
+        self.repo_pr_sort_direction = location.repo_pr_sort_direction;
         self.run_view = None;
         self.trigger = None;
         self.confirm_cancel = None;
@@ -6967,17 +7041,17 @@ impl State {
             prs.retain(|pr| pr.matches_search(query));
         }
 
-        match self.pr_sort {
-            PrSort::Updated => prs.sort_by(|a, b| b.activity_time().cmp(a.activity_time())),
-            PrSort::Created => prs.sort_by(|a, b| b.created.cmp(&a.created)),
-            PrSort::Number => prs.sort_by_key(|a| std::cmp::Reverse(a.id)),
-            PrSort::Title => prs.sort_by(|a, b| {
-                a.title
-                    .to_lowercase()
-                    .cmp(&b.title.to_lowercase())
-                    .then_with(|| b.id.cmp(&a.id))
-            }),
-        }
+        let descending = self.pr_sort_direction.is_desc();
+        prs.sort_by(|a, b| {
+            let order = match self.pr_sort {
+                PrSort::Updated => a.activity_time().cmp(b.activity_time()),
+                PrSort::Created => a.created.cmp(&b.created),
+                PrSort::Number => a.id.cmp(&b.id),
+                PrSort::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            };
+            let order = if descending { order.reverse() } else { order };
+            order.then_with(|| b.id.cmp(&a.id))
+        });
         // Keep each group's rows together while preserving the chosen sort inside it. `sort_by_key`
         // and `sort_by` are stable, so rows that already share a group keep the order above.
         match self.pr_group {
@@ -7481,20 +7555,20 @@ impl State {
                 })
             })
             .collect();
-        match self.repo_pr_sort {
-            RepoPrSort::Recent => rows.sort_by(|a, b| {
-                b.updated
-                    .cmp(&a.updated)
-                    .then_with(|| b.created.cmp(&a.created))
-            }),
-            RepoPrSort::Title => {
-                rows.sort_by(|a, b| {
-                    a.title
-                        .to_ascii_lowercase()
-                        .cmp(&b.title.to_ascii_lowercase())
-                });
-            }
-        }
+        let descending = self.repo_pr_sort_direction.is_desc();
+        rows.sort_by(|a, b| {
+            let order = match self.repo_pr_sort {
+                RepoPrSort::Recent => a
+                    .updated
+                    .cmp(&b.updated)
+                    .then_with(|| a.created.cmp(&b.created)),
+                RepoPrSort::Title => a
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase()),
+            };
+            if descending { order.reverse() } else { order }
+        });
         rows
     }
 
@@ -8098,6 +8172,31 @@ impl State {
         self.pr_author_filter.close();
     }
 
+    /// Change the inbox sort. A new field starts in its natural direction (dates/numbers
+    /// descending, titles ascending); choosing the current field keeps the user's direction.
+    pub fn set_pr_sort(&mut self, sort: PrSort) {
+        if self.pr_sort != sort {
+            self.pr_sort = sort;
+            self.pr_sort_direction = sort.default_direction();
+        }
+    }
+
+    pub fn toggle_pr_sort_direction(&mut self) {
+        self.pr_sort_direction = self.pr_sort_direction.toggled();
+    }
+
+    /// Change the repository queue sort and reset its direction only when the field changes.
+    pub fn set_repo_pr_sort(&mut self, sort: RepoPrSort) {
+        if self.repo_pr_sort != sort {
+            self.repo_pr_sort = sort;
+            self.repo_pr_sort_direction = sort.default_direction();
+        }
+    }
+
+    pub fn toggle_repo_pr_sort_direction(&mut self) {
+        self.repo_pr_sort_direction = self.repo_pr_sort_direction.toggled();
+    }
+
     /// Clear the three global inbox filters from the summary's **Clear all** action. Sort,
     /// grouping and the list cursor are view controls, not filters, so they stay put.
     pub fn clear_pr_inbox_filters(&mut self) {
@@ -8160,11 +8259,15 @@ impl State {
 
     /// Whether a saved preset exactly describes the current view, filters, sort and grouping.
     pub fn pr_preset_matches(&self, preset: &PrFilterPreset) -> bool {
+        let direction = preset
+            .sort_direction
+            .unwrap_or_else(|| preset.sort.default_direction());
         self.pr_view == preset.view
             && self.pr_project == preset.project
             && self.pr_repo == preset.repo
             && self.pr_author == preset.author
             && self.pr_sort == preset.sort
+            && self.pr_sort_direction == direction
             && self.pr_group == preset.group
     }
 
@@ -8203,6 +8306,7 @@ impl State {
             repo: self.pr_repo.clone(),
             author: self.pr_author.clone(),
             sort: self.pr_sort,
+            sort_direction: Some(self.pr_sort_direction),
             group: self.pr_group,
         });
         self.pr_presets = normalize_pr_filter_presets(std::mem::take(&mut self.pr_presets));
@@ -8222,6 +8326,9 @@ impl State {
         self.pr_repo = preset.repo;
         self.pr_author = preset.author;
         self.pr_sort = preset.sort;
+        self.pr_sort_direction = preset
+            .sort_direction
+            .unwrap_or_else(|| preset.sort.default_direction());
         self.pr_group = preset.group;
         self.pr_followed_only = false;
         self.pr_project_filter.close();
@@ -25169,6 +25276,7 @@ mod tests {
             pr_repo: Some("GatewayApi".into()),
             pr_author: Some("alex@contoso.com".into()),
             pr_sort: None,
+            pr_sort_direction: None,
             pr_group: None,
             pr_followed_only: None,
             selected_repo: Some("https://dev.azure.com/contoso|Platform|repo-1".into()),
@@ -25356,6 +25464,7 @@ mod tests {
             pr_repo: Some("GatewayApi".into()),
             pr_author: Some("alex@contoso.com".into()),
             pr_sort: None,
+            pr_sort_direction: None,
             pr_group: None,
             pr_followed_only: None,
             selected_repo: Some(repo_key.into()),
@@ -26685,7 +26794,7 @@ mod tests {
         assert_eq!(rows[0].id, 101);
 
         state.repo_pr_search = TextEdit::default();
-        state.repo_pr_sort = RepoPrSort::Title;
+        state.set_repo_pr_sort(RepoPrSort::Title);
         let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
         assert_eq!(
             rows.iter().map(|pr| pr.title.as_str()).collect::<Vec<_>>(),
@@ -32403,7 +32512,9 @@ parameters:
         state.pr_project = Some("https://dev.azure.com/contoso|Platform".into());
         state.pr_repo = Some("Catalog".into());
         state.pr_author = Some("alex@contoso.com".into());
-        state.pr_sort = PrSort::Title;
+        state.set_pr_sort(PrSort::Title);
+        state.toggle_pr_sort_direction();
+        assert_eq!(state.pr_sort_direction, SortDirection::Desc);
         state.pr_group = PrGroup::None;
         state.pr_preset_name = TextEdit::new("  Review queue  ");
         let in_flight = state.sync.in_flight;
@@ -32411,6 +32522,10 @@ parameters:
 
         assert_eq!(state.pr_presets.len(), 1);
         assert_eq!(state.pr_presets[0].name, "Review queue");
+        assert_eq!(
+            state.pr_presets[0].sort_direction,
+            Some(SortDirection::Desc)
+        );
         assert!(!state.pr_presets_open);
         assert!(state.pr_preset_name.text.is_empty());
         assert!(
@@ -32425,7 +32540,8 @@ parameters:
         state.pr_project = None;
         state.pr_repo = None;
         state.pr_author = None;
-        state.pr_sort = PrSort::Updated;
+        state.set_pr_sort(PrSort::Updated);
+        state.toggle_pr_sort_direction();
         state.pr_group = PrGroup::Project;
         state.pr_cursor = Some("stale".into());
         state.open_pr_presets();
@@ -32439,6 +32555,7 @@ parameters:
         assert_eq!(state.pr_repo.as_deref(), Some("Catalog"));
         assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
         assert_eq!(state.pr_sort, PrSort::Title);
+        assert_eq!(state.pr_sort_direction, SortDirection::Desc);
         assert_eq!(state.pr_group, PrGroup::None);
         assert!(state.pr_cursor.is_none());
         assert!(!state.pr_presets_open);

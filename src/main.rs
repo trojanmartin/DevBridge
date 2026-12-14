@@ -4664,6 +4664,20 @@ mod tests {
                 titles.windows(2).all(|pair| pair[0] <= pair[1]),
                 "{size:?} title sort is A to Z"
             );
+            click(&mut runtime, "pr-sort-direction");
+            assert_eq!(
+                runtime.state.pr_sort_direction,
+                state::SortDirection::Desc,
+                "{size:?}"
+            );
+            let titles: Vec<String> = ui::prs::visible_prs(&runtime.state)
+                .iter()
+                .map(|pr| pr.title.to_lowercase())
+                .collect();
+            assert!(
+                titles.windows(2).all(|pair| pair[0] >= pair[1]),
+                "{size:?} title sort reverses to Z to A"
+            );
 
             click(&mut runtime, "pr-sort-select-value-trigger");
             click(&mut runtime, "pr-sort-select-option-number");
@@ -4674,6 +4688,15 @@ mod tests {
             assert!(
                 ids.windows(2).all(|pair| pair[0] >= pair[1]),
                 "{size:?} PR number sort puts the highest first"
+            );
+            click(&mut runtime, "pr-sort-direction");
+            let ids: Vec<i64> = ui::prs::visible_prs(&runtime.state)
+                .iter()
+                .map(|pr| pr.id)
+                .collect();
+            assert!(
+                ids.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{size:?} PR number sort can ascend"
             );
 
             click(&mut runtime, "pr-sort-select-value-trigger");
@@ -22082,6 +22105,17 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.repo_pr_sort, state::RepoPrSort::Title);
+        let (x, y) = runtime
+            .find("repo-pr-sort-direction")
+            .expect("sort direction");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.repo_pr_sort_direction,
+            state::SortDirection::Desc,
+            "the repository queue can reverse its sort"
+        );
     }
 
     #[test]
@@ -26370,7 +26404,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert_eq!(
                 element_info(&runtime, "pr-saved-view-1").help.as_deref(),
-                Some("Merged · Platform · alex@contoso.com · Created · None"),
+                Some("Merged · Platform · alex@contoso.com · Created Desc · None"),
                 "{size:?} chips carry the popover summary as help"
             );
 
@@ -26531,6 +26565,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                         repo: None,
                         author: None,
                         sort: state::PrSort::Updated,
+                        sort_direction: None,
                         group: state::PrGroup::Project,
                     })
                     .collect();

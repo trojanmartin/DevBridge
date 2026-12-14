@@ -3828,7 +3828,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         .child(repo_pr_filter_chips(s, k, repo));
     filters = filters.child(el().grow(1.0)).child(
         chip(k, s.repo_pr_sort.label(), false, |s: &mut State| {
-            s.repo_pr_sort = s.repo_pr_sort.toggle();
+            s.set_repo_pr_sort(s.repo_pr_sort.toggle());
         })
         .key("repo-pr-sort")
         .help(format!(
@@ -3836,6 +3836,31 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             s.repo_pr_sort.label(),
             s.repo_pr_sort.toggle().label()
         )),
+    );
+    filters = filters.child(
+        IconButton::new(if s.repo_pr_sort_direction.is_desc() {
+            &icons::ARROW_DOWN
+        } else {
+            &icons::ARROW_UP
+        })
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(format!(
+            "Sort direction: {}",
+            s.repo_pr_sort_direction.label()
+        ))
+        .help(format!(
+            "{} order · click to sort {}",
+            s.repo_pr_sort_direction.label(),
+            if s.repo_pr_sort_direction.is_desc() {
+                "ascending"
+            } else {
+                "descending"
+            }
+        ))
+        .on_press(|s: &mut State| s.toggle_repo_pr_sort_direction())
+        .build(k)
+        .key("repo-pr-sort-direction"),
     );
     card = card.child(filters);
 

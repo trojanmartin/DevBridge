@@ -2578,6 +2578,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             repo: None,
             author: None,
             sort: PrSort::Updated,
+            sort_direction: None,
             group: PrGroup::Project,
         },
         PrFilterPreset {
@@ -2587,6 +2588,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             repo: None,
             author: Some("alex@contoso.com".into()),
             sort: PrSort::Created,
+            sort_direction: None,
             group: PrGroup::None,
         },
         PrFilterPreset {
@@ -2596,6 +2598,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             repo: Some("Catalog".into()),
             author: None,
             sort: PrSort::Title,
+            sort_direction: None,
             group: PrGroup::Repository,
         },
         PrFilterPreset {
@@ -2605,6 +2608,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             repo: None,
             author: None,
             sort: PrSort::Updated,
+            sort_direction: None,
             group: PrGroup::Project,
         },
         PrFilterPreset {
@@ -2614,6 +2618,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             repo: None,
             author: None,
             sort: PrSort::Updated,
+            sort_direction: None,
             group: PrGroup::Repository,
         },
         PrFilterPreset {
@@ -2623,6 +2628,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             repo: None,
             author: None,
             sort: PrSort::Updated,
+            sort_direction: None,
             group: PrGroup::Project,
         },
     ];

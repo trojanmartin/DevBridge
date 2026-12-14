@@ -195,6 +195,26 @@ fn pr_sort_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_sort_filter
 }
 
+fn pr_sort_direction_button(s: &State, k: &Kit) -> El {
+    let descending = s.pr_sort_direction.is_desc();
+    let (glyph, next) = if descending {
+        (&icons::ARROW_DOWN, "ascending")
+    } else {
+        (&icons::ARROW_UP, "descending")
+    };
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(format!("Sort direction: {}", s.pr_sort_direction.label()))
+        .help(format!(
+            "{} order · click to sort {next}",
+            s.pr_sort_direction.label()
+        ))
+        .on_press(|s: &mut State| s.toggle_pr_sort_direction())
+        .build(k)
+        .key("pr-sort-direction")
+}
+
 fn pr_group_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_group_filter
 }
@@ -293,6 +313,35 @@ fn pr_choice_select(
     on_choose: impl Fn(&mut State, &str) + 'static,
     layers: &mut Vec<El>,
 ) -> El {
+    pr_choice_select_with_accessory(
+        k,
+        key,
+        label,
+        width,
+        options,
+        selected_id,
+        state,
+        access,
+        on_choose,
+        None,
+        layers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pr_choice_select_with_accessory(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    width: f32,
+    options: Vec<ComboboxOption>,
+    selected_id: &str,
+    state: &ComboboxState,
+    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, &str) + 'static,
+    accessory: Option<El>,
+    layers: &mut Vec<El>,
+) -> El {
     let combo = Combobox::new(key, state, &options, access)
         .label(label)
         .current(Some(selected_id))
@@ -303,11 +352,16 @@ fn pr_choice_select(
         .max_height(200.0)
         .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
         .build(k, layers);
-    col()
+    let mut field = col()
         .key(format!("{key}-field"))
         .gap(4.0)
-        .child(section_label(k, label).key(format!("{key}-label")))
-        .child(combo)
+        .child(section_label(k, label).key(format!("{key}-label")));
+    if let Some(accessory) = accessory {
+        field = field.child(row().gap(4.0).center_y().child(combo).child(accessory));
+    } else {
+        field = field.child(combo);
+    }
+    field
 }
 
 fn project_filter_options(
@@ -630,7 +684,10 @@ fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
     if let Some(author) = &preset.author {
         parts.push(author.clone());
     }
-    parts.push(preset.sort.label().to_string());
+    let direction = preset
+        .sort_direction
+        .unwrap_or_else(|| preset.sort.default_direction());
+    parts.push(format!("{} {}", preset.sort.label(), direction.short()));
     parts.push(preset.group.label().to_string());
     parts.join(" · ")
 }
@@ -1139,7 +1196,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 disabled: false,
             })
             .collect();
-        filters = filters.child(pr_choice_select(
+        filters = filters.child(pr_choice_select_with_accessory(
             k,
             "pr-sort-select",
             "Sort",
@@ -1150,9 +1207,10 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             pr_sort_filter_state,
             |s: &mut State, id| {
                 if let Some(sort) = PrSort::from_id(id) {
-                    s.pr_sort = sort;
+                    s.set_pr_sort(sort);
                 }
             },
+            Some(pr_sort_direction_button(s, k)),
             layers,
         ));
         let group_options = PrGroup::ALL
