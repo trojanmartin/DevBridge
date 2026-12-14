@@ -903,8 +903,8 @@ fn install(s: &mut State) {
     s.palette = rune::TextEdit::default();
     s.palette_index = 0;
     s.pr_view = PrView::Open;
-    s.pr_repo = None;
-    s.pr_author = None;
+    s.pr_repos.clear();
+    s.pr_authors.clear();
     s.pr_seen.clear();
     s.selected_pr = None;
     s.pr_detail = None;
@@ -2574,9 +2574,9 @@ pub fn pull_requests_saved_views(s: &mut State) {
         PrFilterPreset {
             name: "Review queue".into(),
             view: PrView::Review,
-            project: None,
-            repo: None,
-            author: None,
+            projects: Vec::new(),
+            repos: Vec::new(),
+            authors: Vec::new(),
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
@@ -2584,9 +2584,9 @@ pub fn pull_requests_saved_views(s: &mut State) {
         PrFilterPreset {
             name: "My merged work".into(),
             view: PrView::Merged,
-            project: Some(platform.clone()),
-            repo: None,
-            author: Some("alex@contoso.com".into()),
+            projects: vec![platform.clone()],
+            repos: Vec::new(),
+            authors: vec!["alex@contoso.com".into()],
             sort: PrSort::Created,
             sort_direction: None,
             group: PrGroup::None,
@@ -2594,9 +2594,9 @@ pub fn pull_requests_saved_views(s: &mut State) {
         PrFilterPreset {
             name: "Catalog open PRs".into(),
             view: PrView::Open,
-            project: Some(platform),
-            repo: Some("Catalog".into()),
-            author: None,
+            projects: vec![platform],
+            repos: vec!["Catalog".into()],
+            authors: Vec::new(),
             sort: PrSort::Title,
             sort_direction: None,
             group: PrGroup::Repository,
@@ -2604,9 +2604,9 @@ pub fn pull_requests_saved_views(s: &mut State) {
         PrFilterPreset {
             name: "All open · by project".into(),
             view: PrView::Open,
-            project: None,
-            repo: None,
-            author: None,
+            projects: Vec::new(),
+            repos: Vec::new(),
+            authors: Vec::new(),
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
@@ -2614,9 +2614,9 @@ pub fn pull_requests_saved_views(s: &mut State) {
         PrFilterPreset {
             name: "Everything waiting on my review across Platform and Web".into(),
             view: PrView::Review,
-            project: None,
-            repo: None,
-            author: None,
+            projects: Vec::new(),
+            repos: Vec::new(),
+            authors: Vec::new(),
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Repository,
@@ -2624,18 +2624,18 @@ pub fn pull_requests_saved_views(s: &mut State) {
         PrFilterPreset {
             name: "Recent activity".into(),
             view: PrView::Updated,
-            project: None,
-            repo: None,
-            author: None,
+            projects: Vec::new(),
+            repos: Vec::new(),
+            authors: Vec::new(),
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
         },
     ];
     s.pr_view = PrView::Open;
-    s.pr_project = None;
-    s.pr_repo = None;
-    s.pr_author = None;
+    s.pr_projects.clear();
+    s.pr_repos.clear();
+    s.pr_authors.clear();
     s.pr_sort = PrSort::Updated;
     s.pr_group = PrGroup::Project;
     s.pr_followed_only = false;

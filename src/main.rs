@@ -4601,9 +4601,9 @@ mod tests {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             let platform = project_key(&runtime.state, "Platform");
             runtime.update(|s, _| {
-                s.pr_project = Some(platform);
-                s.pr_repo = Some("Catalog".into());
-                s.pr_author = Some("alex@contoso.com".into());
+                s.pr_projects = vec![platform];
+                s.pr_repos = vec!["Catalog".into()];
+                s.pr_authors = vec!["alex@contoso.com".into()];
             });
             runtime.frame(1.0 / 60.0);
 
@@ -4625,14 +4625,14 @@ mod tests {
             assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
 
             click(&mut runtime, "pr-filter-chip-repo");
-            assert!(runtime.state.pr_repo.is_none(), "{size:?}");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(runtime.find("pr-filter-chip-repo").is_none(), "{size:?}");
             assert!(runtime.find("pr-filter-chip-project").is_some(), "{size:?}");
 
             click(&mut runtime, "pr-filter-clear-all");
-            assert!(runtime.state.pr_project.is_none(), "{size:?}");
-            assert!(runtime.state.pr_repo.is_none(), "{size:?}");
-            assert!(runtime.state.pr_author.is_none(), "{size:?}");
+            assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
             assert!(runtime.find("pr-filter-chip-project").is_none(), "{size:?}");
             assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
             assert!(runtime.find("pr-filters").is_some(), "{size:?}");
@@ -5856,7 +5856,7 @@ mod tests {
     fn pr_navigation_starts_cleanly_when_the_selection_is_filtered_out_or_empty() {
         let mut runtime = render(fixtures::pull_requests);
         let stale = runtime.state.selected_pr.clone().expect("fixture PR");
-        runtime.update(|state, _| state.pr_author = Some("bot@contoso.com".into()));
+        runtime.update(|state, _| state.pr_authors = vec!["bot@contoso.com".into()]);
         runtime.frame(0.0);
 
         let order = visible_keys(&runtime.state);
@@ -5875,7 +5875,7 @@ mod tests {
             order.last().map(String::as_str)
         );
 
-        runtime.update(|state, _| state.pr_author = Some("nobody@contoso.com".into()));
+        runtime.update(|state, _| state.pr_authors = vec!["nobody@contoso.com".into()]);
         runtime.frame(0.0);
         assert!(visible_keys(&runtime.state).is_empty());
         press(&mut runtime, alt_arrow(rune::Key::Down));
@@ -7354,7 +7354,10 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert_eq!(runtime.state.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(
+            runtime.state.pr_authors.first().map(String::as_str),
+            Some("alex@contoso.com")
+        );
     }
 
     #[test]
@@ -7405,7 +7408,7 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
         assert_eq!(
-            runtime.state.pr_project.as_deref(),
+            runtime.state.pr_projects.first().map(String::as_str),
             Some(mobile_project.as_str())
         );
         assert!(runtime.find(&mobile).is_some());
@@ -7418,6 +7421,7 @@ mod tests {
             "navigation sees the same project filter as the list"
         );
 
+        press(&mut runtime, plain_key(rune::Key::Escape));
         let (x, y) = runtime
             .find("pr-project-filter-value-trigger")
             .expect("project filter");
@@ -7430,7 +7434,7 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.state.pr_project.is_none());
+        assert!(runtime.state.pr_projects.is_empty());
         let keys = visible_keys(&runtime.state);
         assert!(keys.len() > 3);
     }
@@ -7534,10 +7538,15 @@ mod tests {
             press(&mut runtime, plain_key(rune::Key::Down));
             press(&mut runtime, plain_key(rune::Key::Enter));
             assert_eq!(
-                runtime.state.pr_project.as_deref(),
+                runtime.state.pr_projects.first().map(String::as_str),
                 Some(mobile_project.as_str()),
                 "keyboard selection sets the project at {size:?}"
             );
+            assert!(
+                runtime.state.pr_project_filter.is_open(),
+                "{size:?} multi-select keeps the list open after choosing"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(!runtime.state.pr_project_filter.is_open(), "{size:?}");
             assert!(
                 ui::prs::visible_prs(&runtime.state)
@@ -7548,7 +7557,11 @@ mod tests {
 
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(&mut runtime, "pr-project-filter-option-__all__");
-            assert!(runtime.state.pr_project.is_none(), "{size:?}");
+            assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
+            assert!(
+                !runtime.state.pr_project_filter.is_open(),
+                "{size:?} All projects clears and closes"
+            );
 
             click(&mut runtime, "pr-repo-filter-value-trigger");
             type_text(&mut runtime, "mobile");
@@ -7562,7 +7575,7 @@ mod tests {
             );
             click(&mut runtime, "pr-repo-filter-option-MobileApp");
             assert_eq!(
-                runtime.state.pr_repo.as_deref(),
+                runtime.state.pr_repos.first().map(String::as_str),
                 Some("MobileApp"),
                 "the repository choice filters the list at {size:?}"
             );
@@ -7572,12 +7585,13 @@ mod tests {
                     .all(|pr| pr.repo == "MobileApp"),
                 "{size:?}"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
             click(&mut runtime, "pr-repo-filter-value-trigger");
             settle(&mut runtime);
             assert!(
                 runtime.state.pr_repo_filter.is_open(),
                 "reopened repository filter at {size:?}, repo={:?}",
-                runtime.state.pr_repo
+                runtime.state.pr_repos
             );
             assert!(
                 runtime.find("pr-repo-filter-option-MobileApp").is_some(),
@@ -7585,10 +7599,11 @@ mod tests {
             );
             click(&mut runtime, "pr-repo-filter-option-MobileApp");
             assert!(
-                runtime.state.pr_repo.is_none(),
-                "re-selecting the current repository clears it at {size:?}, now {:?}",
-                runtime.state.pr_repo
+                runtime.state.pr_repos.is_empty(),
+                "re-selecting the current repository removes it at {size:?}, now {:?}",
+                runtime.state.pr_repos
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
 
             click(&mut runtime, "pr-author-filter-value-trigger");
             type_text(&mut runtime, "alex");
@@ -7610,10 +7625,15 @@ mod tests {
             );
             click(&mut runtime, "pr-author-filter-option-alex@contoso.com");
             assert_eq!(
-                runtime.state.pr_author.as_deref(),
+                runtime.state.pr_authors.first().map(String::as_str),
                 Some("alex@contoso.com"),
                 "the author choice filters the list at {size:?}"
             );
+            assert!(
+                text_in_keyed_row(&runtime, "Me", "pr-author-filter-chip-alex@contoso.com"),
+                "the trigger chip keeps the Me label at {size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(
                 ui::prs::visible_prs(&runtime.state)
                     .iter()
@@ -7628,26 +7648,27 @@ mod tests {
                 &format!("pr-project-filter-option-{platform_project}"),
             );
             assert_eq!(
-                runtime.state.pr_project.as_deref(),
+                runtime.state.pr_projects.first().map(String::as_str),
                 Some(platform_project.as_str()),
                 "{size:?}"
             );
             assert_eq!(
-                runtime.state.pr_author.as_deref(),
+                runtime.state.pr_authors.first().map(String::as_str),
                 Some("alex@contoso.com"),
                 "the author filter survives another choice at {size:?}"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(&mut runtime, "pr-project-filter-option-__all__");
-            assert!(runtime.state.pr_project.is_none(), "{size:?}");
+            assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
             assert_eq!(
-                runtime.state.pr_author.as_deref(),
+                runtime.state.pr_authors.first().map(String::as_str),
                 Some("alex@contoso.com"),
                 "clearing the project filter keeps the author filter at {size:?}"
             );
             click(&mut runtime, "pr-author-filter-value-trigger");
             click(&mut runtime, "pr-author-filter-option-__all__");
-            assert!(runtime.state.pr_author.is_none(), "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
 
             assert!(
                 runtime.state.shared.drain().is_empty(),
@@ -7657,6 +7678,214 @@ mod tests {
                 runtime.state.sync.in_flight, in_flight,
                 "filter choices start no sync at {size:?}"
             );
+        }
+    }
+
+    #[test]
+    fn pr_filter_multi_select_combines_or_within_and_across_dimensions() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let platform = project_key(&runtime.state, "Platform");
+            let web = project_key(&runtime.state, "Web");
+            let in_flight = runtime.state.sync.in_flight;
+            runtime.state.shared.drain();
+
+            // Two projects: OR inside the dimension, no Mobile row.
+            click(&mut runtime, "pr-project-filter-value-trigger");
+            click(
+                &mut runtime,
+                &format!("pr-project-filter-option-{platform}"),
+            );
+            click(&mut runtime, &format!("pr-project-filter-option-{web}"));
+            assert!(
+                runtime.state.pr_project_filter.is_open(),
+                "{size:?} the project list stays open while adding values"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert_eq!(
+                runtime.state.pr_projects,
+                vec![platform.clone(), web.clone()]
+            );
+            let projects: Vec<&str> = ui::prs::visible_prs(&runtime.state)
+                .iter()
+                .map(|pr| pr.project.as_str())
+                .collect();
+            assert!(
+                projects
+                    .iter()
+                    .all(|name| *name == "Platform" || *name == "Web"),
+                "{size:?} projects are ORed: {projects:?}"
+            );
+            assert!(
+                projects.contains(&"Platform") && projects.contains(&"Web"),
+                "{size:?} both project values contribute rows"
+            );
+
+            // Repository values add to the same OR, combined with AND across dimensions.
+            click(&mut runtime, "pr-repo-filter-value-trigger");
+            click(&mut runtime, "pr-repo-filter-option-Catalog");
+            click(&mut runtime, "pr-repo-filter-option-Storefront");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert_eq!(runtime.state.pr_repos, vec!["Catalog", "Storefront"]);
+            let rows: Vec<(String, String)> = ui::prs::visible_prs(&runtime.state)
+                .iter()
+                .map(|pr| (pr.repo.clone(), pr.author.clone()))
+                .collect();
+            assert_eq!(rows.len(), 2, "{size:?} AND narrows to {rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|(repo, _)| repo == "Catalog" || repo == "Storefront"),
+                "{size:?} repositories are ORed: {rows:?}"
+            );
+
+            // Authors are a third OR dimension, still ANDed with the others.
+            click(&mut runtime, "pr-author-filter-value-trigger");
+            click(
+                &mut runtime,
+                "pr-author-filter-option-marta.kovac@contoso.com",
+            );
+            click(
+                &mut runtime,
+                "pr-author-filter-option-jonas.berg@contoso.com",
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert_eq!(
+                runtime.state.pr_authors,
+                vec!["marta.kovac@contoso.com", "jonas.berg@contoso.com"]
+            );
+            assert_eq!(
+                ui::prs::visible_prs(&runtime.state).len(),
+                2,
+                "{size:?} the matching author pair keeps both rows"
+            );
+
+            // One chip per selected value, with stable index keys.
+            for (key, label) in [
+                ("pr-filter-chip-project", "Project · Platform"),
+                ("pr-filter-chip-project-1", "Project · Web"),
+                ("pr-filter-chip-repo", "Repository · Catalog"),
+                ("pr-filter-chip-repo-1", "Repository · Storefront"),
+            ] {
+                assert_eq!(
+                    element_label(&runtime, key).as_deref(),
+                    Some(label),
+                    "{size:?} {key}"
+                );
+            }
+            assert!(
+                element_label(&runtime, "pr-filter-chip-author").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                element_label(&runtime, "pr-filter-chip-author-1").is_some(),
+                "{size:?}"
+            );
+
+            // The Rune trigger renders the same values as removable chips.
+            for key in [
+                format!("pr-project-filter-chip-{platform}"),
+                format!("pr-project-filter-chip-{web}"),
+            ] {
+                assert!(runtime.find(&key).is_some(), "{size:?} {key}");
+            }
+
+            // Everything stays inside the window at both sizes, even with several chips.
+            let shell = keyed_rect(&runtime, "shell");
+            let mut trigger_rects: Vec<[f32; 4]> = Vec::new();
+            for key in [
+                "pr-project-filter-value-trigger",
+                "pr-repo-filter-value-trigger",
+                "pr-author-filter-value-trigger",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                trigger_rects.push(rect);
+                assert!(
+                    rect[0] >= shell[0] && rect[0] + rect[2] <= shell[0] + shell[2] + 0.5,
+                    "{size:?} {key} stays inside the shell: {rect:?} {shell:?}"
+                );
+                assert!(
+                    rect[1] >= 0.0 && rect[3] <= size.1,
+                    "{size:?} {key} stays reachable vertically: {rect:?}"
+                );
+            }
+            // Trigger chips wrap inside their trigger instead of being clipped away.
+            for (index, value) in [&platform, &web].into_iter().enumerate() {
+                let key = format!("pr-project-filter-chip-{value}");
+                let chip = keyed_rect(&runtime, &key);
+                let trigger = trigger_rects[0];
+                assert!(
+                    chip[0] >= trigger[0] - 0.5
+                        && chip[0] + chip[2] <= trigger[0] + trigger[2] + 0.5
+                        && chip[1] >= trigger[1] - 0.5
+                        && chip[1] + chip[3] <= trigger[1] + trigger[3] + 0.5,
+                    "{size:?} trigger chip {index} stays inside its trigger: {chip:?} {trigger:?}"
+                );
+            }
+            for key in [
+                "pr-filter-chip-project",
+                "pr-filter-chip-project-1",
+                "pr-filter-chip-repo",
+                "pr-filter-chip-repo-1",
+                "pr-filter-chip-author",
+                "pr-filter-chip-author-1",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= shell[0] && rect[0] + rect[2] <= shell[0] + shell[2] + 0.5,
+                    "{size:?} {key} is not clipped horizontally: {rect:?} {shell:?}"
+                );
+                assert!(
+                    rect[1] >= 0.0 && rect[1] + rect[3] <= size.1,
+                    "{size:?} {key} stays on screen: {rect:?}"
+                );
+            }
+
+            // Removing the trigger chip updates the selection.
+            click(
+                &mut runtime,
+                &format!("pr-project-filter-chip-remove-{web}"),
+            );
+            assert_eq!(runtime.state.pr_projects, vec![platform.clone()]);
+            assert!(
+                runtime.find("pr-filter-chip-project-1").is_none(),
+                "{size:?} the Web project chip is gone"
+            );
+            assert!(
+                ui::prs::visible_prs(&runtime.state)
+                    .iter()
+                    .all(|pr| pr.project == "Platform"),
+                "{size:?}"
+            );
+
+            // Removing an active-filter chip updates its dimension.
+            click(&mut runtime, "pr-filter-chip-repo-1");
+            assert_eq!(runtime.state.pr_repos, vec!["Catalog"]);
+            assert!(runtime.find("pr-filter-chip-repo-1").is_none(), "{size:?}");
+
+            // The All row clears only that dimension.
+            click(&mut runtime, "pr-repo-filter-value-trigger");
+            click(&mut runtime, "pr-repo-filter-option-__all__");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert!(!runtime.state.pr_projects.is_empty(), "{size:?}");
+            assert!(!runtime.state.pr_authors.is_empty(), "{size:?}");
+
+            // Clear all clears the three dimensions together.
+            click(&mut runtime, "pr-filter-clear-all");
+            assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
+            assert!(runtime.find("pr-filter-chip-project").is_none(), "{size:?}");
+            assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
+
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "multi-filter edits start no worker work at {size:?}"
+            );
+            assert_eq!(
+                runtime.state.sync.in_flight, in_flight,
+                "multi-filter edits start no sync at {size:?}"
+            );
+            assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
         }
     }
 
@@ -7678,9 +7907,15 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Down));
         press(&mut runtime, plain_key(rune::Key::Enter));
         assert_eq!(
-            runtime.state.pr_project.as_deref(),
+            runtime.state.pr_projects.first().map(String::as_str),
             Some(web_project.as_str())
         );
+        assert!(
+            runtime.state.pr_project_filter.is_open(),
+            "multi-select keeps the focused filter open after Enter"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(!runtime.state.pr_project_filter.is_open());
 
         click(&mut runtime, "pr-project-filter-value-trigger");
         assert!(runtime.state.pr_project_filter.is_open());
@@ -7690,7 +7925,7 @@ mod tests {
             "Escape closes the filter"
         );
         assert_eq!(
-            runtime.state.pr_project.as_deref(),
+            runtime.state.pr_projects.first().map(String::as_str),
             Some(web_project.as_str()),
             "Escape does not clear the chosen filter"
         );
@@ -7706,7 +7941,7 @@ mod tests {
         let platform_project = project_key(&runtime.state, "Platform");
         runtime.update(|state, _| {
             state.close_pr();
-            state.pr_project = Some(platform_project.clone());
+            state.pr_projects = vec![platform_project.clone()];
         });
         runtime.frame(1.0 / 60.0);
 
@@ -7725,7 +7960,7 @@ mod tests {
 
         runtime.update(|state, _| {
             state.close_pr();
-            state.pr_project = None;
+            state.pr_projects.clear();
         });
         runtime.frame(1.0 / 60.0);
         let prs = ui::prs::visible_prs(&runtime.state);
@@ -26267,13 +26502,35 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     }
 
     #[test]
+    fn pr_saved_view_summary_compacts_multiple_filter_values() {
+        let preset = state::PrFilterPreset {
+            name: "Multi".into(),
+            view: state::PrView::Open,
+            projects: vec![
+                "https://dev.azure.com/contoso|Platform".into(),
+                "https://dev.azure.com/contoso|Web".into(),
+                "https://dev.azure.com/contoso|Mobile".into(),
+            ],
+            repos: vec!["Catalog".into(), "Storefront".into()],
+            authors: vec!["alex@contoso.com".into()],
+            sort: state::PrSort::Updated,
+            sort_direction: None,
+            group: state::PrGroup::Project,
+        };
+        assert_eq!(
+            ui::prs::pr_preset_summary(&preset),
+            "Open · Platform +2 · Catalog +1 · alex@contoso.com · Updated Desc · Project"
+        );
+    }
+
+    #[test]
     fn pr_saved_views_panel_saves_applies_deletes_and_fits_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             let platform = project_key(&runtime.state, "Platform");
             runtime.update(|s, _| {
                 s.pr_view = state::PrView::Merged;
-                s.pr_project = Some(platform);
+                s.pr_projects = vec![platform];
                 s.pr_sort = state::PrSort::Title;
                 s.pr_group = state::PrGroup::None;
             });
@@ -26313,7 +26570,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
             runtime.update(|s, _| {
                 s.pr_view = state::PrView::Open;
-                s.pr_project = None;
+                s.pr_projects.clear();
                 s.pr_sort = state::PrSort::Updated;
                 s.pr_group = state::PrGroup::Project;
                 s.pr_cursor = Some("stale".into());
@@ -26325,7 +26582,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert_eq!(runtime.state.pr_view, state::PrView::Merged, "{size:?}");
             assert_eq!(runtime.state.pr_sort, state::PrSort::Title, "{size:?}");
             assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
-            assert!(runtime.state.pr_project.is_some(), "{size:?}");
+            assert!(!runtime.state.pr_projects.is_empty(), "{size:?}");
             assert_ne!(
                 runtime.state.pr_cursor.as_deref(),
                 Some("stale"),
@@ -26445,16 +26702,16 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} chip applies its grouping"
             );
             assert_eq!(
-                runtime.state.pr_project.as_deref(),
+                runtime.state.pr_projects.first().map(String::as_str),
                 Some(project_key(&runtime.state, "Platform").as_str()),
                 "{size:?} chip applies its project"
             );
             assert_eq!(
-                runtime.state.pr_author.as_deref(),
+                runtime.state.pr_authors.first().map(String::as_str),
                 Some("alex@contoso.com"),
                 "{size:?} chip applies its author"
             );
-            assert!(runtime.state.pr_repo.is_none(), "{size:?}");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert_ne!(
                 runtime.state.pr_cursor.as_deref(),
                 Some("stale"),
@@ -26476,8 +26733,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             // another chip marks it instead.
             runtime.update(|s, _| {
                 s.pr_view = state::PrView::Review;
-                s.pr_author = None;
-                s.pr_project = None;
+                s.pr_authors.clear();
+                s.pr_projects.clear();
                 s.pr_sort = state::PrSort::Number;
             });
             runtime.frame(1.0 / 60.0);
@@ -26561,9 +26818,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                             "Environment review {index:02} · every project, repository and author"
                         ),
                         view: state::PrView::Open,
-                        project: None,
-                        repo: None,
-                        author: None,
+                        projects: Vec::new(),
+                        repos: Vec::new(),
+                        authors: Vec::new(),
                         sort: state::PrSort::Updated,
                         sort_direction: None,
                         group: state::PrGroup::Project,
@@ -26787,7 +27044,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} following filters locally"
             );
 
-            runtime.update(|s, _| s.pr_author = Some("nobody@example.com".into()));
+            runtime.update(|s, _| s.pr_authors = vec!["nobody@example.com".into()]);
             runtime.frame(1.0 / 60.0);
             assert!(ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
             assert!(
@@ -26802,7 +27059,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
             click(&mut runtime, "pr-filter-clear-all");
             assert!(!runtime.state.pr_followed_only, "{size:?}");
-            assert!(runtime.state.pr_author.is_none(), "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
             assert!(
                 runtime.find("pr-filter-chip-following").is_some(),
                 "{size:?}"

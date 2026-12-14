@@ -227,6 +227,9 @@ fn pr_count_label(count: usize) -> String {
     }
 }
 
+/// Receives the complete next selection for one multi-select inbox filter.
+type PrFilterChange = Rc<dyn Fn(&mut State, Vec<String>)>;
+
 struct PrFilterSelectOptions<'a> {
     key: &'a str,
     label: &'a str,
@@ -235,17 +238,23 @@ struct PrFilterSelectOptions<'a> {
     search_placeholder: &'a str,
     empty_message: &'a str,
     options: Vec<ComboboxOption>,
-    selected: Option<&'a str>,
-    selected_label: String,
+    selected: &'a [String],
+    /// Display labels aligned with `selected`, used for trigger chips even when the loaded option
+    /// list no longer contains a chosen id.
+    selected_labels: Vec<String>,
     width: f32,
 }
 
+/// A multi-select filter combobox. Choosing a row toggles that value while the popover stays
+/// open; the **All** row clears the whole dimension. Chips in the trigger are removable, and
+/// `on_change` receives the complete next selection so callers can store it in one step. This
+/// only changes local filter state — it never fetches.
 fn pr_filter_select(
     k: &Kit,
     select: PrFilterSelectOptions<'_>,
     state: &ComboboxState,
     access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
-    on_choose: impl Fn(&mut State, Option<String>) + 'static,
+    on_change: impl Fn(&mut State, Vec<String>) + 'static,
     layers: &mut Vec<El>,
 ) -> El {
     let PrFilterSelectOptions {
@@ -257,39 +266,59 @@ fn pr_filter_select(
         empty_message,
         mut options,
         selected,
-        selected_label,
+        selected_labels,
         width,
     } = select;
-    let mut choices = Vec::with_capacity(options.len() + 2);
+    let mut choices = Vec::with_capacity(options.len() + selected.len() + 1);
     choices.push(ComboboxOption {
         id: PR_FILTER_ALL.into(),
         label: all_label.into(),
         detail: all_detail,
         disabled: false,
     });
-    if let Some(value) = selected
-        && !options.iter().any(|option| option.id == value)
-    {
-        options.push(ComboboxOption::new(value, selected_label));
+    for (index, value) in selected.iter().enumerate() {
+        if options.iter().any(|option| &option.id == value) {
+            continue;
+        }
+        let display = selected_labels
+            .get(index)
+            .filter(|label| !label.is_empty())
+            .cloned()
+            .unwrap_or_else(|| value.clone());
+        options.push(ComboboxOption::new(value.clone(), display));
     }
     choices.extend(options);
-    let current = selected.map(str::to_owned);
-    let toggle = current.clone();
+    let selected_ids: Vec<String> = selected.to_vec();
+    let toggle_ids = selected_ids.clone();
+    let remove_ids = selected_ids.clone();
+    let on_change: PrFilterChange = Rc::new(on_change);
+    let choose_change = on_change.clone();
+    let remove_change = on_change;
     let combo = Combobox::new(key, state, &choices, access)
         .label(label)
-        .current(Some(current.as_deref().unwrap_or(PR_FILTER_ALL)))
         .placeholder(all_label)
         .search_placeholder(search_placeholder)
         .empty_message(empty_message)
+        .selected_labels(selected_labels.iter().cloned())
+        .multiple(true)
+        .selected(selected_ids.iter().cloned())
         .width(width)
         .max_height(260.0)
         .on_choose(move |s: &mut State, id: &str, _| {
-            let next = if id == PR_FILTER_ALL || toggle.as_deref() == Some(id) {
-                None
+            let mut next = toggle_ids.clone();
+            if id == PR_FILTER_ALL {
+                next.clear();
+            } else if let Some(index) = next.iter().position(|value| value == id) {
+                next.remove(index);
             } else {
-                Some(id.to_string())
-            };
-            on_choose(s, next);
+                next.push(id.to_string());
+            }
+            choose_change(s, next);
+        })
+        .on_remove(move |s: &mut State, id: &str, _| {
+            let mut next = remove_ids.clone();
+            next.retain(|value| value != id);
+            remove_change(s, next);
         })
         .build(k, layers);
     col()
@@ -362,6 +391,13 @@ fn pr_choice_select_with_accessory(
         field = field.child(combo);
     }
     field
+}
+
+/// The human name of a selected project key (`org|name`); a key without a separator is already
+/// the name.
+fn project_filter_display(key: &str) -> String {
+    key.rsplit_once('|')
+        .map_or_else(|| key.to_string(), |(_, name)| name.to_string())
 }
 
 fn project_filter_options(
@@ -456,6 +492,16 @@ fn author_filter_options(
             }
         })
         .collect()
+}
+
+/// Stable key for one active-filter chip. The first value keeps the historical unsuffixed key;
+/// later values add their 0-based index so every selected value is addressable.
+fn pr_filter_chip_key(base: &str, index: usize) -> String {
+    if index == 0 {
+        base.to_string()
+    } else {
+        format!("{base}-{index}")
+    }
 }
 
 fn pr_filter_chip(
@@ -669,27 +715,30 @@ fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
         )
 }
 
-fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
+pub(crate) fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
     let mut parts = vec![preset.view.short().to_string()];
-    if let Some(project) = preset
-        .project
-        .as_deref()
-        .and_then(|key| key.rsplit_once('|').map(|(_, name)| name))
-    {
-        parts.push(project.to_string());
-    }
-    if let Some(repo) = &preset.repo {
-        parts.push(repo.clone());
-    }
-    if let Some(author) = &preset.author {
-        parts.push(author.clone());
-    }
+    parts.extend(summary_values(preset.projects.iter().filter_map(|key| {
+        key.rsplit_once('|').map(|(_, name)| name.to_string())
+    })));
+    parts.extend(summary_values(preset.repos.iter().cloned()));
+    parts.extend(summary_values(preset.authors.iter().cloned()));
     let direction = preset
         .sort_direction
         .unwrap_or_else(|| preset.sort.default_direction());
     parts.push(format!("{} {}", preset.sort.label(), direction.short()));
     parts.push(preset.group.label().to_string());
     parts.join(" · ")
+}
+
+/// Summarise a multi-value filter compactly: the first value, then `+N` for the rest.
+fn summary_values(values: impl Iterator<Item = String>) -> Option<String> {
+    let values: Vec<String> = values.collect();
+    let first = values.first()?;
+    Some(if values.len() == 1 {
+        first.clone()
+    } else {
+        format!("{first} +{}", values.len() - 1)
+    })
 }
 
 fn pr_presets_panel(s: &State, k: &Kit) -> El {
@@ -1019,17 +1068,17 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let has_prs = total > 0;
     // Building the filter options scans every PR. Do it only when a filter is applied or its
     // combobox is open; the trigger itself only needs the "All" row.
-    let project_options = if s.pr_project.is_some() || s.pr_project_filter.is_open() {
+    let project_options = if !s.pr_projects.is_empty() || s.pr_project_filter.is_open() {
         project_filter_options(s, &open, &merged, &loaded_rows)
     } else {
         Vec::new()
     };
-    let repo_options = if s.pr_repo.is_some() || s.pr_repo_filter.is_open() {
+    let repo_options = if !s.pr_repos.is_empty() || s.pr_repo_filter.is_open() {
         repo_filter_options(&open, &merged, &loaded_rows)
     } else {
         Vec::new()
     };
-    let author_options = if s.pr_author.is_some() || s.pr_author_filter.is_open() {
+    let author_options = if !s.pr_authors.is_empty() || s.pr_author_filter.is_open() {
         author_filter_options(s, &open, &merged, &loaded_rows)
     } else {
         Vec::new()
@@ -1100,18 +1149,22 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     if selected.is_none() && has_prs {
         let width = if compact { 224.0 } else { 232.0 };
         let gap = if compact { 10.0 } else { 12.0 };
-        let selected_project_label = s.pr_project.as_deref().map_or_else(String::new, |key| {
-            key.rsplit_once('|')
-                .map_or_else(|| key.to_string(), |(_, name)| name.to_string())
-        });
-        let selected_author_label = s.pr_author.clone().unwrap_or_default();
-        let selected_author_display = author_options
+        let selected_project_labels: Vec<String> = s
+            .pr_projects
             .iter()
-            .find(|option| Some(option.id.as_str()) == s.pr_author.as_deref())
-            .map_or_else(
-                || selected_author_label.clone(),
-                |option| option.label.clone(),
-            );
+            .map(|key| project_filter_display(key))
+            .collect();
+        let selected_repo_labels: Vec<String> = s.pr_repos.clone();
+        let selected_author_labels: Vec<String> = s
+            .pr_authors
+            .iter()
+            .map(|unique| {
+                author_options
+                    .iter()
+                    .find(|option| &option.id == unique)
+                    .map_or_else(|| unique.clone(), |option| option.label.clone())
+            })
+            .collect();
         let mut filters = row()
             .key("pr-filters")
             .w_full()
@@ -1128,15 +1181,18 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 search_placeholder: "Search projects…",
                 empty_message: "No matching projects",
                 options: project_options,
-                selected: s.pr_project.as_deref(),
-                selected_label: selected_project_label.clone(),
+                selected: &s.pr_projects,
+                selected_labels: selected_project_labels.clone(),
                 width,
             },
             &s.pr_project_filter,
             pr_project_filter_state,
-            |s: &mut State, value| {
-                s.pr_project = value;
-                s.disarm_pr_inbox_auto_load();
+            |s: &mut State, values| {
+                if values.is_empty() {
+                    s.clear_pr_project_filter();
+                } else {
+                    s.set_pr_project_selection(values);
+                }
             },
             layers,
         ));
@@ -1150,19 +1206,22 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 search_placeholder: "Search repositories…",
                 empty_message: "No matching repositories",
                 options: repo_options,
-                selected: s.pr_repo.as_deref(),
-                selected_label: s.pr_repo.clone().unwrap_or_default(),
+                selected: &s.pr_repos,
+                selected_labels: selected_repo_labels.clone(),
                 width,
             },
             &s.pr_repo_filter,
             pr_repo_filter_state,
-            |s: &mut State, value| {
-                s.pr_repo = value;
-                s.disarm_pr_inbox_auto_load();
+            |s: &mut State, values| {
+                if values.is_empty() {
+                    s.clear_pr_repo_filter();
+                } else {
+                    s.set_pr_repo_selection(values);
+                }
             },
             layers,
         ));
-        if has_authors || s.pr_author.is_some() || s.pr_author_filter.is_open() {
+        if has_authors || !s.pr_authors.is_empty() || s.pr_author_filter.is_open() {
             filters = filters.child(pr_filter_select(
                 k,
                 PrFilterSelectOptions {
@@ -1173,15 +1232,18 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     search_placeholder: "Search authors…",
                     empty_message: "No matching authors",
                     options: author_options,
-                    selected: s.pr_author.as_deref(),
-                    selected_label: selected_author_label,
+                    selected: &s.pr_authors,
+                    selected_labels: selected_author_labels.clone(),
                     width,
                 },
                 &s.pr_author_filter,
                 pr_author_filter_state,
-                |s: &mut State, value| {
-                    s.pr_author = value;
-                    s.disarm_pr_inbox_auto_load();
+                |s: &mut State, values| {
+                    if values.is_empty() {
+                        s.clear_pr_author_filter();
+                    } else {
+                        s.set_pr_author_selection(values);
+                    }
                 },
                 layers,
             ));
@@ -1240,43 +1302,75 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         ));
         let mut trailing: Vec<El> = Vec::new();
         let mut active = s.pr_followed_only;
-        if s.pr_project.is_some() {
+        // One removable chip per selected value. The first chip keeps the historical key so
+        // existing automation still finds a single-selection filter; later values add their index.
+        for (index, (value, label)) in s
+            .pr_projects
+            .iter()
+            .zip(selected_project_labels.iter())
+            .enumerate()
+        {
             active = true;
+            let remaining: Vec<String> = s
+                .pr_projects
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, value)| value.clone())
+                .collect();
+            let value = value.clone();
             trailing.push(pr_filter_chip(
                 k,
-                "pr-filter-chip-project".into(),
-                format!("Project · {selected_project_label}"),
-                "Remove the project filter".into(),
-                |s: &mut State| {
-                    s.pr_project = None;
-                    s.pr_project_filter.close();
-                },
+                pr_filter_chip_key("pr-filter-chip-project", index),
+                format!("Project · {label}"),
+                format!("Remove project filter {value}"),
+                move |s: &mut State| s.set_pr_project_selection(remaining.clone()),
             ));
         }
-        if let Some(repo) = &s.pr_repo {
+        for (index, (value, label)) in s
+            .pr_repos
+            .iter()
+            .zip(selected_repo_labels.iter())
+            .enumerate()
+        {
             active = true;
+            let remaining: Vec<String> = s
+                .pr_repos
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, value)| value.clone())
+                .collect();
+            let value = value.clone();
             trailing.push(pr_filter_chip(
                 k,
-                "pr-filter-chip-repo".into(),
-                format!("Repository · {repo}"),
-                "Remove the repository filter".into(),
-                |s: &mut State| {
-                    s.pr_repo = None;
-                    s.pr_repo_filter.close();
-                },
+                pr_filter_chip_key("pr-filter-chip-repo", index),
+                format!("Repository · {label}"),
+                format!("Remove repository filter {value}"),
+                move |s: &mut State| s.set_pr_repo_selection(remaining.clone()),
             ));
         }
-        if s.pr_author.is_some() {
+        for (index, (value, label)) in s
+            .pr_authors
+            .iter()
+            .zip(selected_author_labels.iter())
+            .enumerate()
+        {
             active = true;
+            let remaining: Vec<String> = s
+                .pr_authors
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, value)| value.clone())
+                .collect();
+            let value = value.clone();
             trailing.push(pr_filter_chip(
                 k,
-                "pr-filter-chip-author".into(),
-                format!("Author · {selected_author_display}"),
-                "Remove the author filter".into(),
-                |s: &mut State| {
-                    s.pr_author = None;
-                    s.pr_author_filter.close();
-                },
+                pr_filter_chip_key("pr-filter-chip-author", index),
+                format!("Author · {label}"),
+                format!("Remove author filter {value}"),
+                move |s: &mut State| s.set_pr_author_selection(remaining.clone()),
             ));
         }
         if active {
@@ -1331,9 +1425,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         && s.sync.in_flight > 0
         && query.is_empty()
         && !s.pr_followed_only
-        && s.pr_author.is_none()
-        && s.pr_repo.is_none()
-        && s.pr_project.is_none()
+        && s.pr_authors.is_empty()
+        && s.pr_repos.is_empty()
+        && s.pr_projects.is_empty()
     {
         page = page.child(loading_state(k, "Loading pull requests from Azure DevOps…"));
         return page;

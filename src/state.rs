@@ -568,12 +568,29 @@ pub struct PrFilterPreset {
     pub name: String,
     #[serde(default)]
     pub view: PrView,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    #[serde(default)]
-    pub author: Option<String>,
+    /// Selected project keys. Saved under the historical singular key so older preset JSON still
+    /// loads; a scalar string migrates to a one-element selection.
+    #[serde(
+        default,
+        rename = "project",
+        skip_serializing_if = "multi_filter_is_empty",
+        deserialize_with = "deserialize_multi_filter"
+    )]
+    pub projects: Vec<String>,
+    #[serde(
+        default,
+        rename = "repo",
+        skip_serializing_if = "multi_filter_is_empty",
+        deserialize_with = "deserialize_multi_filter"
+    )]
+    pub repos: Vec<String>,
+    #[serde(
+        default,
+        rename = "author",
+        skip_serializing_if = "multi_filter_is_empty",
+        deserialize_with = "deserialize_multi_filter"
+    )]
+    pub authors: Vec<String>,
     #[serde(default)]
     pub sort: PrSort,
     #[serde(default)]
@@ -1081,9 +1098,9 @@ struct Location {
     repo_mode: RepoMode,
     repo_files_view: RepoFilesView,
     pr_view: PrView,
-    pr_project: Option<String>,
-    pr_repo: Option<String>,
-    pr_author: Option<String>,
+    pr_projects: Vec<String>,
+    pr_repos: Vec<String>,
+    pr_authors: Vec<String>,
     pr_sort: PrSort,
     pr_sort_direction: SortDirection,
     pr_group: PrGroup,
@@ -1105,6 +1122,45 @@ where
     Ok(value.and_then(|value| serde_json::from_value::<T>(value).ok()))
 }
 
+/// Restore a multi-value inbox filter from either payload shape: the current array or the
+/// pre-multi-select scalar string. Empty strings, duplicate values and an explicit `null` all
+/// collapse to "no selection" instead of rejecting the saved session or preset.
+pub(crate) fn deserialize_multi_filter<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let value = <Option<OneOrMany> as serde::Deserialize>::deserialize(deserializer)?;
+    let values = match value {
+        Some(OneOrMany::One(value)) => vec![value],
+        Some(OneOrMany::Many(values)) => values,
+        None => Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::with_capacity(values.len());
+    for value in values {
+        if value.is_empty() || out.contains(&value) {
+            continue;
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+fn multi_filter_is_empty(values: &[String]) -> bool {
+    values.is_empty()
+}
+
+/// Compare two filter selections without caring about click order. Saved views should still mark
+/// active after the same values are chosen in a different order.
+pub(crate) fn same_multi_filter(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().all(|value| right.contains(value))
+}
+
 /// The small slice of UI state that is worth restoring on the next launch.
 ///
 /// Everything here is optional so an older or partially written payload still loads. Transient
@@ -1124,14 +1180,29 @@ struct UiSession {
         deserialize_with = "deserialize_lenient_enum"
     )]
     pr_view: Option<PrView>,
-    /// Project filter for the global inbox, as `Project::key()`. Validated against the loaded
-    /// projects on restore.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pr_project: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pr_repo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pr_author: Option<String>,
+    /// Project filter for the global inbox, as `Project::key()` values. Validated against the
+    /// loaded projects on restore.
+    #[serde(
+        default,
+        rename = "pr_project",
+        skip_serializing_if = "multi_filter_is_empty",
+        deserialize_with = "deserialize_multi_filter"
+    )]
+    pr_projects: Vec<String>,
+    #[serde(
+        default,
+        rename = "pr_repo",
+        skip_serializing_if = "multi_filter_is_empty",
+        deserialize_with = "deserialize_multi_filter"
+    )]
+    pr_repos: Vec<String>,
+    #[serde(
+        default,
+        rename = "pr_author",
+        skip_serializing_if = "multi_filter_is_empty",
+        deserialize_with = "deserialize_multi_filter"
+    )]
+    pr_authors: Vec<String>,
     /// Inbox ordering, grouping and the Following chip. Unknown values fall back to the defaults.
     #[serde(
         default,
@@ -4216,10 +4287,11 @@ pub struct State {
     pub pr_sort_direction: SortDirection,
     /// Group headers for the global inbox. Project grouping is the default.
     pub pr_group: PrGroup,
-    /// Project filter for the global pull-request inbox, as `Project::key()`.
-    pub pr_project: Option<String>,
-    pub pr_repo: Option<String>,
-    pub pr_author: Option<String>,
+    /// Selected project keys, repository names and author unique names for the global inbox.
+    /// Each dimension is an OR over its values; dimensions combine with AND. Empty means "all".
+    pub pr_projects: Vec<String>,
+    pub pr_repos: Vec<String>,
+    pub pr_authors: Vec<String>,
     /// Restrict the global inbox to app-local followed pull requests. Cleared with the other
     /// filters; it never changes the five predefined views.
     pub pr_followed_only: bool,
@@ -4970,9 +5042,9 @@ impl State {
             pr_sort: PrSort::default(),
             pr_sort_direction: PrSort::default().default_direction(),
             pr_group: PrGroup::default(),
-            pr_project: None,
-            pr_repo: None,
-            pr_author: None,
+            pr_projects: Vec::new(),
+            pr_repos: Vec::new(),
+            pr_authors: Vec::new(),
             pr_followed_only: false,
             pr_project_filter: ComboboxState::default(),
             pr_repo_filter: ComboboxState::default(),
@@ -5233,9 +5305,9 @@ impl State {
             scope_org: self.scope_org.clone(),
             scope_project: self.scope_project.clone(),
             pr_view: Some(self.pr_view),
-            pr_project: self.pr_project.clone(),
-            pr_repo: self.pr_repo.clone(),
-            pr_author: self.pr_author.clone(),
+            pr_projects: self.pr_projects.clone(),
+            pr_repos: self.pr_repos.clone(),
+            pr_authors: self.pr_authors.clone(),
             pr_sort: Some(self.pr_sort),
             pr_sort_direction: Some(self.pr_sort_direction),
             pr_group: Some(self.pr_group),
@@ -5288,9 +5360,9 @@ impl State {
         self.scope_org = session.scope_org.clone();
         self.scope_project = session.scope_project.clone();
         self.pr_view = session.pr_view.unwrap_or(PrView::Open);
-        self.pr_project = session.pr_project.clone();
-        self.pr_repo = session.pr_repo.clone();
-        self.pr_author = session.pr_author.clone();
+        self.pr_projects = session.pr_projects.clone();
+        self.pr_repos = session.pr_repos.clone();
+        self.pr_authors = session.pr_authors.clone();
         self.pr_sort = session.pr_sort.unwrap_or_default();
         self.pr_sort_direction = session
             .pr_sort_direction
@@ -5390,9 +5462,9 @@ impl State {
             repo_mode: self.repo_mode,
             repo_files_view: self.repo_files_view,
             pr_view: self.pr_view,
-            pr_project: self.pr_project.clone(),
-            pr_repo: self.pr_repo.clone(),
-            pr_author: self.pr_author.clone(),
+            pr_projects: self.pr_projects.clone(),
+            pr_repos: self.pr_repos.clone(),
+            pr_authors: self.pr_authors.clone(),
             pr_sort: self.pr_sort,
             pr_sort_direction: self.pr_sort_direction,
             pr_group: self.pr_group,
@@ -5637,9 +5709,9 @@ impl State {
         self.repo_mode = location.repo_mode;
         self.repo_files_view = location.repo_files_view;
         self.pr_view = location.pr_view;
-        self.pr_project = location.pr_project.clone();
-        self.pr_repo = location.pr_repo.clone();
-        self.pr_author = location.pr_author.clone();
+        self.pr_projects = location.pr_projects.clone();
+        self.pr_repos = location.pr_repos.clone();
+        self.pr_authors = location.pr_authors.clone();
         self.pr_sort = location.pr_sort;
         self.pr_sort_direction = location.pr_sort_direction;
         self.pr_group = location.pr_group;
@@ -7022,17 +7094,29 @@ impl State {
             }
         }
 
-        if let Some(project) = &self.pr_project {
-            let (project_org, project_name) = project
-                .split_once('|')
-                .map_or((project.as_str(), ""), |(org, name)| (org, name));
-            prs.retain(|p| p.org_url == project_org && p.project == project_name);
+        if !self.pr_projects.is_empty() {
+            // Parse each key once, then keep any row that matches one selected project. This is
+            // an OR inside the dimension; the other filters still combine with AND.
+            let selected: HashSet<(&str, &str)> = self
+                .pr_projects
+                .iter()
+                .map(|project| {
+                    project
+                        .split_once('|')
+                        .map_or((project.as_str(), ""), |(org, name)| (org, name))
+                })
+                .collect();
+            prs.retain(|p| selected.contains(&(p.org_url.as_str(), p.project.as_str())));
         }
-        if let Some(repo) = &self.pr_repo {
-            prs.retain(|p| &p.repo == repo);
+        if !self.pr_repos.is_empty() {
+            prs.retain(|p| self.pr_repos.iter().any(|repo| repo == &p.repo));
         }
-        if let Some(author) = &self.pr_author {
-            prs.retain(|p| &p.author_unique == author || &p.author == author);
+        if !self.pr_authors.is_empty() {
+            prs.retain(|p| {
+                self.pr_authors
+                    .iter()
+                    .any(|author| &p.author_unique == author || &p.author == author)
+            });
         }
         if self.pr_followed_only {
             prs.retain(|pr| self.followed_prs.contains(&pr.key()));
@@ -8167,13 +8251,53 @@ impl State {
 
     /// Clear the global pull-request inbox filters and close their combobox popovers.
     fn reset_pr_filters(&mut self) {
-        self.pr_project = None;
-        self.pr_repo = None;
-        self.pr_author = None;
+        self.pr_projects.clear();
+        self.pr_repos.clear();
+        self.pr_authors.clear();
         self.pr_followed_only = false;
         self.pr_project_filter.close();
         self.pr_repo_filter.close();
         self.pr_author_filter.close();
+    }
+
+    /// Replace the selected inbox projects. Filtering is local-only: it never starts a fetch,
+    /// worker job or inbox history page.
+    pub fn set_pr_project_selection(&mut self, projects: Vec<String>) {
+        self.pr_projects = projects;
+        self.disarm_pr_inbox_auto_load();
+    }
+
+    /// Replace the selected inbox repositories. Local-only, like every filter edit.
+    pub fn set_pr_repo_selection(&mut self, repos: Vec<String>) {
+        self.pr_repos = repos;
+        self.disarm_pr_inbox_auto_load();
+    }
+
+    /// Replace the selected inbox authors. Local-only, like every filter edit.
+    pub fn set_pr_author_selection(&mut self, authors: Vec<String>) {
+        self.pr_authors = authors;
+        self.disarm_pr_inbox_auto_load();
+    }
+
+    /// Clear the project selection and close its popover, leaving the other dimensions alone.
+    pub fn clear_pr_project_filter(&mut self) {
+        self.pr_projects.clear();
+        self.pr_project_filter.close();
+        self.disarm_pr_inbox_auto_load();
+    }
+
+    /// Clear the repository selection and close its popover, leaving the other dimensions alone.
+    pub fn clear_pr_repo_filter(&mut self) {
+        self.pr_repos.clear();
+        self.pr_repo_filter.close();
+        self.disarm_pr_inbox_auto_load();
+    }
+
+    /// Clear the author selection and close its popover, leaving the other dimensions alone.
+    pub fn clear_pr_author_filter(&mut self) {
+        self.pr_authors.clear();
+        self.pr_author_filter.close();
+        self.disarm_pr_inbox_auto_load();
     }
 
     /// Change the inbox sort. A new field starts in its natural direction (dates/numbers
@@ -8267,9 +8391,9 @@ impl State {
             .sort_direction
             .unwrap_or_else(|| preset.sort.default_direction());
         self.pr_view == preset.view
-            && self.pr_project == preset.project
-            && self.pr_repo == preset.repo
-            && self.pr_author == preset.author
+            && same_multi_filter(&self.pr_projects, &preset.projects)
+            && same_multi_filter(&self.pr_repos, &preset.repos)
+            && same_multi_filter(&self.pr_authors, &preset.authors)
             && self.pr_sort == preset.sort
             && self.pr_sort_direction == direction
             && self.pr_group == preset.group
@@ -8306,9 +8430,9 @@ impl State {
         self.pr_presets.push(PrFilterPreset {
             name,
             view: self.pr_view,
-            project: self.pr_project.clone(),
-            repo: self.pr_repo.clone(),
-            author: self.pr_author.clone(),
+            projects: self.pr_projects.clone(),
+            repos: self.pr_repos.clone(),
+            authors: self.pr_authors.clone(),
             sort: self.pr_sort,
             sort_direction: Some(self.pr_sort_direction),
             group: self.pr_group,
@@ -8326,9 +8450,9 @@ impl State {
             return;
         };
         self.pr_view = preset.view;
-        self.pr_project = preset.project;
-        self.pr_repo = preset.repo;
-        self.pr_author = preset.author;
+        self.pr_projects = preset.projects;
+        self.pr_repos = preset.repos;
+        self.pr_authors = preset.authors;
         self.pr_sort = preset.sort;
         self.pr_sort_direction = preset
             .sort_direction
@@ -22800,34 +22924,22 @@ fn validate_session(
     }
 
     // The inbox filters are only meaningful while their project, repository and author still
-    // exist in the loaded set. A stale value is dropped rather than restoring an impossible
-    // filter that would hide every row; the other saved filters stay exactly as the user left
-    // them.
+    // exist in the loaded set. Stale values are dropped individually rather than restoring an
+    // impossible filter that would hide every row; the other saved values stay exactly as the
+    // user left them.
     let project_exists = |key: &str| {
         projects
             .iter()
             .any(|project| project.key() == key && selected.contains(&project.key()))
     };
-    if session
-        .pr_project
-        .as_deref()
-        .is_some_and(|key| !project_exists(key))
-    {
-        session.pr_project = None;
-    }
+    session.pr_projects.retain(|key| project_exists(key));
     let repo_named = |name: &str| {
         snapshots
             .values()
             .flat_map(|snapshot| snapshot.repos.iter())
             .any(|repo| repo.name == name)
     };
-    if session
-        .pr_repo
-        .as_deref()
-        .is_some_and(|name| !repo_named(name))
-    {
-        session.pr_repo = None;
-    }
+    session.pr_repos.retain(|name| repo_named(name));
     let author_exists = |unique: &str| {
         snapshots.values().any(|snapshot| {
             snapshot
@@ -22837,13 +22949,7 @@ fn validate_session(
                 .any(|pr| pr.author_unique.eq_ignore_ascii_case(unique))
         })
     };
-    if session
-        .pr_author
-        .as_deref()
-        .is_some_and(|unique| !author_exists(unique))
-    {
-        session.pr_author = None;
-    }
+    session.pr_authors.retain(|unique| author_exists(unique));
 
     let pipeline_exists = |key: &str| {
         snapshots
@@ -25145,6 +25251,75 @@ mod tests {
     }
 
     #[test]
+    fn inbox_filters_or_within_a_dimension_and_and_across_dimensions() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        let project = |name: &str| {
+            state
+                .projects
+                .iter()
+                .find(|project| project.name == name)
+                .map(crate::model::Project::key)
+                .expect("fixture project")
+        };
+        let platform = project("Platform");
+        let web = project("Web");
+
+        state.pr_projects = vec![platform.clone(), web.clone()];
+        let rows = state.visible_prs();
+        assert!(
+            rows.iter()
+                .all(|pr| pr.project == "Platform" || pr.project == "Web")
+        );
+        assert!(rows.iter().any(|pr| pr.project == "Platform"));
+        assert!(rows.iter().any(|pr| pr.project == "Web"));
+        assert!(rows.iter().all(|pr| pr.project != "Mobile"));
+
+        // AND across dimensions: only the selected repositories survive.
+        state.pr_repos = vec!["Catalog".into(), "Shared".into()];
+        let rows = state.visible_prs();
+        assert_eq!(
+            rows.len(),
+            2,
+            "{:?}",
+            rows.iter().map(|pr| pr.repo.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter()
+                .all(|pr| pr.repo == "Catalog" || pr.repo == "Shared")
+        );
+        assert!(rows.iter().all(|pr| pr.project == "Platform"));
+
+        // OR across authors, still ANDed with the other dimensions.
+        state.pr_authors = vec!["marta.kovac@contoso.com".into(), "bot@contoso.com".into()];
+        let rows = state.visible_prs();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|pr| pr.author_unique == "marta.kovac@contoso.com")
+                && rows.iter().any(|pr| pr.author_unique == "bot@contoso.com")
+        );
+        assert!(rows.iter().all(|pr| pr.project == "Platform"));
+
+        // A display-name value still matches the same author, as the old single filter did.
+        state.pr_authors = vec!["Marta Kovač".into()];
+        assert!(
+            state
+                .visible_prs()
+                .iter()
+                .all(|pr| pr.author == "Marta Kovač")
+        );
+        state.pr_authors = vec!["nobody@contoso.com".into()];
+        assert!(state.visible_prs().is_empty());
+
+        // Empty selections mean "all" again.
+        state.pr_projects.clear();
+        state.pr_repos.clear();
+        state.pr_authors.clear();
+        assert!(!state.visible_prs().is_empty());
+    }
+
+    #[test]
     fn navigation_history_walks_back_and_forward_and_clears_on_new_navigation() {
         let mut state = State::init();
         seed(&mut state);
@@ -25172,8 +25347,8 @@ mod tests {
         state.set_screen(Screen::PullRequests);
         state.select_project(org().url, "Platform".into());
         state.pr_view = PrView::Review;
-        state.pr_repo = Some("GatewayApi".into());
-        state.pr_author = Some("alex@contoso.com".into());
+        state.pr_repos = vec!["GatewayApi".into(), "Catalog".into()];
+        state.pr_authors = vec!["alex@contoso.com".into(), "marta@contoso.com".into()];
         state.select_pr(&pr);
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
@@ -25184,8 +25359,11 @@ mod tests {
         assert!(state.selected_pr.is_none());
         assert!(state.pr_detail.is_none());
         assert_eq!(state.pr_view, PrView::Review);
-        assert_eq!(state.pr_repo.as_deref(), Some("GatewayApi"));
-        assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(state.pr_repos, vec!["GatewayApi", "Catalog"]);
+        assert_eq!(
+            state.pr_authors,
+            vec!["alex@contoso.com", "marta@contoso.com"]
+        );
         assert!(state.can_go_back());
         assert!(state.can_go_forward());
 
@@ -25194,8 +25372,8 @@ mod tests {
         assert_eq!(state.screen, Screen::Repositories);
         assert_eq!(state.selected_repo.as_deref(), Some(repo_key.as_str()));
         assert_eq!(state.pr_view, PrView::Open);
-        assert!(state.pr_repo.is_none());
-        assert!(state.pr_author.is_none());
+        assert!(state.pr_repos.is_empty());
+        assert!(state.pr_authors.is_empty());
         state.go_back();
         assert_eq!(state.screen, Screen::Dashboard);
         assert!(state.selected_repo.is_none());
@@ -25213,8 +25391,11 @@ mod tests {
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
         assert_eq!(state.pr_view, PrView::Review);
-        assert_eq!(state.pr_repo.as_deref(), Some("GatewayApi"));
-        assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(state.pr_repos, vec!["GatewayApi", "Catalog"]);
+        assert_eq!(
+            state.pr_authors,
+            vec!["alex@contoso.com", "marta@contoso.com"]
+        );
         assert_eq!(
             state.pr_detail.as_ref().map(|detail| detail.key.as_str()),
             Some(pr_key.as_str())
@@ -25305,9 +25486,9 @@ mod tests {
             scope_org: Some(org().url),
             scope_project: Some("Platform".into()),
             pr_view: Some(PrView::Review),
-            pr_project: None,
-            pr_repo: Some("GatewayApi".into()),
-            pr_author: Some("alex@contoso.com".into()),
+            pr_projects: Vec::new(),
+            pr_repos: vec!["GatewayApi".into()],
+            pr_authors: vec!["alex@contoso.com".into()],
             pr_sort: None,
             pr_sort_direction: None,
             pr_group: None,
@@ -25493,9 +25674,9 @@ mod tests {
             scope_org: Some(org.url.clone()),
             scope_project: Some("Platform".into()),
             pr_view: Some(PrView::Merged),
-            pr_project: None,
-            pr_repo: Some("GatewayApi".into()),
-            pr_author: Some("alex@contoso.com".into()),
+            pr_projects: Vec::new(),
+            pr_repos: vec!["GatewayApi".into()],
+            pr_authors: vec!["alex@contoso.com".into()],
             pr_sort: None,
             pr_sort_direction: None,
             pr_group: None,
@@ -25562,8 +25743,8 @@ mod tests {
         state.scope_org = Some(org().url);
         state.scope_project = Some("Platform".into());
         state.pr_view = PrView::Review;
-        state.pr_repo = Some("GatewayApi".into());
-        state.pr_author = Some("alex@contoso.com".into());
+        state.pr_repos = vec!["GatewayApi".into()];
+        state.pr_authors = vec!["alex@contoso.com".into()];
         state.selected_pr = Some("https://dev.azure.com/contoso|Platform|7".into());
         state.expanded_orgs = [org().url].into_iter().collect();
 
@@ -25573,7 +25754,10 @@ mod tests {
         assert_eq!(saved.screen, Some(Screen::PullRequests));
         assert_eq!(saved.pr_view, Some(PrView::Review));
         assert_eq!(saved.scope_org.as_deref(), Some(org().url.as_str()));
-        assert_eq!(saved.pr_repo.as_deref(), Some("GatewayApi"));
+        assert_eq!(
+            saved.pr_repos.first().map(String::as_str),
+            Some("GatewayApi")
+        );
         assert_eq!(
             saved.selected_pr.as_deref(),
             Some("https://dev.azure.com/contoso|Platform|7")
@@ -25616,9 +25800,9 @@ mod tests {
             .author_unique = "alex@contoso.com".into();
         first.screen = Screen::PullRequests;
         first.pr_view = PrView::Review;
-        first.pr_project = Some(project().key());
-        first.pr_repo = Some("GatewayApi".into());
-        first.pr_author = Some("alex@contoso.com".into());
+        first.pr_projects = vec![project().key()];
+        first.pr_repos = vec!["GatewayApi".into()];
+        first.pr_authors = vec!["alex@contoso.com".into()];
         first.pr_sort = PrSort::Number;
         first.pr_group = PrGroup::Repository;
         first.pr_followed_only = true;
@@ -25658,9 +25842,18 @@ mod tests {
         second.restore_session(serde_json::from_str(&payload).expect("saved session"));
         assert_eq!(second.screen, Screen::PullRequests);
         assert_eq!(second.pr_view, PrView::Review);
-        assert_eq!(second.pr_project.as_deref(), Some(project().key().as_str()));
-        assert_eq!(second.pr_repo.as_deref(), Some("GatewayApi"));
-        assert_eq!(second.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(
+            second.pr_projects.first().map(String::as_str),
+            Some(project().key().as_str())
+        );
+        assert_eq!(
+            second.pr_repos.first().map(String::as_str),
+            Some("GatewayApi")
+        );
+        assert_eq!(
+            second.pr_authors.first().map(String::as_str),
+            Some("alex@contoso.com")
+        );
         assert_eq!(second.pr_sort, PrSort::Number);
         assert_eq!(second.pr_group, PrGroup::Repository);
         assert!(second.pr_followed_only);
@@ -25683,7 +25876,7 @@ mod tests {
         let old: UiSession =
             serde_json::from_str(r#"{"pr_view":"review","pr_repo":"GatewayApi"}"#).unwrap();
         assert_eq!(old.pr_view, Some(PrView::Review));
-        assert_eq!(old.pr_project, None);
+        assert!(old.pr_projects.is_empty());
         assert_eq!(old.pr_sort, None);
         assert_eq!(old.pr_group, None);
         assert_eq!(old.pr_followed_only, None);
@@ -25695,8 +25888,11 @@ mod tests {
         state.pr_followed_only = true;
         state.restore_session(old);
         assert_eq!(state.pr_view, PrView::Review);
-        assert_eq!(state.pr_repo.as_deref(), Some("GatewayApi"));
-        assert_eq!(state.pr_project, None);
+        assert_eq!(
+            state.pr_repos.first().map(String::as_str),
+            Some("GatewayApi")
+        );
+        assert!(state.pr_projects.is_empty());
         assert_eq!(
             state.pr_sort,
             PrSort::Updated,
@@ -25724,9 +25920,76 @@ mod tests {
     }
 
     #[test]
+    fn inbox_session_filters_migrate_scalar_json_and_accept_arrays() {
+        // Pre-multi-select sessions stored one scalar per dimension.
+        let old: UiSession = serde_json::from_str(
+            r#"{"screen":"pull_requests","pr_project":"https://dev.azure.com/contoso|Platform","pr_repo":"GatewayApi","pr_author":"alex@contoso.com"}"#,
+        )
+        .expect("old scalar session");
+        assert_eq!(
+            old.pr_projects,
+            vec!["https://dev.azure.com/contoso|Platform"]
+        );
+        assert_eq!(old.pr_repos, vec!["GatewayApi"]);
+        assert_eq!(old.pr_authors, vec!["alex@contoso.com"]);
+
+        // The new shape stores arrays, and an explicit null or empty value means "all".
+        let new: UiSession = serde_json::from_str(
+            r#"{"pr_project":["a","b"],"pr_repo":["GatewayApi","Catalog"],"pr_author":null}"#,
+        )
+        .expect("array session");
+        assert_eq!(new.pr_projects, vec!["a", "b"]);
+        assert_eq!(new.pr_repos, vec!["GatewayApi", "Catalog"]);
+        assert!(new.pr_authors.is_empty());
+        let empty: UiSession = serde_json::from_str(r#"{"pr_project":[]}"#).expect("empty session");
+        assert!(empty.pr_projects.is_empty());
+
+        // Saving the multi-value session writes one array per dimension and round-trips.
+        let mut state = State::init();
+        seed(&mut state);
+        for snapshot in state.snapshots.values_mut() {
+            for pr in snapshot
+                .prs_open
+                .iter_mut()
+                .chain(snapshot.prs_merged.iter_mut())
+            {
+                pr.author_unique = "alex@contoso.com".into();
+            }
+        }
+        state.pr_projects = vec![project().key(), "https://dev.azure.com/contoso|Gone".into()];
+        state.pr_repos = vec!["GatewayApi".into(), "Catalog".into()];
+        state.pr_authors = vec!["alex@contoso.com".into()];
+        let session = state.ui_session();
+        let payload = serde_json::to_string(&session).expect("session json");
+        assert!(payload.contains(r#""pr_project":["#), "{payload}");
+        assert!(payload.contains(r#""pr_repo":["#), "{payload}");
+        assert!(payload.contains(r#""pr_author":["#), "{payload}");
+        let parsed: UiSession = serde_json::from_str(&payload).expect("saved session");
+        assert_eq!(parsed.pr_projects, state.pr_projects);
+        assert_eq!(parsed.pr_repos, state.pr_repos);
+        assert_eq!(parsed.pr_authors, state.pr_authors);
+
+        // Restoring keeps every value that still exists and only drops the stale project.
+        state.pr_projects.clear();
+        state.pr_repos.clear();
+        state.pr_authors.clear();
+        state.restore_session(parsed);
+        assert_eq!(state.pr_projects, vec![project().key()]);
+        assert_eq!(state.pr_repos, vec!["GatewayApi"]);
+        assert_eq!(state.pr_authors, vec!["alex@contoso.com"]);
+    }
+
+    #[test]
     fn stale_restored_inbox_filters_are_dropped_and_the_rest_stay() {
         let org = org();
-        let snapshot = snapshot();
+        let mut snapshot = snapshot();
+        for pr in snapshot
+            .prs_open
+            .iter_mut()
+            .chain(snapshot.prs_merged.iter_mut())
+        {
+            pr.author_unique = "alex@contoso.com".into();
+        }
         let snapshots = HashMap::from([(
             Snapshot::key(&snapshot.org_url, &snapshot.project),
             snapshot,
@@ -25738,31 +26001,49 @@ mod tests {
         let stale = UiSession {
             screen: Some(Screen::PullRequests),
             pr_view: Some(PrView::Mine),
-            pr_project: Some("https://dev.azure.com/contoso|Gone".into()),
-            pr_repo: Some("GhostRepo".into()),
-            pr_author: Some("nobody@contoso.com".into()),
+            pr_projects: vec!["https://dev.azure.com/contoso|Gone".into()],
+            pr_repos: vec!["GhostRepo".into()],
+            pr_authors: vec!["nobody@contoso.com".into()],
             pr_sort: Some(PrSort::Title),
             pr_group: Some(PrGroup::None),
             pr_followed_only: Some(true),
             ..UiSession::default()
         };
         let kept = validate_session(stale, &orgs, &projects, &selected, &snapshots);
-        assert_eq!(kept.pr_project, None, "the project no longer exists");
-        assert_eq!(kept.pr_repo, None, "the repository no longer exists");
-        assert_eq!(kept.pr_author, None, "the author has no cached PRs");
+        assert!(kept.pr_projects.is_empty(), "the project no longer exists");
+        assert!(kept.pr_repos.is_empty(), "the repository no longer exists");
+        assert!(kept.pr_authors.is_empty(), "the author has no cached PRs");
         assert_eq!(kept.pr_view, Some(PrView::Mine), "valid filters are kept");
         assert_eq!(kept.pr_sort, Some(PrSort::Title));
         assert_eq!(kept.pr_group, Some(PrGroup::None));
         assert_eq!(kept.pr_followed_only, Some(true));
 
+        // A mixed selection drops only the stale values and keeps the rest in order.
+        let mixed = UiSession {
+            pr_projects: vec!["https://dev.azure.com/contoso|Gone".into(), project().key()],
+            pr_repos: vec!["GhostRepo".into(), "GatewayApi".into()],
+            pr_authors: vec!["nobody@contoso.com".into(), "alex@contoso.com".into()],
+            ..UiSession::default()
+        };
+        let kept = validate_session(mixed, &orgs, &projects, &selected, &snapshots);
+        assert_eq!(kept.pr_projects, vec![project().key()]);
+        assert_eq!(kept.pr_repos, vec!["GatewayApi"]);
+        assert_eq!(kept.pr_authors, vec!["alex@contoso.com"]);
+
         let valid = UiSession {
-            pr_project: Some(project().key()),
-            pr_repo: Some("GatewayApi".into()),
+            pr_projects: vec![project().key()],
+            pr_repos: vec!["GatewayApi".into()],
             ..UiSession::default()
         };
         let kept = validate_session(valid, &orgs, &projects, &selected, &snapshots);
-        assert_eq!(kept.pr_project.as_deref(), Some(project().key().as_str()));
-        assert_eq!(kept.pr_repo.as_deref(), Some("GatewayApi"));
+        assert_eq!(
+            kept.pr_projects.first().map(String::as_str),
+            Some(project().key().as_str())
+        );
+        assert_eq!(
+            kept.pr_repos.first().map(String::as_str),
+            Some("GatewayApi")
+        );
     }
 
     #[test]
@@ -27309,9 +27590,9 @@ mod tests {
         state.set_screen(Screen::Dashboard);
         state.commit_navigation();
         state.set_screen(Screen::PullRequests);
-        state.pr_project = Some(project().key());
-        state.pr_repo = Some("GatewayApi".into());
-        state.pr_author = Some("alex@contoso.com".into());
+        state.pr_projects = vec![project().key()];
+        state.pr_repos = vec!["GatewayApi".into()];
+        state.pr_authors = vec!["alex@contoso.com".into()];
         state.pr_sort = PrSort::Number;
         state.pr_group = PrGroup::Repository;
         state.pr_followed_only = true;
@@ -27331,9 +27612,18 @@ mod tests {
         state.go_back();
         assert_eq!(state.screen, Screen::PullRequests);
         assert!(state.selected_pr.is_none());
-        assert_eq!(state.pr_project.as_deref(), Some(project().key().as_str()));
-        assert_eq!(state.pr_repo.as_deref(), Some("GatewayApi"));
-        assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(
+            state.pr_projects.first().map(String::as_str),
+            Some(project().key().as_str())
+        );
+        assert_eq!(
+            state.pr_repos.first().map(String::as_str),
+            Some("GatewayApi")
+        );
+        assert_eq!(
+            state.pr_authors.first().map(String::as_str),
+            Some("alex@contoso.com")
+        );
         assert_eq!(state.pr_sort, PrSort::Number);
         assert_eq!(state.pr_group, PrGroup::Repository);
         assert!(state.pr_followed_only);
@@ -32538,13 +32828,84 @@ parameters:
     }
 
     #[test]
+    fn saved_inbox_views_migrate_scalar_filters_and_round_trip_multiple_values() {
+        // Old saved-view JSON stored one scalar per filter.
+        let migrated = parse_pr_filter_presets(
+            r#"[{"name":"Old view","project":"https://dev.azure.com/contoso|Platform","repo":"GatewayApi","author":"alex@contoso.com"}]"#,
+        );
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(
+            migrated[0].projects,
+            vec!["https://dev.azure.com/contoso|Platform"]
+        );
+        assert_eq!(migrated[0].repos, vec!["GatewayApi"]);
+        assert_eq!(migrated[0].authors, vec!["alex@contoso.com"]);
+
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        let platform = state
+            .projects
+            .iter()
+            .find(|project| project.name == "Platform")
+            .map(crate::model::Project::key)
+            .expect("Platform fixture project");
+        let web = state
+            .projects
+            .iter()
+            .find(|project| project.name == "Web")
+            .map(crate::model::Project::key)
+            .expect("Web fixture project");
+        state.pr_projects = vec![platform.clone(), web.clone()];
+        state.pr_repos = vec!["Catalog".into(), "Storefront".into()];
+        state.pr_authors = vec!["alex@contoso.com".into(), "jonas.berg@contoso.com".into()];
+        state.pr_preset_name = TextEdit::new("Multiple filters");
+        state.save_pr_preset();
+
+        let payload = state
+            .db
+            .pref(PR_FILTER_PRESETS_PREF)
+            .unwrap()
+            .expect("saved presets");
+        assert!(payload.contains(r#""project":["#), "{payload}");
+        assert!(payload.contains(r#""repo":["#), "{payload}");
+        assert!(payload.contains(r#""author":["#), "{payload}");
+        let parsed = parse_pr_filter_presets(&payload);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].projects, vec![platform.clone(), web.clone()]);
+        assert_eq!(parsed[0].repos, vec!["Catalog", "Storefront"]);
+        assert_eq!(
+            parsed[0].authors,
+            vec!["alex@contoso.com", "jonas.berg@contoso.com"]
+        );
+
+        // Applying restores every selected value.
+        state.pr_projects.clear();
+        state.pr_repos.clear();
+        state.pr_authors.clear();
+        state.apply_pr_preset(0);
+        assert_eq!(state.pr_projects, vec![platform.clone(), web.clone()]);
+        assert_eq!(state.pr_repos, vec!["Catalog", "Storefront"]);
+        assert_eq!(
+            state.pr_authors,
+            vec!["alex@contoso.com", "jonas.berg@contoso.com"]
+        );
+
+        // The active-view marker ignores click order.
+        state.pr_projects.reverse();
+        state.pr_repos.reverse();
+        assert!(state.pr_preset_matches(&state.pr_presets[0].clone()));
+        state.pr_projects.pop();
+        assert!(!state.pr_preset_matches(&state.pr_presets[0].clone()));
+    }
+
+    #[test]
     fn saved_inbox_views_save_apply_delete_and_persist_without_history_work() {
         let mut state = State::init();
         crate::fixtures::pull_requests_inbox(&mut state);
         state.pr_view = PrView::Merged;
-        state.pr_project = Some("https://dev.azure.com/contoso|Platform".into());
-        state.pr_repo = Some("Catalog".into());
-        state.pr_author = Some("alex@contoso.com".into());
+        state.pr_projects = vec!["https://dev.azure.com/contoso|Platform".into()];
+        state.pr_repos = vec!["Catalog".into()];
+        state.pr_authors = vec!["alex@contoso.com".into()];
         state.set_pr_sort(PrSort::Title);
         state.toggle_pr_sort_direction();
         assert_eq!(state.pr_sort_direction, SortDirection::Desc);
@@ -32570,9 +32931,9 @@ parameters:
         );
 
         state.pr_view = PrView::Open;
-        state.pr_project = None;
-        state.pr_repo = None;
-        state.pr_author = None;
+        state.pr_projects.clear();
+        state.pr_repos.clear();
+        state.pr_authors.clear();
         state.set_pr_sort(PrSort::Updated);
         state.toggle_pr_sort_direction();
         state.pr_group = PrGroup::Project;
@@ -32582,11 +32943,14 @@ parameters:
 
         assert_eq!(state.pr_view, PrView::Merged);
         assert_eq!(
-            state.pr_project.as_deref(),
+            state.pr_projects.first().map(String::as_str),
             Some("https://dev.azure.com/contoso|Platform")
         );
-        assert_eq!(state.pr_repo.as_deref(), Some("Catalog"));
-        assert_eq!(state.pr_author.as_deref(), Some("alex@contoso.com"));
+        assert_eq!(state.pr_repos.first().map(String::as_str), Some("Catalog"));
+        assert_eq!(
+            state.pr_authors.first().map(String::as_str),
+            Some("alex@contoso.com")
+        );
         assert_eq!(state.pr_sort, PrSort::Title);
         assert_eq!(state.pr_sort_direction, SortDirection::Desc);
         assert_eq!(state.pr_group, PrGroup::None);
