@@ -118,6 +118,26 @@ pub fn segmented_compact(k: &Kit) -> El {
         .fill(k.c.layer_02)
 }
 
+/// One labelled status line with a pass/warn marker, shared by Settings → Links and the
+/// onboarding Links step.
+pub fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -> El {
+    let tone = if ok { Tone::Success } else { Tone::Warning };
+    row()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(text(label).font(k.ty.small).color(k.c.text_faint).w(104.0))
+        .child(
+            text(value)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .wrap_anywhere(),
+        )
+        .child(icon(if ok { &icons::CHECK } else { &icons::WARNING }, 14.0).color(tone_fg(k, tone)))
+}
+
 pub fn card(k: &Kit) -> El {
     col()
         .fill(k.c.bg_base)

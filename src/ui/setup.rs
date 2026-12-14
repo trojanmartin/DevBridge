@@ -698,18 +698,18 @@ fn org_card(s: &State, k: &Kit) -> El {
 
     if form.projects.is_empty() {
         card = card.child(
-            text("Enter an organization name or URL.")
+            text("Enter the organization URL.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         );
         card = card.child(
             Field::new()
                 .label("Organization")
-                .suffix("A name such as `contoso`, or a full https://dev.azure.com/… URL.")
+                .suffix("Type the organization name after https://dev.azure.com/, or replace the whole URL.")
                 .control(
                     TextInput::new(&form.input)
                         .label("Organization")
-                        .placeholder("contoso or https://dev.azure.com/contoso")
+                        .placeholder("https://dev.azure.com/contoso")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.org_form.input)
                         .on_submit(|s: &mut State, _| s.fetch_org_projects())

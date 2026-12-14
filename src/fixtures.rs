@@ -3239,7 +3239,13 @@ pub fn settings_links(s: &mut State) {
         devbridge_bundle_id: Some("com.trojanmartin.devbridge.beta".into()),
         app_bundle: Some("/Applications/DevBridge Beta.app".into()),
         scheme_registered: true,
-        browser_tamer: Some(r"C:\Program Files\Browser Tamer\bt.exe".into()),
+        browser_picker: Some(
+            r"C:\Users\alex\AppData\Local\DevBridge\BrowserPicker\BrowserPicker.exe".into(),
+        ),
+        browser_picker_managed: true,
+        browser_picker_configured: false,
+        browser_picker_fallback: None,
+        browser_picker_default: false,
     });
 }
 
@@ -3254,7 +3260,10 @@ pub fn settings_links_enabled(s: &mut State) {
     s.deep_links.fallback_browser = Some("com.microsoft.edgemac".into());
     if let Some(status) = &mut s.deep_links.status {
         if cfg!(windows) {
-            status.default_browser_name = "Browser Tamer".into();
+            status.default_browser_name = "Browser Picker".into();
+            status.browser_picker_default = true;
+            status.browser_picker_configured = true;
+            status.browser_picker_fallback = Some("Microsoft Edge".into());
         } else {
             status.config_state = ConfigState::Managed;
             status.default_browser = Some("se.johnste.finicky".into());

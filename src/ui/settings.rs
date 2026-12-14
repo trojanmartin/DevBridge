@@ -1442,7 +1442,7 @@ fn links_settings(s: &State, k: &Kit) -> El {
     );
     content = content.child(
         text(if windows {
-            "These controls register devbridge:// and configure Browser Tamer on Windows. The scheme is registered for your user only."
+            "These controls register devbridge:// and set up Browser Picker on Windows. The scheme is registered for your user only."
         } else {
             "These controls install and configure Finicky on macOS. On other platforms links stay with the system browser."
         })
@@ -1460,7 +1460,7 @@ fn links_settings(s: &State, k: &Kit) -> El {
             .child(card_title(k, "How it works"))
             .child(
                 text(if windows {
-                    "DevBridge registers the devbridge:// scheme for your Windows user. Browser Tamer needs to be the default browser: add DevBridge as a custom browser with the command shown above, give it the rule dev.azure.com, and every other link still opens in your normal browser."
+                    "DevBridge registers the devbridge:// scheme for your Windows user and configures its own portable Browser Picker. The DevBridge browser entry and a regex rule for the Azure DevOps pull request, pipeline-run and repository links are added automatically. Every other link falls back to the previous default browser, and Browser Picker itself must be the default browser."
                 } else {
                     "DevBridge registers the devbridge:// scheme. Finicky needs to be the default browser: it sends Azure DevOps pull requests, pipeline runs and repository links here, while every other link still opens in your normal browser."
                 })
@@ -1471,7 +1471,7 @@ fn links_settings(s: &State, k: &Kit) -> El {
             )
             .child(
                 text(if windows {
-                    "Browser Tamer keeps its own configuration. DevBridge writes only the per-user devbridge:// registration and never stores Azure DevOps or Jira credentials there."
+                    "DevBridge writes only its managed portable Browser Picker settings and the per-user devbridge:// registration. It never stores Azure DevOps or Jira credentials there, and a Browser Picker installed elsewhere is left untouched."
                 } else {
                     "The managed Finicky config contains no Azure DevOps or Jira credentials. Only the browser bundle id and the DevBridge bundle id are written."
                 })
@@ -1853,24 +1853,44 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
     );
 
     if s.deep_links.confirm {
-        card = card.child(divider(k));
-        card = card.child(
-            banner(
-                k,
-                Tone::Warning,
+        let picker_installed = s
+            .deep_links
+            .status
+            .as_ref()
+            .is_some_and(|status| status.browser_picker.is_some());
+        let picker_managed = s
+            .deep_links
+            .status
+            .as_ref()
+            .is_some_and(|status| status.browser_picker_managed);
+        let (title, body, action) = if picker_installed && picker_managed {
+            (
                 "Set up DevBridge link routing",
-                "DevBridge will register the devbridge:// scheme for your Windows user, then open Browser Tamer. Add DevBridge as a custom browser with the command shown, add the dev.azure.com rule, and make Browser Tamer the default browser.",
-                None,
+                "DevBridge will add itself and the Azure DevOps link rule to its portable Browser Picker, set the previous default browser as the fallback, register the devbridge:// scheme, and open Browser Picker. Then make Browser Picker the default.",
+                "Configure & enable",
             )
-            .key("deep-links-confirm"),
-        );
+        } else if picker_installed {
+            (
+                "Set up DevBridge link routing",
+                "DevBridge will register the devbridge:// scheme and open Browser Picker. Add DevBridge as a browser with the program path shown, add the DevBridge link rule, and make Browser Picker the default browser.",
+                "Register links",
+            )
+        } else {
+            (
+                "Browser Picker will be installed",
+                "DevBridge will download the self-contained portable Browser Picker for your Windows user, add DevBridge and the Azure DevOps link rule, set the previous default browser as the fallback, register the devbridge:// scheme, then open Browser Picker. Then make Browser Picker the default.",
+                "Install & configure",
+            )
+        };
+        card = card.child(divider(k));
+        card = card.child(banner(k, Tone::Warning, title, body, None).key("deep-links-confirm"));
         card = card.child(
             row()
                 .w_full()
                 .gap(8.0)
                 .center_y()
                 .child(
-                    Button::new("Register links")
+                    Button::new(action)
                         .variant(ButtonVariant::Submit)
                         .icon(&icons::CHECK)
                         .on_press(|s: &mut State| s.confirm_deep_link_setup())
@@ -1897,12 +1917,17 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
                 .child(
-                    text("Installing Browser Tamer with winget… This can take a few minutes.")
+                    text("Downloading and installing Browser Picker… This can take a few minutes.")
                         .font(k.ty.ui)
                         .color(k.c.text_muted),
                 ),
         );
     } else if s.deep_links.busy {
+        let picker_installed = s
+            .deep_links
+            .status
+            .as_ref()
+            .is_some_and(|status| status.browser_picker.is_some());
         card = card.child(
             row()
                 .key("deep-links-busy")
@@ -1913,8 +1938,10 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 .child(
                     text(if s.deep_links.enabled {
                         "Removing the devbridge:// scheme…"
+                    } else if picker_installed {
+                        "Registering the devbridge:// scheme and opening Browser Picker…"
                     } else {
-                        "Registering the devbridge:// scheme…"
+                        "Installing Browser Picker, registering devbridge:// and opening it… This can take a few minutes."
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted),
@@ -1943,36 +1970,58 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             status.scheme_registered,
             "deep-links-status-scheme",
         ));
-        let tamer_value = status
-            .browser_tamer
+        let picker_value = status
+            .browser_picker
             .as_deref()
             .map(pretty_path)
             .unwrap_or_else(|| "Not installed".into());
         card = card.child(link_status_row(
             k,
-            "Browser Tamer",
-            &tamer_value,
-            status.browser_tamer.is_some(),
-            "deep-links-status-browser-tamer",
+            "Browser Picker",
+            &picker_value,
+            status.browser_picker.is_some(),
+            "deep-links-status-browser-picker",
         ));
+        if status.browser_picker_managed {
+            card = card.child(link_status_row(
+                k,
+                "DevBridge setup",
+                if status.browser_picker_configured {
+                    "Configured automatically"
+                } else {
+                    "Needs setup"
+                },
+                status.browser_picker_configured,
+                "deep-links-status-configured",
+            ));
+        }
+        if let Some(fallback) = &status.browser_picker_fallback {
+            card = card.child(link_status_row(
+                k,
+                "Fallback browser",
+                fallback,
+                true,
+                "deep-links-status-fallback",
+            ));
+        }
         card = card.child(link_status_row(
             k,
             "Default browser",
             &status.default_browser_name,
-            true,
+            status.browser_picker_default,
             "deep-links-status-default",
         ));
 
-        if status.browser_tamer.is_none() {
+        if status.browser_picker.is_none() {
             card = card.child(
                 banner(
                     k,
                     Tone::Warning,
-                    "Browser Tamer is not installed",
-                    "Browser Tamer routes dev.azure.com links to DevBridge while every other link keeps opening in your normal browser.",
+                    "Browser Picker is not installed",
+                    "Browser Picker routes dev.azure.com links to DevBridge while every other link keeps opening in your normal browser.",
                     None,
                 )
-                .key("deep-links-browser-tamer-missing"),
+                .key("deep-links-browser-picker-missing"),
             );
             card = card.child(
                 row()
@@ -1980,23 +2029,23 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        Button::new("Install with winget")
+                        Button::new("Install Browser Picker")
                             .variant(ButtonVariant::Submit)
                             .icon(&icons::PLUS)
                             .disabled(s.deep_links.installing || s.deep_links.busy)
-                            .on_press(|s: &mut State| s.install_browser_tamer())
+                            .on_press(|s: &mut State| s.install_browser_picker())
                             .build(k)
-                            .key("deep-links-install-browser-tamer"),
+                            .key("deep-links-install-browser-picker"),
                     )
                     .child(
-                        Button::new("Get Browser Tamer")
+                        Button::new("Get Browser Picker")
                             .variant(ButtonVariant::Outline)
                             .icon(&icons::EXTERNAL)
                             .on_press(|_: &mut State, tx: &mut rune::Tx| {
-                                open_external(tx, crate::deep_links::BROWSER_TAMER_URL);
+                                open_external(tx, crate::deep_links::BROWSER_PICKER_URL);
                             })
                             .build(k)
-                            .key("deep-links-open-browser-tamer-page"),
+                            .key("deep-links-open-browser-picker-page"),
                     )
                     .child(
                         Button::new("Recheck")
@@ -2009,14 +2058,21 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                     )
                     .child(el().grow(1.0)),
             );
+            card = card.child(
+                text("Uses the self-contained portable build: no .NET runtime or administrator prompt, and it installs only for your Windows user.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
         } else {
-            if status.default_browser_name != "Browser Tamer" {
+            if !status.browser_picker_default {
                 card = card.child(
                     banner(
                         k,
                         Tone::Warning,
-                        "Make Browser Tamer the default browser",
-                        "Windows only lets you change the default in Settings. Choose Browser Tamer for http and https, then press Recheck.",
+                        "Set Browser Picker as default",
+                        "Windows only lets you change the default in Settings. Choose Browser Picker for http and https, then press Recheck.",
                         Some(
                             Button::new("Open default apps")
                                 .variant(ButtonVariant::Outline)
@@ -2029,73 +2085,162 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                     .key("deep-links-default-warning"),
                 );
             }
-            card = card.child(
-                text("1. In Browser Tamer press Add custom browser and use the command below. 2. Add the rule dev.azure.com to that browser. 3. Make Browser Tamer your default browser.")
+            if status.browser_picker_configured {
+                let fallback = status
+                    .browser_picker_fallback
+                    .as_deref()
+                    .map(|name| format!(" The fallback browser is {name}."))
+                    .unwrap_or_else(|| {
+                        " Choose your normal browser as the fallback in Behaviour.".into()
+                    });
+                card = card.child(
+                    text(format!(
+                        "DevBridge and the Azure DevOps link rule are configured in Browser Picker.{fallback}{}",
+                        if status.browser_picker_default {
+                            " Link routing is ready."
+                        } else {
+                            " Make Browser Picker the default browser."
+                        }
+                    ))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .w_full()
                     .wrap_anywhere(),
-            );
-            if let Some(command) = crate::deep_links::browser_tamer_command() {
+                );
+            } else {
+                if status.browser_picker_managed {
+                    card = card.child(
+                        text("This portable Browser Picker is ready. Enabling link routing adds DevBridge and the Azure DevOps link rule automatically; you can also use the steps below.")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .w_full()
+                            .wrap_anywhere(),
+                    );
+                }
                 card = card.child(
-                    row()
+                    text(if status.browser_picker_default {
+                        "1. In Browser Picker → Browsers, press Add browser and paste the program path below. 2. In Defaults, add a Regex rule for DevBridge with the pattern below. 3. In Behaviour, turn on Use defaults even when browser is not running and choose your previous browser as the fallback."
+                    } else {
+                        "1. In Browser Picker → Browsers, press Add browser and paste the program path below. 2. In Defaults, add a Regex rule for DevBridge with the pattern below. 3. In Behaviour, turn on Use defaults even when browser is not running and choose your previous browser as the fallback. 4. Make Browser Picker the default browser."
+                    })
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
                         .w_full()
-                        .gap(8.0)
-                        .center_y()
+                        .wrap_anywhere(),
+                );
+                if let Some(command) = crate::deep_links::browser_picker_command() {
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(command)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .grow(1.0)
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                CopyButton::on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                                    if let Some(command) =
+                                        crate::deep_links::browser_picker_command()
+                                    {
+                                        s.copy_text(
+                                            Some("deep-links-copy-command"),
+                                            &command,
+                                            None,
+                                            tx,
+                                        );
+                                    }
+                                })
+                                .copied(s.copy_copied("deep-links-copy-command"))
+                                .icon(&icons::COPY)
+                                .show_label(true)
+                                .label("Copy program path")
+                                .copied_label("Copied")
+                                .variant(ButtonVariant::Outline)
+                                .build(k)
+                                .key("deep-links-copy-command"),
+                            ),
+                    );
+                }
+                card = card.child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
                         .child(
-                            text(command)
+                            text("Regex rule pattern")
                                 .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .grow(1.0)
-                                .wrap_anywhere(),
+                                .color(k.c.text_faint),
                         )
                         .child(
-                            CopyButton::on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
-                                if let Some(command) = crate::deep_links::browser_tamer_command() {
-                                    s.copy_text(
-                                        Some("deep-links-copy-command"),
-                                        &command,
-                                        None,
-                                        tx,
-                                    );
-                                }
-                            })
-                            .copied(s.copy_copied("deep-links-copy-command"))
-                            .icon(&icons::COPY)
-                            .show_label(true)
-                            .label("Copy command")
-                            .copied_label("Copied")
-                            .variant(ButtonVariant::Outline)
-                            .build(k)
-                            .key("deep-links-copy-command"),
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(crate::deep_links::BROWSER_PICKER_RULE)
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint)
+                                        .grow(1.0)
+                                        .wrap_anywhere()
+                                        .selectable(true),
+                                )
+                                .child(
+                                    CopyButton::on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                                        s.copy_text(
+                                            Some("deep-links-copy-rule"),
+                                            crate::deep_links::BROWSER_PICKER_RULE,
+                                            None,
+                                            tx,
+                                        );
+                                    })
+                                    .copied(s.copy_copied("deep-links-copy-rule"))
+                                    .icon(&icons::COPY)
+                                    .show_label(true)
+                                    .label("Copy rule")
+                                    .copied_label("Copied")
+                                    .variant(ButtonVariant::Outline)
+                                    .build(k)
+                                    .key("deep-links-copy-rule"),
+                                ),
                         ),
                 );
             }
-            card = card.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Button::new("Open Browser Tamer")
-                            .variant(ButtonVariant::Outline)
-                            .icon(&icons::EXTERNAL)
-                            .disabled(status.browser_tamer.is_none())
-                            .on_press(|s: &mut State| s.open_browser_tamer())
-                            .build(k)
-                            .key("deep-links-open-browser-tamer"),
-                    )
-                    .child(
-                        Button::new("Recheck")
-                            .variant(ButtonVariant::GhostMuted)
-                            .icon(&icons::REFRESH)
-                            .disabled(s.deep_links.checking)
-                            .on_press(|s: &mut State| s.recheck_deep_links())
-                            .build(k)
-                            .key("deep-links-recheck"),
-                    )
-                    .child(el().grow(1.0)),
-            );
+            let mut actions = row().w_full().gap(8.0).center_y();
+            if status.browser_picker_managed && !status.browser_picker_configured {
+                actions = actions.child(
+                    Button::new("Configure automatically")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::CHECK)
+                        .disabled(s.deep_links.busy || s.deep_links.installing)
+                        .on_press(|s: &mut State| s.enable_deep_links())
+                        .build(k)
+                        .key("deep-links-configure"),
+                );
+            }
+            actions = actions
+                .child(
+                    Button::new("Open Browser Picker")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::EXTERNAL)
+                        .disabled(status.browser_picker.is_none())
+                        .on_press(|s: &mut State| s.open_browser_picker())
+                        .build(k)
+                        .key("deep-links-open-browser-picker"),
+                )
+                .child(
+                    Button::new("Recheck")
+                        .variant(ButtonVariant::GhostMuted)
+                        .icon(&icons::REFRESH)
+                        .disabled(s.deep_links.checking)
+                        .on_press(|s: &mut State| s.recheck_deep_links())
+                        .build(k)
+                        .key("deep-links-recheck"),
+                )
+                .child(el().grow(1.0));
+            card = card.child(actions);
         }
 
         if s.deep_links.enabled && !status.scheme_registered {
@@ -2124,13 +2269,10 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(format!(
-                            "Everything else opens in {}.",
-                            status.default_browser_name
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0),
+                        text("Everything else keeps opening in your normal browser.")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .grow(1.0),
                     )
                     .child(
                         Button::new("Disable")
@@ -2150,7 +2292,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .child(Spinner::new().size(14.0).build(k))
                 .child(
-                    text("Checking the devbridge:// scheme and Browser Tamer…")
+                    text("Checking the devbridge:// scheme and Browser Picker…")
                         .font(k.ty.small)
                         .color(k.c.text_faint),
                 ),
@@ -2166,29 +2308,22 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
     card
 }
 
-fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -> El {
-    let tone = if ok { Tone::Success } else { Tone::Warning };
-    row()
-        .key(key)
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(text(label).font(k.ty.small).color(k.c.text_faint).w(104.0))
-        .child(
-            text(value)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .grow(1.0)
-                .wrap_anywhere(),
-        )
-        .child(icon(if ok { &icons::CHECK } else { &icons::WARNING }, 14.0).color(tone_fg(k, tone)))
-}
-
 fn pretty_path(path: &std::path::Path) -> String {
     if let Some(home) = std::env::var_os("HOME")
         && let Ok(rest) = path.strip_prefix(&home)
     {
         return format!("~/{}", rest.display());
+    }
+    for (variable, label) in [
+        ("LOCALAPPDATA", "%LOCALAPPDATA%"),
+        ("APPDATA", "%APPDATA%"),
+        ("ProgramFiles", "%ProgramFiles%"),
+    ] {
+        if let Some(root) = std::env::var_os(variable)
+            && let Ok(rest) = path.strip_prefix(&root)
+        {
+            return format!("{label}\\{}", rest.display());
+        }
     }
     path.display().to_string()
 }

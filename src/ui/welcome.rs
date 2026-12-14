@@ -3,7 +3,8 @@
 
 use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
+    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, Switch,
+    TextInput,
 };
 
 use super::components::*;
@@ -39,7 +40,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
                             .color(k.c.text_base),
                     )
                     .child(
-                        text("Monitoring is set up. Connect Jira or ReleaseTracker now, or skip and do it later in Settings.")
+                        text("Monitoring is set up. Connect Jira, ReleaseTracker or link routing now, or skip and do it later in Settings.")
                             .font(k.ty.small)
                             .color(k.c.text_muted)
                             .w_full()
@@ -97,8 +98,11 @@ pub fn modal(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(10.0)
         .child(jira_card(s, k))
-        .child(release_tracker_card(s, k));
-    let any_connection = welcome.configure_jira || welcome.configure_release_tracker;
+        .child(release_tracker_card(s, k))
+        .child(links_card(s, k));
+    // The link-routing card is always present, so keep the bounded scroll area even when the
+    // optional connections are both off.
+    let any_connection = true;
     let connections = if any_connection {
         el().w_full()
             .h(CONNECTIONS_HEIGHT)
@@ -372,6 +376,144 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
                 )
                 .build(k),
         );
+    card
+}
+
+fn links_card(s: &State, k: &Kit) -> El {
+    let supported = crate::deep_links::supported();
+    let enabled = s.deep_links.enabled;
+    let router = crate::deep_links::router_name();
+    let status = s.deep_links.status.as_ref();
+    let is_default = status.is_some_and(|status| {
+        if cfg!(windows) {
+            status.browser_picker_default
+        } else {
+            status.finicky_default
+        }
+    });
+    let mut card = padded_card(k)
+        .key("setup-welcome-links")
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(card_title(k, "Link routing"))
+                                .child(badge(k, "Optional", Tone::Muted)),
+                        )
+                        .child(
+                            text("Open Azure DevOps links clicked in Teams, Slack or email in DevBridge.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(badge(
+                    k,
+                    if enabled { "On" } else { "Off" },
+                    if enabled { Tone::Success } else { Tone::Muted },
+                )),
+        );
+
+    if !supported {
+        return card.child(
+            text("Link routing is available on macOS and Windows only.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    if s.deep_links.busy || s.deep_links.installing {
+        return card.child(
+            row()
+                .key("setup-welcome-links-busy")
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
+                .child(
+                    text(if enabled {
+                        format!("{router} is being configured…")
+                    } else {
+                        format!("Installing and configuring {router}… This can take a few minutes.")
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+                ),
+        );
+    }
+    if let Some((ok, message)) = &s.deep_links.notice {
+        card = card.child(if *ok {
+            banner(k, Tone::Success, "Link routing", message, None)
+        } else {
+            banner(k, Tone::Danger, "Link routing", message, None)
+        });
+    }
+    if enabled {
+        card = card.child(
+            text(if is_default {
+                format!("{router} is the default browser. Azure DevOps links now open here.")
+            } else {
+                format!(
+                    "{router} is configured. Make it the default browser to start routing links."
+                )
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap_anywhere(),
+        );
+        if !is_default {
+            card = card.child(if cfg!(windows) {
+                Button::new("Open default apps")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::EXTERNAL)
+                    .on_press(|s: &mut State| s.open_default_apps_settings())
+                    .build(k)
+                    .key("setup-welcome-links-default")
+            } else {
+                Button::new("Open Finicky")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::EXTERNAL)
+                    .on_press(|s: &mut State| s.open_finicky())
+                    .build(k)
+                    .key("setup-welcome-links-default")
+            });
+        }
+    } else {
+        card = card
+            .child(
+                text(if cfg!(windows) {
+                    "DevBridge downloads the self-contained Browser Picker, adds the DevBridge browser and Azure DevOps link rule, and sets your previous browser as the fallback."
+                } else {
+                    "DevBridge installs Finicky, writes its managed config, and sends Azure DevOps links here while every other link keeps its browser."
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere(),
+            )
+            .child(
+                Button::new("Set up link routing")
+                    .variant(ButtonVariant::Submit)
+                    .icon(&icons::CHECK)
+                    .on_press(|s: &mut State| s.enable_deep_links())
+                    .build(k)
+                    .key("setup-welcome-links-enable"),
+            );
+    }
     card
 }
 

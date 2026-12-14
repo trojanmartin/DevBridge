@@ -37,6 +37,18 @@ use state::State;
 static APP_HANDLE: OnceLock<rune::AppHandle<State>> = OnceLock::new();
 
 fn main() {
+    // One normal launch per user session. Browser Picker starts a new process for each link, so a
+    // later launch hands its raw Azure DevOps URL to the running instance through Rune's
+    // single-instance pipe and exits. Headless snapshots and explicit dev scenes stay separate so
+    // tooling never steals or blocks the running app.
+    rune::url_schemes(["devbridge", "https", "http"]);
+    if !is_dev_launch() {
+        let instance = std::env::var("DEBRIDGE_INSTANCE_ID")
+            .unwrap_or_else(|_| "com.trojanmartin.devbridge".to_string());
+        if !rune::single_instance(&instance) {
+            return;
+        }
+    }
     let app = rune::App::new(AppSpec::<State> {
         scenes: &[
             ("dashboard", fixtures::dashboard),
@@ -187,6 +199,21 @@ fn main() {
     app.run();
 }
 
+/// Headless snapshots and explicit scene/playground launches are development tooling, not the
+/// user's one app window, so they skip the single-instance handoff.
+fn is_dev_launch() -> bool {
+    rune::is_headless() || std::env::args_os().any(|arg| is_dev_arg(&arg.to_string_lossy()))
+}
+
+fn is_dev_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--scene" | "--playground" | "--window-script" | "--native" | "--help" | "-h"
+    ) || arg.starts_with("--scene=")
+        || arg.starts_with("--playground=")
+        || arg.starts_with("--window-script=")
+}
+
 /// Handle a `devbridge://open?url=...` link the system opened with DevBridge. The link comes
 /// from outside the app, so `State::open_deep_link` validates it before navigating.
 fn handle_open_url(s: &mut State, url: &str, tx: &mut Tx) {
@@ -216,6 +243,32 @@ mod tests {
     use state::Screen;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn dev_launch_flags_skip_single_instance() {
+        for arg in [
+            "--scene",
+            "--scene=pull-requests",
+            "--playground",
+            "--playground=settings",
+            "--window-script",
+            "--window-script=script.json",
+            "--native",
+            "--help",
+            "-h",
+        ] {
+            assert!(is_dev_arg(arg), "{arg} should skip single instance");
+        }
+        for arg in [
+            "",
+            "--snap",
+            "--size",
+            "--tree",
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915",
+        ] {
+            assert!(!is_dev_arg(arg), "{arg} should not be an explicit dev arg");
+        }
+    }
 
     /// One-shot view panic for the panic-recovery test. The real app view is used as soon as
     /// the flag is clear, so Reload exercises the normal rebuild path.
@@ -18299,23 +18352,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_links_settings_offer_browser_tamer_and_scheme_setup() {
+    fn windows_links_settings_offer_browser_picker_and_scheme_setup() {
         let mut runtime = render_sized(fixtures::settings_links, (1040.0, 680.0));
         assert!(runtime.find("deep-links-status-scheme").is_some());
-        assert!(runtime.find("deep-links-status-browser-tamer").is_some());
+        assert!(runtime.find("deep-links-status-browser-picker").is_some());
+        assert!(runtime.find("deep-links-status-configured").is_some());
         assert!(runtime.find("deep-links-copy-command").is_some());
-        assert!(runtime.find("deep-links-open-browser-tamer").is_some());
+        assert!(runtime.find("deep-links-configure").is_some());
+        assert!(runtime.find("deep-links-open-browser-picker").is_some());
         assert!(runtime.find("deep-links-open-default-apps").is_some());
 
         runtime.update(|state, _| {
             if let Some(status) = &mut state.deep_links.status {
-                status.browser_tamer = None;
+                status.browser_picker_configured = true;
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.find("deep-links-copy-command").is_none(),
+            "automatic setup hides the manual program-path step"
+        );
+        assert!(
+            runtime.find("deep-links-configure").is_none(),
+            "automatic setup hides the configure button once it is done"
+        );
+
+        runtime.update(|state, _| {
+            if let Some(status) = &mut state.deep_links.status {
+                status.browser_picker = None;
+                status.browser_picker_managed = false;
+                status.browser_picker_configured = false;
                 status.scheme_registered = false;
             }
         });
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.find("deep-links-browser-tamer-missing").is_some());
-        assert!(runtime.find("deep-links-install-browser-tamer").is_some());
+        assert!(runtime.find("deep-links-browser-picker-missing").is_some());
+        assert!(runtime.find("deep-links-install-browser-picker").is_some());
 
         runtime.update(|state, _| state.begin_deep_link_setup());
         runtime.frame(1.0 / 60.0);
@@ -21635,6 +21707,18 @@ mod tests {
             urls,
             vec!["https://dev.azure.com/contoso/_usersSettings/tokens?devbridge=web".to_string()]
         );
+    }
+
+    #[test]
+    fn welcome_modal_offers_optional_link_routing_setup() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::setup_welcome, size);
+            assert!(runtime.find("setup-welcome-links").is_some(), "{size:?}");
+            assert!(
+                runtime.find("setup-welcome-links-enable").is_some(),
+                "{size:?}"
+            );
+        }
     }
 
     #[test]

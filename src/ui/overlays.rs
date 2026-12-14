@@ -182,10 +182,11 @@ fn org_modal(s: &State, k: &Kit) -> El {
         content = content.child(
             Field::new()
                 .label("Organization")
+                .suffix("Type the organization name after https://dev.azure.com/, or replace the whole URL.")
                 .control(
                     TextInput::new(&form.input)
                         .label("Organization")
-                        .placeholder("contoso or https://dev.azure.com/contoso")
+                        .placeholder("https://dev.azure.com/contoso")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.org_form.input)
                         .on_submit(|s: &mut State, _| s.fetch_org_projects())

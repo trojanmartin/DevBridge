@@ -72,11 +72,11 @@ macOS beta build: `./scripts/install-dev-beta.sh` (unsigned arm64, installs `~/A
 
 1. Pick **Azure CLI** or **Personal access token**. The page shows the install/sign-in steps for the CLI, or a scope checklist and org-specific token link for a PAT.
 2. Connect an organization and choose the projects to monitor. Azure CLI sign-in prefills the organization from the CLI's defaults; a PAT starts from `https://dev.azure.com/` so you append the org name.
-3. Choose repositories and click **Start monitoring**. A one-time welcome confirms what is monitored and optionally connects **Jira** or **ReleaseTracker** before the Dashboard. Skipping saves nothing and starts no requests; both can be configured later in **Settings**. Closing the welcome shows a short, dismissible tips modal.
+3. Choose repositories and click **Start monitoring**. A one-time welcome confirms what is monitored and optionally connects **Jira**, **ReleaseTracker** or **link routing** before the Dashboard. Skipping saves nothing and starts no requests; all three can be configured later in **Settings**. Closing the welcome shows a short, dismissible tips modal.
 
 Sign-in can be changed later in **Settings → Connections**.
 
-![First-run welcome with optional Jira and ReleaseTracker setup](docs/setup-welcome-1360x860.png)
+![First-run welcome with optional Jira, ReleaseTracker and link routing setup](docs/setup-welcome-1360x860.png)
 
 ## Development
 
@@ -101,7 +101,7 @@ Architecture: UI in `src/ui/`, state and actions in `src/state.rs`, REST clients
 
 ## Links from other apps
 
-**Settings → Links** registers the `devbridge://` scheme. macOS uses [Finicky](https://finicky.dev); Windows uses [Browser Tamer](https://www.aloneguid.uk/projects/bt/) and writes only the per-user scheme registration. Either router must be the default browser; every other link keeps opening in your normal browser.
+**Settings → Links** registers the `devbridge://` scheme. macOS uses [Finicky](https://finicky.dev); Windows uses [Browser Picker](https://github.com/mortenn/BrowserPicker) and writes only the per-user scheme registration plus its own managed portable settings. On Windows, setup downloads Browser Picker's self-contained portable build into `%LOCALAPPDATA%\DevBridge\BrowserPicker`, verifies GitHub's SHA-256 digest, adds the DevBridge browser and the same precise Azure DevOps link rule used by the macOS Finicky config, sets the previous default browser as the fallback, then opens it — no .NET runtime and no administrator prompt. Only pull request, pipeline-run and repository links open in DevBridge; every other link keeps opening in the fallback browser. Make Browser Picker the default browser once. The onboarding welcome offers the same optional setup. If DevBridge is already running, the link opens in that existing window and no second instance starts.
 
 Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to force DevBridge. In-app Azure DevOps links already add `devbridge=web`.
 

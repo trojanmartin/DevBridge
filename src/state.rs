@@ -1179,7 +1179,7 @@ impl SettingsCategory {
                 "release tracker url base platform jira components fix version releases"
             }
             SettingsCategory::Links => {
-                "links macos windows finicky browser tamer bt deep link devbridge default handler routing"
+                "links macos windows finicky browser picker browserpicker portable deep link devbridge default handler routing"
             }
             SettingsCategory::Storage => {
                 "storage cache local sqlite clear responses size bytes data database favourites favorites"
@@ -1976,7 +1976,7 @@ pub struct JiraSettings {
 }
 
 /// Link-routing settings. `enabled` is the persisted user intent; `status` is the last detection
-/// result, which can reveal that the router (Finicky on macOS, Browser Tamer on Windows) is no
+/// result, which can reveal that the router (Finicky on macOS, Browser Picker on Windows) is no
 /// longer in place.
 #[derive(Clone, Debug, Default)]
 pub struct DeepLinksState {
@@ -1985,7 +1985,7 @@ pub struct DeepLinksState {
     /// The user asked to enable routing, but DevBridge is showing the router explanation first.
     pub confirm: bool,
     pub checking: bool,
-    /// A Browser Tamer installation is running off the UI thread.
+    /// A Browser Picker installation is running off the UI thread.
     pub installing: bool,
     pub status: Option<crate::deep_links::DeepLinkStatus>,
     pub notice: Option<(bool, String)>,
@@ -3898,7 +3898,7 @@ pub enum Msg {
     DeepLinkStatus(crate::deep_links::DeepLinkStatus),
     DeepLinkSetup(Result<crate::deep_links::SetupOutcome, String>),
     DeepLinkDisabled(Result<(), String>),
-    BrowserTamerInstall(Result<(), String>),
+    BrowserPickerInstall(Result<(), String>),
     PrCompleted {
         key: String,
         org_url: String,
@@ -5637,7 +5637,7 @@ impl State {
         }
         self.close_setup_welcome();
         self.toast(
-            "Jira and ReleaseTracker can be connected anytime in Settings.",
+            "Jira, ReleaseTracker and link routing can be set up anytime in Settings.",
             false,
         );
     }
@@ -9345,6 +9345,16 @@ impl State {
             return;
         }
         self.deep_links.confirm = false;
+        self.enable_deep_links();
+    }
+
+    /// Enable routing without the Settings confirmation banner. The onboarding Links step explains
+    /// the same system changes inline, so one explicit click is enough there.
+    pub fn enable_deep_links(&mut self) {
+        if self.deep_links.busy {
+            return;
+        }
+        self.deep_links.confirm = false;
         if !crate::deep_links::supported() {
             self.deep_links.notice = Some((
                 false,
@@ -9352,7 +9362,7 @@ impl State {
             ));
             return;
         }
-        if rune::is_headless() {
+        if rune::is_headless() || cfg!(test) {
             self.deep_links.notice = Some((
                 false,
                 "Link routing setup is not available in a headless DevBridge run.".into(),
@@ -9414,25 +9424,26 @@ impl State {
         }
     }
 
-    /// Install Browser Tamer with winget after an explicit click, off the UI thread.
-    pub fn install_browser_tamer(&mut self) {
-        if self.deep_links.installing || rune::is_headless() || !cfg!(windows) {
+    /// Install the self-contained Browser Picker portable build after an explicit click, off the
+    /// UI thread.
+    pub fn install_browser_picker(&mut self) {
+        if self.deep_links.installing || rune::is_headless() || cfg!(test) || !cfg!(windows) {
             return;
         }
         self.deep_links.installing = true;
         self.deep_links.notice = None;
         let shared = Arc::clone(&self.shared);
         let spawned = thread::Builder::new()
-            .name("devbridge-browser-tamer".into())
+            .name("devbridge-browser-picker".into())
             .spawn(move || {
-                let result = crate::deep_links::install_browser_tamer();
-                shared.post(Msg::BrowserTamerInstall(result));
+                let result = crate::deep_links::install_browser_picker();
+                shared.post(Msg::BrowserPickerInstall(result));
             });
         if spawned.is_err() {
             self.deep_links.installing = false;
             self.deep_links.notice = Some((
                 false,
-                "Could not start the Browser Tamer installer. Try again.".into(),
+                "Could not start the Browser Picker installer. Try again.".into(),
             ));
         }
     }
@@ -9444,7 +9455,11 @@ impl State {
     }
 
     fn probe_deep_links(&mut self) {
-        if !crate::deep_links::supported() || rune::is_headless() || self.deep_links.checking {
+        if !crate::deep_links::supported()
+            || rune::is_headless()
+            || cfg!(test)
+            || self.deep_links.checking
+        {
             return;
         }
         self.deep_links.checking = true;
@@ -9472,24 +9487,24 @@ impl State {
         }
     }
 
-    /// Open Browser Tamer so the user can add the DevBridge custom browser and set it default.
-    pub fn open_browser_tamer(&mut self) {
-        if rune::is_headless() {
+    /// Open Browser Picker so the user can add DevBridge as a browser and set it as default.
+    pub fn open_browser_picker(&mut self) {
+        if rune::is_headless() || cfg!(test) {
             return;
         }
         let app = self
             .deep_links
             .status
             .as_ref()
-            .and_then(|status| status.browser_tamer.clone());
+            .and_then(|status| status.browser_picker.clone());
         if let Some(app) = app {
             let _ = std::process::Command::new(app).spawn();
         }
     }
 
-    /// Open Windows Default apps so the user can make Browser Tamer the default browser.
+    /// Open Windows Default apps so the user can make Browser Picker the default browser.
     pub fn open_default_apps_settings(&mut self) {
-        if rune::is_headless() || !cfg!(windows) {
+        if rune::is_headless() || cfg!(test) || !cfg!(windows) {
             return;
         }
         if let Err(error) = crate::deep_links::open_default_apps_settings() {
@@ -15367,7 +15382,12 @@ impl State {
 
     pub fn open_org_form(&mut self) {
         self.close_sidebar_popovers();
+        let input = self
+            .org_prefill_value()
+            .unwrap_or_else(|| crate::az::DEVOPS_BASE_URL.to_string());
         self.org_form = OrgForm::reset();
+        self.org_form.input = TextEdit::new(input.clone());
+        self.org_form.prefilled = Some(input);
         self.org_form.open = true;
         self.clear_pending_focus();
     }
@@ -15888,6 +15908,7 @@ impl State {
         // closed with the window rather than the Skip button.
         self.welcome_seen = true;
         let _ = self.db.set_pref(WELCOME_SEEN_PREF, "1");
+        self.probe_deep_links();
     }
 
     pub fn remove_org(&mut self, org_url: &str) {
@@ -21198,10 +21219,20 @@ impl State {
                         self.deep_links.notice = Some((
                             true,
                             if cfg!(windows) {
-                                if status.scheme_registered {
-                                    "devbridge:// is registered. Next: add DevBridge in Browser Tamer with the command below, add the dev.azure.com rule, then make Browser Tamer the default browser in Windows Settings.".into()
-                                } else {
+                                if !status.scheme_registered {
                                     "Setup finished, but devbridge:// is not registered yet. Press Recheck or run setup again.".into()
+                                } else if status.browser_picker.is_none() {
+                                    "devbridge:// is registered, but Browser Picker was not found. Install it, then press Recheck.".into()
+                                } else if status.browser_picker_configured
+                                    && status.browser_picker_default
+                                {
+                                    "Browser Picker and devbridge:// are configured. Link routing is ready.".into()
+                                } else if status.browser_picker_configured {
+                                    "Browser Picker and devbridge:// are configured. Make Browser Picker the default browser to start routing links.".into()
+                                } else if status.browser_picker_default {
+                                    "devbridge:// is registered and Browser Picker is the default browser. Add DevBridge with the command below and the Azure DevOps link rule to start routing.".into()
+                                } else {
+                                    "devbridge:// is registered. Add DevBridge with the command below, add the Azure DevOps link rule, then make Browser Picker the default browser in Windows Settings.".into()
                                 }
                             } else if status.finicky_default {
                                 "Finicky is configured and is the default browser.".into()
@@ -21213,8 +21244,8 @@ impl State {
                         self.deep_links.status = Some(status);
                         self.deep_links.fallback_browser = fallback_browser.clone();
                         if cfg!(windows) {
-                            // Guide the user straight into Browser Tamer after enabling.
-                            self.open_browser_tamer();
+                            // Guide the user straight into Browser Picker after enabling.
+                            self.open_browser_picker();
                         }
                         let _ = self.db.set_pref("deep_links_enabled", "1");
                         if let Some(browser) = fallback_browser {
@@ -21272,17 +21303,17 @@ impl State {
                 }
                 true
             }
-            Msg::BrowserTamerInstall(result) => {
+            Msg::BrowserPickerInstall(result) => {
                 self.deep_links.installing = false;
                 match result {
                     Ok(()) => {
                         self.deep_links.status = Some(crate::deep_links::probe());
                         self.deep_links.notice = Some((
                             true,
-                            "Browser Tamer is installed. Next: add DevBridge with the command below, add the dev.azure.com rule, then make Browser Tamer the default browser in Windows Settings.".into(),
+                            "Browser Picker is installed. Add DevBridge with the command below, add the Azure DevOps link rule, then make Browser Picker the default browser in Windows Settings.".into(),
                         ));
                         self.probe_deep_links();
-                        self.open_browser_tamer();
+                        self.open_browser_picker();
                     }
                     Err(error) => self.deep_links.notice = Some((false, error)),
                 }
