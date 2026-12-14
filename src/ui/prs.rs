@@ -29,9 +29,11 @@ const PR_FILTER_ALL: &str = "__all__";
 const PR_TABLE_HEADER_H: f32 = 30.0;
 const PR_REVIEW_COLUMN_W: f32 = 104.0;
 const PR_READINESS_COLUMN_W: f32 = 164.0;
-const PR_ROW_ACTIONS_W: f32 = 300.0;
-const PR_ROW_ACTIONS_ICON_W: f32 = 170.0;
+const PR_ROW_ACTIONS_W: f32 = 180.0;
+const PR_ROW_ACTIONS_ICON_W: f32 = 112.0;
 const PR_ROW_ACTIONS_COMPACT_W: f32 = 136.0;
+const PR_ROW_PRIMARY_SLOT_W: f32 = 92.0;
+const PR_ROW_ACTION_SLOT_W: f32 = 24.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
 
 /// Above this text scale the wide action strip collapses to icons. Labels grow faster than the
@@ -1016,14 +1018,18 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .help("Forget the seen state and mark every pull request unread"),
         );
     }
-    let mut header = col()
-        .w_full()
-        .gap(8.0)
-        .child(pr_view_tabs(s, k, compact, &counts));
-    if s.show_unread_markers {
-        header = header.child(summary);
+    // The opened PR owns the page. Tabs, unread summary and list controls belong to the inbox
+    // surface and must not sit above the detail shell.
+    if selected.is_none() {
+        let mut header = col()
+            .w_full()
+            .gap(8.0)
+            .child(pr_view_tabs(s, k, compact, &counts));
+        if s.show_unread_markers {
+            header = header.child(summary);
+        }
+        page = page.child(header);
     }
-    page = page.child(header);
 
     if let Some(error) = &s.sync.error {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
@@ -1347,7 +1353,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     .w(PR_REVIEW_COLUMN_W),
             )
             .child(
-                text("READINESS")
+                text("STATUS")
                     .font(section(k))
                     .color(k.c.text_faint)
                     .w(PR_READINESS_COLUMN_W),
@@ -1963,22 +1969,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .font(k.ty.ui_medium)
                 .color(k.c.text_accent)
                 .key(format!("pr-row-number-{}", pr.id)),
-        )
-        .child(text("·").font(k.ty.ui_medium).color(k.c.text_faint))
-        .child({
-            let title = text(pr.title.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .key(format!("pr-row-title-{}", pr.id))
-                .help_when_truncated(pr.title.clone());
-            if compact {
-                title.max_lines(2)
-            } else {
-                title.truncate()
-            }
-        });
+        );
     if let Some(kind) = activity {
         let label = if kind == PrActivityKind::New && pr.is_merged() {
             "Unread"
@@ -2001,6 +1992,22 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .help("You follow this pull request"),
         );
     }
+    title_row = title_row
+        .child(text("·").font(k.ty.ui_medium).color(k.c.text_faint))
+        .child({
+            let title = text(pr.title.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .key(format!("pr-row-title-{}", pr.id))
+                .help_when_truncated(pr.title.clone());
+            if compact {
+                title.max_lines(2)
+            } else {
+                title.truncate()
+            }
+        });
 
     let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row);
 
@@ -2163,13 +2170,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
 
     let busy = s.vote_busy(pr) || s.merge_busy(pr);
     let icon_only = pr_row_actions_icon_only(k, compact);
-    let mut row_actions = row()
-        .w(pr_row_actions_w(k, compact))
-        .gap(4.0)
-        .center_y()
-        .justify_end()
-        .key(format!("pr-row-actions-{}", pr.id));
-    if actions.publish {
+    let primary = if actions.publish {
         let key = format!("pr-row-publish-{id}", id = pr.id);
         let target = pr.clone();
         let button = if icon_only {
@@ -2200,12 +2201,11 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .preserve_focus_on_press(true)
                 .key(key)
         };
-        row_actions = row_actions.child(absorb_if_disabled(button, busy));
-    }
-    if actions.approve {
+        Some(absorb_if_disabled(button, busy))
+    } else if actions.approve {
         let key = format!("pr-row-approve-{}", pr.id);
         if s.vote_busy(pr) {
-            row_actions = row_actions.child(
+            Some(
                 k.interactive(
                     el().size(24.0, 24.0)
                         .center()
@@ -2216,10 +2216,10 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .key(key)
                 .help("Approving pull request…")
                 .on_press(|_: &mut State| {}),
-            );
+            )
         } else if icon_only {
             let pr_for_vote = pr.clone();
-            row_actions = row_actions.child(
+            Some(
                 IconButton::new(&icons::CHECK)
                     .variant(IconButtonVariant::Submit)
                     .control_size(ControlSize::Small)
@@ -2229,10 +2229,10 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                     .focusable(false)
                     .preserve_focus_on_press(true)
                     .key(key),
-            );
+            )
         } else {
             let pr_for_vote = pr.clone();
-            row_actions = row_actions.child(
+            Some(
                 Button::new("Approve")
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::CHECK)
@@ -2243,92 +2243,83 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                     .focusable(false)
                     .preserve_focus_on_press(true)
                     .key(key),
-            );
+            )
         }
-    }
-    if actions.auto_complete {
+    } else {
+        None
+    };
+    let auto = if actions.auto_complete {
         let key = format!("pr-row-auto-complete-{}", pr.id);
         let target = pr.clone();
-        let button = if icon_only {
-            IconButton::new(&icons::CLOCK)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Set auto-complete so Azure DevOps completes it when its policies pass")
-                .disabled(busy)
-                .on_press(move |s: &mut State| s.open_pr_auto_complete(&target))
-                .build(k)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .key(key)
-        } else {
-            Button::new("Auto-complete")
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::CLOCK)
-                .control_size(ControlSize::Small)
-                .help("Set auto-complete so Azure DevOps completes it when its policies pass")
-                .disabled(busy)
-                .on_press(move |s: &mut State| s.open_pr_auto_complete(&target))
-                .build(k)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .key(key)
-        };
-        row_actions = row_actions.child(absorb_if_disabled(button, busy));
-    }
-    if actions.cancel_auto_complete {
+        let button = IconButton::new(&icons::CLOCK)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Set auto-complete so Azure DevOps completes it when its policies pass")
+            .disabled(busy)
+            .on_press(move |s: &mut State| s.open_pr_auto_complete(&target))
+            .build(k)
+            .focusable(false)
+            .preserve_focus_on_press(true)
+            .key(key);
+        Some(absorb_if_disabled(button, busy))
+    } else if actions.cancel_auto_complete {
         let key = format!("pr-row-cancel-auto-complete-{}", pr.id);
         let target = pr.clone();
-        let button = if icon_only {
-            IconButton::new(&icons::CLOSE)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Cancel the pending Azure DevOps auto-complete")
-                .disabled(busy)
-                .on_press(move |s: &mut State| {
-                    s.open_pr_action(&target, PrActionKind::CancelAutoComplete)
-                })
-                .build(k)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .key(key)
-        } else {
-            Button::new("Cancel auto-complete")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CLOSE)
-                .control_size(ControlSize::Small)
-                .help("Cancel the pending Azure DevOps auto-complete")
-                .disabled(busy)
-                .on_press(move |s: &mut State| {
-                    s.open_pr_action(&target, PrActionKind::CancelAutoComplete)
-                })
-                .build(k)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .key(key)
-        };
-        row_actions = row_actions.child(absorb_if_disabled(button, busy));
-    }
-    if compact && readiness.retry {
-        row_actions = row_actions.child(row_rerun_action(s, k, pr));
-    }
-    if actions.copy_link {
-        row_actions = row_actions.child(row_copy_link_action(s, k, pr));
-    }
-    if row_menu_available(pr) {
+        let button = IconButton::new(&icons::CLOSE)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Cancel the pending Azure DevOps auto-complete")
+            .disabled(busy)
+            .on_press(move |s: &mut State| {
+                s.open_pr_action(&target, PrActionKind::CancelAutoComplete)
+            })
+            .build(k)
+            .focusable(false)
+            .preserve_focus_on_press(true)
+            .key(key);
+        Some(absorb_if_disabled(button, busy))
+    } else {
+        None
+    };
+    let compact_retry = (compact && readiness.retry).then(|| row_rerun_action(s, k, pr));
+    let copy = actions.copy_link.then(|| row_copy_link_action(s, k, pr));
+    let more = row_menu_available(pr).then(|| {
         let pr_for_menu = pr.clone();
-        row_actions = row_actions.child(
-            IconButton::new(&icons::MORE)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label("More pull request actions")
-                .help("Reject, complete, reactivate, copy or follow this pull request")
-                .on_press(move |s: &mut State| s.open_pr_row_menu(&pr_for_menu))
-                .build(k)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .key(format!("pr-row-more-{}", pr.id)),
-        );
+        IconButton::new(&icons::MORE)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label("More pull request actions")
+            .help("Reject, complete, reactivate, copy or follow this pull request")
+            .on_press(move |s: &mut State| s.open_pr_row_menu(&pr_for_menu))
+            .build(k)
+            .focusable(false)
+            .preserve_focus_on_press(true)
+            .key(format!("pr-row-more-{}", pr.id))
+    });
+
+    // Fixed slots keep the action strip aligned on every row: the primary button starts at the
+    // same x, the auto-complete toggle, copy and overflow never move, and a missing action leaves
+    // its slot empty instead of shifting the rest of the row.
+    let primary_w = if icon_only {
+        PR_ROW_ACTION_SLOT_W
+    } else {
+        PR_ROW_PRIMARY_SLOT_W
+    };
+    let mut row_actions = row()
+        .w(pr_row_actions_w(k, compact))
+        .h(24.0)
+        .gap(4.0)
+        .center_y()
+        .justify_start()
+        .key(format!("pr-row-actions-{}", pr.id))
+        .child(action_slot(primary_w, primary))
+        .child(action_slot(PR_ROW_ACTION_SLOT_W, auto));
+    if compact {
+        row_actions = row_actions.child(action_slot(PR_ROW_ACTION_SLOT_W, compact_retry));
     }
+    row_actions = row_actions
+        .child(action_slot(PR_ROW_ACTION_SLOT_W, copy))
+        .child(action_slot(PR_ROW_ACTION_SLOT_W, more));
 
     let mut row = row()
         .w_full()
@@ -2867,6 +2858,17 @@ fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
 /// The inbox row's always-visible copy action. It shares the detail header's clipboard path (the
 /// external web URL plus `#id title`) but keeps its own feedback key per row, so one row's check
 /// mark never lands on another row or on the detail header.
+/// One fixed-width action slot. Missing actions keep an empty slot so every row's primary,
+/// auto-complete, copy and overflow controls share the same x-position.
+fn action_slot(width: f32, child: Option<El>) -> El {
+    match child {
+        Some(child) => row().w(width).h(24.0).center().child(child),
+        // An explicit spacer is required: an empty row is allowed to collapse, which would shift
+        // every following action on rows that do not offer this action.
+        None => el().size(width, 24.0),
+    }
+}
+
 fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
     let key = format!("pr-row-copy-link-{}", pr.id);
     let url = external_web_url(&pr.web_url);

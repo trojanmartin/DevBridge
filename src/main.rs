@@ -3240,7 +3240,7 @@ mod tests {
 
     #[test]
     fn mark_all_read_and_unread_actions_round_trip() {
-        let mut runtime = render(fixtures::pull_requests);
+        let mut runtime = render(fixtures::pull_requests_inbox);
         assert_eq!(runtime.state.unread_pr_count(), 9);
         let (x, y) = runtime.find("pr-mark-all-read").expect("mark all read");
         runtime.pointer_down(x, y);
@@ -27099,5 +27099,45 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             runtime.find("repo-pr-queue").is_some(),
             "the repository PR workspace is open"
         );
+    }
+
+    #[test]
+    fn pull_request_inbox_action_slots_align_and_detail_hides_list_chrome() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let copy = |id: i64| keyed_rect(&runtime, &format!("pr-row-copy-link-{id}"));
+            let more = |id: i64| keyed_rect(&runtime, &format!("pr-row-more-{id}"));
+            let (copy_a, copy_b, copy_c) = (copy(31_931), copy(31_915), copy(812));
+            let (more_a, more_b, more_c) = (more(31_931), more(31_915), more(812));
+            for (left, right) in [(copy_a, copy_b), (copy_b, copy_c)] {
+                assert!(
+                    (left[0] - right[0]).abs() <= 0.5 && (left[2] - right[2]).abs() <= 0.5,
+                    "copy-link occupies one fixed slot at {size:?}: {left:?} vs {right:?}"
+                );
+            }
+            for (left, right) in [(more_a, more_b), (more_b, more_c)] {
+                assert!(
+                    (left[0] - right[0]).abs() <= 0.5 && (left[2] - right[2]).abs() <= 0.5,
+                    "row overflow occupies one fixed slot at {size:?}: {left:?} vs {right:?}"
+                );
+            }
+
+            let inbox = render_sized(fixtures::pull_requests_inbox, size);
+            assert!(inbox.find("pr-view-tabs").is_some(), "{size:?}");
+            assert!(inbox.find("pr-unread-summary").is_some(), "{size:?}");
+
+            let detail = render_sized(fixtures::pull_requests, size);
+            assert!(detail.state.selected_pr.is_some(), "{size:?}");
+            assert!(
+                detail.find("pr-view-tabs").is_none()
+                    && detail.find("pr-unread-summary").is_none()
+                    && detail.find("pr-filters").is_none(),
+                "an opened PR must not show inbox tabs, summary or filters at {size:?}"
+            );
+            assert!(
+                detail.find("pr-back-to-list").is_some(),
+                "the detail keeps the explicit way back to the inbox at {size:?}"
+            );
+        }
     }
 }
