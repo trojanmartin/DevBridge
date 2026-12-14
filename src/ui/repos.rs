@@ -3844,6 +3844,12 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             .track(*status)
             .is_some_and(|track| track.loading && !track.loaded)
     });
+    let open_loading = s.repo_pr_filter.includes(RepoPrStatus::Open)
+        && s.repo_pr_history.scope == repo.key()
+        && s.repo_pr_history.open.loading;
+    let open_error = (s.repo_pr_history.scope == repo.key())
+        .then_some(s.repo_pr_history.open.error.as_deref())
+        .flatten();
     let history_error = s
         .repo_pr_filter
         .history_statuses()
@@ -3852,9 +3858,10 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             s.repo_pr_history
                 .track(*status)
                 .and_then(|track| track.error.as_deref())
-        });
+        })
+        .or(open_error);
 
-    if visible || first_page_loading {
+    if visible || first_page_loading || open_loading {
         let mut list = focus_list(
             col().w_full().gap(8.0).key("repo-pr-queue"),
             "Repository pull requests",
@@ -3874,6 +3881,9 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             list = list
                 .child(divider(k))
                 .child(repo_pr_history_loading_row(s, k));
+        }
+        if let Some(footer) = repo_pr_open_footer(s, k, repo) {
+            list = list.child(footer);
         }
         if let Some(footer) = repo_pr_history_footer(s, k) {
             list = list.child(footer);
@@ -3906,7 +3916,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                         text(if filtered {
                             "No pull requests match this filter.".to_string()
                         } else {
-                            repo_pr_empty_text(s)
+                            repo_pr_empty_text(s, repo)
                         })
                         .font(k.ty.ui)
                         .color(k.c.text_muted)
@@ -3938,6 +3948,8 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                         .build(k)
                         .key("repo-pr-history-retry"),
                 );
+        } else if let Some(action) = repo_pr_open_load_action(s, k, repo) {
+            empty = empty.child(action);
         } else if repo_pr_history_can_load(s) {
             empty = empty.child(repo_pr_history_load_action(s, k));
         } else if s.repo_pr_filter != RepoPrFilter::default() {
@@ -3980,9 +3992,15 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
 
 /// Calm empty-state copy for the active filter. Closed states distinguish "nothing loaded yet"
 /// from "nothing left to load" instead of claiming the queue has no pull requests.
-fn repo_pr_empty_text(s: &State) -> String {
+fn repo_pr_empty_text(s: &State, repo: &Repo) -> String {
     match s.repo_pr_filter {
-        RepoPrFilter::Open => "No open pull requests for this repository yet.".into(),
+        RepoPrFilter::Open => {
+            if repo_pr_open_exhausted(s, repo) {
+                "No open pull requests for this repository yet.".into()
+            } else {
+                "Open pull requests have not been fully loaded yet.".into()
+            }
+        }
         RepoPrFilter::Merged => {
             if repo_pr_history_exhausted(s) {
                 "No merged pull requests for this repository.".into()
@@ -3998,13 +4016,30 @@ fn repo_pr_empty_text(s: &State) -> String {
             }
         }
         RepoPrFilter::All => {
-            if repo_pr_history_exhausted(s) {
+            if repo_pr_history_exhausted(s) && repo_pr_open_exhausted(s, repo) {
                 "No pull requests for this repository.".into()
             } else {
-                "No open pull requests yet. Load the closed history to see merged and abandoned pull requests.".into()
+                "No pull requests loaded yet. Use the load actions below to page the full queue."
+                    .into()
             }
         }
     }
+}
+
+/// Whether the repository-scoped open track has reached its real end.
+fn repo_pr_open_exhausted(s: &State, repo: &Repo) -> bool {
+    s.repo_pr_history.scope == repo.key() && s.repo_pr_history.open.exhausted
+}
+
+fn repo_pr_open_can_load(s: &State, repo: &Repo) -> bool {
+    if !s.repo_pr_filter.includes(RepoPrStatus::Open) {
+        return false;
+    }
+    if s.repo_pr_history.scope != repo.key() {
+        return true;
+    }
+    let track = &s.repo_pr_history.open;
+    !track.loading && !track.exhausted && track.error.is_none()
 }
 
 fn repo_pr_history_exhausted(s: &State) -> bool {
@@ -4056,10 +4091,26 @@ fn repo_pr_history_load_action(s: &State, k: &Kit) -> El {
         .variant(ButtonVariant::Outline)
         .icon(&icons::CLOCK)
         .control_size(ControlSize::Small)
-        .help("Load the next bounded page of repository pull-request history")
+        .help("Load the next page of repository pull-request history")
         .on_press(|s: &mut State| s.load_older_repo_prs())
         .build(k)
         .key("repo-pr-history-load")
+}
+
+fn repo_pr_open_load_action(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
+    if !repo_pr_open_can_load(s, repo) {
+        return None;
+    }
+    Some(
+        Button::new("Load open pull requests")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::CLOCK)
+            .control_size(ControlSize::Small)
+            .help("Page this repository's remaining active pull requests")
+            .on_press(|s: &mut State| s.load_more_repo_open_prs())
+            .build(k)
+            .key("repo-pr-open-load"),
+    )
 }
 
 /// Footer under the loaded queue. It reports a first page that has not started, progress, an end
@@ -4079,7 +4130,6 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
     let loading = tracks.iter().any(|track| track.loading);
     let error = tracks.iter().find_map(|track| track.error.as_deref());
     let exhausted = tracks.iter().all(|track| track.exhausted);
-    let capped = tracks.iter().any(|track| track.capped);
     let mut footer = row()
         .key("repo-pr-history-footer")
         .w_full()
@@ -4117,14 +4167,10 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
             );
     } else if exhausted {
         footer = footer.child(
-            text(if capped {
-                "End of loaded history"
-            } else {
-                "End of repository history"
-            })
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .key("repo-pr-history-end"),
+            text("End of repository history")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("repo-pr-history-end"),
         );
     } else if repo_pr_history_can_load(s) {
         footer = footer.child(repo_pr_history_load_action(s, k));
@@ -4138,6 +4184,72 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
                 .on_press(|s: &mut State| s.load_older_repo_prs())
                 .build(k)
                 .key("repo-pr-history-load"),
+        );
+    }
+    Some(footer)
+}
+
+/// Footer for the repository's paged open queue. The snapshot first page is already shown; this
+/// pages the repository-scoped active endpoint so a busy project's 200-row project snapshot cannot
+/// hide this repository's rows.
+fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
+    if !s.repo_pr_filter.includes(RepoPrStatus::Open) {
+        return None;
+    }
+    let scoped = s.repo_pr_history.scope == repo.key();
+    let track = scoped.then_some(&s.repo_pr_history.open);
+    let loading = track.is_some_and(|track| track.loading);
+    let error = track.and_then(|track| track.error.as_deref());
+    let exhausted = track.is_some_and(|track| track.exhausted);
+    let mut footer = row()
+        .key("repo-pr-open-footer")
+        .w_full()
+        .h(38.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
+    if loading {
+        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
+            text("Loading more open pull requests…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("repo-pr-open-loading"),
+        );
+    } else if let Some(error) = error {
+        footer = footer
+            .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+            .child(
+                text("Couldn't load more open pull requests.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("repo-pr-open-error")
+                    .help(error.to_string()),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.retry_repo_pr_history())
+                    .build(k)
+                    .key("repo-pr-open-retry"),
+            );
+    } else if exhausted {
+        footer = footer.child(
+            text("End of open pull requests")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("repo-pr-open-end"),
+        );
+    } else {
+        footer = footer.child(
+            Button::new("Load more open pull requests")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CLOCK)
+                .control_size(ControlSize::Small)
+                .help("Page this repository's remaining active pull requests")
+                .on_press(|s: &mut State| s.load_more_repo_open_prs())
+                .build(k)
+                .key("repo-pr-open-load"),
         );
     }
     Some(footer)

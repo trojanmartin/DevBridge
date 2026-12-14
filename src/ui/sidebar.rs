@@ -596,7 +596,7 @@ fn project_block(k: &Kit, block: &ProjectBlock, grip: El, body: Option<El>) -> E
 
 fn repo_item(s: &State, kit: &Rc<Kit>, repo: &Repo) -> SortableItem {
     let snapshot = s.snapshot(&repo.org_url, &repo.project);
-    let open_prs = snapshot.map_or(0, |snapshot| snapshot.open_prs_for_repo(&repo.name));
+    let open_prs = s.sidebar_open_pr_count(repo);
     let latest = snapshot.and_then(|snapshot| snapshot.latest_run_for_repo(&repo.name));
     let help = match latest {
         Some(run) => format!("{} · {}", run.pipeline_name, run_label(run)),

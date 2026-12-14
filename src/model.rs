@@ -729,6 +729,7 @@ impl Snapshot {
         format!("{org_url}|{project}")
     }
 
+    #[cfg(test)]
     pub fn open_prs_for_repo(&self, repo: &str) -> usize {
         self.prs_open.iter().filter(|p| p.repo == repo).count()
     }

@@ -147,6 +147,19 @@ impl Backend {
             .repo_pull_requests_page(org_url, project, &repository.id, status, top, skip)
     }
 
+    /// One page of active pull requests beyond the cached snapshot page. The snapshot still
+    /// supplies the fast first paint; the inbox and repository queue page the rest explicitly.
+    pub fn active_pull_requests(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+        skip: u32,
+    ) -> Result<Vec<crate::model::PullRequest>, AzRestError> {
+        self.rest
+            .pull_requests_page(org_url, project, "active", top, skip)
+    }
+
     /// One bounded page of completed pull requests for lazy inbox history. Only the history loader calls
     /// this; rendering and refresh never do.
     pub fn completed_pull_requests(

@@ -83,8 +83,29 @@ fn filtered_prs<'a>(
         PrView::Updated => open.iter().chain(merged.iter()).copied().collect(),
     };
     // Older completed rows loaded while scrolling join every view that already includes merged
-    // pull requests. The history read already drops cached duplicates, so one key set is enough
-    // to keep this linear instead of scanning the growing list for every older row.
+    // pull requests. Active rows loaded beyond the snapshot join every view that includes open
+    // pull requests. Both reads already drop cached duplicates, so one key set is enough to keep
+    // this linear instead of scanning the growing list for every older row.
+    if matches!(
+        s.pr_view,
+        PrView::Open | PrView::Mine | PrView::Review | PrView::Updated
+    ) {
+        let mut seen: HashSet<(&str, &str, i64)> = prs
+            .iter()
+            .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
+            .collect();
+        for pr in s.pr_inbox_open_rows_for_view() {
+            if s.pr_view == PrView::Mine && !pr.is_mine(me) {
+                continue;
+            }
+            if s.pr_view == PrView::Review && !pr.awaiting_my_review(me) {
+                continue;
+            }
+            if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
+                prs.push(pr);
+            }
+        }
+    }
     if matches!(s.pr_view, PrView::Merged | PrView::Mine | PrView::Updated) {
         let mut seen: HashSet<(&str, &str, i64)> = prs
             .iter()
@@ -963,14 +984,10 @@ fn pr_inbox_history_footer(s: &State, k: &Kit) -> El {
             );
     } else if history.exhausted {
         footer = footer.child(
-            text(if history.capped {
-                "End of loaded history"
-            } else {
-                "End of merged history"
-            })
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .key("pr-inbox-history-end"),
+            text("End of merged history")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("pr-inbox-history-end"),
         );
     } else {
         footer = footer.child(
@@ -987,23 +1004,98 @@ fn pr_inbox_history_footer(s: &State, k: &Kit) -> El {
     footer
 }
 
+/// The lazy active-PR footer under the Open view. Like merged history, its visible callback only
+/// loads after the inbox has been scrolled; the explicit button works at any time.
+fn pr_inbox_open_footer(s: &State, k: &Kit) -> El {
+    let open = &s.pr_inbox_open;
+    let mut footer = row()
+        .key("pr-inbox-open-footer")
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .on_visible(|s: &mut State, on, _| {
+            if on {
+                s.maybe_load_older_inbox_open_prs();
+            }
+        });
+    if open.loading {
+        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
+            text("Loading more open pull requests…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("pr-inbox-open-loading"),
+        );
+    } else if let Some(error) = &open.error {
+        footer = footer
+            .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+            .child(
+                text("Couldn't load more open pull requests.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("pr-inbox-open-error")
+                    .help(error.clone()),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.retry_inbox_open())
+                    .build(k)
+                    .key("pr-inbox-open-retry"),
+            );
+    } else if open.exhausted {
+        footer = footer.child(
+            text("End of open pull requests")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("pr-inbox-open-end"),
+        );
+    } else {
+        footer = footer.child(
+            Button::new("Load more open pull requests")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CLOCK)
+                .control_size(ControlSize::Small)
+                .help("Page the rest of the project's active pull requests")
+                .on_press(|s: &mut State| s.load_older_inbox_open_prs())
+                .build(k)
+                .key("pr-inbox-open-load"),
+        );
+    }
+    footer
+}
+
 pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let query = s.search.text.trim();
     let me = s.env.user.as_ref();
     let (open, merged) = s.all_prs();
+    let open_history = s.pr_inbox_open_rows_for_view();
     let history_only = s.pr_inbox_history_rows_for_view();
     let mine_history = history_only.iter().filter(|p| p.is_mine(me)).count();
+    let mine_open_history = open_history.iter().filter(|p| p.is_mine(me)).count();
+    let loaded_rows: Vec<&PullRequest> = open_history
+        .iter()
+        .chain(history_only.iter())
+        .copied()
+        .collect();
 
     let counts = [
-        open.len(),
+        open.len() + open_history.len(),
         merged.len() + history_only.len(),
         open.iter()
             .chain(merged.iter())
             .filter(|p| p.is_mine(me))
             .count()
-            + mine_history,
-        open.iter().filter(|p| p.awaiting_my_review(me)).count(),
-        open.iter().chain(merged.iter()).count() + history_only.len(),
+            + mine_history
+            + mine_open_history,
+        open.iter()
+            .chain(open_history.iter())
+            .filter(|p| p.awaiting_my_review(me))
+            .count(),
+        open.len() + merged.len() + history_only.len() + open_history.len(),
     ];
 
     let prs = filtered_prs(s, &open, &merged);
@@ -1014,22 +1106,22 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .copied();
     let (unread_new, unread_updated) = s.pr_activity_counts();
 
-    let total = open.len() + merged.len() + history_only.len();
+    let total = open.len() + merged.len() + history_only.len() + open_history.len();
     let has_prs = total > 0;
     // Building the filter options scans every PR. Do it only when a filter is applied or its
     // combobox is open; the trigger itself only needs the "All" row.
     let project_options = if s.pr_project.is_some() || s.pr_project_filter.is_open() {
-        project_filter_options(s, &open, &merged, &history_only)
+        project_filter_options(s, &open, &merged, &loaded_rows)
     } else {
         Vec::new()
     };
     let repo_options = if s.pr_repo.is_some() || s.pr_repo_filter.is_open() {
-        repo_filter_options(&open, &merged, &history_only)
+        repo_filter_options(&open, &merged, &loaded_rows)
     } else {
         Vec::new()
     };
     let author_options = if s.pr_author.is_some() || s.pr_author_filter.is_open() {
-        author_filter_options(s, &open, &merged, &history_only)
+        author_filter_options(s, &open, &merged, &loaded_rows)
     } else {
         Vec::new()
     };
@@ -1090,7 +1182,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let has_authors = open
         .iter()
         .chain(merged.iter())
-        .chain(history_only.iter())
+        .chain(loaded_rows.iter())
         .any(|pr| !pr.author_unique.is_empty());
     if selected.is_none() && has_prs {
         let width = if compact { 224.0 } else { 232.0 };
@@ -1374,6 +1466,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         if s.pr_view == PrView::Merged {
             page = page.child(pr_inbox_history_footer(s, k));
         }
+        if s.pr_view == PrView::Open {
+            page = page.child(pr_inbox_open_footer(s, k));
+        }
         return page;
     }
 
@@ -1453,6 +1548,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     }
     if selected.is_none() && s.pr_view == PrView::Merged {
         list = list.child(pr_inbox_history_footer(s, k));
+    }
+    if selected.is_none() && s.pr_view == PrView::Open {
+        list = list.child(pr_inbox_open_footer(s, k));
     }
     let list = highlight_filter_matches(list, k, &[s.search.text.as_str()], "filter-hit-pr-inbox");
 

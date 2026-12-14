@@ -2467,6 +2467,7 @@ pub fn repository_prs_history(s: &mut State) {
             page: 1,
             ..RepoPrHistoryTrack::default()
         },
+        ..RepoPrHistory::default()
     };
     // The history scene is a queue view; a selected PR would hide the queue at compact widths.
     s.close_pr();
@@ -2650,8 +2651,7 @@ pub fn pull_requests_history(s: &mut State) {
         loading: false,
         error: None,
         exhausted: true,
-        capped: true,
-        page: 5,
+        page: 2,
     };
 }
 

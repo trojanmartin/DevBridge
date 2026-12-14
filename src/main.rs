@@ -515,6 +515,24 @@ mod tests {
         pr
     }
 
+    /// An active pull request that is deliberately absent from the snapshot's first page.
+    fn historical_open_pr(state: &State) -> crate::model::PullRequest {
+        let mut pr = state
+            .all_open_prs()
+            .into_iter()
+            .next()
+            .expect("fixture open PR")
+            .clone();
+        pr.id = 25_817;
+        pr.title = "feat: PROJ-39511 active page search".into();
+        pr.source = "feat/PROJ-39511-active-page".into();
+        pr.status = "active".into();
+        pr.created = "2024-01-01T00:00:00Z".into();
+        pr.updated = "2024-01-02T00:00:00Z".into();
+        pr.closed = None;
+        pr
+    }
+
     fn run_in_list_key(state: &State, project: &str, run_id: i64) -> String {
         let run = state
             .snapshots
@@ -4868,7 +4886,6 @@ mod tests {
                 result: Ok(state::PrInboxHistoryPage {
                     rows: vec![older.clone(), cached.clone()],
                     has_more: true,
-                    capped: false,
                 }),
             }));
         });
@@ -4914,7 +4931,6 @@ mod tests {
                 result: Ok(state::PrInboxHistoryPage {
                     rows: vec![older.clone(), second.clone()],
                     has_more: false,
-                    capped: false,
                 }),
             }));
         });
@@ -4922,7 +4938,6 @@ mod tests {
         assert_eq!(runtime.state.pr_inbox_history.rows.len(), 2);
         assert_eq!(runtime.state.pr_inbox_history.page, 2);
         assert!(runtime.state.pr_inbox_history.exhausted);
-        assert!(!runtime.state.pr_inbox_history.capped);
         assert_eq!(
             element_text(&runtime, "pr-inbox-history-end").as_deref(),
             Some("End of merged history")
@@ -5014,15 +5029,6 @@ mod tests {
                 element_text(&runtime, "pr-inbox-history-end").as_deref(),
                 Some("End of merged history")
             );
-
-            runtime.update(|s, _| {
-                s.pr_inbox_history.capped = true;
-            });
-            runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, "pr-inbox-history-end").as_deref(),
-                Some("End of loaded history")
-            );
         }
     }
 
@@ -5107,6 +5113,225 @@ mod tests {
             tall.state.pr_inbox_history.error.is_some(),
             "scrolling the footer into view loads the next page"
         );
+    }
+
+    #[test]
+    fn lazy_inbox_open_pages_join_the_view_counts_and_footer_states() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.update(|s, _| {
+                s.pr_view = state::PrView::Open;
+                s.backend = None;
+                s.pr_inbox_open = state::PrInboxOpen::default();
+                s.pr_inbox_scrolled = false;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_inbox_open.error.is_none(),
+                "rendering starts no page at {size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.find("pr-inbox-open-footer").is_some(), "{size:?}");
+            assert!(runtime.find("pr-inbox-open-load").is_some(), "{size:?}");
+            let before_count: usize = element_text(&runtime, "tab-All open-count")
+                .expect("open tab count")
+                .parse()
+                .expect("open tab count number");
+
+            let lazy = historical_open_pr(&runtime.state);
+            let cached = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .next()
+                .cloned()
+                .expect("cached open PR");
+            runtime.update(|s, _| {
+                s.pr_inbox_open = state::PrInboxOpen {
+                    scope: "test".into(),
+                    loading: true,
+                    page: 0,
+                    ..state::PrInboxOpen::default()
+                };
+                assert!(s.apply(state::Msg::PrInboxOpenPage {
+                    scope: "test".into(),
+                    page: 0,
+                    result: Ok(state::PrInboxOpenPage {
+                        rows: vec![lazy.clone(), cached.clone()],
+                        has_more: true,
+                    }),
+                }));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                ui::prs::visible_prs(&runtime.state)
+                    .iter()
+                    .filter(|pr| pr.id == lazy.id)
+                    .count(),
+                1,
+                "the loaded open row joins the view once at {size:?}"
+            );
+            assert_eq!(
+                ui::prs::visible_prs(&runtime.state)
+                    .iter()
+                    .filter(|pr| pr.id == cached.id)
+                    .count(),
+                1,
+                "the cached row stays deduped at {size:?}"
+            );
+            let after_count: usize = element_text(&runtime, "tab-All open-count")
+                .expect("open tab count")
+                .parse()
+                .expect("open tab count number");
+            assert_eq!(
+                after_count,
+                before_count + 1,
+                "the open count reflects loaded rows at {size:?}"
+            );
+
+            runtime.update(|s, _| s.pr_inbox_open.loading = true);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-inbox-open-loading").as_deref(),
+                Some("Loading more open pull requests…"),
+                "{size:?}"
+            );
+
+            runtime.update(|s, _| {
+                s.pr_inbox_open.loading = false;
+                s.pr_inbox_open.error = Some("open page failed".into());
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-inbox-open-error").is_some(), "{size:?}");
+            assert!(runtime.find("pr-inbox-open-retry").is_some(), "{size:?}");
+
+            runtime.state.backend = None;
+            runtime.state.shared.drain();
+            runtime.update(|s, _| s.pr_inbox_open.error = Some("open page failed".into()));
+            runtime.update(|s, _| s.retry_inbox_open());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-inbox-open-error").is_some(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} retry with no provider starts no worker"
+            );
+
+            runtime.update(|s, _| {
+                s.pr_inbox_open = state::PrInboxOpen {
+                    scope: "test".into(),
+                    exhausted: true,
+                    page: 3,
+                    ..state::PrInboxOpen::default()
+                };
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-inbox-open-end").as_deref(),
+                Some("End of open pull requests"),
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_open_pages_show_missed_rows_and_footer_states() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_prs, size);
+            runtime.update(|s, _| {
+                s.backend = None;
+                s.close_pr();
+                s.repo_pr_filter = state::RepoPrFilter::Open;
+                s.repo_pr_history = state::RepoPrHistory::default();
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.repo_pr_history.open.error.is_none(),
+                "rendering starts no repository page at {size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-footer").is_some(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-load").is_some(), "{size:?}");
+
+            let repo = runtime
+                .state
+                .selected_repo_ref()
+                .cloned()
+                .expect("selected repository");
+            let cached = runtime
+                .state
+                .snapshot(&repo.org_url, &repo.project)
+                .and_then(|snapshot| {
+                    snapshot
+                        .prs_open
+                        .iter()
+                        .find(|pr| pr.repo == repo.name)
+                        .cloned()
+                })
+                .expect("cached open row");
+            let mut missed = cached.clone();
+            missed.id = 26_001;
+            missed.title = "fix: busy project missed open row".into();
+            missed.source = "fix/busy-project-open".into();
+            runtime.update(|s, _| {
+                s.repo_pr_history = state::RepoPrHistory {
+                    scope: repo.key(),
+                    ..state::RepoPrHistory::default()
+                };
+                s.repo_pr_history.open.loading = true;
+                assert!(s.apply(state::Msg::RepoPrHistoryPage {
+                    scope: repo.key(),
+                    status: state::RepoPrStatus::Open,
+                    page: 0,
+                    result: Ok(state::RepoPrHistoryPage {
+                        rows: vec![cached.clone(), missed.clone()],
+                        has_more: true,
+                    }),
+                }));
+            });
+            runtime.frame(1.0 / 60.0);
+            let missed_key = format!("repo-open-pr-{}", missed.id);
+            let cached_key = format!("repo-open-pr-{}", cached.id);
+            assert!(
+                runtime.find(&missed_key).is_some(),
+                "the missed repository row shows at {size:?}"
+            );
+            assert_eq!(
+                runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| element.key.as_deref() == Some(cached_key.as_str()))
+                    .count(),
+                1,
+                "the cached row stays deduped at {size:?}"
+            );
+
+            runtime.update(|s, _| s.repo_pr_history.open.loading = true);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "repo-pr-open-loading").as_deref(),
+                Some("Loading more open pull requests…"),
+                "{size:?}"
+            );
+
+            runtime.update(|s, _| {
+                s.repo_pr_history.open.loading = false;
+                s.repo_pr_history.open.error = Some("open page failed".into());
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("repo-pr-open-error").is_some(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-retry").is_some(), "{size:?}");
+
+            runtime.update(|s, _| {
+                s.repo_pr_history.open.error = None;
+                s.repo_pr_history.open.exhausted = true;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "repo-pr-open-end").as_deref(),
+                Some("End of open pull requests"),
+                "{size:?}"
+            );
+        }
     }
 
     #[test]
