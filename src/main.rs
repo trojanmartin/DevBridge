@@ -3811,6 +3811,12 @@ mod tests {
             ] {
                 assert!(runtime.find(&key).is_none(), "{size:?} merged {key}");
             }
+            assert!(
+                runtime
+                    .find(&format!("pr-row-copy-link-{}", merged.id))
+                    .is_some(),
+                "{size:?} merged rows still allow copying their link"
+            );
         }
     }
 
@@ -3875,7 +3881,7 @@ mod tests {
             assert!(runtime.find(&auto_key).is_none(), "{size:?}");
             press(&mut runtime, plain_key(rune::Key::Escape));
 
-            // Abandoned rows keep only the Reactivate action; merged rows carry none.
+            // Abandoned rows keep only the Reactivate action; merged rows carry only the copy link.
             runtime.update(|s, _| edit_pr(s, id, |pr| pr.status = "abandoned".into()));
             runtime.frame(1.0 / 60.0);
             assert!(runtime.find(&approve_key).is_none(), "{size:?}");
@@ -3884,6 +3890,246 @@ mod tests {
                 "{size:?} abandoned rows still offer Reactivate"
             );
             assert!(runtime.find(&row_key).is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pull_request_inbox_row_copy_link_copies_the_external_url() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            let pr = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+            let copy_key = format!("pr-row-copy-link-{}", pr.id);
+            let url = crate::model::external_web_url(&pr.web_url);
+
+            assert!(runtime.find(&copy_key).is_some(), "{size:?}");
+            assert!(!disabled(&runtime, &copy_key), "{size:?}");
+            assert!(clipboard.text().is_none(), "{size:?} render never copies");
+
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &copy_key);
+            settle(&mut runtime);
+
+            let content = clipboard.content().expect("clipboard content");
+            assert_eq!(content.text(), url, "{size:?}");
+            assert_eq!(
+                content.url(),
+                Some(url.as_str()),
+                "{size:?} the native URL format is offered beside plain text"
+            );
+            assert!(
+                content
+                    .url_title()
+                    .is_some_and(|title| title.starts_with(&format!("#{} ", pr.id))),
+                "{size:?} the URL title carries the pull-request number"
+            );
+            assert!(
+                runtime.state.copy_copied(&copy_key),
+                "{size:?} the row button confirms after the clipboard acknowledges"
+            );
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} copying starts no worker or network work"
+            );
+        }
+
+        // A cached row without a web URL keeps the button in place but disabled, and pressing it
+        // never writes a partial link.
+        let mut runtime = render_sized(fixtures::pull_requests_inbox, (1040.0, 680.0));
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let pr = ui::prs::visible_prs(&runtime.state)
+            .into_iter()
+            .find(|pr| pr.id == 31931)
+            .cloned()
+            .expect("fixture row with a row menu");
+        let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+        runtime.update(|s, _| edit_pr(s, pr.id, |pr| pr.web_url.clear()));
+        runtime.frame(1.0 / 60.0);
+        let copy_key = format!("pr-row-copy-link-{}", pr.id);
+        assert!(
+            runtime.find(&copy_key).is_some(),
+            "the control stays visible"
+        );
+        assert!(disabled(&runtime, &copy_key));
+        hover(&mut runtime, &row_key);
+        click(&mut runtime, &copy_key);
+        settle(&mut runtime);
+        assert!(clipboard.text().is_none());
+        assert!(!runtime.state.copy_copied(&copy_key));
+        assert!(
+            runtime.state.selected_pr.is_none(),
+            "a disabled copy link must not open the row"
+        );
+
+        let menu_key = format!("pr-row-copy-link-menu-{}", pr.id);
+        click(&mut runtime, &format!("pr-row-more-{}", pr.id));
+        assert!(runtime.find(&menu_key).is_some(), "the menu keeps the item");
+        assert!(
+            element_opacity(&runtime, &menu_key).is_some_and(|opacity| opacity < 0.5),
+            "the unavailable row cannot copy a link"
+        );
+        click(&mut runtime, &menu_key);
+        settle(&mut runtime);
+        assert!(clipboard.text().is_none());
+        assert!(
+            runtime.state.pr_row_menu.is_some(),
+            "a disabled item leaves the menu open"
+        );
+    }
+
+    #[test]
+    fn pull_request_inbox_row_menu_copy_link_copies_the_external_url_and_closes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            let pr = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+            let menu_key = format!("pr-row-copy-link-menu-{}", pr.id);
+            let url = crate::model::external_web_url(&pr.web_url);
+
+            runtime.state.shared.drain();
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
+            assert!(runtime.find("pr-row-menu-card").is_some(), "{size:?}");
+            assert!(runtime.find(&menu_key).is_some(), "{size:?}");
+            assert!(!disabled(&runtime, &menu_key), "{size:?}");
+
+            click(&mut runtime, &menu_key);
+            settle(&mut runtime);
+            assert!(
+                runtime.state.pr_row_menu.is_none(),
+                "{size:?} closes the menu"
+            );
+            let content = clipboard.content().expect("clipboard content");
+            assert_eq!(content.text(), url, "{size:?}");
+            assert!(
+                content
+                    .url_title()
+                    .is_some_and(|title| title.starts_with(&format!("#{} ", pr.id))),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.copy_copied(&menu_key),
+                "{size:?} the menu item shares the copy feedback state"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text.contains("link copied")),
+                "{size:?}"
+            );
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pull_request_inbox_row_actions_fit_at_larger_text_scales() {
+        for scale in [1.0f32, 1.25] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_a11y(
+                    fixtures::pull_requests_inbox,
+                    size,
+                    scale,
+                    false,
+                    state::ThemeChoice::Dark,
+                );
+                let visible: Vec<crate::model::PullRequest> = ui::prs::visible_prs(&runtime.state)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let pr = visible
+                    .into_iter()
+                    .find(|pr| runtime.find(&format!("pr-row-approve-{}", pr.id)).is_some())
+                    .expect("a row with an Approve action");
+                let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+                hover(&mut runtime, &row_key);
+                let actions = keyed_rect(&runtime, &format!("pr-row-actions-{}", pr.id));
+                let approve = keyed_rect(&runtime, &format!("pr-row-approve-{}", pr.id));
+                let copy = keyed_rect(&runtime, &format!("pr-row-copy-link-{}", pr.id));
+                let more = keyed_rect(&runtime, &format!("pr-row-more-{}", pr.id));
+                let title = keyed_rect(&runtime, &format!("pr-row-title-{}", pr.id));
+                let right = |rect: [f32; 4]| rect[0] + rect[2];
+                for (name, rect) in [("approve", approve), ("copy", copy), ("more", more)] {
+                    assert!(
+                        rect[0] >= actions[0] - 0.5 && right(rect) <= right(actions) + 0.5,
+                        "{scale}x {size:?} {name} stays inside the action cluster: {rect:?} in {actions:?}"
+                    );
+                }
+                assert!(
+                    title[2] >= 220.0,
+                    "{scale}x {size:?} the title keeps a usable width: {title:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pull_request_inbox_row_actions_and_updated_column_fit_at_both_widths() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let visible: Vec<crate::model::PullRequest> = ui::prs::visible_prs(&runtime.state)
+                .into_iter()
+                .cloned()
+                .collect();
+            let pr = visible
+                .into_iter()
+                .find(|pr| runtime.find(&format!("pr-row-approve-{}", pr.id)).is_some())
+                .expect("a row with an Approve action");
+            let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+            let actions_key = format!("pr-row-actions-{}", pr.id);
+            hover(&mut runtime, &row_key);
+
+            let row = keyed_rect(&runtime, &row_key);
+            let actions = keyed_rect(&runtime, &actions_key);
+            let title = keyed_rect(&runtime, &format!("pr-row-title-{}", pr.id));
+            let copy = keyed_rect(&runtime, &format!("pr-row-copy-link-{}", pr.id));
+            let more = keyed_rect(&runtime, &format!("pr-row-more-{}", pr.id));
+            let approve = keyed_rect(&runtime, &format!("pr-row-approve-{}", pr.id));
+            let right = |rect: [f32; 4]| rect[0] + rect[2];
+
+            assert!(
+                title[2] >= 220.0,
+                "{size:?} the title keeps a usable width: {title:?}"
+            );
+            assert!(
+                right(actions) <= right(row) + 0.5,
+                "{size:?} the action cluster stays inside the row: {actions:?} in {row:?}"
+            );
+            assert!(
+                copy[0] >= actions[0] - 0.5 && right(copy) <= right(actions) + 0.5,
+                "{size:?} the copy button stays inside the cluster: {copy:?} in {actions:?}"
+            );
+            assert!(
+                right(approve) <= copy[0] + 0.5,
+                "{size:?} approve, copy and overflow do not overlap: {approve:?} vs {copy:?}"
+            );
+            assert!(
+                right(copy) <= more[0] + 0.5,
+                "{size:?} copy sits before the overflow button: {copy:?} vs {more:?}"
+            );
+            assert!(
+                approve[0] >= actions[0] - 0.5,
+                "{size:?} Approve stays inside the cluster: {approve:?} in {actions:?}"
+            );
+            if size.0 > 1100.0 {
+                let updated = keyed_rect(&runtime, &format!("pr-row-updated-{}", pr.id));
+                assert!(
+                    updated[0] >= right(actions) - 0.5,
+                    "{size:?} Updated clears the action cluster: {updated:?} vs {actions:?}"
+                );
+                assert!(
+                    right(updated) <= right(row) + 0.5,
+                    "{size:?} Updated stays inside the row: {updated:?} in {row:?}"
+                );
+            }
         }
     }
 

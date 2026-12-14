@@ -10,7 +10,7 @@ use rune_kit::{
 use super::components::*;
 use super::shortcut_label;
 use crate::icons;
-use crate::model::{MergeStrategy, project_web_url, relative_time};
+use crate::model::{MergeStrategy, external_web_url, project_web_url, relative_time};
 use crate::state::{PrActionKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase};
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
@@ -1006,29 +1006,58 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
     }
     {
         // Copy and follow are app-local actions that always apply to the row owning this menu.
+        // The link copy shares the row button's URL/title path and feedback key family, so the
+        // action stays keyboard-reachable when the hover cluster is not visible.
         let target = pr.clone();
-        rows = rows.child(divider(k).my(3.0)).child(action_menu_item_tx(
-            k,
-            &icons::FILE,
-            "Copy as Markdown",
-            "",
-            false,
-            false,
-            false,
-            format!("pr-row-copy-markdown-{}", pr.id),
-            "Copy this pull request as Markdown for a handoff",
-            move |s: &mut State, tx: &mut rune::Tx| {
-                let markdown = crate::pr_markdown::pr_markdown(&target);
-                let html = crate::pr_markdown::pr_markdown_html(&target);
-                s.close_pr_row_menu();
-                s.copy_content(
-                    None,
-                    ClipboardContent::new(markdown).with_html(html),
-                    Some("Pull request copied as Markdown".into()),
-                    tx,
-                );
-            },
-        ));
+        let url = external_web_url(&pr.web_url);
+        let title = format!("#{} {}", pr.id, pr.title);
+        let copy_key = format!("pr-row-copy-link-menu-{}", pr.id);
+        let feedback = copy_key.clone();
+        rows = rows
+            .child(divider(k).my(3.0))
+            .child(action_menu_item_tx(
+                k,
+                &icons::LINK,
+                "Copy link",
+                "",
+                false,
+                pr.web_url.is_empty(),
+                false,
+                copy_key,
+                "Copy the Azure DevOps pull-request link",
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_pr_row_menu();
+                    s.copy_link(
+                        Some(&feedback),
+                        &url,
+                        Some(&title),
+                        Some("Pull request link copied".into()),
+                        tx,
+                    );
+                },
+            ))
+            .child(action_menu_item_tx(
+                k,
+                &icons::FILE,
+                "Copy as Markdown",
+                "",
+                false,
+                false,
+                false,
+                format!("pr-row-copy-markdown-{}", pr.id),
+                "Copy this pull request as Markdown for a handoff",
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    let markdown = crate::pr_markdown::pr_markdown(&target);
+                    let html = crate::pr_markdown::pr_markdown_html(&target);
+                    s.close_pr_row_menu();
+                    s.copy_content(
+                        None,
+                        ClipboardContent::new(markdown).with_html(html),
+                        Some("Pull request copied as Markdown".into()),
+                        tx,
+                    );
+                },
+            ));
         let target = pr.clone();
         let followed = s.is_pr_followed(pr);
         rows = rows.child(action_menu_item(

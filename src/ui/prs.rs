@@ -29,9 +29,20 @@ const PR_FILTER_ALL: &str = "__all__";
 const PR_TABLE_HEADER_H: f32 = 30.0;
 const PR_REVIEW_COLUMN_W: f32 = 120.0;
 const PR_READINESS_COLUMN_W: f32 = 150.0;
-const PR_ROW_ACTIONS_W: f32 = 112.0;
-const PR_ROW_ACTIONS_COMPACT_W: f32 = 56.0;
+const PR_ROW_ACTIONS_W: f32 = 140.0;
+const PR_ROW_ACTIONS_COMPACT_W: f32 = 84.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
+
+/// The action column grows with the system text scale: the Approve label and the two icon
+/// targets all scale, so a fixed width would let Approve spill into the readiness column.
+fn pr_row_actions_w(k: &Kit, compact: bool) -> f32 {
+    let base = if compact {
+        PR_ROW_ACTIONS_COMPACT_W
+    } else {
+        PR_ROW_ACTIONS_W
+    };
+    base * k.text_scale()
+}
 
 /// The pull requests in the order the current screen shows them, used by next/previous
 /// navigation so it can never drift from the list. The global inbox applies its view,
@@ -1396,7 +1407,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     .color(k.c.text_faint)
                     .w(PR_READINESS_COLUMN_W),
             )
-            .child(el().w(PR_ROW_ACTIONS_W))
+            .child(el().w(pr_row_actions_w(k, false)))
             .child(
                 text("UPDATED")
                     .font(section(k))
@@ -1838,11 +1849,15 @@ pub(crate) struct RowActions {
     /// from `State::pr_checks`; no detail read is started from render.
     pub(crate) rerun_checks: bool,
     pub(crate) reactivate: bool,
+    /// Copying the Azure DevOps link always applies, including to merged and abandoned rows.
+    /// The button disables itself when the cached row has no web URL.
+    pub(crate) copy_link: bool,
 }
 
 impl RowActions {
     fn any(self) -> bool {
-        self.approve
+        self.copy_link
+            || self.approve
             || self.publish
             || self.reject
             || self.complete
@@ -1869,11 +1884,15 @@ pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
     if pr.is_abandoned() {
         return RowActions {
             reactivate: true,
+            copy_link: true,
             ..RowActions::default()
         };
     }
     if !pr.is_active() {
-        return RowActions::default();
+        return RowActions {
+            copy_link: true,
+            ..RowActions::default()
+        };
     }
     let rerun_checks = s
         .pr_checks
@@ -1883,6 +1902,7 @@ pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
         return RowActions {
             publish: true,
             rerun_checks,
+            copy_link: true,
             ..RowActions::default()
         };
     }
@@ -1891,6 +1911,7 @@ pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
         approve: !matches!(vote, Some(10 | 5)),
         reject: vote != Some(-10),
         rerun_checks,
+        copy_link: true,
         ..RowActions::default()
     };
     if pr.auto_complete.is_some() {
@@ -2088,11 +2109,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         .help(readiness.help.clone());
 
     let mut row_actions = row()
-        .w(if compact {
-            PR_ROW_ACTIONS_COMPACT_W
-        } else {
-            PR_ROW_ACTIONS_W
-        })
+        .w(pr_row_actions_w(k, compact))
         .gap(4.0)
         .center_y()
         .justify_end()
@@ -2142,6 +2159,9 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             );
         }
     }
+    if actions.copy_link {
+        row_actions = row_actions.child(row_copy_link_action(s, k, pr));
+    }
     if actions.menu_any() {
         let pr_for_menu = pr.clone();
         row_actions = row_actions.child(
@@ -2186,15 +2206,12 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     if actions.any() {
         row = row.child(row_actions);
     } else {
-        row = row.child(el().w(if compact {
-            PR_ROW_ACTIONS_COMPACT_W
-        } else {
-            PR_ROW_ACTIONS_W
-        }));
+        row = row.child(el().w(pr_row_actions_w(k, compact)));
     }
     if !compact {
         row = row.child(
             col()
+                .key(format!("pr-row-updated-{}", pr.id))
                 .w(PR_UPDATED_COLUMN_W)
                 .gap(1.0)
                 .items_end()
@@ -2696,6 +2713,37 @@ fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
             .variant(ButtonVariant::GhostMuted)
     };
     button.build(k).key(key)
+}
+
+/// The inbox row's hover/focus copy action. It shares the detail header's clipboard path (the
+/// external web URL plus `#id title`) but keeps its own feedback key per row, so one row's check
+/// mark never lands on another row or on the detail header.
+fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let key = format!("pr-row-copy-link-{}", pr.id);
+    let url = external_web_url(&pr.web_url);
+    let title = format!("#{} {}", pr.id, pr.title);
+    let feedback = key.clone();
+    let disabled = pr.web_url.is_empty();
+    let button = CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+        s.copy_link(Some(&feedback), &url, Some(&title), None, tx);
+    })
+    .copied(s.copy_copied(&key))
+    .icon(&icons::LINK)
+    .icon_variant(IconButtonVariant::GhostMuted)
+    .control_size(ControlSize::Small)
+    .help("Copy the Azure DevOps pull-request link")
+    .disabled(disabled)
+    .build(k)
+    .focusable(false)
+    .preserve_focus_on_press(true);
+    // A disabled icon button is not hit-tested, so its press would fall through to the row and
+    // open the PR instead. Absorb that press while keeping the control's disabled semantics.
+    let button = if disabled {
+        button.on_press(|_: &mut State| {})
+    } else {
+        button
+    };
+    button.key(key)
 }
 
 fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
