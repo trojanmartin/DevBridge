@@ -23696,6 +23696,22 @@ mod tests {
         assert!(cli.find("org-input").is_some());
         assert!(cli.take_url_requests().is_empty());
 
+        // CLI sign-in without a discovered default still starts at the portal root.
+        let mut cli_no_default = render(fixtures::onboarding);
+        cli_no_default.update(|state, _| {
+            state.auth_method = crate::az_rest::AuthMethod::AzureCli;
+            state.org_form.input = rune::TextEdit::default();
+            state.org_form.prefilled = None;
+            state.env.default_org = None;
+        });
+        click(&mut cli_no_default, "setup-continue");
+        assert_eq!(
+            cli_no_default.state.org_form.input.text,
+            crate::az::DEVOPS_BASE_URL,
+            "CLI without a default organization prefills the portal root"
+        );
+        assert!(cli_no_default.take_url_requests().is_empty());
+
         // PAT sign-in has no default organization: prefill the portal root to append to.
         let mut pat = render(fixtures::onboarding_pat);
         pat.update(|state, _| {

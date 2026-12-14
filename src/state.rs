@@ -16314,16 +16314,18 @@ impl State {
     }
 
     /// The value the Organization step accepts from the selected credential source. Azure CLI
-    /// sign-in uses the default organization discovered by the environment probe; a personal
-    /// access token has no such default, so it starts from the portal root and the user appends
-    /// the organization name.
+    /// sign-in uses the default organization discovered by the environment probe, falling back to
+    /// the portal root when the CLI has no default; a personal access token has no such default,
+    /// so it also starts from the portal root and the user appends the organization name.
     fn org_prefill_value(&self) -> Option<String> {
         match self.auth_method {
-            AuthMethod::AzureCli => self
-                .env
-                .default_org
-                .clone()
-                .filter(|default| !default.trim().is_empty()),
+            AuthMethod::AzureCli => Some(
+                self.env
+                    .default_org
+                    .clone()
+                    .filter(|default| !default.trim().is_empty())
+                    .unwrap_or_else(|| crate::az::DEVOPS_BASE_URL.to_string()),
+            ),
             AuthMethod::Pat => Some(crate::az::DEVOPS_BASE_URL.to_string()),
         }
     }
@@ -23524,6 +23526,22 @@ mod tests {
         state.env.default_org = Some("https://dev.azure.com/fabrikam".into());
         state.prefill_org_input();
         assert_eq!(state.org_form.input.text, "my-team");
+    }
+
+    #[test]
+    fn cli_organization_prefill_falls_back_to_the_portal_root() {
+        let mut state = State::init();
+        state.screen = Screen::Setup;
+        state.setup_step = SetupStep::Organization;
+        state.auth_method = AuthMethod::AzureCli;
+        state.env = Environment::default();
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, crate::az::DEVOPS_BASE_URL);
+
+        // A later probe with a discovered organization replaces the untouched base URL.
+        state.env.default_org = Some("https://dev.azure.com/contoso".into());
+        state.prefill_org_input();
+        assert_eq!(state.org_form.input.text, "https://dev.azure.com/contoso");
     }
 
     #[test]
