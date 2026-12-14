@@ -1047,9 +1047,10 @@ pub fn source_text_lines_with_annotations(
 
 /// The line-comment gutter shared by the diff's whole-file rows. The viewer supplies one side, the
 /// visible thread ranges, the open draft range and the selected line; the rows paint the same range
-/// tint, thread indicator and Shift-click affordance as the normal diff. Shift-click is the
-/// multi-row gesture because the code column owns drag text selection: dragging a code row has to
-/// keep selecting source, so the gutter never claims a drag of its own.
+/// tint and always-visible thread indicator as the normal diff, while the add-comment affordance
+/// is revealed only by the row's hover/focus group. The code column owns drag text selection; a
+/// text selection mapped to the same file and side becomes a range draft when the gutter action is
+/// pressed, with Shift-click kept as an explicit extension gesture.
 #[derive(Clone, Debug)]
 pub struct SourceCommentRows {
     side: CommentSide,
@@ -1102,6 +1103,18 @@ impl SourceCommentRows {
         }
     }
 
+    /// Whether the gutter affordance is live. Hidden comments keep the reserved slot but add no
+    /// keyed affordance, composer or hover target.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The stable code-text key for one whole-file unified row, so Rune's selection callback can
+    /// map a code selection back to its side and 1-based line number.
+    pub(crate) fn code_key(&self, line: u32) -> String {
+        format!("diff-whole-file-code-{}-{line}", self.side_name())
+    }
+
     /// The draft tint for one row: the active selected line is stronger than the rest of the range.
     /// `None` leaves a changed-line tint or the plain row background in place.
     pub(crate) fn line_fill(&self, k: &Kit, line: u32) -> Option<Color> {
@@ -1139,6 +1152,7 @@ impl SourceCommentRows {
         }
         el().w(Self::INDICATOR_WIDTH)
             .center_y()
+            .group_opacity(0.0, 1.0)
             .child(icon_el(
                 &icons::COMMENT,
                 11.0,
@@ -1155,16 +1169,20 @@ impl SourceCommentRows {
             .help(format!("Comment on line {line}"))
     }
 
-    /// Make one rendered gutter the line-comment target. Plain press starts a single-line draft;
-    /// Shift-click extends the open draft on this file and side. `extend_diff_line_comment` starts
-    /// a fresh draft when the open one belongs to another side or file, so crossing panes never
-    /// silently grows a range. Nothing here posts or fetches.
-    fn decorate_gutter(&self, k: &Kit, gutter: El, line: u32) -> El {
+    /// Make one rendered gutter the line-comment target. Plain press comments on the selected
+    /// code range on this side when there is one, or starts a single-line draft; Shift-click
+    /// extends the open draft on this file and side. `press_on_down` lets the handler read the
+    /// selection range before Rune clears the selection for the press. Nothing here posts or
+    /// fetches.
+    fn decorate_gutter(&self, gutter: El, line: u32) -> El {
         if !self.enabled {
             return gutter;
         }
         let side = self.side;
-        k.interactive(gutter)
+        // The row is the hover group; keep the gutter free of nearer hover paint so hovering the
+        // code also reveals this gutter's affordance.
+        gutter
+            .press_on_down()
             .key(format!("diff-whole-file-line-{}-{line}", self.side_name()))
             .help(format!(
                 "Comment on line {line} · Shift-click another line to extend"
@@ -1175,11 +1193,7 @@ impl SourceCommentRows {
                 {
                     view.split_copy_side = Some(side);
                 }
-                if tx.mods().shift {
-                    s.extend_diff_line_comment(side, line);
-                    return;
-                }
-                s.start_diff_line_comment(side, line);
+                s.comment_on_diff_gutter(side, line, tx.mods().shift);
             })
     }
 
@@ -1187,7 +1201,7 @@ impl SourceCommentRows {
     /// whole-file split composes its own line numbers and markers, so it reuses this instead of
     /// rebuilding the shared row loop.
     pub fn augment_gutter(&self, k: &Kit, gutter: El, line: u32) -> El {
-        self.decorate_gutter(k, gutter.child(self.indicator(k, line)), line)
+        self.decorate_gutter(gutter.child(self.indicator(k, line)), line)
     }
 }
 
@@ -1259,6 +1273,9 @@ pub fn source_text_lines_with_layout(
         .py(6.0)
         .selection_group(true)
         .selection_copy(|selection| copy_with_blank_lines(selection.text()));
+    if layout.comments.is_some() {
+        lines = lines.on_selection_change(super::diff::note_diff_selection);
+    }
     lines = if layout.wrap {
         lines.w_full()
     } else {
@@ -1337,11 +1354,21 @@ pub fn source_text_lines_with_layout(
         if marked {
             line_row = line_row.key(format!("{key_prefix}{line_no}"));
         }
+        if layout
+            .comments
+            .as_ref()
+            .is_some_and(SourceCommentRows::is_enabled)
+        {
+            line_row = line_row.hover_group();
+        }
         let mut code = rich(display, line_spans)
             .font(k.ty.mono)
             .color(k.c.text_base)
             .selectable(true)
             .selection_color(k.selection());
+        if let Some(comments) = &layout.comments {
+            code = code.key(comments.code_key(line_no));
+        }
         code = if layout.wrap {
             code.wrap_anywhere().grow(1.0)
         } else {

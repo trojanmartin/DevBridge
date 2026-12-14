@@ -2403,6 +2403,15 @@ pub struct DiffLineSelection {
     pub line: u32,
 }
 
+/// The current code-text selection span in the diff, reduced to one Base/Source side and its
+/// inclusive line range. Cross-side, cross-file and cleared selections have no range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffLineRange {
+    pub side: CommentSide,
+    pub start: u32,
+    pub end: u32,
+}
+
 /// A one-shot jump from a detail-card comment into the diff. The diff may still be waiting for
 /// its file list, so the request is applied when the prefetch lands.
 #[derive(Clone, Debug, Default)]
@@ -3077,6 +3086,10 @@ pub struct DiffView {
     pub thread_filter: PrThreadFilter,
     /// The line the user last selected, highlighted in the diff.
     pub selected_line: Option<DiffLineSelection>,
+    /// The code-text line span currently selected in this view, tracked from Rune's selection
+    /// callback. Only a same-file, same-side span becomes a range; single-line spans are stored
+    /// as `start == end` and still fall back to the clicked gutter line.
+    pub selected_line_range: Option<DiffLineRange>,
     /// An explicit draft. Nothing is sent until [`State::submit_diff_comment`] runs.
     pub composer: Option<CommentComposer>,
     /// Paths marked viewed for this pull request. App-local only; never sent to Azure DevOps.
@@ -3242,6 +3255,7 @@ impl DiffView {
         self.file_content_queued = None;
         self.file_content_error = None;
         self.file_side = side;
+        self.selected_line_range = None;
         self.reveal_path(&path);
         self.selected = Some(path);
         self.file = Some(diff);
@@ -3332,6 +3346,7 @@ impl DiffView {
         self.file_content_queued = None;
         self.file_content_error = None;
         self.file_side = default_side;
+        self.selected_line_range = None;
         self.image = None;
         self.image_loading = false;
         self.image_error = None;
@@ -11878,6 +11893,7 @@ impl State {
         view.file_cache.clear();
         view.selected = None;
         view.selected_line = None;
+        view.selected_line_range = None;
         view.composer = None;
         view.show_all_inline_threads = false;
         view.reset_file_content(FileSide::Source);
@@ -11978,6 +11994,7 @@ impl State {
             }
             if selection_changed {
                 view.selected_line = None;
+                view.selected_line_range = None;
                 view.show_all_inline_threads = false;
                 view.find.reset();
                 view.reset_file_content(default_side);
@@ -12219,6 +12236,7 @@ impl State {
             return;
         }
         view.diff_layout = layout;
+        view.selected_line_range = None;
         view.split_scroll.set(SplitPaneScroll::default());
         view.sync_find();
         let whole_file = view.content_mode == DiffContentMode::File;
@@ -12233,6 +12251,7 @@ impl State {
             return;
         };
         view.ignore_whitespace = !view.ignore_whitespace;
+        view.selected_line_range = None;
         view.sync_find();
         self.note_diff_defaults_hint();
     }
@@ -12245,6 +12264,7 @@ impl State {
         };
         let wrap = !view.wraps();
         view.wrap = Some(wrap);
+        view.selected_line_range = None;
         view.split_scroll.set(SplitPaneScroll::default());
         view.sync_find();
         self.note_diff_defaults_hint();
@@ -12254,6 +12274,9 @@ impl State {
     pub fn toggle_diff_comments(&mut self) {
         if let Some(view) = self.diff_view.as_mut() {
             view.comments_hidden = !view.comments_hidden;
+            if view.comments_hidden {
+                view.selected_line_range = None;
+            }
         }
     }
 
@@ -12363,6 +12386,7 @@ impl State {
             return;
         }
         view.content_mode = mode;
+        view.selected_line_range = None;
         if mode == DiffContentMode::File {
             let default_side = view
                 .selected_change()
@@ -12403,6 +12427,7 @@ impl State {
             return;
         }
         view.file_side = side;
+        view.selected_line_range = None;
         view.sync_find();
         self.load_selected_diff_file_content();
     }
@@ -12417,16 +12442,21 @@ impl State {
         let Some(path) = view.selected.clone() else {
             return;
         };
-        if view
+        let is_image = view
             .selected_change()
-            .is_some_and(|change| crate::diff::is_image_path(&change.path))
-        {
+            .is_some_and(|change| crate::diff::is_image_path(&change.path));
+        let content_mode = view.content_mode;
+        let sides = view.whole_file_sides();
+        let key = view.key.clone();
+        if let Some(view) = self.diff_view.as_mut() {
+            view.selected_line_range = None;
+        }
+        if is_image {
             self.reload_diff_image();
             return;
         }
-        match view.content_mode {
+        match content_mode {
             DiffContentMode::File => {
-                let sides = view.whole_file_sides();
                 if let Some(view) = self.diff_view.as_mut() {
                     for side in sides {
                         view.file_contents.remove(&side);
@@ -12448,7 +12478,6 @@ impl State {
                 self.load_selected_diff_file_content();
             }
             DiffContentMode::Diff => {
-                let key = view.key.clone();
                 if let Some(cached) = self.diff_prefetch_cache.get_mut(&key) {
                     cached.diffs.remove(&path);
                     cached.prefetch_plan.retain(|candidate| candidate != &path);
@@ -13078,6 +13107,17 @@ impl State {
     /// Explicitly start a new line-comment draft from the diff gutter. The composer only posts
     /// after Submit; selecting or highlighting a line never does.
     pub fn start_diff_line_comment(&mut self, side: CommentSide, line: u32) -> bool {
+        self.start_diff_line_comment_range(side, line, line)
+    }
+
+    /// Start a draft covering an inclusive line range on one file and side. The composer anchors
+    /// at the earlier line and posts only on the existing explicit Submit action.
+    pub fn start_diff_line_comment_range(
+        &mut self,
+        side: CommentSide,
+        start: u32,
+        end: u32,
+    ) -> bool {
         let Some(path) = self
             .diff_view
             .as_ref()
@@ -13086,20 +13126,44 @@ impl State {
         else {
             return false;
         };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         if self.open_diff_composer(
             ThreadTarget::Line {
                 path,
                 side,
-                line,
-                end_line: line,
+                line: start,
+                end_line: end,
             },
             None,
         ) && let Some(view) = self.diff_view.as_mut()
         {
-            view.selected_line = Some(DiffLineSelection { side, line });
+            view.selected_line = Some(DiffLineSelection { side, line: start });
             return true;
         }
         false
+    }
+
+    /// Explicit gutter comment action. A Shift-click keeps extending the open line draft. Without
+    /// Shift, a multi-line code selection on the clicked side turns into a range draft even when
+    /// the clicked line is inside or adjacent to the selection; otherwise the clicked line alone
+    /// starts a single-line draft. Nothing posts until Submit.
+    pub fn comment_on_diff_gutter(&mut self, side: CommentSide, line: u32, shift: bool) -> bool {
+        if shift {
+            return self.extend_diff_line_comment(side, line);
+        }
+        let range = self
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.selected_line_range)
+            .filter(|range| range.side == side && range.start < range.end);
+        if let Some(range) = range {
+            return self.start_diff_line_comment_range(side, range.start, range.end);
+        }
+        self.start_diff_line_comment(side, line)
     }
 
     /// Open a reply draft for an existing thread. The newest visible comment becomes the parent,
@@ -20557,6 +20621,7 @@ impl State {
                                 if iteration_changed || selection_missing {
                                     view.selected = None;
                                     view.selected_line = None;
+                                    view.selected_line_range = None;
                                     view.file = None;
                                     view.file_error = None;
                                     view.file_loading = false;
@@ -20695,6 +20760,7 @@ impl State {
                             view.tree_revision = view.tree_revision.wrapping_add(1);
                             view.selected = None;
                             view.selected_line = None;
+                            view.selected_line_range = None;
                             view.file = None;
                             view.file_loading = false;
                             view.file_error = None;
@@ -21467,6 +21533,7 @@ impl State {
                     if result.is_ok() {
                         view.composer = None;
                         view.selected_line = None;
+                        view.selected_line_range = None;
                     }
                 }
                 if let Some(comments) = self
@@ -33414,6 +33481,136 @@ parameters:
                 .and_then(|view| view.draft_line_range()),
             Some((CommentSide::Right, 88, 88)),
             "shift-click with no draft starts a single line"
+        );
+    }
+
+    #[test]
+    fn gutter_comment_uses_same_side_selected_range_and_clears_it() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        state.diff_view = Some(diff_view(&pr));
+
+        if let Some(view) = state.diff_view.as_mut() {
+            view.selected_line_range = Some(DiffLineRange {
+                side: CommentSide::Right,
+                start: 86,
+                end: 90,
+            });
+        }
+        assert!(state.comment_on_diff_gutter(CommentSide::Right, 88, false));
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .map(|composer| composer.target.clone()),
+            Some(ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Right,
+                line: 86,
+                end_line: 90,
+            }),
+            "the selected same-side range wins even when clicking inside it"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        state.cancel_diff_comment();
+        if let Some(view) = state.diff_view.as_mut() {
+            view.selected_line_range = Some(DiffLineRange {
+                side: CommentSide::Right,
+                start: 86,
+                end: 90,
+            });
+        }
+        assert!(state.comment_on_diff_gutter(CommentSide::Left, 87, false));
+        assert_eq!(
+            state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.composer.as_ref())
+                .map(|composer| composer.target.clone()),
+            Some(ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Left,
+                line: 87,
+                end_line: 87,
+            }),
+            "a different side falls back to the clicked line"
+        );
+
+        state.cancel_diff_comment();
+        if let Some(view) = state.diff_view.as_mut() {
+            view.selected_line_range = Some(DiffLineRange {
+                side: CommentSide::Right,
+                start: 86,
+                end: 86,
+            });
+        }
+        assert!(state.comment_on_diff_gutter(CommentSide::Right, 88, false));
+        assert!(state.extend_diff_line_comment(CommentSide::Right, 90));
+        let target = state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .map(|composer| composer.target.clone());
+        assert_eq!(
+            target,
+            Some(ThreadTarget::Line {
+                path: "src/Foo.cs".into(),
+                side: CommentSide::Right,
+                line: 88,
+                end_line: 90,
+            }),
+            "a single-line span uses the clicked line, and Shift-click still extends"
+        );
+
+        state.cancel_diff_comment();
+        if let Some(view) = state.diff_view.as_mut() {
+            view.selected_line_range = Some(DiffLineRange {
+                side: CommentSide::Right,
+                start: 86,
+                end: 90,
+            });
+        }
+        state.toggle_diff_comments();
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.comments_hidden && view.selected_line_range.is_none()),
+            "hiding comments clears the tracked range"
+        );
+        state.toggle_diff_comments();
+        if let Some(view) = state.diff_view.as_mut() {
+            view.selected_line_range = Some(DiffLineRange {
+                side: CommentSide::Right,
+                start: 86,
+                end: 90,
+            });
+        }
+        state.set_diff_content_mode(DiffContentMode::File);
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.selected_line_range.is_none()),
+            "switching content mode clears the tracked range"
+        );
+        if let Some(view) = state.diff_view.as_mut() {
+            view.selected_line_range = Some(DiffLineRange {
+                side: CommentSide::Right,
+                start: 86,
+                end: 90,
+            });
+        }
+        state.set_diff_layout(DiffLayout::SideBySide);
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.selected_line_range.is_none()),
+            "switching layout clears the tracked range"
         );
     }
 

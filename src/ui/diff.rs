@@ -3742,7 +3742,7 @@ fn whole_file_split_lines(
         .py(6.0)
         .selection_group(true)
         .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
-        .on_selection_change(note_split_selection_side)
+        .on_selection_change(note_diff_selection)
         .key("diff-whole-file-split-lines");
     rendered = if wrap {
         rendered.w_full()
@@ -3968,6 +3968,9 @@ fn whole_file_split_cell(
             "diff-whole-file-split-{}-changed-{line_no}",
             side.action_key()
         ));
+    }
+    if comments.is_enabled() {
+        line_row = line_row.hover_group();
     }
     let comment_side = whole_file_comment_side(side);
     let copy_side = match side {
@@ -4207,7 +4210,7 @@ fn whole_file_split_panes(
             .items_start()
             .selection_group(true)
             .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
-            .on_selection_change(note_split_selection_side)
+            .on_selection_change(note_diff_selection)
             .child(left_pane)
             .child(el().w(1.0).h_full().fill(k.c.border_muted))
             .child(right_pane),
@@ -5236,6 +5239,7 @@ fn unified_lines(
         .py(6.0)
         .selection_group(true)
         .selection_copy(|selection| copy_with_blank_lines(selection.text()))
+        .on_selection_change(note_diff_selection)
         .key("diff-lines");
     // Wrapped rows fill the pane. Unwrapped rows keep the code's natural width so the viewport
     // scrolls sideways; hunk headers and cards are capped to the pane instead.
@@ -5538,6 +5542,7 @@ fn split_side_row(
     } else if let Some((side, line_no)) = anchor {
         el().w(20.0)
             .center()
+            .group_opacity(0.0, 1.0)
             .child(icon(&icons::COMMENT, 10.0).color(k.c.icon_faint.alpha(0.55)))
             .key(format!(
                 "diff-line-comment-{}-{line_no}",
@@ -5576,8 +5581,10 @@ fn split_side_row(
         )
         .child(indicator);
     if comments_visible && let Some((side, line_no)) = anchor {
-        gutter = k
-            .interactive(gutter)
+        // The row is the hover group; keep the gutter free of nearer hover paint so hovering the
+        // code also reveals this gutter's affordance.
+        gutter = gutter
+            .press_on_down()
             .key(format!(
                 "diff-line-{}-{line_no}",
                 match side {
@@ -5594,11 +5601,7 @@ fn split_side_row(
                 {
                     view.split_copy_side = Some(side);
                 }
-                if tx.mods().shift {
-                    s.extend_diff_line_comment(side, line_no);
-                    return;
-                }
-                s.start_diff_line_comment(side, line_no);
+                s.comment_on_diff_gutter(side, line_no, tx.mods().shift);
             });
     }
     let row_fill = if selected {
@@ -5617,6 +5620,9 @@ fn split_side_row(
     let mut row = row().min_w(0.0).items_start().fill(row_fill);
     if pane.is_none() {
         row = row.w_full().grow(1.0);
+    }
+    if comments_visible {
+        row = row.hover_group();
     }
     row.child(gutter)
         .child({
@@ -5710,10 +5716,27 @@ fn split_comment_side(name: &str) -> Option<CommentSide> {
     }
 }
 
-/// Remember the pane a drag, Shift-click or plain line click is working in. Cmd/Ctrl+A later
-/// selects the whole flow (both panes stay in tree order), but copying stays in this pane.
-fn note_split_selection_side(s: &mut State, change: &rune::SelectionChange, _: &mut rune::Tx) {
+/// Parse one diff/whole-file code key into its side and 1-based line number. The required prefix
+/// keeps selections that belong to another content mode or file group out of the range model.
+fn parse_diff_code_key(key: &str, prefix: &str) -> Option<(CommentSide, u32)> {
+    let rest = key.strip_prefix(prefix)?;
+    let (side, line) = rest.split_once('-')?;
+    let side = split_comment_side(side)?;
+    let line = line.parse().ok()?;
+    Some((side, line))
+}
+
+/// Remember the pane a drag, Shift-click or plain line click is working in, and track the current
+/// code text selection as a same-file, same-side line span for gutter comment ranges. Cmd/Ctrl+A
+/// later selects the whole flow (both panes stay in tree order), but copying stays in this pane.
+/// A cross-side or cleared selection clears the range so the gutter falls back to one line.
+/// Updating this only records selection; it never opens a composer or starts network work.
+pub(super) fn note_diff_selection(s: &mut State, change: &rune::SelectionChange, _: &mut rune::Tx) {
+    let Some(view) = s.diff_view.as_mut() else {
+        return;
+    };
     let Some(selection) = change.selection() else {
+        view.selected_line_range = None;
         return;
     };
     let mut sides = selection
@@ -5721,19 +5744,68 @@ fn note_split_selection_side(s: &mut State, change: &rune::SelectionChange, _: &
         .iter()
         .filter(|text| text.is_selected())
         .filter_map(split_text_side);
-    let Some(first) = sides.next() else {
-        return;
-    };
-    if !sides.all(|side| side == first) {
-        return;
-    }
-    let Some(side) = split_comment_side(first) else {
-        return;
-    };
-    if let Some(view) = s.diff_view.as_mut()
+    if let Some(first) = sides.next()
+        && sides.all(|side| side == first)
+        && let Some(side) = split_comment_side(first)
         && view.split_copy_side != Some(side)
     {
         view.split_copy_side = Some(side);
+    }
+    if view.comments_hidden {
+        view.selected_line_range = None;
+        return;
+    }
+    let prefix = match view.content_mode {
+        DiffContentMode::Diff => "diff-code-",
+        DiffContentMode::File => "diff-whole-file-code-",
+    };
+    let split = view.effective_layout() == DiffLayout::SideBySide;
+    let mut lines: Vec<(CommentSide, u32)> = Vec::new();
+    for text in selection.texts().iter().filter(|text| text.is_selected()) {
+        let Some(key) = text.key() else {
+            continue;
+        };
+        if let Some(parsed) = parse_diff_code_key(key, prefix) {
+            lines.push(parsed);
+        }
+    }
+    let next = if lines.is_empty() {
+        None
+    } else if split {
+        // Side-by-side rows place both panes in tree order, so a vertical drag inside one pane
+        // necessarily spans the opposite pane's texts between its rows. The selection's first and
+        // last code texts name the active pane; crossing panes changes that side and is ignored.
+        let first = lines.first().map(|(side, _)| *side);
+        let last = lines.last().map(|(side, _)| *side);
+        if first.is_some() && first == last {
+            first.and_then(|side| {
+                let mut start = u32::MAX;
+                let mut end = 0u32;
+                for &(line_side, line) in &lines {
+                    if line_side != side {
+                        continue;
+                    }
+                    start = start.min(line);
+                    end = end.max(line);
+                }
+                (start <= end).then_some(crate::state::DiffLineRange { side, start, end })
+            })
+        } else {
+            None
+        }
+    } else {
+        // Unified rows are not interleaved by pane: any cross-side selection is mixed.
+        match lines.first().map(|(side, _)| *side) {
+            Some(side) if lines.iter().all(|(line_side, _)| *line_side == side) => {
+                let start = lines.iter().map(|(_, line)| *line).min().unwrap_or(0);
+                let end = lines.iter().map(|(_, line)| *line).max().unwrap_or(0);
+                Some(crate::state::DiffLineRange { side, start, end })
+            }
+            _ => None,
+        }
+    };
+    if view.selected_line_range != next {
+        view.selected_line_range = next;
     }
 }
 
@@ -5814,7 +5886,7 @@ fn split_lines(
         .py(6.0)
         .selection_group(true)
         .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
-        .on_selection_change(note_split_selection_side)
+        .on_selection_change(note_diff_selection)
         .key("diff-lines");
     rendered = rendered.w_full();
     let rows = split_rows(lines);
@@ -6108,7 +6180,7 @@ fn split_panes(
         .items_start()
         .selection_group(true)
         .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
-        .on_selection_change(note_split_selection_side)
+        .on_selection_change(note_diff_selection)
         .child(left_pane)
         .child(el().w(1.0).h_full().fill(k.c.border_muted))
         .child(right_pane)
@@ -6338,6 +6410,7 @@ fn diff_line(
     } else if let Some((side, line_no)) = anchor {
         el().w(26.0)
             .center_y()
+            .group_opacity(0.0, 1.0)
             .child(icon_el(
                 &icons::COMMENT,
                 11.0,
@@ -6389,8 +6462,10 @@ fn diff_line(
         )
         .child(indicator);
     if comments_visible && let Some((side, line_no)) = anchor {
-        gutter = k
-            .interactive(gutter)
+        // The row is the hover group; keep the gutter free of nearer hover paint so hovering the
+        // code also reveals this gutter's affordance.
+        gutter = gutter
+            .press_on_down()
             .key(format!(
                 "diff-line-{}-{line_no}",
                 match side {
@@ -6402,12 +6477,9 @@ fn diff_line(
                 "Comment on line {line_no} · Shift-click another line to extend"
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                // Shift-click extends the open line draft on the same file and side.
-                if tx.mods().shift {
-                    s.extend_diff_line_comment(side, line_no);
-                    return;
-                }
-                s.start_diff_line_comment(side, line_no);
+                // Shift-click extends the open line draft on the same file and side; otherwise
+                // a selected code range on this side wins over the clicked line.
+                s.comment_on_diff_gutter(side, line_no, tx.mods().shift);
             });
     }
     if !wrap {
@@ -6423,6 +6495,9 @@ fn diff_line(
     } else {
         line_row.w(content)
     };
+    if comments_visible {
+        line_row = line_row.hover_group();
+    }
     line_row.child(gutter).child({
         let mut code = text(selectable_line_text(&line.text))
             .font(k.ty.mono)

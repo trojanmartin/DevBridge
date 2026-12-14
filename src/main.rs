@@ -18500,6 +18500,612 @@ mod tests {
     }
 
     #[test]
+    fn diff_line_comment_affordance_is_hover_only_and_threads_stay_visible() {
+        for theme in [state::ThemeChoice::Light, state::ThemeChoice::Dark] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::diff_viewer, size, theme);
+                runtime.state.backend = None;
+                settle(&mut runtime);
+                let affordance = "diff-line-comment-right-84";
+                assert!(
+                    runtime.find(affordance).is_some(),
+                    "{theme:?} {size:?}: the gutter reserves its comment slot"
+                );
+                assert!(
+                    element_opacity(&runtime, affordance).is_some_and(|opacity| opacity < 0.05),
+                    "{theme:?} {size:?}: the add-comment affordance is hidden before hover"
+                );
+                assert!(
+                    runtime.find("diff-inline-9101").is_some(),
+                    "{theme:?} {size:?}: existing thread comments stay visible without hover"
+                );
+                assert!(
+                    runtime.find("diff-line-comment-right-86").is_none(),
+                    "{theme:?} {size:?}: a thread row keeps its count instead of the add affordance"
+                );
+                hover(&mut runtime, "diff-code-right-84");
+                assert!(
+                    element_opacity(&runtime, affordance).is_some_and(|opacity| opacity > 0.9),
+                    "{theme:?} {size:?}: hovering the code line reveals its gutter affordance"
+                );
+                runtime.pointer_move(2.0, 2.0);
+                settle(&mut runtime);
+                assert!(
+                    element_opacity(&runtime, affordance).is_some_and(|opacity| opacity < 0.05),
+                    "{theme:?} {size:?}: leaving the line hides the affordance again"
+                );
+
+                choose_diff_view(&mut runtime, "diff-layout-split");
+                settle(&mut runtime);
+                assert!(
+                    element_opacity(&runtime, affordance).is_some_and(|opacity| opacity < 0.05),
+                    "{theme:?} {size:?}: split starts with the affordance hidden"
+                );
+                hover(&mut runtime, "diff-code-right-84");
+                assert!(
+                    element_opacity(&runtime, affordance).is_some_and(|opacity| opacity > 0.9),
+                    "{theme:?} {size:?}: split reveals the affordance on line hover"
+                );
+
+                let mut whole = render_sized_theme(fixtures::diff_viewer_file, size, theme);
+                whole.state.backend = None;
+                settle(&mut whole);
+                let whole_affordance = "diff-whole-file-comment-right-3";
+                assert!(
+                    element_opacity(&whole, whole_affordance).is_some_and(|opacity| opacity < 0.05),
+                    "{theme:?} {size:?}: whole-file unified hides the affordance before hover"
+                );
+                hover(&mut whole, "diff-whole-file-code-right-3");
+                assert!(
+                    element_opacity(&whole, whole_affordance).is_some_and(|opacity| opacity > 0.9),
+                    "{theme:?} {size:?}: whole-file unified reveals it on line hover"
+                );
+
+                whole.update(|s, _| {
+                    if let Some(view) = s.diff_view.as_mut() {
+                        view.diff_layout = state::DiffLayout::SideBySide;
+                    }
+                });
+                whole.frame(1.0 / 60.0);
+                settle(&mut whole);
+                assert!(
+                    element_opacity(&whole, whole_affordance).is_some_and(|opacity| opacity < 0.05),
+                    "{theme:?} {size:?}: whole-file split hides both pane affordances"
+                );
+                hover(&mut whole, "diff-whole-file-code-left-3");
+                assert!(
+                    element_opacity(&whole, "diff-whole-file-comment-left-3")
+                        .is_some_and(|opacity| opacity > 0.9),
+                    "{theme:?} {size:?}: whole-file split reveals the Base pane affordance"
+                );
+                assert!(
+                    element_opacity(&whole, whole_affordance).is_some_and(|opacity| opacity < 0.05),
+                    "{theme:?} {size:?}: hovering Base leaves the Source affordance hidden"
+                );
+                hover(&mut whole, "diff-whole-file-code-right-3");
+                assert!(
+                    element_opacity(&whole, whole_affordance).is_some_and(|opacity| opacity > 0.9),
+                    "{theme:?} {size:?}: whole-file split reveals the Source pane affordance"
+                );
+                assert!(whole.state.shared.drain().is_empty(), "{theme:?} {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn diff_selection_range_comments_open_from_the_gutter_and_reset() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for wrap in [true, false] {
+                let mut runtime = render_sized(fixtures::diff_viewer, size);
+                runtime.state.backend = None;
+                runtime.update(|s, _| {
+                    if let Some(view) = s.diff_view.as_mut() {
+                        view.wrap = Some(wrap);
+                    }
+                });
+                runtime.frame(1.0 / 60.0);
+
+                drag_select_keys(&mut runtime, "diff-code-right-84", "diff-code-right-85");
+                assert_eq!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .and_then(|view| view.selected_line_range),
+                    Some(state::DiffLineRange {
+                        side: crate::comments::CommentSide::Right,
+                        start: 84,
+                        end: 85,
+                    }),
+                    "{size:?} wrap {wrap}: drag tracks the selected right-side line span"
+                );
+                assert!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .is_some_and(|view| view.composer.is_none() && view.selected_line.is_none()),
+                    "{size:?} wrap {wrap}: selecting text never opens a composer"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}: dragging never posts or fetches"
+                );
+
+                // Clicking an adjacent gutter line still comments on the selected range.
+                hover(&mut runtime, "diff-code-right-86");
+                click(&mut runtime, "diff-line-right-86");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 84,
+                        end_line: 85,
+                    }),
+                    "{size:?} wrap {wrap}: the gutter uses the selected range"
+                );
+                assert_eq!(
+                    diff_composer_scope(&runtime).as_deref(),
+                    Some("Lines 84–85 · Program.cs"),
+                    "{size:?} wrap {wrap}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}: opening the ranged composer never posts"
+                );
+
+                runtime.update(|s, _| {
+                    s.cancel_diff_comment();
+                });
+                runtime.update(|_, tx| tx.clear_text_selection());
+                runtime.frame(1.0 / 60.0);
+                runtime.frame(1.0 / 60.0);
+                assert!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .is_some_and(|view| view.selected_line_range.is_none()),
+                    "{size:?} wrap {wrap}: clearing the selection clears the range"
+                );
+                reveal_key(&mut runtime, "diff-line-right-88");
+                hover(&mut runtime, "diff-code-right-88");
+                click(&mut runtime, "diff-line-right-88");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 88,
+                        end_line: 88,
+                    }),
+                    "{size:?} wrap {wrap}: with no selection the clicked line is single"
+                );
+
+                runtime.update(|s, _| {
+                    s.cancel_diff_comment();
+                });
+                runtime.update(|_, tx| tx.clear_text_selection());
+                runtime.frame(1.0 / 60.0);
+                runtime.frame(1.0 / 60.0);
+
+                // A cross-side text selection is not a valid line range.
+                reveal_key(&mut runtime, "diff-code-right-88");
+                drag_select_keys(&mut runtime, "diff-code-left-86", "diff-code-right-88");
+                assert!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .is_some_and(|view| view.selected_line_range.is_none()),
+                    "{size:?} wrap {wrap}: a cross-side selection never becomes a range"
+                );
+                hover(&mut runtime, "diff-code-right-88");
+                click(&mut runtime, "diff-line-right-88");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 88,
+                        end_line: 88,
+                    }),
+                    "{size:?} wrap {wrap}: cross-side selection falls back to the clicked line"
+                );
+
+                runtime.update(|s, _| {
+                    s.cancel_diff_comment();
+                });
+                runtime.update(|_, tx| tx.clear_text_selection());
+                runtime.frame(1.0 / 60.0);
+                runtime.frame(1.0 / 60.0);
+                choose_diff_view(&mut runtime, "diff-layout-split");
+                reveal_key(&mut runtime, "diff-line-right-90");
+
+                drag_select_keys(&mut runtime, "diff-code-right-88", "diff-code-right-89");
+                assert_eq!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .and_then(|view| view.selected_line_range),
+                    Some(state::DiffLineRange {
+                        side: crate::comments::CommentSide::Right,
+                        start: 88,
+                        end: 89,
+                    }),
+                    "{size:?} wrap {wrap}: split tracks the selected pane range"
+                );
+                hover(&mut runtime, "diff-code-right-89");
+                click(&mut runtime, "diff-line-right-88");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 88,
+                        end_line: 89,
+                    }),
+                    "{size:?} wrap {wrap}: split gutter uses the selected range"
+                );
+                assert_eq!(
+                    diff_composer_scope(&runtime).as_deref(),
+                    Some("Lines 88–89 · Program.cs"),
+                    "{size:?} wrap {wrap}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}"
+                );
+
+                runtime.update(|s, _| {
+                    s.cancel_diff_comment();
+                });
+                runtime.update(|_, tx| tx.clear_text_selection());
+                runtime.frame(1.0 / 60.0);
+                runtime.frame(1.0 / 60.0);
+                reveal_key(&mut runtime, "diff-line-right-90");
+                drag_select_keys(&mut runtime, "diff-code-left-86", "diff-code-right-89");
+                assert!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .is_some_and(|view| view.selected_line_range.is_none()),
+                    "{size:?} wrap {wrap}: cross-pane split selection clears the range"
+                );
+                reveal_key(&mut runtime, "diff-line-right-88");
+                hover(&mut runtime, "diff-code-right-88");
+                click(&mut runtime, "diff-line-right-88");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 88,
+                        end_line: 88,
+                    }),
+                    "{size:?} wrap {wrap}: crossing split panes falls back to one line"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_file_selection_ranges_work_in_unified_and_split_at_both_sizes_themes() {
+        for theme in [state::ThemeChoice::Light, state::ThemeChoice::Dark] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for wrap in [true, false] {
+                    let mut runtime = render_sized_theme(fixtures::diff_viewer_file, size, theme);
+                    runtime.state.backend = None;
+                    runtime.update(|s, _| {
+                        if let Some(view) = s.diff_view.as_mut() {
+                            view.wrap = Some(wrap);
+                        }
+                    });
+                    runtime.frame(1.0 / 60.0);
+
+                    drag_select_keys(
+                        &mut runtime,
+                        "diff-whole-file-code-right-2",
+                        "diff-whole-file-code-right-4",
+                    );
+                    assert_eq!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .and_then(|view| view.selected_line_range),
+                        Some(state::DiffLineRange {
+                            side: crate::comments::CommentSide::Right,
+                            start: 2,
+                            end: 4,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: unified Source selection maps to lines"
+                    );
+                    assert!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.composer.is_none()),
+                        "{theme:?} {size:?} wrap {wrap}: selection never opens a composer"
+                    );
+                    hover(&mut runtime, "diff-whole-file-code-right-5");
+                    click(&mut runtime, "diff-whole-file-line-right-5");
+                    assert_eq!(
+                        diff_composer_target(&runtime),
+                        Some(crate::comments::ThreadTarget::Line {
+                            path: "src/Catalog.Api/Program.cs".into(),
+                            side: crate::comments::CommentSide::Right,
+                            line: 2,
+                            end_line: 4,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: unified gutter uses the selected range"
+                    );
+                    assert_eq!(
+                        diff_composer_scope(&runtime).as_deref(),
+                        Some("Lines 2–4 · Program.cs"),
+                        "{theme:?} {size:?} wrap {wrap}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{theme:?} {size:?} wrap {wrap}: ranged selection never posts or fetches"
+                    );
+
+                    runtime.update(|s, _| {
+                        s.cancel_diff_comment();
+                    });
+                    runtime.update(|_, tx| tx.clear_text_selection());
+                    runtime.frame(1.0 / 60.0);
+                    runtime.frame(1.0 / 60.0);
+                    assert!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.selected_line_range.is_none()),
+                        "{theme:?} {size:?} wrap {wrap}: clearing selection clears the whole-file range"
+                    );
+                    hover(&mut runtime, "diff-whole-file-code-right-4");
+                    click(&mut runtime, "diff-whole-file-line-right-4");
+                    assert_eq!(
+                        diff_composer_target(&runtime),
+                        Some(crate::comments::ThreadTarget::Line {
+                            path: "src/Catalog.Api/Program.cs".into(),
+                            side: crate::comments::CommentSide::Right,
+                            line: 4,
+                            end_line: 4,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: single-line click after clearing"
+                    );
+
+                    runtime.update(|s, _| {
+                        s.cancel_diff_comment();
+                    });
+                    runtime.update(|_, tx| tx.clear_text_selection());
+                    runtime.frame(1.0 / 60.0);
+                    runtime.frame(1.0 / 60.0);
+                    click(&mut runtime, "diff-side-base");
+                    runtime.frame(1.0 / 60.0);
+                    drag_select_keys(
+                        &mut runtime,
+                        "diff-whole-file-code-left-1",
+                        "diff-whole-file-code-left-3",
+                    );
+                    assert_eq!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .and_then(|view| view.selected_line_range),
+                        Some(state::DiffLineRange {
+                            side: crate::comments::CommentSide::Left,
+                            start: 1,
+                            end: 3,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: Base selection maps to left lines"
+                    );
+                    hover(&mut runtime, "diff-whole-file-code-left-4");
+                    click(&mut runtime, "diff-whole-file-line-left-4");
+                    assert_eq!(
+                        diff_composer_target(&runtime),
+                        Some(crate::comments::ThreadTarget::Line {
+                            path: "src/Catalog.Api/Program.cs".into(),
+                            side: crate::comments::CommentSide::Left,
+                            line: 1,
+                            end_line: 3,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: unified Base gutter uses its range"
+                    );
+                    assert_eq!(
+                        diff_composer_scope(&runtime).as_deref(),
+                        Some("Old lines 1–3 · Program.cs"),
+                        "{theme:?} {size:?} wrap {wrap}"
+                    );
+
+                    // Switching the unified side clears the tracked range.
+                    click(&mut runtime, "diff-side-source");
+                    runtime.frame(1.0 / 60.0);
+                    assert!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.selected_line_range.is_none()),
+                        "{theme:?} {size:?} wrap {wrap}: side switch clears the range"
+                    );
+
+                    runtime.update(|s, _| {
+                        s.cancel_diff_comment();
+                    });
+                    runtime.frame(1.0 / 60.0);
+                    runtime.update(|s, _| {
+                        if let Some(view) = s.diff_view.as_mut() {
+                            view.diff_layout = state::DiffLayout::SideBySide;
+                        }
+                    });
+                    runtime.frame(1.0 / 60.0);
+                    drag_select_keys(
+                        &mut runtime,
+                        "diff-whole-file-code-right-3",
+                        "diff-whole-file-code-right-5",
+                    );
+                    assert_eq!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .and_then(|view| view.selected_line_range),
+                        Some(state::DiffLineRange {
+                            side: crate::comments::CommentSide::Right,
+                            start: 3,
+                            end: 5,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: split Source selection maps to right lines"
+                    );
+                    hover(&mut runtime, "diff-whole-file-code-right-6");
+                    click(&mut runtime, "diff-whole-file-line-right-6");
+                    assert_eq!(
+                        diff_composer_target(&runtime),
+                        Some(crate::comments::ThreadTarget::Line {
+                            path: "src/Catalog.Api/Program.cs".into(),
+                            side: crate::comments::CommentSide::Right,
+                            line: 3,
+                            end_line: 5,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: split Source gutter uses the range"
+                    );
+                    assert_eq!(
+                        diff_composer_scope(&runtime).as_deref(),
+                        Some("Lines 3–5 · Program.cs"),
+                        "{theme:?} {size:?} wrap {wrap}"
+                    );
+
+                    runtime.update(|s, _| {
+                        s.cancel_diff_comment();
+                    });
+                    runtime.update(|_, tx| tx.clear_text_selection());
+                    runtime.frame(1.0 / 60.0);
+                    runtime.frame(1.0 / 60.0);
+                    drag_select_keys(
+                        &mut runtime,
+                        "diff-whole-file-code-left-1",
+                        "diff-whole-file-code-left-3",
+                    );
+                    assert_eq!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .and_then(|view| view.selected_line_range),
+                        Some(state::DiffLineRange {
+                            side: crate::comments::CommentSide::Left,
+                            start: 1,
+                            end: 3,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: split Base selection maps to left lines"
+                    );
+                    hover(&mut runtime, "diff-whole-file-code-left-4");
+                    click(&mut runtime, "diff-whole-file-line-left-4");
+                    assert_eq!(
+                        diff_composer_target(&runtime),
+                        Some(crate::comments::ThreadTarget::Line {
+                            path: "src/Catalog.Api/Program.cs".into(),
+                            side: crate::comments::CommentSide::Left,
+                            line: 1,
+                            end_line: 3,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: split Base gutter uses the range"
+                    );
+                    assert_eq!(
+                        diff_composer_scope(&runtime).as_deref(),
+                        Some("Old lines 1–3 · Program.cs"),
+                        "{theme:?} {size:?} wrap {wrap}"
+                    );
+
+                    runtime.update(|s, _| {
+                        s.cancel_diff_comment();
+                    });
+                    runtime.update(|_, tx| tx.clear_text_selection());
+                    runtime.frame(1.0 / 60.0);
+                    runtime.frame(1.0 / 60.0);
+                    drag_select_keys(
+                        &mut runtime,
+                        "diff-whole-file-code-left-2",
+                        "diff-whole-file-code-right-4",
+                    );
+                    assert!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.selected_line_range.is_none()),
+                        "{theme:?} {size:?} wrap {wrap}: crossing split panes clears the range"
+                    );
+                    hover(&mut runtime, "diff-whole-file-code-right-4");
+                    click(&mut runtime, "diff-whole-file-line-right-4");
+                    assert_eq!(
+                        diff_composer_target(&runtime),
+                        Some(crate::comments::ThreadTarget::Line {
+                            path: "src/Catalog.Api/Program.cs".into(),
+                            side: crate::comments::CommentSide::Right,
+                            line: 4,
+                            end_line: 4,
+                        }),
+                        "{theme:?} {size:?} wrap {wrap}: cross-pane selection falls back to one line"
+                    );
+
+                    // Hiding comments clears the tracked range and removes the affordance/composer.
+                    runtime.update(|s, _| {
+                        s.cancel_diff_comment();
+                    });
+                    runtime.update(|_, tx| tx.clear_text_selection());
+                    runtime.frame(1.0 / 60.0);
+                    runtime.frame(1.0 / 60.0);
+                    drag_select_keys(
+                        &mut runtime,
+                        "diff-whole-file-code-right-3",
+                        "diff-whole-file-code-right-5",
+                    );
+                    assert!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.selected_line_range.is_some()),
+                        "{theme:?} {size:?} wrap {wrap}: range is tracked before hiding"
+                    );
+                    click(&mut runtime, "diff-comments-toggle");
+                    assert!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .is_some_and(|view| view.selected_line_range.is_none()),
+                        "{theme:?} {size:?} wrap {wrap}: hiding comments clears the range"
+                    );
+                    assert!(
+                        runtime.find("diff-whole-file-comment-right-3").is_none()
+                            && runtime.find("diff-whole-file-line-right-3").is_none()
+                            && runtime.find("diff-comment-composer").is_none(),
+                        "{theme:?} {size:?} wrap {wrap}: hidden comments remove affordance and composer"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{theme:?} {size:?} wrap {wrap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn diff_viewer_whole_file_comments_hidden_removes_affordance_and_composer() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::diff_viewer_file, size);
@@ -25433,6 +26039,33 @@ mod tests {
         runtime.pointer_move(end.0, end.1);
         runtime.frame(1.0 / 60.0);
         runtime.pointer_up(end.0, end.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    /// Bring a keyed diff row back into the code viewport after a composer closes or scrolls.
+    fn reveal_key(runtime: &mut Runtime<State>, key: &str) {
+        runtime.update(|_, tx| tx.scroll_into_view(key));
+        for _ in 0..8 {
+            runtime.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Drag across two rendered code texts so Rune selects both lines' text in tree order.
+    fn drag_select_keys(runtime: &mut Runtime<State>, start_key: &str, end_key: &str) {
+        let start = runtime
+            .presented(start_key)
+            .unwrap_or_else(|| panic!("missing presented {start_key}"))
+            .0;
+        let end = runtime
+            .presented(end_key)
+            .unwrap_or_else(|| panic!("missing presented {end_key}"))
+            .0;
+        drag_between(
+            runtime,
+            (start[0] + 1.0, start[1] + start[3] / 2.0),
+            (end[0] + 20.0, end[1] + end[3] / 2.0),
+        );
+        // Let the selection-change callback commit its tracked range.
         runtime.frame(1.0 / 60.0);
     }
 
