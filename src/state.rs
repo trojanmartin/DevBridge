@@ -3038,6 +3038,29 @@ impl DiffView {
         }
     }
 
+    /// Land on the first readable prefetched file without a click. The side follows the change
+    /// exactly like an explicit selection (a deleted file opens on Base), and the previous
+    /// selection's whole-file state is cleared. Callers start the whole-file read afterwards when
+    /// this view is in Whole-file mode; the loader skips anything already cached or in flight.
+    fn select_prefetched_file(&mut self, path: String, diff: Arc<FileDiff>) {
+        let side = self
+            .files
+            .iter()
+            .find(|change| change.path == path)
+            .map(PrChange::default_file_side)
+            .unwrap_or(FileSide::Source);
+        self.file_contents.clear();
+        self.file_content_loading = None;
+        self.file_content_queued = None;
+        self.file_content_error = None;
+        self.file_side = side;
+        self.reveal_path(&path);
+        self.selected = Some(path);
+        self.file = Some(diff);
+        self.file_loading = false;
+        self.file_error = None;
+    }
+
     pub fn content(&self) -> Option<&Arc<FileContent>> {
         self.file_contents.get(&self.file_side)
     }
@@ -9779,10 +9802,7 @@ impl State {
             view.file_error = None;
             if view.selected.is_none() {
                 if let Some((path, diff)) = first {
-                    view.reveal_path(&path);
-                    view.selected = Some(path);
-                    view.file = Some(diff);
-                    view.file_loading = false;
+                    view.select_prefetched_file(path, diff);
                 }
             } else if let Some(path) = view.selected.clone() {
                 view.reveal_path(&path);
@@ -9792,6 +9812,9 @@ impl State {
                 }
             }
         }
+        // Auto-selection happens on the action path, so Whole-file mode must start its bounded
+        // read here rather than waiting for a click.
+        self.load_auto_selected_diff_content();
     }
 
     /// Load the selected PR's comments for the detail card. The same cache and in-flight request
@@ -11862,6 +11885,20 @@ impl State {
             view.file_content_error = None;
         }
         self.load_selected_diff_file_content();
+    }
+
+    /// Prefetch data can select the first file on the user's behalf, from the open action or a
+    /// late [`Msg::DiffPrefetchFile`]. Whole-file mode must start its bounded read from that same
+    /// action/poll path; the loader skips cached, in-flight and failed sides, so it never
+    /// duplicates an explicit selection's request.
+    fn load_auto_selected_diff_content(&mut self) {
+        if self
+            .diff_view
+            .as_ref()
+            .is_some_and(|view| view.content_mode == DiffContentMode::File)
+        {
+            self.load_selected_diff_file_content();
+        }
     }
 
     /// Start the bounded whole-file read for the selected changed file. Unified loads the visible
@@ -19609,10 +19646,7 @@ impl State {
                                 }
                                 if view.selected.is_none() {
                                     if let Some((path, diff)) = first {
-                                        view.reveal_path(&path);
-                                        view.selected = Some(path);
-                                        view.file = Some(diff);
-                                        view.file_loading = false;
+                                        view.select_prefetched_file(path, diff);
                                     }
                                 } else if view.file.is_none()
                                     && !view.file_loading
@@ -19628,13 +19662,7 @@ impl State {
                         self.store_prefetch(key.clone(), cached);
                         self.remember_prefetch_progress(&key);
                         self.apply_pending_diff_jump();
-                        if self
-                            .diff_view
-                            .as_ref()
-                            .is_some_and(|view| view.content_mode == DiffContentMode::File)
-                        {
-                            self.load_selected_diff_file_content();
-                        }
+                        self.load_auto_selected_diff_content();
                     }
                     Err(err) => {
                         if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key)
@@ -19680,13 +19708,13 @@ impl State {
                                 && let Some((first_path, first_diff)) = first
                                 && first_path == path
                             {
-                                view.reveal_path(&first_path);
-                                view.selected = Some(first_path);
-                                view.file = Some(first_diff);
-                                view.file_loading = false;
+                                view.select_prefetched_file(first_path, first_diff);
                             }
                             view.sync_find();
                         }
+                        // A late diff can land the user on the first file; Whole-file mode must
+                        // start its read here instead of waiting for a click.
+                        self.load_auto_selected_diff_content();
                     }
                     Err(err) => {
                         if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key)
@@ -25259,6 +25287,16 @@ mod tests {
         ]
     }
 
+    fn diff_iteration() -> PrIteration {
+        PrIteration {
+            id: 7,
+            source_commit: "source".into(),
+            target_commit: "target".into(),
+            common_commit: "common".into(),
+            created: now_iso(),
+        }
+    }
+
     fn diff_view(pr: &PullRequest) -> DiffView {
         DiffView {
             key: pr.key(),
@@ -25845,6 +25883,243 @@ mod tests {
         assert_eq!(diff.additions, 3);
         assert!(cached.readable_diff("binary.bin").is_none());
         assert!(cached.readable_diff("big.txt").is_none());
+    }
+
+    /// The list prefetch usually lands first and the converted diff a poll tick later. Whole-file
+    /// mode has no code to show until that read starts, so the late `DiffPrefetchFile` must load
+    /// the auto-selected file instead of leaving the pane blank until a click.
+    #[test]
+    fn late_prefetch_file_starts_the_whole_file_read_for_the_auto_selected_file() {
+        let mut state = State::init();
+        state.backend = None;
+        state.set_diff_default_content_mode(DiffContentMode::File);
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+
+        apply_prefetch_list(&mut state, &pr, diff_iteration(), diff_files());
+        state.open_diff_view(&pr);
+        let view = state.diff_view.as_ref().expect("diff open");
+        assert!(
+            view.selected.is_none(),
+            "the list alone has no converted diff to select"
+        );
+        let request = state
+            .diff_prefetch_in_flight
+            .get(&key)
+            .map(|(request, _)| *request)
+            .expect("the prefetch worker is still running");
+        state.apply(Msg::DiffPrefetchFile {
+            key,
+            request,
+            path: "/src/Foo.cs".into(),
+            result: Ok(FileDiff {
+                path: "src/Foo.cs".into(),
+                additions: 1,
+                ..FileDiff::default()
+            }),
+        });
+
+        let view = state.diff_view.as_ref().expect("diff open");
+        assert_eq!(view.selected.as_deref(), Some("/src/Foo.cs"));
+        assert_eq!(view.file.as_ref().map(|diff| diff.additions), Some(1));
+        assert!(
+            view.file_content_error
+                .as_ref()
+                .is_some_and(|(side, message)| {
+                    *side == FileSide::Source && message.contains("No Azure DevOps provider")
+                }),
+            "the auto-selected file starts its visible whole-file read in action/poll code"
+        );
+    }
+
+    /// A fresh cached prefetch paints the viewer instantly; the first readable file must also
+    /// start its whole-file read from `enter_diff_view`, because no further prefetch message will
+    /// arrive to rescue the empty pane.
+    #[test]
+    fn opening_a_cached_whole_file_view_loads_the_first_file_without_a_click() {
+        let mut state = State::init();
+        state.backend = None;
+        state.set_diff_default_content_mode(DiffContentMode::File);
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+        let iteration = diff_iteration();
+        let mut diffs = HashMap::new();
+        diffs.insert(
+            "/src/Foo.cs".into(),
+            Arc::new(FileDiff {
+                path: "src/Foo.cs".into(),
+                additions: 2,
+                ..FileDiff::default()
+            }),
+        );
+        state.diff_prefetch_cache.insert(
+            key,
+            CachedDiffPrefetch {
+                pr: pr.clone(),
+                fetched_at: Instant::now(),
+                files: PrDiffFiles {
+                    iteration: iteration.clone(),
+                    files: diff_files(),
+                    iterations: vec![iteration],
+                },
+                prefetch_plan: vec!["/src/Foo.cs".into(), "/src/Bar.cs".into()],
+                diffs,
+            },
+        );
+
+        state.enter_diff_view(&pr);
+
+        let view = state.diff_view.as_ref().expect("diff opened");
+        assert_eq!(view.selected.as_deref(), Some("/src/Foo.cs"));
+        assert_eq!(view.file.as_ref().map(|diff| diff.additions), Some(2));
+        assert!(
+            view.file_content_error
+                .as_ref()
+                .is_some_and(|(side, message)| {
+                    *side == FileSide::Source && message.contains("No Azure DevOps provider")
+                }),
+            "opening from cache starts the first file's whole-file read"
+        );
+    }
+
+    /// Auto-selection follows the same side rule as a click, so a deleted first file loads Base
+    /// rather than asking for a Source side that does not exist.
+    #[test]
+    fn auto_selected_deleted_file_opens_the_base_side_in_whole_file_mode() {
+        let mut state = State::init();
+        state.backend = None;
+        state.set_diff_default_content_mode(DiffContentMode::File);
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+        let iteration = diff_iteration();
+        let files = vec![PrChange {
+            path: "/src/Old.cs".into(),
+            change_type: "delete".into(),
+            object_id: Some("object-old".into()),
+            ..PrChange::default()
+        }];
+        let mut diffs = HashMap::new();
+        diffs.insert(
+            "/src/Old.cs".into(),
+            Arc::new(FileDiff {
+                path: "src/Old.cs".into(),
+                deletions: 4,
+                ..FileDiff::default()
+            }),
+        );
+        state.diff_prefetch_cache.insert(
+            key,
+            CachedDiffPrefetch {
+                pr: pr.clone(),
+                fetched_at: Instant::now(),
+                files: PrDiffFiles {
+                    iteration: iteration.clone(),
+                    files,
+                    iterations: vec![iteration],
+                },
+                prefetch_plan: vec!["/src/Old.cs".into()],
+                diffs,
+            },
+        );
+
+        state.enter_diff_view(&pr);
+
+        let view = state.diff_view.as_ref().expect("diff opened");
+        assert_eq!(view.selected.as_deref(), Some("/src/Old.cs"));
+        assert_eq!(view.file_side, FileSide::Base);
+        assert!(
+            view.file_content_error
+                .as_ref()
+                .is_some_and(|(side, message)| {
+                    *side == FileSide::Base && message.contains("No Azure DevOps provider")
+                }),
+            "a deleted file reads its existing Base side"
+        );
+    }
+
+    /// The same late file message still selects the first readable diff in Diff mode, so the fix
+    /// does not trade one content mode for the other.
+    #[test]
+    fn late_prefetch_file_selects_the_first_readable_diff_without_a_click() {
+        let mut state = State::init();
+        state.backend = None;
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+
+        apply_prefetch_list(&mut state, &pr, diff_iteration(), diff_files());
+        state.open_diff_view(&pr);
+        let request = state
+            .diff_prefetch_in_flight
+            .get(&key)
+            .map(|(request, _)| *request)
+            .expect("prefetch in flight");
+        state.apply(Msg::DiffPrefetchFile {
+            key,
+            request,
+            path: "/src/Foo.cs".into(),
+            result: Ok(FileDiff {
+                path: "src/Foo.cs".into(),
+                additions: 1,
+                ..FileDiff::default()
+            }),
+        });
+
+        let view = state.diff_view.as_ref().expect("diff open");
+        assert_eq!(view.selected.as_deref(), Some("/src/Foo.cs"));
+        assert_eq!(view.file.as_ref().map(|diff| diff.additions), Some(1));
+        assert!(
+            view.file_content_error.is_none() && view.file_content_loading.is_none(),
+            "Diff mode never starts a whole-file read"
+        );
+    }
+
+    /// A user who picked a file while the prefetch was still running keeps that file. The late
+    /// diff only warms the shared cache.
+    #[test]
+    fn late_prefetch_file_never_replaces_an_explicit_selection() {
+        let mut state = State::init();
+        state.backend = None;
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+
+        apply_prefetch_list(&mut state, &pr, diff_iteration(), diff_files());
+        state.open_diff_view(&pr);
+        state.select_diff_file("/src/Bar.cs".into());
+        let request = state
+            .diff_prefetch_in_flight
+            .get(&key)
+            .map(|(request, _)| *request)
+            .expect("prefetch in flight");
+        state.apply(Msg::DiffPrefetchFile {
+            key,
+            request,
+            path: "/src/Foo.cs".into(),
+            result: Ok(FileDiff {
+                path: "src/Foo.cs".into(),
+                additions: 1,
+                ..FileDiff::default()
+            }),
+        });
+
+        let view = state.diff_view.as_ref().expect("diff open");
+        assert_eq!(
+            view.selected.as_deref(),
+            Some("/src/Bar.cs"),
+            "an explicit selection wins over the late prefetch"
+        );
+        assert!(
+            view.file.is_none(),
+            "the selected file's own read still owns the pane"
+        );
+        assert!(
+            view.file_cache.contains_key("/src/Foo.cs"),
+            "the late diff is still cached for the next selection"
+        );
     }
 
     #[test]
