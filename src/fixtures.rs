@@ -2520,9 +2520,44 @@ pub fn pull_requests(s: &mut State) {
 }
 
 /// The global pull-request inbox with the detail pane closed so row quick actions are visible.
+/// A few rows carry deterministic cached policy lists so the scene shows real check counts,
+/// running markers and the inline retry without any network work.
 pub fn pull_requests_inbox(s: &mut State) {
     pull_requests(s);
     s.close_pr();
+    let rows: Vec<PullRequest> = s.all_open_prs().into_iter().cloned().collect();
+    for pr in rows {
+        let policies: Vec<Policy> = match pr.id {
+            31_931 => vec![
+                evaluated_policy("Build · Gateway", "approved", "Build", "eval-gateway", None),
+                evaluated_policy(
+                    "Required reviewers",
+                    "approved",
+                    "Required reviewers",
+                    "eval-reviewers",
+                    None,
+                ),
+                policy("Comment requirements", "approved", "Comment requirements"),
+            ],
+            31_915 => vec![
+                evaluated_policy(
+                    "Build · Catalog CI",
+                    "rejected",
+                    "Build",
+                    "eval-catalog-ci",
+                    Some(8842),
+                ),
+                policy("Required reviewers", "approved", "Required reviewers"),
+                policy("Comment requirements", "approved", "Comment requirements"),
+            ],
+            1_207 => vec![
+                policy("Build · Mobile CI", "approved", "Build"),
+                policy("Required reviewers", "queued", "Required reviewers"),
+            ],
+            _ => continue,
+        };
+        s.pr_checks.insert(pr.key(), policies);
+    }
 }
 
 /// The inbox with a handful of saved views held in memory. The third preset exactly matches the

@@ -127,6 +127,12 @@ const PR_HISTORY_PAGE_SIZE: u32 = 100;
 /// A failed Dashboard check retries sooner than a successful one, while still avoiding a request
 /// on every poll.
 const DASHBOARD_CHECKS_ERROR_RETRY_SECS: f64 = 60.0;
+/// How many visible inbox/queue rows may hydrate their policy evaluations in one poll pass. The
+/// list can load hundreds of rows, but only the first screenful is worth a request burst.
+const INBOX_CHECKS_WINDOW: usize = 24;
+/// A failed inbox check retries later; a successful, settled row stops refreshing until it leaves
+/// the window and comes back (or a check starts running again).
+const INBOX_CHECKS_ERROR_RETRY_SECS: f64 = 90.0;
 /// How often an active run's detail is refreshed in the background.
 const RUN_REFRESH_SECS: f64 = 10.0;
 /// While a pull request has queued/running policy checks, poll just those checks.
@@ -2242,6 +2248,21 @@ pub struct DashboardChecks {
     pub refresh_at: Option<f64>,
 }
 
+/// Poll bookkeeping for one visible inbox or queue row's policy evaluations. The evaluations
+/// themselves live in [`State::pr_checks`], shared with the PR detail and the row actions, so a
+/// row never carries two copies of the same list. Entries exist only for the bounded visible
+/// window and are dropped when a row leaves it.
+#[derive(Clone, Debug, Default)]
+pub struct InboxChecks {
+    pub loading: bool,
+    /// Next poll time that may refresh this row. `None` means settled: no running evaluation, no
+    /// failure, so nothing polls until the row re-enters the window or an explicit re-run asks.
+    pub refresh_at: Option<f64>,
+    /// Fetch once even when the disk cache is still fresh, because an explicit policy re-run just
+    /// changed the evaluations on the server.
+    pub force: bool,
+}
+
 /// A selected diff row in the comment composer. The path comes from the selected file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffLineSelection {
@@ -4161,6 +4182,9 @@ pub struct State {
     /// Policy checks cached from a previously loaded PR detail, keyed by `PullRequest::key()`.
     /// The inbox reads these for row readiness; it never loads them from render.
     pub pr_checks: HashMap<String, Vec<Policy>>,
+    /// Poll bookkeeping for hydrated visible inbox/queue rows. Bounded to the first
+    /// [`INBOX_CHECKS_WINDOW`] visible rows and dropped when they scroll out of range.
+    pub inbox_checks: HashMap<String, InboxChecks>,
     /// App-local follow/watch markers keyed by `PullRequest::key()`. SQLite is the source of
     /// truth; this set mirrors it for rendering and filtering.
     pub followed_prs: HashSet<String>,
@@ -4895,6 +4919,7 @@ impl State {
             selected_pr: None,
             pr_detail: None,
             pr_checks: HashMap::new(),
+            inbox_checks: HashMap::new(),
             followed_prs,
             pr_inbox_history: PrInboxHistory::default(),
             pr_inbox_open: PrInboxOpen::default(),
@@ -6834,6 +6859,171 @@ impl State {
             .flat_map(|s| s.prs_open.iter())
             .filter(|pr| self.repo_allowed(&pr.org_url, &pr.project, &pr.repo))
             .collect()
+    }
+
+    /// The pull requests in the order the current screen shows them. The inbox applies its view,
+    /// project/repository/author filters, page filter, sort and grouping; the repository workspace
+    /// applies its queue filter and sort and lists open rows before merged ones. Keyboard
+    /// navigation and the bounded policy hydrator both read this order, so neither can drift from
+    /// what render draws.
+    pub fn visible_prs(&self) -> Vec<&PullRequest> {
+        match self.screen {
+            Screen::PullRequests => {
+                let (open, merged) = self.all_prs();
+                self.filtered_prs(&open, &merged)
+            }
+            Screen::Repositories if self.repo_mode == RepoMode::PullRequests => {
+                self.repo_visible_prs()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn filtered_prs<'a>(
+        &'a self,
+        open: &[&'a PullRequest],
+        merged: &[&'a PullRequest],
+    ) -> Vec<&'a PullRequest> {
+        let query = self.search.text.trim();
+        let me = self.env.user.as_ref();
+        let mut prs: Vec<&PullRequest> = match self.pr_view {
+            PrView::Open => open.to_vec(),
+            PrView::Merged => merged.to_vec(),
+            PrView::Mine => open
+                .iter()
+                .chain(merged.iter())
+                .copied()
+                .filter(|p| p.is_mine(me))
+                .collect(),
+            PrView::Review => open
+                .iter()
+                .copied()
+                .filter(|p| p.awaiting_my_review(me))
+                .collect(),
+            PrView::Updated => open.iter().chain(merged.iter()).copied().collect(),
+        };
+        // Older completed rows loaded while scrolling join every view that already includes merged
+        // pull requests. Active rows loaded beyond the snapshot join every view that includes open
+        // pull requests. Both reads already drop cached duplicates, so one key set is enough to keep
+        // this linear instead of scanning the growing list for every older row.
+        if matches!(
+            self.pr_view,
+            PrView::Open | PrView::Mine | PrView::Review | PrView::Updated
+        ) {
+            let mut seen: HashSet<(&str, &str, i64)> = prs
+                .iter()
+                .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
+                .collect();
+            for pr in self.pr_inbox_open_rows_for_view() {
+                if self.pr_view == PrView::Mine && !pr.is_mine(me) {
+                    continue;
+                }
+                if self.pr_view == PrView::Review && !pr.awaiting_my_review(me) {
+                    continue;
+                }
+                if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
+                    prs.push(pr);
+                }
+            }
+        }
+        if matches!(
+            self.pr_view,
+            PrView::Merged | PrView::Mine | PrView::Updated
+        ) {
+            let mut seen: HashSet<(&str, &str, i64)> = prs
+                .iter()
+                .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
+                .collect();
+            for pr in self.pr_inbox_history_rows_for_view() {
+                if self.pr_view == PrView::Mine && !pr.is_mine(me) {
+                    continue;
+                }
+                if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
+                    prs.push(pr);
+                }
+            }
+        }
+
+        if let Some(project) = &self.pr_project {
+            let (project_org, project_name) = project
+                .split_once('|')
+                .map_or((project.as_str(), ""), |(org, name)| (org, name));
+            prs.retain(|p| p.org_url == project_org && p.project == project_name);
+        }
+        if let Some(repo) = &self.pr_repo {
+            prs.retain(|p| &p.repo == repo);
+        }
+        if let Some(author) = &self.pr_author {
+            prs.retain(|p| &p.author_unique == author || &p.author == author);
+        }
+        if self.pr_followed_only {
+            prs.retain(|pr| self.followed_prs.contains(&pr.key()));
+        }
+        if let Some(id) = pr_number_query(query) {
+            // A number-only query is a direct row lookup: `123` and `#123` mean PR 123, not the
+            // string "123" inside a title or branch.
+            prs.retain(|pr| pr.id == id);
+        } else {
+            prs.retain(|pr| pr.matches_search(query));
+        }
+
+        match self.pr_sort {
+            PrSort::Updated => prs.sort_by(|a, b| b.activity_time().cmp(a.activity_time())),
+            PrSort::Created => prs.sort_by(|a, b| b.created.cmp(&a.created)),
+            PrSort::Number => prs.sort_by_key(|a| std::cmp::Reverse(a.id)),
+            PrSort::Title => prs.sort_by(|a, b| {
+                a.title
+                    .to_lowercase()
+                    .cmp(&b.title.to_lowercase())
+                    .then_with(|| b.id.cmp(&a.id))
+            }),
+        }
+        // Keep each group's rows together while preserving the chosen sort inside it. `sort_by_key`
+        // and `sort_by` are stable, so rows that already share a group keep the order above.
+        match self.pr_group {
+            PrGroup::Project => {
+                let rank = self.project_rank();
+                prs.sort_by_key(|pr| rank(pr));
+            }
+            PrGroup::Repository => {
+                let rank = self.project_rank();
+                prs.sort_by(|a, b| {
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then_with(|| a.repo.to_lowercase().cmp(&b.repo.to_lowercase()))
+                });
+            }
+            PrGroup::None => {}
+        }
+        prs
+    }
+
+    /// Project order for grouping matches the sidebar, so a grouped inbox and the navigation
+    /// column agree. Built only when a grouped view actually needs it.
+    fn project_rank(&self) -> impl Fn(&PullRequest) -> usize + '_ {
+        let ranks: HashMap<(&str, &str), usize> = self
+            .sidebar_projects()
+            .into_iter()
+            .enumerate()
+            .map(|(index, project)| ((project.org_url.as_str(), project.name.as_str()), index))
+            .collect();
+        move |pr: &PullRequest| {
+            ranks
+                .get(&(pr.org_url.as_str(), pr.project.as_str()))
+                .copied()
+                .unwrap_or(usize::MAX)
+        }
+    }
+
+    fn repo_visible_prs(&self) -> Vec<&PullRequest> {
+        let Some(repo) = self.selected_repo_ref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for status in self.repo_pr_filter.statuses() {
+            rows.extend(self.repo_pr_rows_for_view(repo, *status));
+        }
+        rows
     }
 
     /// Open pull requests the sidebar count can honestly show: the cached first page plus any
@@ -15167,6 +15357,7 @@ impl State {
         self.jira_project_metadata.clear();
         self.pr_detail = None;
         self.pr_checks.clear();
+        self.inbox_checks.clear();
         self.pr_inbox_history = PrInboxHistory::default();
         self.pr_inbox_open = PrInboxOpen::default();
         self.recent_lazy_prs.clear();
@@ -18820,6 +19011,143 @@ impl State {
         changed
     }
 
+    /// Whether a screen is currently showing pull-request rows that the bounded policy hydrator
+    /// may target. The inbox rows disappear when a PR owns the detail surface; the repository
+    /// workspace keeps its queue next to the wide split, so its queue stays eligible.
+    fn pr_rows_visible(&self) -> bool {
+        match self.screen {
+            Screen::PullRequests => self.selected_pr.is_none(),
+            Screen::Repositories => self.repo_mode == RepoMode::PullRequests,
+            _ => false,
+        }
+    }
+
+    /// Hydrate policy evaluations for the first [`INBOX_CHECKS_WINDOW`] rows the list is actually
+    /// showing. Runs from `poll`, never from render. Cached evaluations are used first; a fresh
+    /// cache settles the row without any network work, running evaluations re-poll on the modest
+    /// fast cadence, and failures retry later. The open PR's detail owns its own refresh, and an
+    /// in-flight detail request is adopted instead of duplicated. Returns the next wake time the
+    /// poll loop should arm.
+    fn hydrate_inbox_checks(&mut self, now: f64) -> Option<f64> {
+        if !self.pr_rows_visible() {
+            self.inbox_checks.clear();
+            return None;
+        }
+        let targets: Vec<PullRequest> = self
+            .visible_prs()
+            .into_iter()
+            .take(INBOX_CHECKS_WINDOW)
+            .filter(|pr| pr.is_active())
+            .cloned()
+            .collect();
+        let target_keys: HashSet<String> = targets.iter().map(PullRequest::key).collect();
+        self.inbox_checks.retain(|key, _| target_keys.contains(key));
+
+        for pr in targets {
+            let key = pr.key();
+            // The open PR's detail owns its policy list and the fast running-check poll.
+            if self.selected_pr.as_deref() == Some(key.as_str()) {
+                self.inbox_checks.remove(&key);
+                continue;
+            }
+            let force = match self.inbox_checks.get(&key) {
+                Some(checks) if checks.loading => continue,
+                // `None` is settled: nothing scheduled until the row leaves and re-enters the
+                // window or an explicit re-run marks it stale.
+                Some(checks) => match checks.refresh_at {
+                    None => continue,
+                    Some(at) if now < at => continue,
+                    Some(_) => checks.force,
+                },
+                None => false,
+            };
+
+            // A detail request already loading for this row will report through `Msg::Policies`
+            // and fill `pr_checks`; adopt it rather than starting a duplicate request.
+            if self
+                .pr_detail
+                .as_ref()
+                .is_some_and(|detail| detail.key == key && detail.loading)
+            {
+                self.inbox_checks.insert(
+                    key,
+                    InboxChecks {
+                        loading: true,
+                        refresh_at: None,
+                        force,
+                    },
+                );
+                continue;
+            }
+
+            let cached = self.cached_policy_cache(&pr);
+            let cached_age = cached
+                .as_ref()
+                .and_then(|cache| age_secs(&cache.fetched_at));
+            let fresh = !force && cached_age.is_some_and(|age| age < POLICY_CACHE_TTL_SECS);
+            if let Some(cache) = cached
+                && !cache.policies.is_empty()
+            {
+                self.pr_checks.insert(key.clone(), cache.policies);
+            }
+            if fresh {
+                // Cached-first: the row is usable now, and a settled row does not poll forever.
+                self.inbox_checks.insert(
+                    key,
+                    InboxChecks {
+                        loading: false,
+                        refresh_at: None,
+                        force: false,
+                    },
+                );
+                continue;
+            }
+
+            self.inbox_checks.insert(
+                key.clone(),
+                InboxChecks {
+                    loading: true,
+                    refresh_at: None,
+                    force: false,
+                },
+            );
+            let Some(backend) = self.backend.clone() else {
+                if let Some(checks) = self.inbox_checks.get_mut(&key) {
+                    checks.loading = false;
+                    checks.refresh_at = Some(now + INBOX_CHECKS_ERROR_RETRY_SECS);
+                }
+                continue;
+            };
+            let project_id = self.project_id(&pr.org_url, &pr.project);
+            let cache_key = Self::policy_cache_key(&pr);
+            let shared = Arc::clone(&self.shared);
+            let spawned = thread::Builder::new()
+                .name("devbridge-inbox-checks".into())
+                .spawn(move || {
+                    let result = backend
+                        .policies(&pr.org_url, &pr.project, &project_id, pr.id)
+                        .map_err(|err| err.message());
+                    shared.post(Msg::Policies {
+                        key: pr.key(),
+                        cache_key,
+                        result,
+                        quiet: true,
+                    });
+                })
+                .is_ok();
+            if !spawned && let Some(checks) = self.inbox_checks.get_mut(&key) {
+                checks.loading = false;
+                checks.refresh_at = Some(now + INBOX_CHECKS_ERROR_RETRY_SECS);
+            }
+        }
+
+        self.inbox_checks
+            .values()
+            .filter(|checks| !checks.loading)
+            .filter_map(|checks| checks.refresh_at)
+            .min_by(f64::total_cmp)
+    }
+
     pub fn select_run(&mut self, run: &PipelineRun) {
         self.selected_pipeline = Some(format!(
             "{}|{}|{}",
@@ -19694,6 +20022,24 @@ impl State {
                         }
                     }
                 }
+                if let Some(checks) = self.inbox_checks.get_mut(&key) {
+                    checks.loading = false;
+                    checks.force = false;
+                    match &result {
+                        // Keep polling only while an evaluation is queued or running. A settled
+                        // row stops; a failure retries later instead of spinning.
+                        Ok(policies) => {
+                            checks.refresh_at = policies
+                                .iter()
+                                .any(Policy::running)
+                                .then_some(self.last_poll + RUNNING_CHECKS_REFRESH_SECS);
+                        }
+                        Err(_) => {
+                            checks.refresh_at =
+                                Some(self.last_poll + INBOX_CHECKS_ERROR_RETRY_SECS);
+                        }
+                    }
+                }
                 if let Ok(policies) = &result {
                     self.pr_checks.insert(key.clone(), policies.clone());
                 }
@@ -19868,6 +20214,12 @@ impl State {
                         self.policy_rerun_errors.remove(&evaluation_id);
                         self.policy_rerun_refresh_pending = true;
                         self.toast("Policy re-run requested", false);
+                        // A cached inbox row is not the open detail, so ask the bounded hydrator
+                        // to fetch this row's evaluations again on the next poll.
+                        if let Some(checks) = self.inbox_checks.get_mut(&key) {
+                            checks.refresh_at = Some(self.last_poll);
+                            checks.force = true;
+                        }
                     }
                     Err(err) => {
                         self.policy_rerun_errors.insert(evaluation_id, err.clone());
@@ -22132,6 +22484,14 @@ impl State {
             }
         }
 
+        // The inbox and repository queue hydrate only the bounded visible window, cached-first.
+        // Running checks re-poll on the fast cadence; settled rows stop.
+        if self.pr_rows_visible()
+            && let Some(next) = self.hydrate_inbox_checks(now)
+        {
+            tx.wake_at(next);
+        }
+
         if let Some(key) = self.selected_repo.clone() {
             let repo = self
                 .snapshots
@@ -22506,6 +22866,16 @@ fn split_key(key: &str) -> Option<(String, String, String)> {
         parts.next()?.to_string(),
         parts.next()?.to_string(),
     ))
+}
+
+/// A page-filter query that is only a pull-request number (`123` or `#123`). Such a query matches
+/// that id exactly instead of falling through to the text fields.
+fn pr_number_query(query: &str) -> Option<i64> {
+    let digits = query.trim().strip_prefix('#').unwrap_or(query.trim());
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn failed_record(record: &TimelineRecord) -> bool {
@@ -24205,6 +24575,300 @@ mod tests {
         assert!(
             state.next_release_refresh.is_some_and(|next| next > 10.0),
             "the poll path, not render, arms the shared release-list load"
+        );
+    }
+
+    #[test]
+    fn inbox_policy_hydration_is_bounded_to_the_visible_window() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        state.backend = None;
+        state.inbox_checks.clear();
+        state.pr_checks.clear();
+        state.next_auto_refresh = Some(1.0e9);
+
+        // Push the visible list well past the hydration window; only the first screenful may be
+        // requested in one pass.
+        let template = state.all_open_prs()[0].clone();
+        let snapshot_key = state
+            .snapshots
+            .keys()
+            .next()
+            .cloned()
+            .expect("fixture snapshot");
+        for index in 0..60 {
+            let mut pr = template.clone();
+            pr.id = 90_000 + index;
+            pr.updated = crate::model::now_iso();
+            state
+                .snapshots
+                .get_mut(&snapshot_key)
+                .expect("fixture snapshot")
+                .prs_open
+                .push(pr);
+        }
+        assert!(state.visible_prs().len() > INBOX_CHECKS_WINDOW);
+
+        let next = state.hydrate_inbox_checks(10.0);
+
+        assert_eq!(
+            state.inbox_checks.len(),
+            INBOX_CHECKS_WINDOW,
+            "one pass hydrates at most the bounded window"
+        );
+        assert!(
+            state.inbox_checks.values().all(|checks| !checks.loading),
+            "no request is left marked loading without a worker"
+        );
+        assert_eq!(
+            next,
+            Some(10.0 + INBOX_CHECKS_ERROR_RETRY_SECS),
+            "a missing provider retries later instead of spinning"
+        );
+        assert!(
+            state.policy_rerun_busy.is_empty(),
+            "hydration never re-runs policies"
+        );
+        assert!(
+            state.shared.drain().is_empty(),
+            "no request could be started without a backend"
+        );
+
+        // Only active rows are targeted; completed history is not worth a policy request.
+        state.inbox_checks.clear();
+        state.pr_checks.clear();
+        state.pr_view = PrView::Updated;
+        state.hydrate_inbox_checks(10.0);
+        assert!(
+            state
+                .inbox_checks
+                .keys()
+                .all(|key| !key.ends_with("-31893")),
+            "merged rows never hydrate policy checks"
+        );
+    }
+
+    #[test]
+    fn inbox_policy_hydration_prefers_a_fresh_cache_and_stops() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        state.backend = None;
+        state.inbox_checks.clear();
+        state.pr_checks.clear();
+        let pr = state
+            .all_open_prs()
+            .into_iter()
+            .find(|pr| pr.id == 31_931)
+            .cloned()
+            .expect("fixture PR");
+        let key = pr.key();
+        let cached = vec![Policy {
+            name: "Build · Gateway".into(),
+            kind: "Build".into(),
+            status: "approved".into(),
+            blocking: true,
+            ..Policy::default()
+        }];
+        let payload = serde_json::to_string(&PolicyCache {
+            fetched_at: now_iso(),
+            policies: cached.clone(),
+        })
+        .expect("cache payload");
+        state
+            .db
+            .cache_put(&State::policy_cache_key(&pr), &payload)
+            .expect("cache write");
+
+        state.hydrate_inbox_checks(10.0);
+
+        let hydrated = state.pr_checks.get(&key).expect("cached policies");
+        assert_eq!(hydrated.len(), cached.len());
+        assert_eq!(hydrated[0].name, cached[0].name);
+        assert_eq!(hydrated[0].status, cached[0].status);
+        let checks = state.inbox_checks.get(&key).expect("inbox entry");
+        assert!(!checks.loading, "cached-first settles the row");
+        assert!(
+            checks.refresh_at.is_none(),
+            "a settled row does not keep polling"
+        );
+        assert!(
+            state.shared.drain().is_empty(),
+            "cached-first starts no worker or network request"
+        );
+
+        // A second pass is a no-op for the settled entry: no cache re-read, no new deadline.
+        assert!(
+            state.hydrate_inbox_checks(11.0).is_some(),
+            "other rows still retry"
+        );
+        assert_eq!(
+            state
+                .inbox_checks
+                .get(&key)
+                .and_then(|checks| checks.refresh_at),
+            None
+        );
+    }
+
+    #[test]
+    fn inbox_policy_hydration_adopts_an_in_flight_detail_request() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        state.backend = None;
+        state.inbox_checks.clear();
+        state.pr_checks.clear();
+        let pr = state
+            .all_open_prs()
+            .into_iter()
+            .find(|pr| pr.id == 31_931)
+            .cloned()
+            .expect("fixture PR");
+        let key = pr.key();
+        state.pr_detail = Some(PrDetail {
+            key: key.clone(),
+            policies: vec![Policy {
+                name: "Build · Gateway".into(),
+                status: "approved".into(),
+                blocking: true,
+                ..Policy::default()
+            }],
+            loading: true,
+            error: None,
+        });
+
+        state.hydrate_inbox_checks(10.0);
+
+        let checks = state.inbox_checks.get(&key).expect("inbox entry");
+        assert!(
+            checks.loading,
+            "the row rides the detail request instead of starting a duplicate"
+        );
+        assert!(
+            checks.refresh_at.is_none(),
+            "an adopted request has no retry deadline"
+        );
+        assert!(
+            state.shared.drain().is_empty(),
+            "no duplicate worker was started"
+        );
+        assert!(
+            state
+                .pr_detail
+                .as_ref()
+                .is_some_and(|detail| detail.loading),
+            "the detail request is unchanged"
+        );
+    }
+
+    #[test]
+    fn inbox_policy_results_schedule_running_checks_and_stop_when_settled() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        let pr = state
+            .all_open_prs()
+            .into_iter()
+            .find(|pr| pr.id == 31_931)
+            .cloned()
+            .expect("fixture PR");
+        let key = pr.key();
+        state.last_poll = 20.0;
+        state.inbox_checks.insert(
+            key.clone(),
+            InboxChecks {
+                loading: true,
+                refresh_at: None,
+                force: false,
+            },
+        );
+
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: "policies|inbox".into(),
+            result: Ok(vec![Policy {
+                name: "Required reviewers".into(),
+                status: "queued".into(),
+                blocking: true,
+                ..Policy::default()
+            }]),
+            quiet: true,
+        }));
+        assert_eq!(
+            state.inbox_checks[&key].refresh_at,
+            Some(20.0 + RUNNING_CHECKS_REFRESH_SECS),
+            "running evaluations re-poll on the modest fast cadence"
+        );
+
+        state.inbox_checks.get_mut(&key).expect("entry").loading = true;
+        state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: "policies|inbox".into(),
+            result: Ok(vec![Policy {
+                name: "Required reviewers".into(),
+                status: "approved".into(),
+                blocking: true,
+                ..Policy::default()
+            }]),
+            quiet: true,
+        });
+        assert!(
+            state.inbox_checks[&key].refresh_at.is_none(),
+            "settled checks stop polling"
+        );
+
+        state.inbox_checks.get_mut(&key).expect("entry").loading = true;
+        state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: "policies|inbox".into(),
+            result: Err("offline".into()),
+            quiet: true,
+        });
+        assert_eq!(
+            state.inbox_checks[&key].refresh_at,
+            Some(20.0 + INBOX_CHECKS_ERROR_RETRY_SECS),
+            "a failure retries later"
+        );
+        assert!(
+            state.pr_checks.contains_key(&key),
+            "a background failure keeps the last good policies"
+        );
+    }
+
+    #[test]
+    fn an_explicit_policy_rerun_marks_the_inbox_entry_for_one_forced_refresh() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        let pr = state
+            .all_open_prs()
+            .into_iter()
+            .find(|pr| pr.id == 31_931)
+            .cloned()
+            .expect("fixture PR");
+        let key = pr.key();
+        state.last_poll = 42.0;
+        state.inbox_checks.insert(
+            key.clone(),
+            InboxChecks {
+                loading: false,
+                refresh_at: None,
+                force: false,
+            },
+        );
+
+        assert!(state.apply(Msg::PolicyRerun {
+            key: key.clone(),
+            evaluation_id: "eval-gateway".into(),
+            result: Ok(()),
+        }));
+
+        let checks = &state.inbox_checks[&key];
+        assert_eq!(checks.refresh_at, Some(42.0));
+        assert!(
+            checks.force,
+            "the next pass bypasses the still-fresh disk cache"
+        );
+        assert!(
+            state.policy_rerun_busy.is_empty(),
+            "the explicit re-run path is unchanged"
         );
     }
 

@@ -3727,8 +3727,8 @@ mod tests {
             assert!(runtime.find(&approve_key).is_some(), "{size:?}");
             assert!(runtime.find(&more_key).is_some(), "{size:?}");
             assert!(
-                runtime.find(&auto_key).is_none(),
-                "{size:?} row menu items stay closed until the overflow opens"
+                runtime.find(&auto_key).is_some(),
+                "{size:?} auto-complete is a first-class row action"
             );
             assert!(runtime.find(&complete_key).is_none(), "{size:?}");
             assert!(runtime.state.selected_pr.is_none());
@@ -3790,8 +3790,10 @@ mod tests {
             runtime.update(|s, _| s.cancel_merge());
             runtime.update(|s, _| s.pr_detail = None);
             runtime.frame(1.0 / 60.0);
-            hover(&mut runtime, &row_key);
-            click(&mut runtime, &more_key);
+            assert!(
+                runtime.find(&auto_key).is_some(),
+                "{size:?} auto-complete returns once completion is unavailable"
+            );
             click(&mut runtime, &auto_key);
             assert!(runtime.state.pr_action.is_some(), "{size:?}");
             assert!(runtime.state.selected_pr.is_none(), "{size:?}");
@@ -3857,32 +3859,36 @@ mod tests {
             assert!(runtime.find(&approve_key).is_some(), "{size:?}");
             assert!(runtime.find(&more_key).is_some(), "{size:?}");
             assert!(runtime.find(&complete_key).is_none(), "{size:?}");
-            assert!(runtime.find(&auto_key).is_none(), "{size:?}");
+            assert!(
+                runtime.find(&auto_key).is_some(),
+                "{size:?} auto-complete is visible without opening the overflow"
+            );
 
             hover(&mut runtime, &row_key);
             click(&mut runtime, &more_key);
+            assert!(runtime.find("pr-row-menu-card").is_some(), "{size:?}");
             assert!(
-                runtime.find(&auto_key).is_some(),
-                "{size:?} auto-complete is offered in the row overflow"
+                runtime.find(&complete_key).is_none(),
+                "{size:?} completion is not applicable from cached state"
             );
-            assert!(runtime.find(&complete_key).is_none(), "{size:?}");
             press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(runtime.state.pr_row_menu.is_none(), "{size:?}");
 
-            // Drafts only offer Publish; votes and completion are hidden.
+            // Drafts replace Approve with a visible Publish; votes and completion stay hidden.
             runtime.update(|s, _| edit_pr(s, id, |pr| pr.draft = true));
             runtime.frame(1.0 / 60.0);
+            let publish_key = format!("pr-row-publish-{id}");
             assert!(
                 runtime.find(&approve_key).is_none(),
                 "{size:?} draft approve"
             );
-            assert!(runtime.find(&more_key).is_some(), "{size:?} draft publish");
+            assert!(
+                runtime.find(&publish_key).is_some(),
+                "{size:?} draft publish is a first-class row action"
+            );
+            assert!(runtime.find(&more_key).is_some(), "{size:?} draft overflow");
             press(&mut runtime, plain_key(rune::Key::Text("m".into())));
             assert!(runtime.state.pr_row_menu.is_some(), "{size:?}");
-            assert!(
-                runtime.find(&format!("pr-row-publish-{id}")).is_some(),
-                "{size:?}"
-            );
             assert!(runtime.find(&complete_key).is_none(), "{size:?}");
             assert!(runtime.find(&auto_key).is_none(), "{size:?}");
             press(&mut runtime, plain_key(rune::Key::Escape));
@@ -3914,6 +3920,118 @@ mod tests {
                 "{size:?} abandoned rows still offer Reactivate"
             );
             assert!(runtime.find(&row_key).is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_row_action_strip_is_visible_without_hover_and_state_driven() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let row_actions = |runtime: &Runtime<State>, pr: &crate::model::PullRequest| {
+                (
+                    runtime.find(&format!("pr-row-approve-{}", pr.id)).is_some(),
+                    runtime
+                        .find(&format!("pr-row-auto-complete-{}", pr.id))
+                        .is_some(),
+                    runtime
+                        .find(&format!("pr-row-cancel-auto-complete-{}", pr.id))
+                        .is_some(),
+                    runtime.find(&format!("pr-row-rerun-{}", pr.id)).is_some(),
+                    runtime
+                        .find(&format!("pr-row-copy-link-{}", pr.id))
+                        .is_some(),
+                    runtime.find(&format!("pr-row-more-{}", pr.id)).is_some(),
+                )
+            };
+            let pr = |runtime: &Runtime<State>, id: i64| {
+                runtime
+                    .state
+                    .all_open_prs()
+                    .into_iter()
+                    .find(|pr| pr.id == id)
+                    .cloned()
+                    .expect("fixture PR")
+            };
+
+            // No hover, no focus: the strip is present and the action column keeps its width.
+            let healthy = pr(&runtime, 31_931);
+            assert_eq!(
+                row_actions(&runtime, &healthy),
+                (true, true, false, false, true, true),
+                "{size:?} active row actions"
+            );
+            let failed = pr(&runtime, 31_915);
+            assert_eq!(
+                row_actions(&runtime, &failed),
+                (true, true, false, true, true, true),
+                "{size:?} failed checks expose re-run"
+            );
+            let running = pr(&runtime, 1_207);
+            assert_eq!(
+                row_actions(&runtime, &running),
+                (true, true, false, false, true, true),
+                "{size:?} running checks do not offer re-run"
+            );
+            let actions_key = format!("pr-row-actions-{}", healthy.id);
+            let action_col = keyed_rect(&runtime, &actions_key);
+            let title = keyed_rect(&runtime, &format!("pr-row-title-{}", healthy.id));
+            assert!(
+                title[2] >= 220.0,
+                "{size:?} the visible strip leaves a usable title: {title:?}"
+            );
+            let row_key = pr_row_key(&runtime.state, &healthy.project, healthy.id);
+            hover(&mut runtime, &row_key);
+            settle(&mut runtime);
+            assert_eq!(
+                keyed_rect(&runtime, &actions_key),
+                action_col,
+                "{size:?} hover never shifts the action strip"
+            );
+            assert_eq!(
+                keyed_rect(&runtime, &format!("pr-row-title-{}", healthy.id)),
+                title,
+                "{size:?} hover never shifts the title"
+            );
+
+            // Auto-complete set swaps the set action for Cancel auto-complete.
+            runtime.update(|s, _| {
+                edit_pr(s, 31_944, |pr| {
+                    pr.auto_complete = Some(crate::model::PrAutoComplete {
+                        set_by: "Alex Morgan".into(),
+                        merge_strategy: "squash".into(),
+                        delete_source_branch: true,
+                    })
+                })
+            });
+            runtime.frame(1.0 / 60.0);
+            let auto_set = pr(&runtime, 31_944);
+            assert_eq!(
+                row_actions(&runtime, &auto_set),
+                (true, false, true, false, true, true),
+                "{size:?} auto-complete can be cancelled from the row"
+            );
+
+            // Publish replaces Approve for drafts.
+            runtime.update(|s, _| edit_pr(s, 812, |pr| pr.draft = true));
+            runtime.frame(1.0 / 60.0);
+            let draft = pr(&runtime, 812);
+            assert!(
+                runtime
+                    .find(&format!("pr-row-publish-{}", draft.id))
+                    .is_some(),
+                "{size:?} drafts publish from the strip"
+            );
+            assert_eq!(
+                row_actions(&runtime, &draft),
+                (false, false, false, false, true, true),
+                "{size:?} drafts have no Approve or auto-complete"
+            );
+
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} rendering and hovering start no work"
+            );
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
         }
     }
 
@@ -4221,6 +4339,7 @@ mod tests {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             let id = 31931;
+            let readiness_key = format!("pr-row-readiness-{id}");
             let policy = |name: &str, status: &str, blocking: bool| crate::model::Policy {
                 name: name.into(),
                 kind: "Build".into(),
@@ -4228,60 +4347,125 @@ mod tests {
                 blocking,
                 ..crate::model::Policy::default()
             };
+            let set_policies =
+                |runtime: &mut Runtime<State>, policies: Vec<crate::model::Policy>| {
+                    runtime.update(|s, _| {
+                        let key = s
+                            .all_open_prs()
+                            .into_iter()
+                            .find(|pr| pr.id == id)
+                            .expect("fixture PR")
+                            .key();
+                        s.pr_checks.insert(key, policies);
+                    });
+                    runtime.frame(1.0 / 60.0);
+                };
 
-            runtime.update(|s, _| {
-                s.pr_checks.insert(
-                    s.all_open_prs()
-                        .into_iter()
-                        .find(|pr| pr.id == id)
-                        .expect("fixture PR")
-                        .key(),
-                    vec![
-                        policy("Build · Catalog CI", "approved", true),
-                        policy("Required reviewers", "approved", true),
-                        policy("Comment requirements", "queued", true),
-                    ],
-                );
-            });
-            runtime.frame(1.0 / 60.0);
+            // Running: a queued blocking evaluation shows the count, a running marker and the
+            // passing count in the tooltip.
+            set_policies(
+                &mut runtime,
+                vec![
+                    policy("Build · Catalog CI", "approved", true),
+                    policy("Required reviewers", "approved", true),
+                    policy("Comment requirements", "queued", true),
+                ],
+            );
             assert_eq!(
-                element_text(&runtime, &format!("pr-row-readiness-{id}")).as_deref(),
+                element_text(&runtime, &readiness_key).as_deref(),
+                Some("Running · 1 check"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find(&format!("pr-row-running-{id}")).is_some(),
+                "{size:?} running rows carry a spinner"
+            );
+            assert!(
+                element_label(&runtime, &readiness_key).is_some_and(|label| {
+                    label.contains("Waiting on 1 check: Comment requirements")
+                        && label.contains("2 of 3 checks passed")
+                }),
+                "{size:?} running tooltip names the check"
+            );
+
+            // Failed: counts are failed/total, the tooltip names the failed check and the inline
+            // retry is a first-class row action.
+            set_policies(
+                &mut runtime,
+                vec![
+                    crate::model::Policy {
+                        evaluation_id: "eval-catalog-failed".into(),
+                        ..policy("Build · Catalog CI", "rejected", true)
+                    },
+                    policy("Required reviewers", "approved", true),
+                    policy("Comment requirements", "approved", true),
+                ],
+            );
+            assert_eq!(
+                element_text(&runtime, &readiness_key).as_deref(),
+                Some("Checks failed · 1/3"),
+                "{size:?}"
+            );
+            assert!(
+                element_label(&runtime, &readiness_key).is_some_and(|label| {
+                    label.contains("1 of 3 checks failed: Build · Catalog CI")
+                        && label.contains("2 of 3 passed")
+                }),
+                "{size:?} failed tooltip names the failed check"
+            );
+            assert!(
+                runtime.find(&format!("pr-row-rerun-{id}")).is_some(),
+                "{size:?} failed checks expose re-run without the overflow"
+            );
+
+            // Success: pass/total counts, and no duplicate Open/Merged badge in Updated.
+            set_policies(
+                &mut runtime,
+                vec![
+                    policy("Build · Catalog CI", "approved", true),
+                    policy("Required reviewers", "approved", true),
+                    policy("Comment requirements", "approved", true),
+                ],
+            );
+            assert_eq!(
+                element_text(&runtime, &readiness_key).as_deref(),
+                Some("Mergeable · 3/3 checks"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find(&format!("pr-row-rerun-{id}")).is_none(),
+                "{size:?} passing checks need no retry"
+            );
+            if size.0 > 1100.0 {
+                assert!(
+                    runtime.find(&format!("pr-row-updated-{id}")).is_some(),
+                    "{size:?} the Updated column keeps the relative time"
+                );
+            }
+
+            // Blocking evaluations that neither passed, failed nor ran stay pending.
+            set_policies(
+                &mut runtime,
+                vec![
+                    policy("Build · Catalog CI", "pending", true),
+                    policy("Required reviewers", "approved", true),
+                ],
+            );
+            assert_eq!(
+                element_text(&runtime, &readiness_key).as_deref(),
                 Some("Policies pending"),
                 "{size:?}"
             );
             assert!(
-                element_label(&runtime, &format!("pr-row-readiness-{id}"))
-                    .is_some_and(|label| label.contains("Waiting on 1 policy")),
-                "{size:?} readiness tooltip"
-            );
-
-            runtime.update(|s, _| {
-                let key = s
-                    .all_open_prs()
-                    .into_iter()
-                    .find(|pr| pr.id == id)
-                    .expect("fixture PR")
-                    .key();
-                s.pr_checks.insert(
-                    key,
-                    vec![
-                        policy("Build · Catalog CI", "approved", true),
-                        policy("Required reviewers", "approved", true),
-                        policy("Comment requirements", "approved", true),
-                    ],
-                );
-            });
-            runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, &format!("pr-row-readiness-{id}")).as_deref(),
-                Some("Mergeable · 3/3 checks"),
-                "{size:?}"
+                element_label(&runtime, &readiness_key)
+                    .is_some_and(|label| label.contains("Build · Catalog CI")),
+                "{size:?} pending tooltip names the policy"
             );
 
             runtime.update(|s, _| edit_pr(s, id, |pr| pr.merge_status = "conflicts".into()));
             runtime.frame(1.0 / 60.0);
             assert_eq!(
-                element_text(&runtime, &format!("pr-row-readiness-{id}")).as_deref(),
+                element_text(&runtime, &readiness_key).as_deref(),
                 Some("Conflicts"),
                 "{size:?}"
             );
@@ -4294,9 +4478,49 @@ mod tests {
             });
             runtime.frame(1.0 / 60.0);
             assert_eq!(
-                element_text(&runtime, &format!("pr-row-readiness-{id}")).as_deref(),
+                element_text(&runtime, &readiness_key).as_deref(),
                 Some("Draft"),
                 "{size:?}"
+            );
+
+            // No cached policies: fall back to the merge status without inventing counts.
+            assert_eq!(
+                element_text(&runtime, "pr-row-readiness-31944").as_deref(),
+                Some("Mergeable"),
+                "{size:?} uncached rows use the merge status"
+            );
+
+            // Merged rows state their state once, in the status column.
+            runtime.update(|s, _| s.pr_view = state::PrView::Merged);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-row-readiness-31893").as_deref(),
+                Some("Merged"),
+                "{size:?}"
+            );
+            if size.0 > 1100.0 {
+                assert!(
+                    runtime.find("pr-row-updated-31893").is_some(),
+                    "{size:?} merged rows keep their Updated column"
+                );
+            }
+
+            // Abandoned rows are Closed, with only the copy link and the reactivate overflow.
+            runtime.update(|s, _| s.pr_view = state::PrView::Open);
+            runtime.update(|s, _| edit_pr(s, 1207, |pr| pr.status = "abandoned".into()));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-row-readiness-1207").as_deref(),
+                Some("Closed"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-row-approve-1207").is_none(),
+                "{size:?} abandoned rows cannot approve"
+            );
+            assert!(
+                runtime.find("pr-row-copy-link-1207").is_some(),
+                "{size:?} abandoned rows still copy their link"
             );
         }
     }
@@ -4499,7 +4723,7 @@ mod tests {
             settle(&mut runtime);
             assert!(
                 element_opacity(&runtime, &first_actions).is_some_and(|opacity| opacity > 0.9),
-                "{size:?} the focused row reveals its action group"
+                "{size:?} row actions are visible without hover or focus"
             );
 
             press(&mut runtime, plain_key(rune::Key::Text("j".into())));
@@ -4518,7 +4742,7 @@ mod tests {
             let second_actions = format!("pr-row-actions-{}", second.id);
             assert!(
                 element_opacity(&runtime, &second_actions).is_some_and(|opacity| opacity > 0.9),
-                "{size:?} the next focused row reveals its action group"
+                "{size:?} the next row keeps its actions visible too"
             );
 
             press(&mut runtime, plain_key(rune::Key::Enter));
@@ -4589,7 +4813,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_pr_rows_hide_branches_and_actions_until_hover_or_focus() {
+    fn compact_pr_rows_keep_actions_visible_and_hide_branches() {
         let mut runtime = render_sized(fixtures::pull_requests_inbox, (1040.0, 680.0));
         let pr = ui::prs::visible_prs(&runtime.state)[0].clone();
         let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
@@ -4607,21 +4831,37 @@ mod tests {
             "compact rows start the meta line with the repository: {meta:?}"
         );
 
-        // Move focus to the page filter, then hover the row to reveal its actions.
+        // Move focus to the page filter: the strip stays visible without hover or focus.
         click(&mut runtime, "search");
         settle(&mut runtime);
         assert!(
-            element_opacity(&runtime, &actions_key).is_some_and(|opacity| opacity < 0.05),
-            "row actions rest hidden"
+            element_opacity(&runtime, &actions_key).is_none_or(|opacity| opacity > 0.9),
+            "row actions stay visible at rest"
         );
+        let rest_actions = keyed_rect(&runtime, &actions_key);
+        let rest_title = keyed_rect(&runtime, &format!("pr-row-title-{}", pr.id));
         hover(&mut runtime, &row_key);
+        settle(&mut runtime);
         assert!(
-            element_opacity(&runtime, &actions_key).is_some_and(|opacity| opacity > 0.9),
-            "hovering reveals the row actions"
+            element_opacity(&runtime, &actions_key).is_none_or(|opacity| opacity > 0.9),
+            "hovering never hides the row actions"
+        );
+        assert_eq!(
+            keyed_rect(&runtime, &actions_key),
+            rest_actions,
+            "hovering never shifts the action strip"
+        );
+        assert_eq!(
+            keyed_rect(&runtime, &format!("pr-row-title-{}", pr.id)),
+            rest_title,
+            "hovering never shifts the title"
         );
         assert!(
             runtime.find(&format!("pr-row-approve-{}", pr.id)).is_some()
-                || runtime.find(&format!("pr-row-more-{}", pr.id)).is_some()
+                && runtime
+                    .find(&format!("pr-row-copy-link-{}", pr.id))
+                    .is_some()
+                && runtime.find(&format!("pr-row-more-{}", pr.id)).is_some()
         );
     }
 
@@ -26384,14 +26624,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .find(|row| row.id == 31_931)
                 .cloned()
                 .expect("fixture pull request");
-            let row_key = pr_row_key(&runtime.state, "Platform", pr.id);
             let rerun_key = format!("pr-row-rerun-{}", pr.id);
             assert!(!ui::prs::row_actions(&runtime.state, &pr).rerun_checks);
-
-            hover(&mut runtime, &row_key);
-            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
             assert!(runtime.find(&rerun_key).is_none(), "{size:?}");
-            press(&mut runtime, plain_key(rune::Key::Escape));
 
             runtime.update(|s, _| {
                 s.pr_checks.insert(
@@ -26424,11 +26659,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} eligibility is decided from the cache"
             );
 
-            hover(&mut runtime, &row_key);
-            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
-            assert!(runtime.find(&rerun_key).is_some(), "{size:?}");
+            assert!(
+                runtime.find(&rerun_key).is_some(),
+                "{size:?} failed checks expose Re-run failed in the row itself"
+            );
             click(&mut runtime, &rerun_key);
-            assert!(runtime.state.pr_row_menu.is_none(), "{size:?}");
             assert!(runtime.state.selected_pr.is_none(), "{size:?}");
             assert!(
                 runtime
@@ -26468,14 +26703,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             });
             runtime.frame(1.0 / 60.0);
             assert!(!ui::prs::row_actions(&runtime.state, &pr).rerun_checks);
-            hover(&mut runtime, &row_key);
-            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
             assert!(runtime.find(&rerun_key).is_none(), "{size:?}");
             assert!(
                 runtime.state.shared.drain().is_empty(),
                 "{size:?} rendering requeue eligibility starts no work"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
         }
     }
 

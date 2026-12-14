@@ -862,20 +862,16 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
     })
 }
 
-/// The compact inbox row `⋯` menu. It only lists actions that already apply to the row, so
-/// drafts do not show completion, conflicts do not show auto-complete, and a cast vote hides its
-/// duplicate. Nothing is written until one item is pressed.
+/// The row `⋯` menu keeps only the management and app-local actions that do not fit in the
+/// always-visible strip: Complete, Reactivate, Reject, Copy link, Copy as Markdown and Follow.
+/// Approve, Publish, auto-complete and Re-run failed are first-class row actions now, so they are
+/// not repeated here. Nothing is written until one item is pressed.
 fn pr_row_menu(s: &State, k: &Kit) -> El {
     let Some(pr) = &s.pr_row_menu else {
         return el();
     };
     let actions = super::prs::row_actions(s, pr);
     let busy = s.vote_busy(pr) || s.merge_busy(pr);
-    let rerun_busy = s.pr_checks.get(&pr.key()).is_some_and(|policies| {
-        policies
-            .iter()
-            .any(|policy| policy.can_rerun() && s.policy_rerun_busy(policy))
-    });
     let pr_number = format!("#{}", pr.id);
     let mut rows = col().w_full().gap(1.0);
     if actions.complete {
@@ -893,60 +889,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             move |s: &mut State| {
                 s.close_pr_row_menu();
                 s.request_merge(&target);
-            },
-        ));
-    }
-    if actions.auto_complete {
-        let target = pr.clone();
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::CLOCK,
-            "Set auto-complete",
-            "",
-            false,
-            busy,
-            false,
-            format!("pr-row-auto-complete-{}", pr.id),
-            "Set auto-complete so Azure DevOps completes it when its policies pass",
-            move |s: &mut State| {
-                s.close_pr_row_menu();
-                s.open_pr_auto_complete(&target);
-            },
-        ));
-    }
-    if actions.cancel_auto_complete {
-        let target = pr.clone();
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::CLOSE,
-            "Cancel auto-complete",
-            "",
-            false,
-            busy,
-            false,
-            format!("pr-row-cancel-auto-complete-{}", pr.id),
-            "Cancel the pending Azure DevOps auto-complete",
-            move |s: &mut State| {
-                s.close_pr_row_menu();
-                s.open_pr_action(&target, PrActionKind::CancelAutoComplete);
-            },
-        ));
-    }
-    if actions.publish {
-        let target = pr.clone();
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::CHECK,
-            "Publish draft",
-            "",
-            false,
-            busy,
-            false,
-            format!("pr-row-publish-{}", pr.id),
-            "Publish this draft as ready for review",
-            move |s: &mut State| {
-                s.close_pr_row_menu();
-                s.open_pr_action(&target, PrActionKind::SetDraft { draft: false });
             },
         ));
     }
@@ -983,24 +925,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             move |s: &mut State| {
                 s.close_pr_row_menu();
                 s.request_reject(&target);
-            },
-        ));
-    }
-    if actions.rerun_checks {
-        let target = pr.clone();
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::REFRESH,
-            "Re-run failed checks",
-            "",
-            false,
-            rerun_busy,
-            false,
-            format!("pr-row-rerun-{}", pr.id),
-            "Re-run failed policy checks",
-            move |s: &mut State| {
-                s.close_pr_row_menu();
-                s.rerun_cached_failed_policies(&target);
             },
         ));
     }

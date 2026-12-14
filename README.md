@@ -9,7 +9,7 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 ## Features
 
 - **Dashboard** across every selected project: active releases, favourites and your open pull requests.
-- **Pull requests** inbox with review progress, readiness, filters, saved views, following, number lookup, sorting, grouping and lazy merged history.
+- **Pull requests** inbox with review progress, live check status and counts, always-visible row actions, filters, saved views, following, number lookup, sorting, grouping and lazy merged history.
 - **Repository workspace** with a rendered README landing, a lazy read-only file browser, code search, zoomable image previews, commit history, branch/tag browsing with ahead/behind and a repository-scoped PR queue.
 - **Review-first PR detail** with checks, policies, reviewers, comment filters, inline comment editing, multi-line threads, mentions, commits, updates, Jira links and explicit completion, abandon/reactivate, draft and auto-complete actions.
 - **Diff viewer** with unified/split, whole-file/source modes, inline threads, comment filters, multi-line comments, viewed tracking and per-push scopes.
@@ -19,7 +19,7 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 
 | Pull requests | Diff viewer |
 | --- | --- |
-| ![Pull request inbox](docs/pull-requests.png) | ![Diff viewer](docs/diff-viewer-comments-1360x860.png) |
+| ![Pull request inbox](docs/pull-requests-inbox.png) | ![Diff viewer](docs/diff-viewer-comments-1360x860.png) |
 
 | Repository commits | Branch and tag browsing |
 | --- | --- |

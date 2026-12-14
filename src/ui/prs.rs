@@ -1,6 +1,6 @@
 //! Unified pull-request inbox with the milestone's five predefined views.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
@@ -19,7 +19,7 @@ use crate::model::{
 };
 use crate::state::{
     CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView,
-    RepoMode, Screen, State,
+    Screen, State,
 };
 
 /// Option id for a filter combobox's "all" row. Filter values never use it.
@@ -27,190 +27,40 @@ const PR_FILTER_ALL: &str = "__all__";
 
 /// Column geometry shared by the wide inbox header, rows and their sticky offset.
 const PR_TABLE_HEADER_H: f32 = 30.0;
-const PR_REVIEW_COLUMN_W: f32 = 120.0;
-const PR_READINESS_COLUMN_W: f32 = 150.0;
-const PR_ROW_ACTIONS_W: f32 = 140.0;
-const PR_ROW_ACTIONS_COMPACT_W: f32 = 84.0;
+const PR_REVIEW_COLUMN_W: f32 = 104.0;
+const PR_READINESS_COLUMN_W: f32 = 164.0;
+const PR_ROW_ACTIONS_W: f32 = 300.0;
+const PR_ROW_ACTIONS_ICON_W: f32 = 170.0;
+const PR_ROW_ACTIONS_COMPACT_W: f32 = 136.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
 
-/// The action column grows with the system text scale: the Approve label and the two icon
-/// targets all scale, so a fixed width would let Approve spill into the readiness column.
+/// Above this text scale the wide action strip collapses to icons. Labels grow faster than the
+/// row can afford and would crush the title; the tooltip and label stay on every control, and
+/// Approve / Auto-complete keep their labels at the default scale.
+fn pr_row_actions_icon_only(k: &Kit, compact: bool) -> bool {
+    compact || k.text_scale() > 1.05
+}
+
+/// The action column grows with the system text scale: every visible action, its label and the
+/// icon targets scale, so a fixed width would let the cluster spill into the status column. The
+/// width is reserved even when a row offers fewer actions, so hovering or changing state never
+/// shifts the title or the columns.
 fn pr_row_actions_w(k: &Kit, compact: bool) -> f32 {
-    let base = if compact {
-        PR_ROW_ACTIONS_COMPACT_W
+    let scale = k.text_scale();
+    if compact {
+        PR_ROW_ACTIONS_COMPACT_W * scale
+    } else if pr_row_actions_icon_only(k, compact) {
+        (PR_ROW_ACTIONS_ICON_W * scale).max(PR_ROW_ACTIONS_ICON_W)
     } else {
-        PR_ROW_ACTIONS_W
-    };
-    base * k.text_scale()
+        PR_ROW_ACTIONS_W * scale
+    }
 }
 
 /// The pull requests in the order the current screen shows them, used by next/previous
-/// navigation so it can never drift from the list. The global inbox applies its view,
-/// project/repository/author filters and page filter; the repository workspace applies its section
-/// filter, local search and sort, then lists open pull requests before merged ones.
+/// navigation so it can never drift from the list. The ordering itself lives on [`State`] so the
+/// poll-driven policy hydrator targets exactly the rows render draws.
 pub(crate) fn visible_prs(s: &State) -> Vec<&PullRequest> {
-    match s.screen {
-        Screen::PullRequests => {
-            let (open, merged) = s.all_prs();
-            filtered_prs(s, &open, &merged)
-        }
-        Screen::Repositories if s.repo_mode == RepoMode::PullRequests => repo_visible_prs(s),
-        _ => Vec::new(),
-    }
-}
-
-fn filtered_prs<'a>(
-    s: &'a State,
-    open: &[&'a PullRequest],
-    merged: &[&'a PullRequest],
-) -> Vec<&'a PullRequest> {
-    let query = s.search.text.trim();
-    let me = s.env.user.as_ref();
-    let mut prs: Vec<&PullRequest> = match s.pr_view {
-        PrView::Open => open.to_vec(),
-        PrView::Merged => merged.to_vec(),
-        PrView::Mine => open
-            .iter()
-            .chain(merged.iter())
-            .copied()
-            .filter(|p| p.is_mine(me))
-            .collect(),
-        PrView::Review => open
-            .iter()
-            .copied()
-            .filter(|p| p.awaiting_my_review(me))
-            .collect(),
-        PrView::Updated => open.iter().chain(merged.iter()).copied().collect(),
-    };
-    // Older completed rows loaded while scrolling join every view that already includes merged
-    // pull requests. Active rows loaded beyond the snapshot join every view that includes open
-    // pull requests. Both reads already drop cached duplicates, so one key set is enough to keep
-    // this linear instead of scanning the growing list for every older row.
-    if matches!(
-        s.pr_view,
-        PrView::Open | PrView::Mine | PrView::Review | PrView::Updated
-    ) {
-        let mut seen: HashSet<(&str, &str, i64)> = prs
-            .iter()
-            .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
-            .collect();
-        for pr in s.pr_inbox_open_rows_for_view() {
-            if s.pr_view == PrView::Mine && !pr.is_mine(me) {
-                continue;
-            }
-            if s.pr_view == PrView::Review && !pr.awaiting_my_review(me) {
-                continue;
-            }
-            if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
-                prs.push(pr);
-            }
-        }
-    }
-    if matches!(s.pr_view, PrView::Merged | PrView::Mine | PrView::Updated) {
-        let mut seen: HashSet<(&str, &str, i64)> = prs
-            .iter()
-            .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
-            .collect();
-        for pr in s.pr_inbox_history_rows_for_view() {
-            if s.pr_view == PrView::Mine && !pr.is_mine(me) {
-                continue;
-            }
-            if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
-                prs.push(pr);
-            }
-        }
-    }
-
-    if let Some(project) = &s.pr_project {
-        let (project_org, project_name) = project
-            .split_once('|')
-            .map_or((project.as_str(), ""), |(org, name)| (org, name));
-        prs.retain(|p| p.org_url == project_org && p.project == project_name);
-    }
-    if let Some(repo) = &s.pr_repo {
-        prs.retain(|p| &p.repo == repo);
-    }
-    if let Some(author) = &s.pr_author {
-        prs.retain(|p| &p.author_unique == author || &p.author == author);
-    }
-    if s.pr_followed_only {
-        prs.retain(|pr| s.followed_prs.contains(&pr.key()));
-    }
-    if let Some(id) = pr_number_query(query) {
-        // A number-only query is a direct row lookup: `123` and `#123` mean PR 123, not the
-        // string "123" inside a title or branch.
-        prs.retain(|pr| pr.id == id);
-    } else {
-        prs.retain(|pr| pr.matches_search(query));
-    }
-
-    match s.pr_sort {
-        PrSort::Updated => prs.sort_by(|a, b| b.activity_time().cmp(a.activity_time())),
-        PrSort::Created => prs.sort_by(|a, b| b.created.cmp(&a.created)),
-        PrSort::Number => prs.sort_by_key(|a| std::cmp::Reverse(a.id)),
-        PrSort::Title => prs.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| b.id.cmp(&a.id))
-        }),
-    }
-    // Keep each group's rows together while preserving the chosen sort inside it. `sort_by_key`
-    // and `sort_by` are stable, so rows that already share a group keep the order above.
-    match s.pr_group {
-        PrGroup::Project => {
-            let rank = project_rank(s);
-            prs.sort_by_key(|pr| rank(pr));
-        }
-        PrGroup::Repository => {
-            let rank = project_rank(s);
-            prs.sort_by(|a, b| {
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| a.repo.to_lowercase().cmp(&b.repo.to_lowercase()))
-            });
-        }
-        PrGroup::None => {}
-    }
-    prs
-}
-
-/// Project order for grouping matches the sidebar, so a grouped inbox and the navigation column
-/// agree. Built only when a grouped view actually needs it.
-fn project_rank(s: &State) -> impl Fn(&PullRequest) -> usize + '_ {
-    let ranks: std::collections::HashMap<(&str, &str), usize> = s
-        .sidebar_projects()
-        .into_iter()
-        .enumerate()
-        .map(|(index, project)| ((project.org_url.as_str(), project.name.as_str()), index))
-        .collect();
-    move |pr: &PullRequest| {
-        ranks
-            .get(&(pr.org_url.as_str(), pr.project.as_str()))
-            .copied()
-            .unwrap_or(usize::MAX)
-    }
-}
-
-/// A page-filter query that is only a pull-request number (`123` or `#123`). Such a query
-/// matches that id exactly instead of falling through to the text fields.
-fn pr_number_query(query: &str) -> Option<i64> {
-    let digits = query.trim().strip_prefix('#').unwrap_or(query.trim());
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
-}
-
-fn repo_visible_prs(s: &State) -> Vec<&PullRequest> {
-    let Some(repo) = s.selected_repo_ref() else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for status in s.repo_pr_filter.statuses() {
-        rows.extend(s.repo_pr_rows_for_view(repo, *status));
-    }
-    rows
+    s.visible_prs()
 }
 
 /// The stable key of one inbox row. Tests and keyboard focus share this format.
@@ -320,7 +170,7 @@ pub(crate) fn open_focused_row_menu(s: &mut State, focused: Option<&str>) -> boo
     let Some(pr) = focused_pr(s, focused) else {
         return false;
     };
-    if !row_actions(s, &pr).menu_any() {
+    if !row_menu_available(&pr) {
         return false;
     }
     s.open_pr_row_menu(&pr);
@@ -1098,7 +948,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         open.len() + merged.len() + history_only.len() + open_history.len(),
     ];
 
-    let prs = filtered_prs(s, &open, &merged);
+    let prs = s.visible_prs();
     let selected = s
         .selected_pr
         .as_ref()
@@ -1716,9 +1566,32 @@ fn review_progress(pr: &PullRequest) -> ReviewProgress {
 }
 
 pub(super) struct Readiness {
+    /// The full structured summary, e.g. `Mergeable · 3/3 checks`, `Checks failed · 1/3` or
+    /// `Running · 2 checks`. The Updated column never repeats the state this already names.
     pub(super) label: String,
     pub(super) tone: Tone,
     pub(super) help: String,
+    /// At least one failed evaluation can be requeued. Decided only from cached policies, so the
+    /// row action never starts a detail read.
+    pub(super) retry: bool,
+    /// A blocking evaluation is queued or running; the row shows a running marker.
+    pub(super) running: bool,
+}
+
+fn readiness(
+    label: impl Into<String>,
+    tone: Tone,
+    help: impl Into<String>,
+    retry: bool,
+    running: bool,
+) -> Readiness {
+    Readiness {
+        label: label.into(),
+        tone,
+        help: help.into(),
+        retry,
+        running,
+    }
 }
 
 fn policy_name_list<'a>(policies: impl Iterator<Item = &'a Policy>, limit: usize) -> String {
@@ -1733,45 +1606,64 @@ fn policy_name_list<'a>(policies: impl Iterator<Item = &'a Policy>, limit: usize
     text
 }
 
+/// The policy list a row may read: the open detail when it belongs to this row, otherwise the
+/// checks cache the hydrator fills. Rendering only reads; it never fetches.
+fn row_policies<'a>(s: &'a State, pr: &PullRequest) -> Option<&'a [Policy]> {
+    if let Some(detail) = s.pr_detail.as_ref().filter(|detail| detail.key == pr.key())
+        && !detail.policies.is_empty()
+    {
+        return Some(&detail.policies);
+    }
+    s.pr_checks
+        .get(&pr.key())
+        .map(Vec::as_slice)
+        .filter(|policies| !policies.is_empty())
+}
+
 /// Consolidated merge readiness from cached PR fields plus any policy list already loaded for
-/// this row. It never fetches: an uncached policy list simply falls back to the PR merge status.
+/// this row. It never fetches: an uncached policy list simply falls back to the PR merge status,
+/// and counts are only printed when the cached evaluations actually support them.
 pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
+    let policies = row_policies(s, pr);
+    let retry = policies.is_some_and(|policies| policies.iter().any(Policy::can_rerun));
     if pr.is_merged() {
-        return Readiness {
-            label: "Merged".into(),
-            tone: Tone::Success,
-            help: "This pull request is merged.".into(),
-        };
+        return readiness(
+            "Merged",
+            Tone::Muted,
+            "This pull request is merged.",
+            false,
+            false,
+        );
     }
     if !pr.is_active() {
-        return Readiness {
-            label: "Closed".into(),
-            tone: Tone::Muted,
-            help: "This pull request is not active.".into(),
-        };
+        return readiness(
+            "Closed",
+            Tone::Muted,
+            "This pull request is not active.",
+            false,
+            false,
+        );
     }
     if pr.draft {
-        return Readiness {
-            label: "Draft".into(),
-            tone: Tone::Info,
-            help: "Draft: publish it before it can merge.".into(),
-        };
+        return readiness(
+            "Draft",
+            Tone::Info,
+            "Draft: publish it before it can merge.",
+            retry,
+            false,
+        );
     }
     if pr.has_conflicts() {
-        return Readiness {
-            label: "Conflicts".into(),
-            tone: Tone::Warning,
-            help: "Resolve the merge conflicts before completing this pull request.".into(),
-        };
+        return readiness(
+            "Conflicts",
+            Tone::Warning,
+            "Resolve the merge conflicts before completing this pull request.",
+            retry,
+            false,
+        );
     }
 
-    let policies: Option<&[Policy]> = s
-        .pr_detail
-        .as_ref()
-        .filter(|detail| detail.key == pr.key())
-        .map(|detail| detail.policies.as_slice())
-        .or_else(|| s.pr_checks.get(&pr.key()).map(Vec::as_slice));
-    if let Some(policies) = policies.filter(|policies| !policies.is_empty()) {
+    if let Some(policies) = policies {
         let total = policies.len();
         let passed = policies.iter().filter(|policy| policy.passed()).count();
         let failed: Vec<&Policy> = policies
@@ -1784,90 +1676,124 @@ pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
             .collect();
         let blocking: Vec<&Policy> = policies.iter().filter(|policy| policy.blocking).collect();
         if !failed.is_empty() {
-            return Readiness {
-                label: "Checks failed".into(),
-                tone: Tone::Danger,
-                help: format!(
-                    "{} blocking {} failed: {}",
+            return readiness(
+                format!("Checks failed · {}/{total}", failed.len()),
+                Tone::Danger,
+                format!(
+                    "{} of {total} checks failed: {}. {passed} of {total} passed.",
                     failed.len(),
-                    if failed.len() == 1 { "check" } else { "checks" },
                     policy_name_list(failed.iter().copied(), 3)
                 ),
-            };
+                retry,
+                false,
+            );
         }
         if !running.is_empty() {
-            return Readiness {
-                label: "Policies pending".into(),
-                tone: Tone::Warning,
-                help: format!(
-                    "Waiting on {} {}: {}",
-                    running.len(),
-                    if running.len() == 1 {
-                        "policy"
-                    } else {
-                        "policies"
-                    },
+            let count = running.len();
+            return readiness(
+                format!(
+                    "Running · {count} {}",
+                    if count == 1 { "check" } else { "checks" }
+                ),
+                Tone::Warning,
+                format!(
+                    "Waiting on {count} {}: {}. {passed} of {total} checks passed.",
+                    if count == 1 { "check" } else { "checks" },
                     policy_name_list(running.iter().copied(), 3)
                 ),
-            };
+                retry,
+                true,
+            );
         }
         if blocking.iter().all(|policy| policy.passed()) {
             if pr.is_mergeable() {
-                return Readiness {
-                    label: format!("Mergeable · {passed}/{total} checks"),
-                    tone: Tone::Success,
-                    help: format!(
+                return readiness(
+                    format!("Mergeable · {passed}/{total} checks"),
+                    Tone::Success,
+                    format!(
                         "Mergeable: {passed} of {total} cached checks passed, and no blocking policy is waiting."
                     ),
-                };
+                    false,
+                    false,
+                );
             }
-            return Readiness {
-                label: format!("{passed}/{total} checks passed"),
-                tone: Tone::Info,
-                help: format!(
+            return readiness(
+                format!("{passed}/{total} checks passed"),
+                Tone::Info,
+                format!(
                     "Checks passed, but Azure DevOps still reports \"{}\".",
                     pr.merge_label()
                 ),
-            };
+                false,
+                false,
+            );
         }
-        return Readiness {
-            label: "Policies pending".into(),
-            tone: Tone::Warning,
-            help: "Some blocking policies have not finished evaluating.".into(),
-        };
+        let pending: Vec<&Policy> = blocking
+            .iter()
+            .copied()
+            .filter(|policy| !policy.passed())
+            .collect();
+        return readiness(
+            "Policies pending",
+            Tone::Warning,
+            format!(
+                "Waiting on {} {}: {}. {passed} of {total} checks passed.",
+                pending.len(),
+                if pending.len() == 1 {
+                    "policy"
+                } else {
+                    "policies"
+                },
+                policy_name_list(pending.iter().copied(), 3)
+            ),
+            retry,
+            false,
+        );
     }
 
     match pr.merge_label() {
-        "Mergeable" => Readiness {
-            label: "Mergeable".into(),
-            tone: Tone::Success,
-            help: "Azure DevOps reports this pull request is ready to merge.".into(),
-        },
-        "Conflicts" => Readiness {
-            label: "Conflicts".into(),
-            tone: Tone::Warning,
-            help: "Resolve the merge conflicts before completing this pull request.".into(),
-        },
-        "Blocked by policy" => Readiness {
-            label: "Policies blocked".into(),
-            tone: Tone::Danger,
-            help: "Azure DevOps reports blocking policies for this pull request.".into(),
-        },
-        "Merge blocked" => Readiness {
-            label: "Merge blocked".into(),
-            tone: Tone::Danger,
-            help: "Azure DevOps reports the merge is blocked.".into(),
-        },
-        "Merge status pending" => Readiness {
-            label: "Policies pending".into(),
-            tone: Tone::Warning,
-            help: "Azure DevOps has not finished evaluating merge readiness.".into(),
-        },
-        _ => Readiness {
-            label: "Unknown".into(),
-            tone: Tone::Muted,
-            help: format!("Azure DevOps reports \"{}\".", pr.merge_label()),
-        },
+        "Mergeable" => readiness(
+            "Mergeable",
+            Tone::Success,
+            "Azure DevOps reports this pull request is ready to merge.",
+            false,
+            false,
+        ),
+        "Conflicts" => readiness(
+            "Conflicts",
+            Tone::Warning,
+            "Resolve the merge conflicts before completing this pull request.",
+            retry,
+            false,
+        ),
+        "Blocked by policy" => readiness(
+            "Blocked by policy",
+            Tone::Danger,
+            "Azure DevOps reports blocking policies for this pull request. Checks have not been hydrated yet.",
+            retry,
+            false,
+        ),
+        "Merge blocked" => readiness(
+            "Merge blocked",
+            Tone::Danger,
+            "Azure DevOps reports the merge is blocked.",
+            false,
+            false,
+        ),
+        "Merge status pending" => readiness(
+            "Merge status pending",
+            Tone::Warning,
+            "Azure DevOps has not finished evaluating merge readiness.",
+            false,
+            false,
+        ),
+        _ => readiness(
+            "Unknown",
+            Tone::Muted,
+            format!("Azure DevOps reports \"{}\".", pr.merge_label()),
+            false,
+            false,
+        ),
     }
 }
 
@@ -1964,16 +1890,13 @@ impl RowActions {
             || self.rerun_checks
             || self.reactivate
     }
+}
 
-    fn menu_any(self) -> bool {
-        self.publish
-            || self.reject
-            || self.complete
-            || self.auto_complete
-            || self.cancel_auto_complete
-            || self.rerun_checks
-            || self.reactivate
-    }
+/// The `⋯` overflow exists for rows the user can still act on: active rows always keep the
+/// app-local copy/follow actions plus any management action, and abandoned rows keep Reactivate.
+/// Completed rows have no overflow, only the always-visible copy link. Decided without fetching.
+pub(crate) fn row_menu_available(pr: &PullRequest) -> bool {
+    pr.is_active() || pr.is_abandoned()
 }
 
 /// The same state-driven rules as the PR detail header: drafts only publish, conflicts never
@@ -2088,7 +2011,6 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             .min_w(0.0)
             .gap(5.0)
             .center_y()
-            .flex_wrap()
             .child(
                 text(format!(
                     "{} · {}",
@@ -2097,6 +2019,8 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 ))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate()
                 .help(format!(
                     "{} · {} · updated {}",
@@ -2124,6 +2048,15 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                     .label(readiness.help.clone())
                     .help(readiness.help.clone()),
             );
+        if readiness.running {
+            meta = meta.child(
+                Spinner::new()
+                    .size(10.0)
+                    .build(k)
+                    .key(format!("pr-row-running-{}", pr.id))
+                    .label("Checks running"),
+            );
+        }
         if !pr.reviewers.is_empty() {
             meta = meta.child(review_avatars(k, pr, pr.reviewers.iter().take(2), 16.0));
         }
@@ -2196,23 +2129,79 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         reviews = reviews.child(review_avatars(k, pr, pr.reviewers.iter().take(3), 18.0));
     }
 
-    let readiness_cell = text(readiness.label.clone())
-        .font(k.ty.small_medium)
-        .color(tone_fg(k, readiness.tone))
+    let mut readiness_cell = row()
+        .key(format!("pr-row-readiness-cell-{}", pr.id))
         .w_full()
         .min_w(0.0)
-        .truncate()
-        .key(format!("pr-row-readiness-{}", pr.id))
-        .label(readiness.help.clone())
-        .help(readiness.help.clone());
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(readiness.label.clone())
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, readiness.tone))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .key(format!("pr-row-readiness-{}", pr.id))
+                .label(readiness.help.clone())
+                .help(readiness.help.clone()),
+        );
+    if readiness.running {
+        readiness_cell = readiness_cell.child(
+            Spinner::new()
+                .size(10.0)
+                .build(k)
+                .key(format!("pr-row-running-{}", pr.id))
+                .label("Checks running"),
+        );
+    }
+    if readiness.retry {
+        // The failed/running status and its retry stay together in the status column on wide
+        // rows; compact rows place the same control in the icon action strip below.
+        readiness_cell = readiness_cell.child(row_rerun_action(s, k, pr));
+    }
 
+    let busy = s.vote_busy(pr) || s.merge_busy(pr);
+    let icon_only = pr_row_actions_icon_only(k, compact);
     let mut row_actions = row()
         .w(pr_row_actions_w(k, compact))
         .gap(4.0)
         .center_y()
         .justify_end()
-        .key(format!("pr-row-actions-{}", pr.id))
-        .group_opacity(0.0, 1.0);
+        .key(format!("pr-row-actions-{}", pr.id));
+    if actions.publish {
+        let key = format!("pr-row-publish-{id}", id = pr.id);
+        let target = pr.clone();
+        let button = if icon_only {
+            IconButton::new(&icons::CHECK)
+                .variant(IconButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .help("Publish this draft as ready for review")
+                .disabled(busy)
+                .on_press(move |s: &mut State| {
+                    s.open_pr_action(&target, PrActionKind::SetDraft { draft: false })
+                })
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(key)
+        } else {
+            Button::new("Publish")
+                .variant(ButtonVariant::Submit)
+                .icon(&icons::CHECK)
+                .control_size(ControlSize::Small)
+                .help("Publish this draft as ready for review")
+                .disabled(busy)
+                .on_press(move |s: &mut State| {
+                    s.open_pr_action(&target, PrActionKind::SetDraft { draft: false })
+                })
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(key)
+        };
+        row_actions = row_actions.child(absorb_if_disabled(button, busy));
+    }
     if actions.approve {
         let key = format!("pr-row-approve-{}", pr.id);
         if s.vote_busy(pr) {
@@ -2228,7 +2217,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .help("Approving pull request…")
                 .on_press(|_: &mut State| {}),
             );
-        } else if compact {
+        } else if icon_only {
             let pr_for_vote = pr.clone();
             row_actions = row_actions.child(
                 IconButton::new(&icons::CHECK)
@@ -2257,17 +2246,82 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             );
         }
     }
+    if actions.auto_complete {
+        let key = format!("pr-row-auto-complete-{}", pr.id);
+        let target = pr.clone();
+        let button = if icon_only {
+            IconButton::new(&icons::CLOCK)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Set auto-complete so Azure DevOps completes it when its policies pass")
+                .disabled(busy)
+                .on_press(move |s: &mut State| s.open_pr_auto_complete(&target))
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(key)
+        } else {
+            Button::new("Auto-complete")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::CLOCK)
+                .control_size(ControlSize::Small)
+                .help("Set auto-complete so Azure DevOps completes it when its policies pass")
+                .disabled(busy)
+                .on_press(move |s: &mut State| s.open_pr_auto_complete(&target))
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(key)
+        };
+        row_actions = row_actions.child(absorb_if_disabled(button, busy));
+    }
+    if actions.cancel_auto_complete {
+        let key = format!("pr-row-cancel-auto-complete-{}", pr.id);
+        let target = pr.clone();
+        let button = if icon_only {
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Cancel the pending Azure DevOps auto-complete")
+                .disabled(busy)
+                .on_press(move |s: &mut State| {
+                    s.open_pr_action(&target, PrActionKind::CancelAutoComplete)
+                })
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(key)
+        } else {
+            Button::new("Cancel auto-complete")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CLOSE)
+                .control_size(ControlSize::Small)
+                .help("Cancel the pending Azure DevOps auto-complete")
+                .disabled(busy)
+                .on_press(move |s: &mut State| {
+                    s.open_pr_action(&target, PrActionKind::CancelAutoComplete)
+                })
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(key)
+        };
+        row_actions = row_actions.child(absorb_if_disabled(button, busy));
+    }
+    if compact && readiness.retry {
+        row_actions = row_actions.child(row_rerun_action(s, k, pr));
+    }
     if actions.copy_link {
         row_actions = row_actions.child(row_copy_link_action(s, k, pr));
     }
-    if actions.menu_any() {
+    if row_menu_available(pr) {
         let pr_for_menu = pr.clone();
         row_actions = row_actions.child(
             IconButton::new(&icons::MORE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label("More pull request actions")
-                .help("Reject, publish, complete, copy or follow this pull request")
+                .help("Reject, complete, reactivate, copy or follow this pull request")
                 .on_press(move |s: &mut State| s.open_pr_row_menu(&pr_for_menu))
                 .build(k)
                 .focusable(false)
@@ -2281,7 +2335,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         .min_h(if compact { 72.0 } else { 64.0 })
         .py(8.0)
         .px(12.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .hover_group()
         .hover_fill(k.c.layer_02)
@@ -2307,22 +2361,19 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         row = row.child(el().w(pr_row_actions_w(k, compact)));
     }
     if !compact {
+        // The status column already names Merged/Closed/Draft; repeating that badge here was
+        // the only reason this column carried state at all. Keep the relative time only.
         row = row.child(
             col()
                 .key(format!("pr-row-updated-{}", pr.id))
                 .w(PR_UPDATED_COLUMN_W)
-                .gap(1.0)
                 .items_end()
                 .child(
                     text(relative_time(pr.activity_time()))
                         .font(k.ty.small)
                         .color(k.c.text_faint),
-                )
-                .child(badge(k, pr_state_label(pr), pr_tone(pr))),
+                ),
         );
-    } else if actions.any() {
-        // The compact row keeps one meta line; the hidden action group still reserves its
-        // width so hover and keyboard focus reveal it without shifting the title.
     }
 
     let key = pr_row_key(pr);
@@ -2813,7 +2864,7 @@ fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     button.build(k).key(key)
 }
 
-/// The inbox row's hover/focus copy action. It shares the detail header's clipboard path (the
+/// The inbox row's always-visible copy action. It shares the detail header's clipboard path (the
 /// external web URL plus `#id title`) but keeps its own feedback key per row, so one row's check
 /// mark never lands on another row or on the detail header.
 fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
@@ -2834,14 +2885,40 @@ fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
     .build(k)
     .focusable(false)
     .preserve_focus_on_press(true);
-    // A disabled icon button is not hit-tested, so its press would fall through to the row and
-    // open the PR instead. Absorb that press while keeping the control's disabled semantics.
-    let button = if disabled {
+    absorb_if_disabled(button, disabled).key(key)
+}
+
+/// Re-run failed policy evaluations on one cached row. Visible beside the failed status on wide
+/// rows and in the icon strip at compact; the press is the only path that requeues anything.
+fn row_rerun_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let key = format!("pr-row-rerun-{}", pr.id);
+    let busy = s.pr_checks.get(&pr.key()).is_some_and(|policies| {
+        policies
+            .iter()
+            .any(|policy| policy.can_rerun() && s.policy_rerun_busy(policy))
+    });
+    let target = pr.clone();
+    let button = IconButton::new(&icons::REFRESH)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Re-run failed policy checks")
+        .disabled(busy)
+        .on_press(move |s: &mut State| s.rerun_cached_failed_policies(&target))
+        .build(k)
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .key(key);
+    absorb_if_disabled(button, busy)
+}
+
+/// A disabled icon button is not hit-tested, so its press would fall through to the row and open
+/// the pull request instead. Absorb that press while keeping the control's disabled semantics.
+fn absorb_if_disabled(button: El, disabled: bool) -> El {
+    if disabled {
         button.on_press(|_: &mut State| {})
     } else {
         button
-    };
-    button.key(key)
+    }
 }
 
 fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
