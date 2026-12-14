@@ -3311,6 +3311,32 @@ mod tests {
         runtime.frame(1.0 / 60.0);
     }
 
+    /// The diff composer's current target, if a draft is open.
+    fn diff_composer_target(runtime: &Runtime<State>) -> Option<crate::comments::ThreadTarget> {
+        runtime
+            .state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .map(|composer| composer.target.clone())
+    }
+
+    /// The composer's one-line scope label, e.g. `Lines 3–5 · Program.cs`.
+    fn diff_composer_scope(runtime: &Runtime<State>) -> Option<String> {
+        runtime
+            .state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.composer.as_ref())
+            .map(|composer| composer.scope_label())
+    }
+
+    /// Shift-click the centre of a keyed row without first clicking elsewhere.
+    fn shift_click_key(runtime: &mut Runtime<State>, key: &str) {
+        let rect = keyed_rect(runtime, key);
+        shift_click_at(runtime, (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0));
+    }
+
     /// Open the diff file-header View menu if it is closed. Menu items only mount while open.
     fn open_diff_view_menu(runtime: &mut Runtime<State>) {
         if !runtime
@@ -17796,9 +17822,13 @@ mod tests {
             .presented("diff-whole-file-text")
             .expect("whole-file text box")
             .0;
-        runtime.pointer_down(rect[0] + 60.0, rect[1] + 10.0);
-        runtime.pointer_up(rect[0] + 60.0, rect[1] + 10.0);
+        runtime.pointer_down(rect[0] + 140.0, rect[1] + 10.0);
+        runtime.pointer_up(rect[0] + 140.0, rect[1] + 10.0);
         runtime.frame(1.0 / 60.0);
+        assert!(
+            diff_composer_target(&runtime).is_none(),
+            "clicking code text never opens a line comment"
+        );
         runtime.key(command_key('a'));
         runtime.frame(1.0 / 60.0);
         assert!(
@@ -17994,6 +18024,10 @@ mod tests {
             runtime.use_clipboard(&clipboard);
             runtime.update(|_, tx| tx.select_text("diff-whole-file-code-right-86", 0..5));
             runtime.frame(1.0 / 60.0);
+            assert!(
+                diff_composer_target(&runtime).is_none(),
+                "{size:?} selecting split whole-file code never opens a comment"
+            );
             runtime.update(|_, tx| tx.select_all_text("diff-whole-file-split-lines"));
             runtime.frame(1.0 / 60.0);
             press(&mut runtime, command_key('c'));
@@ -18252,6 +18286,295 @@ mod tests {
             .0;
         assert!(line_86[1] < line_87[1], "marks follow file order");
         assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn diff_viewer_whole_file_unified_line_comments_open_and_extend() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for wrap in [true, false] {
+                let mut runtime = render_sized(fixtures::diff_viewer_file, size);
+                runtime.state.backend = None;
+                runtime.update(|s, _| {
+                    if let Some(view) = s.diff_view.as_mut() {
+                        view.wrap = Some(wrap);
+                    }
+                });
+                runtime.frame(1.0 / 60.0);
+
+                assert!(
+                    runtime.find("diff-whole-file-line-right-3").is_some(),
+                    "{size:?} wrap {wrap}: whole-file unified keeps a comment gutter"
+                );
+                assert!(
+                    runtime.find("diff-whole-file-comment-right-3").is_some(),
+                    "{size:?} wrap {wrap}: the gutter shows the comment affordance"
+                );
+
+                click(&mut runtime, "diff-whole-file-line-right-3");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 3,
+                        end_line: 3,
+                    }),
+                    "{size:?} wrap {wrap}: a gutter click opens the Source line draft"
+                );
+                assert_eq!(
+                    diff_composer_scope(&runtime).as_deref(),
+                    Some("Line 3 · Program.cs"),
+                    "{size:?} wrap {wrap}"
+                );
+                assert!(
+                    runtime.find("diff-comment-composer").is_some(),
+                    "{size:?} wrap {wrap}: the composer renders under the line"
+                );
+
+                shift_click_key(&mut runtime, "diff-whole-file-line-right-5");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 3,
+                        end_line: 5,
+                    }),
+                    "{size:?} wrap {wrap}: Shift-click extends the same side"
+                );
+                assert_eq!(
+                    diff_composer_scope(&runtime).as_deref(),
+                    Some("Lines 3–5 · Program.cs"),
+                    "{size:?} wrap {wrap}: the composer names the multi-row range"
+                );
+                let covered = element_info(&runtime, "diff-whole-file-line-right-5").fill;
+                let outside = element_info(&runtime, "diff-whole-file-line-right-8").fill;
+                assert!(
+                    covered != outside,
+                    "{size:?} wrap {wrap}: every covered row carries the draft tint; fills 5={covered:?} 8={outside:?}"
+                );
+                if wrap {
+                    assert!(
+                        covered.a > 0.0 && outside.a == 0.0,
+                        "{size:?} wrap {wrap}: the draft tint covers only the range; fills 5={covered:?} 8={outside:?}"
+                    );
+                }
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}: rendering and selecting never post or fetch"
+                );
+
+                // A different side starts a fresh single-line draft, not a range across sides.
+                click(&mut runtime, "diff-side-base");
+                click(&mut runtime, "diff-whole-file-line-left-4");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Left,
+                        line: 4,
+                        end_line: 4,
+                    }),
+                    "{size:?} wrap {wrap}: Base gets its own line draft"
+                );
+                assert_eq!(
+                    diff_composer_scope(&runtime).as_deref(),
+                    Some("Old line 4 · Program.cs"),
+                    "{size:?} wrap {wrap}"
+                );
+
+                click(&mut runtime, "diff-side-source");
+                click(&mut runtime, "diff-whole-file-line-right-7");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 7,
+                        end_line: 7,
+                    }),
+                    "{size:?} wrap {wrap}: switching back to Source starts a fresh draft"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_viewer_whole_file_split_comments_stay_in_their_pane() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for wrap in [true, false] {
+                let mut runtime = render_sized(fixtures::diff_viewer_file, size);
+                runtime.state.backend = None;
+                runtime.update(|s, _| {
+                    if let Some(view) = s.diff_view.as_mut() {
+                        view.diff_layout = state::DiffLayout::SideBySide;
+                        view.wrap = Some(wrap);
+                    }
+                });
+                runtime.frame(1.0 / 60.0);
+
+                assert!(
+                    runtime.find("diff-whole-file-line-left-4").is_some()
+                        && runtime.find("diff-whole-file-line-right-7").is_some(),
+                    "{size:?} wrap {wrap}: both split panes expose their own comment gutter; keys={:?}",
+                    runtime
+                        .elements()
+                        .into_iter()
+                        .filter_map(|element| element.key)
+                        .filter(|key| key.starts_with("diff-whole-file-line-"))
+                        .collect::<Vec<_>>()
+                );
+                let base_label = keyed_rect(&runtime, "diff-whole-file-split-base-label");
+                let source_label = keyed_rect(&runtime, "diff-whole-file-split-source-label");
+
+                click(&mut runtime, "diff-whole-file-line-left-4");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Left,
+                        line: 4,
+                        end_line: 4,
+                    }),
+                    "{size:?} wrap {wrap}: the Base pane comments on the Base side"
+                );
+                let composer = keyed_rect(&runtime, "diff-comment-composer");
+                assert!(
+                    composer[0] >= base_label[0] - 1.0
+                        && composer[0] + composer[2] <= base_label[0] + base_label[2] + 1.0,
+                    "{size:?} wrap {wrap}: the Base composer stays in its column: {composer:?} in {base_label:?}"
+                );
+
+                shift_click_key(&mut runtime, "diff-whole-file-line-left-5");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Left,
+                        line: 4,
+                        end_line: 5,
+                    }),
+                    "{size:?} wrap {wrap}: Shift-click extends inside the Base pane"
+                );
+
+                // Crossing into the other pane starts a fresh Source draft.
+                shift_click_key(&mut runtime, "diff-whole-file-line-right-7");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 7,
+                        end_line: 7,
+                    }),
+                    "{size:?} wrap {wrap}: crossing panes never extends across sides"
+                );
+                let composer = keyed_rect(&runtime, "diff-comment-composer");
+                assert!(
+                    composer[0] >= source_label[0] - 1.0
+                        && composer[0] + composer[2] <= source_label[0] + source_label[2] + 1.0,
+                    "{size:?} wrap {wrap}: the Source composer stays in its column: {composer:?} in {source_label:?}"
+                );
+
+                shift_click_key(&mut runtime, "diff-whole-file-line-right-8");
+                assert_eq!(
+                    diff_composer_target(&runtime),
+                    Some(crate::comments::ThreadTarget::Line {
+                        path: "src/Catalog.Api/Program.cs".into(),
+                        side: crate::comments::CommentSide::Right,
+                        line: 7,
+                        end_line: 8,
+                    }),
+                    "{size:?} wrap {wrap}: Shift-click extends inside the Source pane"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} wrap {wrap}: split selection never posts or fetches"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_viewer_whole_file_comments_hidden_removes_affordance_and_composer() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_file, size);
+            runtime.state.backend = None;
+            click(&mut runtime, "diff-whole-file-line-right-3");
+            assert!(runtime.find("diff-comment-composer").is_some(), "{size:?}");
+
+            click(&mut runtime, "diff-comments-toggle");
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.comments_hidden),
+                "{size:?}: the toggle hides comments"
+            );
+            assert!(
+                runtime.find("diff-comment-composer").is_none(),
+                "{size:?}: a hidden surface renders no composer"
+            );
+            assert!(
+                runtime.find("diff-whole-file-line-right-3").is_none()
+                    && runtime.find("diff-whole-file-comment-right-3").is_none(),
+                "{size:?}: hidden comments leave no gutter affordance"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?}: toggling comments never posts or fetches"
+            );
+
+            click(&mut runtime, "diff-comments-toggle");
+            assert!(
+                runtime.find("diff-comment-composer").is_some(),
+                "{size:?}: showing comments restores the open draft"
+            );
+            runtime.update(|s, _| {
+                s.cancel_diff_comment();
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("diff-comment-composer").is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_viewer_whole_file_comment_affordance_holds_in_both_themes() {
+        for theme in [state::ThemeChoice::Light, state::ThemeChoice::Dark] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::diff_viewer_file, size, theme);
+                runtime.state.backend = None;
+                for key in [
+                    "diff-whole-file-comment-right-3",
+                    "diff-whole-file-line-right-3",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= 0.0
+                            && rect[1] >= 0.0
+                            && rect[0] + rect[2] <= size.0 + 1.0
+                            && rect[1] + rect[3] <= size.1 + 1.0,
+                        "{theme:?} {size:?}: {key} stays inside the window: {rect:?}"
+                    );
+                }
+                click(&mut runtime, "diff-whole-file-line-right-3");
+                assert_eq!(
+                    diff_composer_scope(&runtime).as_deref(),
+                    Some("Line 3 · Program.cs"),
+                    "{theme:?} {size:?}: the affordance works in either theme"
+                );
+                assert!(
+                    text_fit_problems(&runtime).is_empty(),
+                    "{theme:?} {size:?}: the whole-file comment UI clips no text: {:?}",
+                    text_fit_problems(&runtime)
+                );
+            }
+        }
     }
 
     #[test]

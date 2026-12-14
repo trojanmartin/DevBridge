@@ -2690,13 +2690,15 @@ fn whole_file_unified_body(
         FileSide::Base => CommentSide::Left,
     };
     let mut threads_by_line: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
+    let mut thread_ranges: Vec<(u32, u32)> = Vec::new();
     let mut inline_total = 0usize;
     if !view.comments_hidden {
         for thread in view.visible_file_threads(path) {
-            if let Some((thread_side, start, _)) = thread.anchor_range()
+            if let Some((thread_side, start, end)) = thread.anchor_range()
                 && thread_side == comment_side
             {
                 threads_by_line.entry(start).or_default().push(thread);
+                thread_ranges.push((start, end.max(start)));
                 inline_total += 1;
             }
         }
@@ -2861,22 +2863,32 @@ fn whole_file_unified_body(
                 let mut shown_threads = 0usize;
                 let mut show_all_added = false;
                 let mut annotation = |line_no: u32| -> Option<El> {
-                    let threads = threads_by_line.get(&line_no)?;
                     let mut block = col()
                         .w_full()
                         .gap(4.0)
                         .py(2.0)
                         .key(format!("diff-whole-file-inline-row-{line_no}"));
-                    for thread in threads {
-                        if shown_threads < cap {
-                            block = block.child(inline_thread_card(k, view, thread, compact));
-                            shown_threads += 1;
-                        } else if !show_all_added {
-                            block = block.child(inline_show_all(k, inline_total - shown_threads));
-                            show_all_added = true;
-                        }
+                    let mut has_content = false;
+                    if !view.comments_hidden
+                        && let Some(composer) = new_line_composer(view, path, comment_side, line_no)
+                    {
+                        block = block.child(inline_composer_block(k, composer, compact));
+                        has_content = true;
                     }
-                    Some(block)
+                    if let Some(threads) = threads_by_line.get(&line_no) {
+                        for thread in threads {
+                            if shown_threads < cap {
+                                block = block.child(inline_thread_card(k, view, thread, compact));
+                                shown_threads += 1;
+                            } else if !show_all_added {
+                                block =
+                                    block.child(inline_show_all(k, inline_total - shown_threads));
+                                show_all_added = true;
+                            }
+                        }
+                        has_content = true;
+                    }
+                    has_content.then_some(block)
                 };
                 let find = SourceFind {
                     hits: &find_lines,
@@ -2891,6 +2903,13 @@ fn whole_file_unified_body(
                         .flatten(),
                     content: preview_content_width(file_text),
                     highlights: whole_file_intraline(k, view.file.as_deref(), side),
+                    comments: Some(SourceCommentRows::new(
+                        comment_side,
+                        thread_ranges.iter().copied(),
+                        view.draft_line_range(),
+                        view.selected_line.map(|line| (line.side, line.line)),
+                        !view.comments_hidden,
+                    )),
                 };
                 let (lines, truncated) = source_text_lines_with_layout(
                     k,
@@ -3005,12 +3024,14 @@ impl<'a> WholeFileSideState<'a> {
     }
 }
 
-/// One column of the split whole file: cached state, changed-line cursor and its own line threads.
+/// One column of the split whole file: cached state, changed-line cursor, its own line threads and
+/// the gutter state that paints the draft range and thread counts.
 struct WholeFileSplitSide<'a> {
     side: FileSide,
     marks: Option<WholeFileMarks<'a>>,
     threads: BTreeMap<u32, Vec<&'a PrThread>>,
     threads_total: usize,
+    comments: SourceCommentRows,
     state: WholeFileSideState<'a>,
 }
 
@@ -3062,22 +3083,32 @@ fn whole_file_split_side<'a>(
 ) -> WholeFileSplitSide<'a> {
     let comment_side = whole_file_comment_side(side);
     let mut threads: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
+    let mut thread_ranges: Vec<(u32, u32)> = Vec::new();
     let mut threads_total = 0usize;
     if !view.comments_hidden {
         for thread in view.visible_file_threads(path) {
-            if let Some((thread_side, start, _)) = thread.anchor_range()
+            if let Some((thread_side, start, end)) = thread.anchor_range()
                 && thread_side == comment_side
             {
                 threads.entry(start).or_default().push(thread);
+                thread_ranges.push((start, end.max(start)));
                 threads_total += 1;
             }
         }
     }
+    let comments = SourceCommentRows::new(
+        comment_side,
+        thread_ranges,
+        view.draft_line_range(),
+        view.selected_line.map(|line| (line.side, line.line)),
+        !view.comments_hidden,
+    );
     WholeFileSplitSide {
         side,
         marks: whole_file_marks_for(view, change, side),
         threads,
         threads_total,
+        comments,
         state: whole_file_side_state(view, change, side),
     }
 }
@@ -3345,6 +3376,7 @@ fn whole_file_split_column(
                 column.marks.as_ref(),
                 &column.threads,
                 column.threads_total,
+                &column.comments,
                 &format!("{key_prefix}changed-"),
                 &format!("{key_prefix}inline-row-"),
                 find_lines,
@@ -3760,6 +3792,22 @@ fn whole_file_split_lines(
             .and_then(|line| source_find.get(&(line as usize - 1)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let left_composer = (!view.comments_hidden)
+            .then(|| {
+                left.and_then(|line| {
+                    new_line_composer(view, path, whole_file_comment_side(FileSide::Base), line)
+                })
+            })
+            .flatten()
+            .map(|composer| inline_composer_block(k, composer, compact));
+        let right_composer = (!view.comments_hidden)
+            .then(|| {
+                right.and_then(|line| {
+                    new_line_composer(view, path, whole_file_comment_side(FileSide::Source), line)
+                })
+            })
+            .flatten()
+            .map(|composer| inline_composer_block(k, composer, compact));
         let mut row = row()
             .key(format!("diff-whole-file-split-row-{index}"))
             .items_start()
@@ -3770,6 +3818,8 @@ fn whole_file_split_lines(
                 left,
                 left_mark,
                 left_annotation,
+                left_composer,
+                &base.comments,
                 left_hits,
                 view.find.active,
                 wrap,
@@ -3784,6 +3834,8 @@ fn whole_file_split_lines(
                 right,
                 right_mark,
                 right_annotation,
+                right_composer,
+                &source.comments,
                 right_hits,
                 view.find.active,
                 wrap,
@@ -3838,6 +3890,8 @@ fn whole_file_split_cell(
     line_no: Option<u32>,
     mark: Option<SourceLineMark>,
     annotation: Option<El>,
+    composer: Option<El>,
+    comments: &SourceCommentRows,
     find_hits: &[FindHit],
     active: Option<FindAnchor>,
     wrap: bool,
@@ -3862,11 +3916,14 @@ fn whole_file_split_cell(
         Some(SourceLineMark::Removed) => ("−", k.c.danger.fg),
         None => ("", k.c.text_faint),
     };
-    let row_fill = if mark.is_some() {
+    let mut row_fill = if mark.is_some() {
         color.alpha(0.09)
     } else {
         Color::TRANSPARENT
     };
+    if let Some(fill) = comments.line_fill(k, line_no) {
+        row_fill = fill;
+    }
     let mut gutter = row()
         .min_h(18.0)
         .items_start()
@@ -3878,9 +3935,12 @@ fn whole_file_split_cell(
                 .pr(6.0),
         )
         .child(text(glyph).font(k.ty.mono).color(color).w(12.0));
+    gutter = comments.augment_gutter(k, gutter, line_no);
     if pane.is_some() {
-        // Each unwrapped pane scrolls horizontally under its own fixed gutter.
-        gutter = gutter
+        // Each unwrapped pane scrolls horizontally under its own fixed gutter. The wrapper keeps
+        // the stable `diff-whole-file-gutter-*` test key without hiding the line-comment key on
+        // the inner gutter row.
+        gutter = el()
             .key(format!(
                 "diff-whole-file-gutter-{}-{line_no}",
                 match side {
@@ -3889,7 +3949,10 @@ fn whole_file_split_cell(
                 }
             ))
             .fill(opaque_over(k.c.bg_base, row_fill))
-            .sticky_left(0.0);
+            .sticky_left(0.0)
+            .child(gutter);
+    } else if row_fill.a > 0.0 {
+        gutter = gutter.fill(row_fill);
     }
     let mut line_row = row()
         .w_full()
@@ -3897,8 +3960,11 @@ fn whole_file_split_cell(
         .items_start()
         .px(4.0)
         .child(gutter);
+    if row_fill.a > 0.0 {
+        line_row = line_row.fill(row_fill);
+    }
     if mark.is_some() {
-        line_row = line_row.fill(row_fill).key(format!(
+        line_row = line_row.key(format!(
             "diff-whole-file-split-{}-changed-{line_no}",
             side.action_key()
         ));
@@ -3935,6 +4001,9 @@ fn whole_file_split_cell(
             }
         });
     cell = cell.child(line_row.child(code));
+    if let Some(composer) = composer {
+        cell = cell.child(composer);
+    }
     if let Some(extra) = annotation {
         cell = cell.child(extra);
     }
@@ -4020,6 +4089,26 @@ fn whole_file_split_panes(
             .and_then(|line| source_find.get(&(line as usize - 1)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let left_composer = (!view.comments_hidden)
+            .then(|| {
+                left.and_then(|line| {
+                    new_line_composer(view, path, whole_file_comment_side(FileSide::Base), line)
+                })
+            })
+            .flatten()
+            .map(|composer| {
+                constrain_pane_width(inline_composer_block(k, composer, compact), pane)
+            });
+        let right_composer = (!view.comments_hidden)
+            .then(|| {
+                right.and_then(|line| {
+                    new_line_composer(view, path, whole_file_comment_side(FileSide::Source), line)
+                })
+            })
+            .flatten()
+            .map(|composer| {
+                constrain_pane_width(inline_composer_block(k, composer, compact), pane)
+            });
         let left_key = format!("diff-whole-file-split-unit-{index}-base");
         let right_key = format!("diff-whole-file-split-unit-{index}-source");
         let left_height = pane_unit_height(&left_key);
@@ -4032,6 +4121,8 @@ fn whole_file_split_panes(
                 left,
                 left_mark,
                 left_annotation,
+                left_composer,
+                &base.comments,
                 left_hits,
                 view.find.active,
                 false,
@@ -4048,6 +4139,8 @@ fn whole_file_split_panes(
                 right,
                 right_mark,
                 right_annotation,
+                right_composer,
+                &source.comments,
                 right_hits,
                 view.find.active,
                 false,
@@ -4135,6 +4228,7 @@ fn whole_file_text_lines(
     marks: Option<&WholeFileMarks<'_>>,
     threads: &BTreeMap<u32, Vec<&PrThread>>,
     threads_total: usize,
+    comments: &SourceCommentRows,
     key_prefix: &str,
     inline_key_prefix: &str,
     find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
@@ -4145,25 +4239,35 @@ fn whole_file_text_lines(
     } else {
         INLINE_THREAD_CAP
     };
+    let comment_side = whole_file_comment_side(side);
     let mut shown_threads = 0usize;
     let mut show_all_added = false;
     let mut annotation = |line_no: u32| -> Option<El> {
-        let threads = threads.get(&line_no)?;
         let mut block = col()
             .w_full()
             .gap(4.0)
             .py(2.0)
             .key(format!("{inline_key_prefix}{line_no}"));
-        for thread in threads {
-            if shown_threads < cap {
-                block = block.child(inline_thread_card(k, view, thread, compact));
-                shown_threads += 1;
-            } else if !show_all_added {
-                block = block.child(inline_show_all(k, threads_total - shown_threads));
-                show_all_added = true;
-            }
+        let mut has_content = false;
+        if !view.comments_hidden
+            && let Some(composer) = new_line_composer(view, path, comment_side, line_no)
+        {
+            block = block.child(inline_composer_block(k, composer, compact));
+            has_content = true;
         }
-        Some(block)
+        if let Some(threads) = threads.get(&line_no) {
+            for thread in threads {
+                if shown_threads < cap {
+                    block = block.child(inline_thread_card(k, view, thread, compact));
+                    shown_threads += 1;
+                } else if !show_all_added {
+                    block = block.child(inline_show_all(k, threads_total - shown_threads));
+                    show_all_added = true;
+                }
+            }
+            has_content = true;
+        }
+        has_content.then_some(block)
     };
     let find = SourceFind {
         hits: find_lines,
@@ -4178,6 +4282,7 @@ fn whole_file_text_lines(
         viewport: None,
         content: preview_content_width(file_text),
         highlights: whole_file_intraline(k, view.file.as_deref(), side),
+        comments: Some(comments.clone()),
     };
     source_text_lines_with_layout(
         k,
@@ -5064,7 +5169,9 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         );
-    } else {
+    } else if !compact {
+        // The compact diff composer sits in a half-width split pane; the keyboard hint would
+        // clip the Cancel action instead of fitting beside it.
         actions = actions.child(text("⌘↵ to post").font(k.ty.small).color(k.c.text_faint));
     }
     body.child(actions)

@@ -9,6 +9,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Spinner};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::comments::CommentSide;
 use crate::find::{FindAnchor, FindHit};
 use crate::icons;
 use crate::model::{PipelineRun, Project, PullRequest, external_web_url};
@@ -1044,6 +1045,152 @@ pub fn source_text_lines_with_annotations(
     )
 }
 
+/// The line-comment gutter shared by the diff's whole-file rows. The viewer supplies one side, the
+/// visible thread ranges, the open draft range and the selected line; the rows paint the same range
+/// tint, thread indicator and Shift-click affordance as the normal diff. Shift-click is the
+/// multi-row gesture because the code column owns drag text selection: dragging a code row has to
+/// keep selecting source, so the gutter never claims a drag of its own.
+#[derive(Clone, Debug)]
+pub struct SourceCommentRows {
+    side: CommentSide,
+    counts: HashMap<u32, usize>,
+    range: Option<(u32, u32)>,
+    selected: Option<u32>,
+    enabled: bool,
+}
+
+impl SourceCommentRows {
+    /// A thread range can name line numbers far outside the bounded preview; counting only the
+    /// first rows keeps one malformed anchor from costing per-frame work.
+    const RANGE_CAP: u32 = 2_000;
+    const INDICATOR_WIDTH: f32 = 20.0;
+
+    /// Build the gutter state for one whole-file side. Ranges are `(start, end)` line numbers of
+    /// threads on this side, and `range`/`selected` are filtered to `side` so the other side's
+    /// draft never tints these rows.
+    pub fn new(
+        side: CommentSide,
+        ranges: impl IntoIterator<Item = (u32, u32)>,
+        range: Option<(CommentSide, u32, u32)>,
+        selected: Option<(CommentSide, u32)>,
+        enabled: bool,
+    ) -> SourceCommentRows {
+        let mut counts = HashMap::new();
+        for (start, end) in ranges {
+            let end = end.max(start).min(start.saturating_add(Self::RANGE_CAP));
+            for line in start..=end {
+                *counts.entry(line).or_insert(0) += 1;
+            }
+        }
+        SourceCommentRows {
+            side,
+            counts,
+            range: range
+                .filter(|(range_side, _, _)| *range_side == side)
+                .map(|(_, start, end)| (start, end)),
+            selected: selected
+                .filter(|(selected_side, _)| *selected_side == side)
+                .map(|(_, line)| line),
+            enabled,
+        }
+    }
+
+    fn side_name(&self) -> &'static str {
+        match self.side {
+            CommentSide::Left => "left",
+            CommentSide::Right => "right",
+        }
+    }
+
+    /// The draft tint for one row: the active selected line is stronger than the rest of the range.
+    /// `None` leaves a changed-line tint or the plain row background in place.
+    pub(crate) fn line_fill(&self, k: &Kit, line: u32) -> Option<Color> {
+        if !self.enabled {
+            return None;
+        }
+        if self.selected == Some(line) {
+            return Some(k.c.bg_accent.alpha(0.16));
+        }
+        self.range
+            .is_some_and(|(start, end)| start <= line && line <= end)
+            .then(|| k.c.bg_accent.alpha(0.09))
+    }
+
+    /// The trailing gutter slot. With comments visible it is the comment affordance (plus a count
+    /// for existing threads); hidden comments keep the slot so toggling never shifts the code.
+    fn indicator(&self, k: &Kit, line: u32) -> El {
+        if !self.enabled {
+            return el().w(Self::INDICATOR_WIDTH);
+        }
+        let count = self.counts.get(&line).copied().unwrap_or(0);
+        if count > 0 {
+            return row()
+                .w(Self::INDICATOR_WIDTH)
+                .gap(2.0)
+                .center_y()
+                .child(icon_el(&icons::COMMENT, 11.0, k.c.icon_accent))
+                .child(if count > 1 {
+                    text(count.to_string())
+                        .font(k.ty.small)
+                        .color(k.c.icon_accent)
+                } else {
+                    el()
+                });
+        }
+        el().w(Self::INDICATOR_WIDTH)
+            .center_y()
+            .child(icon_el(
+                &icons::COMMENT,
+                11.0,
+                if self.selected == Some(line) {
+                    k.c.icon_accent.alpha(0.8)
+                } else {
+                    k.c.icon_faint.alpha(0.55)
+                },
+            ))
+            .key(format!(
+                "diff-whole-file-comment-{}-{line}",
+                self.side_name()
+            ))
+            .help(format!("Comment on line {line}"))
+    }
+
+    /// Make one rendered gutter the line-comment target. Plain press starts a single-line draft;
+    /// Shift-click extends the open draft on this file and side. `extend_diff_line_comment` starts
+    /// a fresh draft when the open one belongs to another side or file, so crossing panes never
+    /// silently grows a range. Nothing here posts or fetches.
+    fn decorate_gutter(&self, k: &Kit, gutter: El, line: u32) -> El {
+        if !self.enabled {
+            return gutter;
+        }
+        let side = self.side;
+        k.interactive(gutter)
+            .key(format!("diff-whole-file-line-{}-{line}", self.side_name()))
+            .help(format!(
+                "Comment on line {line} · Shift-click another line to extend"
+            ))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if let Some(view) = s.diff_view.as_mut()
+                    && view.split_copy_side != Some(side)
+                {
+                    view.split_copy_side = Some(side);
+                }
+                if tx.mods().shift {
+                    s.extend_diff_line_comment(side, line);
+                    return;
+                }
+                s.start_diff_line_comment(side, line);
+            })
+    }
+
+    /// Add this side's comment slot and gesture to a gutter the caller already built. The
+    /// whole-file split composes its own line numbers and markers, so it reuses this instead of
+    /// rebuilding the shared row loop.
+    pub fn augment_gutter(&self, k: &Kit, gutter: El, line: u32) -> El {
+        self.decorate_gutter(k, gutter.child(self.indicator(k, line)), line)
+    }
+}
+
 /// How shared source rows lay out. The repository explorer and source previews wrap; the diff
 /// viewer's whole-file mode follows its per-view Wrap toggle and lays unwrapped lines out at their
 /// natural width inside a horizontal scroll viewport.
@@ -1057,6 +1204,9 @@ pub struct SourceRowLayout {
     /// Paint-only word highlights by 1-based line number, for the whole-file view's paired
     /// changed lines. Find hits are painted after these, so a match always wins.
     pub highlights: Option<Rc<HashMap<u32, Vec<TextHighlight>>>>,
+    /// Line-comment gutter for the diff's whole-file view. `None` keeps the repository explorer's
+    /// read-only rows exactly as they were.
+    pub comments: Option<SourceCommentRows>,
 }
 
 impl Default for SourceRowLayout {
@@ -1066,6 +1216,7 @@ impl Default for SourceRowLayout {
             viewport: None,
             content: 0.0,
             highlights: None,
+            comments: None,
         }
     }
 }
@@ -1137,6 +1288,7 @@ pub fn source_text_lines_with_layout(
         );
         let mut row_fill = Color::TRANSPARENT;
         let mut gutter_glyph = None;
+        let mut marked = false;
         if show_gutter {
             let mark = mark(line_no);
             let (glyph, color) = match mark {
@@ -1144,18 +1296,34 @@ pub fn source_text_lines_with_layout(
                 Some(SourceLineMark::Removed) => ("−", k.c.danger.fg),
                 None => ("", k.c.text_faint),
             };
-            if mark.is_some() {
+            marked = mark.is_some();
+            if marked {
                 row_fill = color.alpha(0.09);
             }
             gutter_glyph = Some((glyph, color));
         }
+        // The open draft range wins over the changed-line tint, exactly as it does in Diff mode.
+        let comment_fill = layout
+            .comments
+            .as_ref()
+            .and_then(|comments| comments.line_fill(k, line_no));
+        if let Some(fill) = comment_fill {
+            row_fill = fill;
+        }
         if let Some((glyph, color)) = gutter_glyph {
             gutter = gutter.child(text(glyph).font(k.ty.mono).color(color).w(14.0));
+        }
+        if let Some(comments) = &layout.comments {
+            gutter = comments.augment_gutter(k, gutter, line_no);
         }
         if !layout.wrap {
             gutter = gutter
                 .fill(opaque_over(k.c.bg_base, row_fill))
                 .sticky_left(0.0);
+        } else if row_fill.a > 0.0 {
+            // Keep the gutter inside the row's tint; the row already paints it, but the fill makes
+            // the covered range legible and testable without a second per-line key.
+            gutter = gutter.fill(row_fill);
         }
         let mut line_row = row().min_h(18.0).items_start().px(4.0);
         line_row = if layout.wrap {
@@ -1164,9 +1332,10 @@ pub fn source_text_lines_with_layout(
             line_row.w(layout.content)
         };
         if row_fill.a > 0.0 {
-            line_row = line_row
-                .fill(row_fill)
-                .key(format!("{key_prefix}{line_no}"));
+            line_row = line_row.fill(row_fill);
+        }
+        if marked {
+            line_row = line_row.key(format!("{key_prefix}{line_no}"));
         }
         let mut code = rich(display, line_spans)
             .font(k.ty.mono)
