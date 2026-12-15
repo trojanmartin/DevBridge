@@ -43,9 +43,11 @@ pub const MANAGED_MARKER: &str = "// Managed by DevBridge";
 /// Browser Picker's downloads page.
 pub const BROWSER_PICKER_URL: &str = "https://github.com/mortenn/BrowserPicker/releases/latest";
 /// The one Browser Picker rule DevBridge manages. It mirrors the macOS Finicky matcher: only
-/// Azure DevOps pull request, pipeline-run and repository URLs, never a `?devbridge=web` link.
+/// Azure DevOps pull request, pipeline-run and repository URLs, or Microsoft SafeLinks/Teams
+/// wrappers whose `url` parameter targets Azure DevOps, never a `?devbridge=web` direct link.
+/// DevBridge's deep-link parser unwraps the SafeLinks URL after Browser Picker hands it over.
 /// Every other URL goes to the fallback browser.
-pub const BROWSER_PICKER_RULE: &str = r"(?i)^https?://(?:dev\.azure\.com|[^/]+\.visualstudio\.com)/(?!.*[?&]devbridge=web(?:[&#]|$))(?:(?:.*?/)?_git/[^/]+/pullrequest/\d+/?(?:[?#].*)?|(?:.*?/)?_build(?:/results)?/?\?[^#]*\bbuildId=[^&#]*(?:[&#].*)?|(?:.*?/)?_git/[^/]+/?(?:[?#].*)?)$";
+pub const BROWSER_PICKER_RULE: &str = r"(?i)^https?://(?:(?:dev\.azure\.com|[^/]+\.visualstudio\.com)/(?!.*[?&]devbridge=web(?:[&#]|$))(?:(?:.*?/)?_git/[^/]+/pullrequest/\d+/?(?:[?#].*)?|(?:.*?/)?_build(?:/results)?/?\?[^#]*\bbuildId=[^&#]*(?:[&#].*)?|(?:.*?/)?_git/[^/]+/?(?:[?#].*)?)|(?:teams\.public\.onecdn\.static\.microsoft|statics\.teams\.cdn\.office\.net|[^/]+\.safelinks\.protection\.outlook\.com)(?:/[^?#]*)?\?(?:[^#]*&)?url=[^&#]*(?:dev\.azure\.com|visualstudio\.com)[^&#]*(?:[&#].*)?)$";
 /// The public release API used to locate and verify the self-contained portable build.
 #[cfg(windows)]
 const BROWSER_PICKER_RELEASE_API: &str =
@@ -2173,6 +2175,8 @@ mod tests {
         let shapes = BROWSER_PICKER_RULE.replace("(?!.*[?&]devbridge=web(?:[&#]|$))", "");
         let rule = regex::Regex::new(&shapes).expect("valid Browser Picker regex");
         assert!(BROWSER_PICKER_RULE.contains("devbridge=web"));
+        assert!(BROWSER_PICKER_RULE.contains("teams\\.public\\.onecdn\\.static\\.microsoft"));
+        assert!(BROWSER_PICKER_RULE.contains("safelinks\\.protection\\.outlook\\.com"));
         for url in [
             "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915",
             "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915/?_a=files#top",
@@ -2187,6 +2191,10 @@ mod tests {
             "https://dev.azure.com/_build/results?buildId=1",
             "https://contoso.visualstudio.com/Platform/_git/Catalog/pullrequest/42",
             "https://contoso.visualstudio.com/DefaultCollection/Platform/_git/Catalog/pullrequest/42",
+            "https://teams.public.onecdn.static.microsoft/evergreen-assets/safelinks/2/atp-safelinks.html?locale=en-us&url=https%3A%2F%2Fdev.azure.com%2Fcontoso%2FPlatform%2F_git%2FErp%2Fpullrequest%2F31938&dest=https%3A%2F%2Fteams.microsoft.com%2Fapi%2Fmt",
+            "https://statics.teams.cdn.office.net/evergreen-assets/safelinks/1/atp-safelinks.html?url=https%3A%2F%2Fdev.azure.com%2Fcontoso%2FPlatform%2F_git%2FCatalog",
+            "https://eur03.safelinks.protection.outlook.com/?url=https%3A%2F%2Fdev.azure.com%2Fcontoso%2FPlatform%2F_git%2FCatalog%2Fpullrequest%2F7&data=05%7C02%7C",
+            "https://contoso.safelinks.protection.outlook.com/?url=https%3A%2F%2Fcontoso.visualstudio.com%2FPlatform%2F_git%2FCatalog%2Fpullrequest%2F42&data=x",
         ] {
             assert!(rule.is_match(url), "should match {url}");
         }
@@ -2198,6 +2206,10 @@ mod tests {
             "https://visualstudio.com/Platform/_git/Catalog",
             "https://example.com/_git/repo",
             "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915/extra",
+            "https://teams.public.onecdn.static.microsoft/evergreen-assets/safelinks/2/atp-safelinks.html?url=https%3A%2F%2Fexample.com%2Fnot-ado",
+            "https://teams.public.onecdn.static.microsoft/evergreen-assets/safelinks/2/atp-safelinks.html?locale=en-us",
+            "https://eur03.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2Fnot-ado&data=05",
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting",
         ] {
             assert!(!rule.is_match(url), "should not match {url}");
         }
