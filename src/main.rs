@@ -10514,6 +10514,67 @@ mod tests {
             runtime.state.shared.drain().is_empty(),
             "the default inspector starts no worker work"
         );
+
+        click(&mut runtime, "pipeline-inspector-attention-8842");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(
+            runtime.state.run_view.is_none(),
+            "an attention link previews the run in the inspector rather than opening detail"
+        );
+        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.find("pipeline-open-run").is_some());
+    }
+
+    #[test]
+    fn pipeline_inspector_groups_run_info_actions_pipeline_and_parameters() {
+        let runtime = render(fixtures::pipelines_overview);
+        for key in [
+            "pipeline-inspector-facts",
+            "pipeline-inspector-stages",
+            "pipeline-inspector-actions",
+            "pipeline-inspector-pipeline",
+            "pipeline-inspector-parameters",
+        ] {
+            assert!(runtime.find(key).is_some(), "missing {key}");
+        }
+        for label in ["REQUESTED BY", "DURATION", "QUEUED", "RUN ID"] {
+            assert!(has_text(&runtime, label), "missing inspector fact {label}");
+        }
+        assert!(
+            !has_text(&runtime, "AGE")
+                && !has_text(&runtime, "BUILD")
+                && !has_text(&runtime, "BRANCH"),
+            "inspector facts do not repeat the build number or branch already shown in the header"
+        );
+        assert!(runtime.find("pipeline-open-run").is_some());
+        assert!(runtime.find("pipeline-inspector-rerun").is_some());
+        assert!(runtime.find("pipeline-inspector-open-ado").is_some());
+        assert!(runtime.find("pipeline-run").is_some());
+        assert!(runtime.find("pipeline-inspector-view-pipeline").is_some());
+        assert!(runtime.find("pipeline-inspector-pin").is_some());
+        let actions_y = keyed_rect(&runtime, "pipeline-inspector-actions")[1];
+        let pipeline_y = keyed_rect(&runtime, "pipeline-inspector-pipeline")[1];
+        let parameters_y = keyed_rect(&runtime, "pipeline-inspector-parameters")[1];
+        assert!(
+            actions_y < pipeline_y && pipeline_y < parameters_y,
+            "actions, pipeline and parameters follow the run summary in order"
+        );
+
+        let mut running = render(fixtures::pipelines_overview);
+        let catalog = run_in_list_key(&running.state, "Platform", 8842);
+        click(&mut running, &catalog);
+        assert!(running.find("pipeline-inspector-progress").is_some());
+        assert!(running.find("pipeline-inspector-cancel").is_some());
+
+        let mut compact = render_sized(fixtures::pipelines_overview, (1040.0, 680.0));
+        let catalog = run_in_list_key(&compact.state, "Platform", 8842);
+        click(&mut compact, &catalog);
+        assert!(compact.find("screen-pipeline-inspector").is_some());
+        assert!(compact.find("pipeline-inspector-facts").is_some());
+        assert!(compact.find("pipeline-inspector-actions").is_some());
+        assert!(compact.find("pipeline-open-run").is_some());
     }
 
     #[test]
