@@ -505,6 +505,14 @@ pub fn normalize_pipeline_folder(folder: &str) -> String {
     out
 }
 
+/// One runtime or template parameter recorded on a pipeline run. Values are formatted for
+/// display from Azure DevOps' JSON parameter payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunParameter {
+    pub name: String,
+    pub value: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PipelineRun {
     pub org_url: String,
@@ -523,6 +531,10 @@ pub struct PipelineRun {
     pub requested_by: String,
     pub repo: String,
     pub web_url: String,
+    /// Runtime and template parameters used for this run. Defaults keep older cached snapshots
+    /// and queued responses readable.
+    #[serde(default)]
+    pub parameters: Vec<RunParameter>,
 }
 
 impl PipelineRun {

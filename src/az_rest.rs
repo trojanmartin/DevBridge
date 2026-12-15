@@ -37,9 +37,9 @@ use crate::explorer::{
 };
 use crate::model::{
     IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun, Policy, PrAutoComplete,
-    Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord,
-    encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url, repo_web_url,
-    run_web_url, sort_tags_newest_first, strip_ref,
+    Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, RunParameter, Snapshot,
+    TimelineRecord, encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url,
+    repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
 };
 
 /// Azure DevOps' well-known resource id, used when asking the CLI for a token.
@@ -3715,7 +3715,105 @@ fn parse_run_value(item: &Value, org_url: &str, org_name: &str, project: &str) -
             .filter(|name| !name.is_empty())
             .unwrap_or_default(),
         web_url: run_web_url(org_url, project, id),
+        parameters: parse_run_parameters(item),
     }
+}
+
+const MAX_RUN_PARAMETERS: usize = 100;
+const MAX_RUN_PARAMETER_VALUE_CHARS: usize = 2_000;
+
+/// Parse the parameters recorded on an Azure DevOps build. `parameters` is normally a JSON string
+/// holding an object, while `templateParameters` is an object of template-expression values.
+/// Explicit runtime parameters win over duplicate template keys.
+fn parse_run_parameters(item: &Value) -> Vec<RunParameter> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(parameters) = item.get("parameters") {
+        append_run_parameters(parameters, &mut out, &mut seen);
+    }
+    if let Some(template) = item.get("templateParameters") {
+        append_run_parameters(template, &mut out, &mut seen);
+    }
+    out
+}
+
+fn append_run_parameters(value: &Value, out: &mut Vec<RunParameter>, seen: &mut HashSet<String>) {
+    if out.len() >= MAX_RUN_PARAMETERS {
+        return;
+    }
+    match value {
+        Value::Null => {}
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(parsed @ Value::Object(_)) => append_run_parameter_map(&parsed, out, seen),
+                Ok(parsed) => push_run_parameter(
+                    "parameters",
+                    &format_run_parameter_value(&parsed),
+                    out,
+                    seen,
+                ),
+                Err(_) => push_run_parameter("parameters", trimmed, out, seen),
+            }
+        }
+        Value::Object(_) => append_run_parameter_map(value, out, seen),
+        other => push_run_parameter("parameters", &format_run_parameter_value(other), out, seen),
+    }
+}
+
+fn append_run_parameter_map(
+    value: &Value,
+    out: &mut Vec<RunParameter>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(map) = value.as_object() else {
+        return;
+    };
+    for (name, raw) in map {
+        if out.len() >= MAX_RUN_PARAMETERS {
+            break;
+        }
+        push_run_parameter(name, &format_run_parameter_value(raw), out, seen);
+    }
+}
+
+fn push_run_parameter(
+    name: &str,
+    value: &str,
+    out: &mut Vec<RunParameter>,
+    seen: &mut HashSet<String>,
+) {
+    if out.len() >= MAX_RUN_PARAMETERS {
+        return;
+    }
+    let name = name.trim();
+    if name.is_empty() || !seen.insert(name.to_string()) {
+        return;
+    }
+    out.push(RunParameter {
+        name: name.to_string(),
+        value: clip_run_parameter_value(value),
+    });
+}
+
+fn format_run_parameter_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "null".into(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn clip_run_parameter_value(value: &str) -> String {
+    if value.chars().count() <= MAX_RUN_PARAMETER_VALUE_CHARS {
+        return value.to_string();
+    }
+    let mut clipped: String = value.chars().take(MAX_RUN_PARAMETER_VALUE_CHARS).collect();
+    clipped.push('…');
+    clipped
 }
 
 fn parse_timeline(value: &Value) -> Vec<TimelineRecord> {
@@ -4675,6 +4773,112 @@ mod tests {
         assert!(!pipelines[0].disabled);
         assert!(pipelines[1].disabled);
         assert_eq!(pipelines[1].folder, "Frontend\\Design");
+    }
+
+    #[test]
+    fn parses_run_parameters_from_json_string_and_template_parameters() {
+        let value = json!({
+            "id": 3120,
+            "parameters": "{\"env\":\"prod\",\"count\":2,\"dryRun\":false,\"nested\":{\"a\":1}}",
+            "templateParameters": { "env": "ignored", "team": "core" }
+        });
+        let run = parse_run_value(
+            &value,
+            "https://dev.azure.com/contoso",
+            "contoso",
+            "Platform",
+        );
+        assert_eq!(
+            run.parameters,
+            vec![
+                RunParameter {
+                    name: "count".into(),
+                    value: "2".into(),
+                },
+                RunParameter {
+                    name: "dryRun".into(),
+                    value: "false".into(),
+                },
+                RunParameter {
+                    name: "env".into(),
+                    value: "prod".into(),
+                },
+                RunParameter {
+                    name: "nested".into(),
+                    value: "{\"a\":1}".into(),
+                },
+                RunParameter {
+                    name: "team".into(),
+                    value: "core".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_missing_empty_or_malformed_run_parameters_safely() {
+        let parse = |item: Value| {
+            parse_run_value(
+                &item,
+                "https://dev.azure.com/contoso",
+                "contoso",
+                "Platform",
+            )
+            .parameters
+        };
+        assert!(parse(json!({})).is_empty());
+        assert!(parse(json!({ "parameters": "", "templateParameters": {} })).is_empty());
+        assert!(parse(json!({ "parameters": "{}" })).is_empty());
+        assert!(parse(json!({ "parameters": null })).is_empty());
+        let raw = parse(json!({ "parameters": "not-json" }));
+        assert_eq!(
+            raw,
+            vec![RunParameter {
+                name: "parameters".into(),
+                value: "not-json".into(),
+            }]
+        );
+        let object = parse(json!({ "parameters": { "configuration": "Release" } }));
+        assert_eq!(
+            object,
+            vec![RunParameter {
+                name: "configuration".into(),
+                value: "Release".into(),
+            }]
+        );
+        let mut legacy = serde_json::to_value(parse_run_value(
+            &json!({ "id": 1, "parameters": { "env": "prod" } }),
+            "https://dev.azure.com/contoso",
+            "contoso",
+            "Platform",
+        ))
+        .expect("run json");
+        legacy
+            .as_object_mut()
+            .expect("run object")
+            .remove("parameters");
+        let legacy: PipelineRun = serde_json::from_value(legacy).expect("legacy run");
+        assert!(legacy.parameters.is_empty());
+    }
+
+    #[test]
+    fn run_parameter_values_are_bounded() {
+        let value = json!({
+            "id": 1,
+            "parameters": { "huge": "x".repeat(MAX_RUN_PARAMETER_VALUE_CHARS + 10) }
+        });
+        let run = parse_run_value(
+            &value,
+            "https://dev.azure.com/contoso",
+            "contoso",
+            "Platform",
+        );
+        assert_eq!(run.parameters.len(), 1);
+        assert_eq!(
+            run.parameters[0].value.chars().count(),
+            MAX_RUN_PARAMETER_VALUE_CHARS + 1
+        );
+        assert!(run.parameters[0].value.ends_with('…'));
     }
 
     #[test]

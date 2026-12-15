@@ -215,17 +215,26 @@ fn meta_strip(k: &Kit, run: &PipelineRun) -> El {
                     .help(label.to_string()),
             )
     };
-    padded_card(k).padding(12.0).gap(0.0).child(
-        row()
-            .w_full()
-            .gap(14.0)
-            .wrap()
-            .child(item("Duration", run.duration()))
-            .child(item("Branch", run.source_branch.clone()))
-            .child(item("Requested by", run.requested_by.clone()))
-            .child(item("Queued", relative_time(&run.queue_time)))
-            .child(item("Run id", run.id.to_string())),
-    )
+    padded_card(k)
+        .padding(12.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .wrap()
+                .child(item("Duration", run.duration()))
+                .child(item("Branch", run.source_branch.clone()))
+                .child(item("Requested by", run.requested_by.clone()))
+                .child(item("Queued", relative_time(&run.queue_time)))
+                .child(item("Run id", run.id.to_string())),
+        )
+        .child(super::pipeline_view::run_parameters_block(
+            k,
+            &run.parameters,
+            "run-parameters",
+            "run-parameter",
+        ))
 }
 
 fn stage_records(detail: &RunDetail) -> Vec<&TimelineRecord> {

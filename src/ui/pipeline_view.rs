@@ -12,8 +12,8 @@ use rune_kit::{
 use super::components::*;
 use crate::icons;
 use crate::model::{
-    Pipeline, PipelineRun, Project, RunDetail, TimelineRecord, normalize_pipeline_folder,
-    relative_time,
+    Pipeline, PipelineRun, Project, RunDetail, RunParameter, TimelineRecord,
+    normalize_pipeline_folder, relative_time,
 };
 use crate::state::{PipelineStatusFilter, State, first_error_line};
 
@@ -1920,6 +1920,13 @@ fn inspector_run(
         .map(relative_time)
         .unwrap_or_else(|| relative_time(&run.queue_time));
     let detail = s.run_detail_for_key(&key);
+    let parameters = if run.parameters.is_empty() {
+        detail
+            .map(|detail| detail.run.parameters.as_slice())
+            .unwrap_or(&[])
+    } else {
+        run.parameters.as_slice()
+    };
     let preview_loading = s
         .pipeline_preview
         .as_ref()
@@ -2017,6 +2024,14 @@ fn inspector_run(
                     .child(detail_meta(k, "Branch", Some(run.source_branch.clone()))),
             ),
     );
+    if !parameters.is_empty() {
+        body = body.child(run_parameters_block(
+            k,
+            parameters,
+            "pipeline-inspector-parameters",
+            "pipeline-inspector-parameter",
+        ));
+    }
     if preview_loading {
         body = body.child(
             row()
@@ -2255,6 +2270,76 @@ fn inspector_run(
     }
     let _ = runs;
     body
+}
+
+/// The parameters recorded on a run, as a labelled key/value list shared by the inspector and
+/// the full run detail. Empty runs still show a quiet "No runtime parameters" line in detail;
+/// callers can omit the block where space is tight.
+pub(super) fn run_parameters_block(
+    k: &Kit,
+    parameters: &[RunParameter],
+    container_key: &str,
+    row_prefix: &str,
+) -> El {
+    let block = col().w_full().gap(4.0).key(container_key).child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(section_label(k, "Parameters"))
+            .child(
+                text(parameters.len().to_string())
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+    );
+    if parameters.is_empty() {
+        return block.child(
+            text("No runtime parameters")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    let mut list = col()
+        .w_full()
+        .gap(4.0)
+        .padding(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted);
+    for (index, parameter) in parameters.iter().enumerate() {
+        let value = if parameter.value.is_empty() {
+            "—".to_string()
+        } else {
+            parameter.value.clone()
+        };
+        list = list.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_start()
+                .key(format!("{row_prefix}-{index}"))
+                .child(
+                    text(parameter.name.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .max_w(140.0)
+                        .truncate()
+                        .help(parameter.name.clone()),
+                )
+                .child(text("=").font(k.ty.mono).color(k.c.text_faint))
+                .child(
+                    text(value.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .help(value),
+                ),
+        );
+    }
+    block.child(list)
 }
 
 fn detail_meta(k: &Kit, label: &str, value: Option<String>) -> El {

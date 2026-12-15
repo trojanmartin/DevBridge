@@ -465,6 +465,27 @@ fn run(
         None
     };
     let finish = duration_min.map(|d| ago(queue_min - 1 - d));
+    let parameters = match (pipeline_id, id) {
+        (102, 3120) => vec![
+            crate::model::RunParameter {
+                name: "deployRegion".into(),
+                value: "westeurope".into(),
+            },
+            crate::model::RunParameter {
+                name: "env".into(),
+                value: "prod".into(),
+            },
+            crate::model::RunParameter {
+                name: "runSmokeTests".into(),
+                value: "true".into(),
+            },
+        ],
+        (101, 8842) => vec![crate::model::RunParameter {
+            name: "buildConfiguration".into(),
+            value: "Release".into(),
+        }],
+        _ => Vec::new(),
+    };
     PipelineRun {
         org_url: org_url.into(),
         org_name: org_name.into(),
@@ -482,6 +503,7 @@ fn run(
         requested_by: requested.into(),
         repo: repo.into(),
         web_url: crate::model::run_web_url(org_url, project, id),
+        parameters,
     }
 }
 

@@ -10482,6 +10482,82 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_inspector_and_run_detail_show_run_parameters() {
+        let overview = render(fixtures::pipelines_overview);
+        assert!(overview.find("pipeline-inspector-parameters").is_some());
+        assert!(text_in_keyed_row(
+            &overview,
+            "deployRegion",
+            "pipeline-inspector-parameter-0"
+        ));
+        assert!(text_in_keyed_row(
+            &overview,
+            "westeurope",
+            "pipeline-inspector-parameter-0"
+        ));
+        assert!(text_in_keyed_row(
+            &overview,
+            "env",
+            "pipeline-inspector-parameter-1"
+        ));
+        assert!(text_in_keyed_row(
+            &overview,
+            "prod",
+            "pipeline-inspector-parameter-1"
+        ));
+        assert!(text_in_keyed_row(
+            &overview,
+            "runSmokeTests",
+            "pipeline-inspector-parameter-2"
+        ));
+        assert!(text_in_keyed_row(
+            &overview,
+            "true",
+            "pipeline-inspector-parameter-2"
+        ));
+        assert!(
+            overview.state.shared.drain().is_empty(),
+            "displaying run parameters starts no worker work"
+        );
+
+        for (size, theme) in [
+            ((1360.0, 860.0), state::ThemeChoice::Dark),
+            ((1040.0, 680.0), state::ThemeChoice::Light),
+        ] {
+            let runtime = render_sized_theme(fixtures::pipelines, size, theme);
+            assert!(runtime.find("run-parameters").is_some(), "{size:?}");
+            assert!(text_in_keyed_row(
+                &runtime,
+                "deployRegion",
+                "run-parameter-0"
+            ));
+            assert!(text_in_keyed_row(&runtime, "westeurope", "run-parameter-0"));
+            assert!(text_in_keyed_row(&runtime, "env", "run-parameter-1"));
+            assert!(text_in_keyed_row(&runtime, "prod", "run-parameter-1"));
+            assert!(
+                text_fit_problems(&runtime).is_empty(),
+                "run parameters clip at {size:?} ({theme:?}): {:?}",
+                text_fit_problems(&runtime)
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+
+        let mut empty = render_sized(fixtures::pipelines, (1360.0, 860.0));
+        empty.update(|state, _| {
+            if let Some(detail) = state
+                .run_view
+                .as_mut()
+                .and_then(|view| view.detail.as_mut())
+            {
+                detail.run.parameters.clear();
+            }
+        });
+        empty.frame(0.0);
+        assert!(empty.find("run-parameters").is_some());
+        assert!(has_text(&empty, "No runtime parameters"));
+    }
+
+    #[test]
     fn pipeline_preview_poll_is_lazy_and_ignores_stale_replies() {
         let mut state = State::init();
         fixtures::pipelines_overview(&mut state);
