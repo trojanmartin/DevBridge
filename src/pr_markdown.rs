@@ -3,7 +3,7 @@
 //! The inbox row and the detail header copy this text to the clipboard. It is built only from
 //! cached [`PullRequest`] state, so rendering or copying never reaches Azure DevOps.
 
-use crate::model::PullRequest;
+use crate::model::{PullRequest, canonical_web_url};
 
 /// Longest description excerpt copied with a pull request.
 const DESCRIPTION_MAX: usize = 2_000;
@@ -28,10 +28,10 @@ pub fn pr_markdown(pr: &PullRequest) -> String {
     ));
     lines.push(String::new());
     lines.push(state_line(pr));
-    let link = pr.web_url.trim();
+    let link = canonical_web_url(&pr.web_url);
     if !link.is_empty() {
         lines.push(String::new());
-        lines.push(link.to_string());
+        lines.push(link);
     }
     let description = description_excerpt(&pr.description);
     if !description.is_empty() {
@@ -68,9 +68,9 @@ pub fn pr_markdown_html(pr: &PullRequest) -> String {
         "<p><strong>Status:</strong> {}</p>",
         escape_html(status)
     ));
-    let link = pr.web_url.trim();
+    let link = canonical_web_url(&pr.web_url);
     if !link.is_empty() {
-        let href = escape_html(link);
+        let href = escape_html(&link);
         paragraphs.push(format!("<p><a href=\"{href}\">{href}</a></p>"));
     }
     let description = description_excerpt(&pr.description);
@@ -211,6 +211,24 @@ mod tests {
             ],
             ..PullRequest::default()
         }
+    }
+
+    #[test]
+    fn markdown_links_use_the_plain_canonical_url() {
+        let mut pr = sample();
+        pr.web_url =
+            "https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931?devbridge=web&view=files#discussion"
+                .into();
+        let markdown = pr_markdown(&pr);
+        assert!(markdown.contains(
+            "https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931?view=files#discussion"
+        ));
+        assert!(!markdown.contains("devbridge"), "{markdown}");
+        let html = pr_markdown_html(&pr);
+        assert!(html.contains(
+            "href=\"https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931?view=files#discussion\""
+        ));
+        assert!(!html.contains("devbridge"), "{html}");
     }
 
     #[test]

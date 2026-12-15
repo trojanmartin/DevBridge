@@ -15,7 +15,8 @@ use crate::comments::{PrThread, PrThreadComment, PrThreadFilter, ThreadStatus};
 use crate::icons;
 use crate::jira::{JiraIssue, JiraIssueType};
 use crate::model::{
-    MergeStrategy, Policy, PullRequest, Reviewer, encode_component, external_web_url, relative_time,
+    MergeStrategy, Policy, PullRequest, Reviewer, canonical_web_url, encode_component,
+    relative_time,
 };
 use crate::state::{
     CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView,
@@ -165,7 +166,11 @@ pub(crate) fn approve_focused_pr(s: &mut State, focused: Option<&str>) -> bool {
 }
 
 /// M opens the row-level `⋯` menu for the focused or cursor PR.
-pub(crate) fn open_focused_row_menu(s: &mut State, focused: Option<&str>) -> bool {
+pub(crate) fn open_focused_row_menu(
+    s: &mut State,
+    focused: Option<&str>,
+    tx: &mut rune::Tx,
+) -> bool {
     if s.screen != Screen::PullRequests || s.selected_pr.is_some() {
         return false;
     }
@@ -175,7 +180,9 @@ pub(crate) fn open_focused_row_menu(s: &mut State, focused: Option<&str>) -> boo
     if !row_menu_available(&pr) {
         return false;
     }
+    let first = row_menu_focus_key(s, &pr);
     s.open_pr_row_menu(&pr);
+    tx.focus_when_shown(&first, true);
     true
 }
 
@@ -2437,12 +2444,16 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     let copy = actions.copy_link.then(|| row_copy_link_action(s, k, pr));
     let more = row_menu_available(pr).then(|| {
         let pr_for_menu = pr.clone();
+        let first_key = row_menu_focus_key(s, pr);
         IconButton::new(&icons::MORE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .label("More pull request actions")
             .help("Reject, complete, reactivate, copy or follow this pull request")
-            .on_press(move |s: &mut State| s.open_pr_row_menu(&pr_for_menu))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.open_pr_row_menu(&pr_for_menu);
+                tx.focus_when_shown(&first_key, true);
+            })
             .build(k)
             .focusable(false)
             .preserve_focus_on_press(true)
@@ -2981,21 +2992,23 @@ fn reject_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .key("pr-reject")
 }
 
-/// Copy the PR link as plain text plus the OS URL format. The control's check mark only appears
-/// once the clipboard backend acknowledges the write; a superseded write shows nothing new and a
-/// real failure reports an error instead.
+/// Copy the PR link as plain text plus the OS URL format. The primary press copied the plain
+/// Azure DevOps URL without the browser override; the adjacent chevron offers the explicit web
+/// variant. The control's check mark only appears once the clipboard backend acknowledges the
+/// write; a superseded write shows nothing new and a real failure reports an error instead.
 fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     let key = "pr-copy-link";
-    let url = external_web_url(&pr.web_url);
+    let url = canonical_web_url(&pr.web_url);
     let title = format!("#{} {}", pr.id, pr.title);
+    let disabled = pr.web_url.trim().is_empty();
     let button = CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
         s.copy_link(Some(key), &url, Some(&title), None, tx);
     })
     .copied(s.copy_copied(key))
     .icon(&icons::LINK)
     .control_size(ControlSize::Small)
-    .help("Copy the Azure DevOps pull-request link")
-    .disabled(pr.web_url.is_empty());
+    .help("Copy the plain Azure DevOps pull-request link")
+    .disabled(disabled);
     let button = if compact {
         button.icon_variant(IconButtonVariant::GhostMuted)
     } else {
@@ -3004,12 +3017,54 @@ fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
             .label("Copy link")
             .variant(ButtonVariant::GhostMuted)
     };
-    button.build(k).key(key)
+    let primary = button.build(k).key(key);
+    let menu_open = s.pr_copy_link_menu.is_some();
+    let menu = IconButton::new(&icons::CHEVRON_DOWN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(menu_open)
+        .label("Copy link options")
+        .help("Copy the plain link or a web link that opens in the browser")
+        .disabled(disabled)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State, tx: &mut rune::Tx| {
+                s.open_pr_copy_link_menu(&pr);
+                tx.focus_when_shown("pr-copy-link-plain", true);
+            }
+        })
+        .build(k)
+        .key("pr-copy-link-menu");
+    row()
+        .gap(1.0)
+        .center_y()
+        .child(primary)
+        .child(absorb_if_disabled(menu, disabled))
+}
+
+/// The first enabled row-menu item to focus when the menu opens by keyboard or pointer. The
+/// menu's own key order mirrors this list so arrow navigation stays in visual order.
+fn row_menu_focus_key(s: &State, pr: &PullRequest) -> String {
+    let actions = row_actions(s, pr);
+    let busy = s.vote_busy(pr) || s.merge_busy(pr);
+    if actions.complete && !busy {
+        return format!("pr-row-complete-{}", pr.id);
+    }
+    if actions.reactivate && !busy {
+        return format!("pr-row-reactivate-{}", pr.id);
+    }
+    if actions.reject && !busy {
+        return format!("pr-row-reject-{}", pr.id);
+    }
+    if !pr.web_url.trim().is_empty() {
+        return format!("pr-row-copy-link-menu-{}", pr.id);
+    }
+    format!("pr-row-copy-markdown-{}", pr.id)
 }
 
 /// The inbox row's always-visible copy action. It shares the detail header's clipboard path (the
-/// external web URL plus `#id title`) but keeps its own feedback key per row, so one row's check
-/// mark never lands on another row or on the detail header.
+/// plain canonical URL plus `#id title`) but keeps its own feedback key per row, so one row's
+/// check mark never lands on another row or on the detail header.
 /// One fixed-width action slot. Missing actions keep an empty slot so every row's primary,
 /// auto-complete, copy and overflow controls share the same x-position.
 fn action_slot(width: f32, child: Option<El>) -> El {
@@ -3023,10 +3078,10 @@ fn action_slot(width: f32, child: Option<El>) -> El {
 
 fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
     let key = format!("pr-row-copy-link-{}", pr.id);
-    let url = external_web_url(&pr.web_url);
+    let url = canonical_web_url(&pr.web_url);
     let title = format!("#{} {}", pr.id, pr.title);
     let feedback = key.clone();
-    let disabled = pr.web_url.is_empty();
+    let disabled = pr.web_url.trim().is_empty();
     let button = CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
         s.copy_link(Some(&feedback), &url, Some(&title), None, tx);
     })

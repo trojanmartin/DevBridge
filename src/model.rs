@@ -1014,6 +1014,39 @@ pub fn project_web_url(org_url: &str, project: &str) -> String {
     )
 }
 
+/// The shareable canonical form of a URL: trimmed, with any `devbridge` routing query parameter
+/// removed while every other query parameter, their order, and any fragment are preserved. Plain
+/// copies use this so pasting a link does not force the browser override.
+pub fn canonical_web_url(url: &str) -> String {
+    let url = url.trim();
+    if url.is_empty() {
+        return String::new();
+    }
+    let (base, fragment) = url
+        .split_once('#')
+        .map_or((url, None), |(base, fragment)| (base, Some(fragment)));
+    let (path, query) = base
+        .split_once('?')
+        .map_or((base, None), |(path, query)| (path, Some(query)));
+    let params: Vec<&str> = query
+        .unwrap_or("")
+        .split('&')
+        .filter(|param| {
+            !param.is_empty() && param.split_once('=').map_or(*param, |(key, _)| key) != "devbridge"
+        })
+        .collect();
+    let mut out = String::from(path);
+    if !params.is_empty() {
+        out.push('?');
+        out.push_str(&params.join("&"));
+    }
+    if let Some(fragment) = fragment.filter(|fragment| !fragment.is_empty()) {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
 /// Append the Finicky override that forces an Azure DevOps link into the normal browser. Any
 /// existing `devbridge` route parameter is replaced so a stale `devbridge=app` cannot win.
 pub fn browser_web_url(url: &str) -> String {
@@ -1182,6 +1215,54 @@ mod tests {
         let mut reviewer = pr.clone();
         reviewer.reviewers.pop();
         assert_ne!(baseline, reviewer.fingerprint());
+    }
+
+    #[test]
+    fn canonical_url_strips_route_parameters_and_preserves_the_rest() {
+        assert_eq!(
+            canonical_web_url(
+                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?devbridge=web"
+            ),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1"
+        );
+        assert_eq!(
+            canonical_web_url(
+                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?devbridge=app&view=files&devbridge=web#discussion"
+            ),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?view=files#discussion"
+        );
+        assert_eq!(
+            canonical_web_url("https://example.test/pr?x=1&devbridge=web#discussion"),
+            "https://example.test/pr?x=1#discussion"
+        );
+        assert_eq!(
+            canonical_web_url("https://example.test/pr?devbridge#discussion"),
+            "https://example.test/pr#discussion"
+        );
+        assert_eq!(
+            canonical_web_url("https://dev.azure.com/contoso/Platform/_git/Catalog"),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog"
+        );
+        assert_eq!(
+            canonical_web_url("  https://example.test/pr?devbridge=web  "),
+            "https://example.test/pr"
+        );
+        assert_eq!(canonical_web_url(""), "");
+    }
+
+    #[test]
+    fn web_copy_readds_only_devbridge_web() {
+        let canonical = canonical_web_url(
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?devbridge=app&view=files#discussion",
+        );
+        assert_eq!(
+            canonical,
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?view=files#discussion"
+        );
+        assert_eq!(
+            browser_web_url(&canonical),
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/1?view=files&devbridge=web#discussion"
+        );
     }
 
     #[test]

@@ -4558,6 +4558,8 @@ pub struct State {
     pub confirm_reject: Option<PullRequest>,
     /// The ADO-style pull-request action menu for the selected active PR.
     pub pr_action_menu: Option<PullRequest>,
+    /// The PR detail header's copy-link menu (plain link or web link), when open.
+    pub pr_copy_link_menu: Option<PullRequest>,
     /// One explicit PR management action awaiting confirmation or sending.
     pub pr_action: Option<PrActionState>,
     /// The repository's explicit New pull request form, when open.
@@ -5215,6 +5217,7 @@ impl State {
             policy_rerun_refresh_pending: false,
             confirm_reject: None,
             pr_action_menu: None,
+            pr_copy_link_menu: None,
             pr_action: None,
             pr_create: None,
             pr_reviewers_form: None,
@@ -5743,6 +5746,7 @@ impl State {
         // walking history back to a tab reuses the loaded read instead of fetching it again.
         self.confirm_reject = None;
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.reset_jira_interaction();
@@ -6191,6 +6195,7 @@ impl State {
         self.shortcuts_open = false;
         self.pr_row_menu = None;
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
         self.sidebar_menu = None;
         self.workspace_menu = false;
@@ -8525,6 +8530,7 @@ impl State {
     /// Open the compact row `⋯` menu for one PR. The menu only contains actions that already
     /// apply to the row; nothing is written until an item is pressed.
     pub fn open_pr_row_menu(&mut self, pr: &PullRequest) {
+        self.pr_copy_link_menu = None;
         self.pr_row_menu = Some(pr.clone());
     }
 
@@ -9543,6 +9549,7 @@ impl State {
     pub fn set_screen(&mut self, screen: Screen) {
         self.close_sidebar_popovers();
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.reset_jira_interaction();
@@ -9711,6 +9718,7 @@ impl State {
             || self.org_form.open
             || self.confirm_reject.is_some()
             || self.pr_action_menu.is_some()
+            || self.pr_copy_link_menu.is_some()
             || self.pr_row_menu.is_some()
             || self.repo_actions_menu
             || self.repo_search_scope_open
@@ -10239,6 +10247,7 @@ impl State {
         self.pr_tab = PrTab::Diff;
         self.confirm_reject = None;
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.clear_pending_focus();
@@ -14460,6 +14469,7 @@ impl State {
         self.pr_vote_busy = Some(key.clone());
         self.confirm_reject = None;
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         let pr = pr.clone();
         let shared = Arc::clone(&self.shared);
         let spawned = thread::Builder::new()
@@ -14485,6 +14495,7 @@ impl State {
             return;
         }
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.confirm_reject = Some(pr.clone());
         self.clear_pending_focus();
     }
@@ -14506,6 +14517,7 @@ impl State {
             return;
         }
         self.pr_action_menu = Some(pr.clone());
+        self.pr_copy_link_menu = None;
         self.clear_pending_focus();
     }
 
@@ -14513,10 +14525,26 @@ impl State {
         self.pr_action_menu = None;
     }
 
+    /// Open the PR detail header's copy-link menu. Copying is local-only and applies to every
+    /// PR state, including completed pull requests.
+    pub fn open_pr_copy_link_menu(&mut self, pr: &PullRequest) {
+        if pr.web_url.trim().is_empty() {
+            return;
+        }
+        self.pr_action_menu = None;
+        self.pr_row_menu = None;
+        self.pr_copy_link_menu = Some(pr.clone());
+    }
+
+    pub fn close_pr_copy_link_menu(&mut self) {
+        self.pr_copy_link_menu = None;
+    }
+
     /// Apply a vote chosen from the review-action menu. Reject still takes the explicit
     /// confirmation path; nothing is sent until the menu item is pressed.
     pub fn vote_from_action_menu(&mut self, pr: &PullRequest, vote: i32) {
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         if vote == -10 {
             self.request_reject(pr);
         } else {
@@ -14724,6 +14752,7 @@ impl State {
             return false;
         };
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.pr_action = None;
@@ -15061,6 +15090,7 @@ impl State {
             return;
         }
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = Some(PrActionState {
             pr: pr.clone(),
             kind,
@@ -15209,6 +15239,7 @@ impl State {
             return;
         }
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = Some(ReviewerForm {
             pr: pr.clone(),
@@ -15461,6 +15492,7 @@ impl State {
             return;
         }
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         if let Some(reason) = pr.complete_block_reason() {
             self.toast(reason, true);
             return;
@@ -15689,6 +15721,7 @@ impl State {
         self.pr_threads_in_flight.clear();
         self.confirm_reject = None;
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.reset_jira_interaction();
@@ -19024,6 +19057,7 @@ impl State {
         self.begin_navigation(false);
         self.clear_diff_context();
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.pr_row_menu = None;
@@ -19118,6 +19152,7 @@ impl State {
         self.clear_diff_context();
         self.confirm_reject = None;
         self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.pr_row_menu = None;

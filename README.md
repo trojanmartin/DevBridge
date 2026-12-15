@@ -103,7 +103,7 @@ Architecture: UI in `src/ui/`, state and actions in `src/state.rs`, REST clients
 
 **Settings → Links** registers the `devbridge://` scheme. macOS uses [Finicky](https://finicky.dev); Windows uses [Browser Picker](https://github.com/mortenn/BrowserPicker) and writes only the per-user scheme registration plus its own managed portable settings. On Windows, setup downloads Browser Picker's self-contained portable build into `%LOCALAPPDATA%\DevBridge\BrowserPicker`, verifies GitHub's SHA-256 digest, adds the DevBridge browser and the same precise Azure DevOps link rule used by the macOS Finicky config, sets the previous default browser as the fallback, then opens it — no .NET runtime and no administrator prompt. Only pull request, pipeline-run and repository links open in DevBridge; every other link keeps opening in the fallback browser. Make Browser Picker the default browser once. The onboarding welcome offers the same optional setup. If DevBridge is already running, the link opens in that existing window and no second instance starts.
 
-Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to force DevBridge. In-app Azure DevOps links already add `devbridge=web`.
+Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to force DevBridge. In-app Azure DevOps links opened in the browser already add `devbridge=web`. **Copy link** actions copy the plain canonical Azure DevOps URL without `devbridge`; the explicit **Copy web link** action adds `devbridge=web` so the pasted link opens in the browser.
 
 ## Data and security
 

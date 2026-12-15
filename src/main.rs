@@ -4062,7 +4062,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_inbox_row_copy_link_copies_the_external_url() {
+    fn pull_request_inbox_row_copy_link_copies_the_plain_url() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             let clipboard = rune::clipboard::memory();
@@ -4070,7 +4070,8 @@ mod tests {
             let pr = ui::prs::visible_prs(&runtime.state)[0].clone();
             let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
             let copy_key = format!("pr-row-copy-link-{}", pr.id);
-            let url = crate::model::external_web_url(&pr.web_url);
+            let url = crate::model::canonical_web_url(&pr.web_url);
+            assert!(!url.contains("devbridge"), "{size:?}");
 
             assert!(runtime.find(&copy_key).is_some(), "{size:?}");
             assert!(!disabled(&runtime, &copy_key), "{size:?}");
@@ -4134,23 +4135,30 @@ mod tests {
         );
 
         let menu_key = format!("pr-row-copy-link-menu-{}", pr.id);
+        let web_menu_key = format!("pr-row-copy-web-link-menu-{}", pr.id);
         click(&mut runtime, &format!("pr-row-more-{}", pr.id));
-        assert!(runtime.find(&menu_key).is_some(), "the menu keeps the item");
-        assert!(
-            element_opacity(&runtime, &menu_key).is_some_and(|opacity| opacity < 0.5),
-            "the unavailable row cannot copy a link"
-        );
-        click(&mut runtime, &menu_key);
-        settle(&mut runtime);
-        assert!(clipboard.text().is_none());
-        assert!(
-            runtime.state.pr_row_menu.is_some(),
-            "a disabled item leaves the menu open"
-        );
+        for key in [&menu_key, &web_menu_key] {
+            assert!(runtime.find(key).is_some(), "the menu keeps the item");
+            assert!(
+                disabled(&runtime, key),
+                "the unavailable row disables {key}"
+            );
+            assert!(
+                element_opacity(&runtime, key).is_some_and(|opacity| opacity < 0.5),
+                "the unavailable row cannot copy a link"
+            );
+            click(&mut runtime, key);
+            settle(&mut runtime);
+            assert!(clipboard.text().is_none());
+            assert!(
+                runtime.state.pr_row_menu.is_some(),
+                "a disabled item leaves the menu open"
+            );
+        }
     }
 
     #[test]
-    fn pull_request_inbox_row_menu_copy_link_copies_the_external_url_and_closes() {
+    fn pull_request_inbox_row_menu_copy_link_copies_the_plain_url_and_closes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             let clipboard = rune::clipboard::memory();
@@ -4158,7 +4166,8 @@ mod tests {
             let pr = ui::prs::visible_prs(&runtime.state)[0].clone();
             let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
             let menu_key = format!("pr-row-copy-link-menu-{}", pr.id);
-            let url = crate::model::external_web_url(&pr.web_url);
+            let url = crate::model::canonical_web_url(&pr.web_url);
+            assert!(!url.contains("devbridge"), "{size:?}");
 
             runtime.state.shared.drain();
             hover(&mut runtime, &row_key);
@@ -4194,6 +4203,70 @@ mod tests {
                 "{size:?}"
             );
             assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pull_request_inbox_row_menu_copy_web_link_copies_the_web_url_and_closes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            let pr = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+            let web_key = format!("pr-row-copy-web-link-menu-{}", pr.id);
+            let url = crate::model::browser_web_url(&pr.web_url);
+            assert!(url.contains("devbridge=web"), "{size:?}");
+
+            runtime.state.shared.drain();
+            hover(&mut runtime, &row_key);
+            click(&mut runtime, &format!("pr-row-more-{}", pr.id));
+            assert!(runtime.find("pr-row-menu-card").is_some(), "{size:?}");
+            assert!(runtime.find(&web_key).is_some(), "{size:?}");
+            assert!(!disabled(&runtime, &web_key), "{size:?}");
+
+            // The row menu is keyboard navigable: End picks Follow, Up passes Markdown and lands
+            // on Copy web link, and Enter activates it.
+            press(&mut runtime, plain_key(rune::Key::End));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some(format!("pr-row-follow-{}", pr.id).as_str()),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Up));
+            press(&mut runtime, plain_key(rune::Key::Up));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some(web_key.as_str()),
+                "{size:?} Up reaches Copy web link"
+            );
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            settle(&mut runtime);
+            assert!(
+                runtime.state.pr_row_menu.is_none(),
+                "{size:?} closes the menu"
+            );
+            let content = clipboard.content().expect("clipboard content");
+            assert_eq!(content.text(), url, "{size:?}");
+            assert_eq!(content.url(), Some(url.as_str()), "{size:?}");
+            assert!(
+                content
+                    .url_title()
+                    .is_some_and(|title| title.starts_with(&format!("#{} ", pr.id))),
+                "{size:?}"
+            );
+            assert!(runtime.state.copy_copied(&web_key), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text.contains("web link copied")),
+                "{size:?}"
+            );
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
@@ -8335,6 +8408,157 @@ mod tests {
             "Platform",
             "repo-gateway"
         ));
+    }
+
+    #[test]
+    fn sidebar_copy_link_menus_offer_plain_and_web_variants() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::dashboard, size);
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            let project = runtime
+                .state
+                .sidebar_project_for_id("proj-platform")
+                .cloned()
+                .expect("fixture project");
+            let project_url = crate::model::project_web_url(&project.org_url, &project.name);
+            let project_web = crate::model::browser_web_url(&project_url);
+            let repo = runtime
+                .state
+                .sidebar_repo_for_id("repo-gateway")
+                .cloned()
+                .expect("fixture repo");
+            let repo_url = crate::model::canonical_web_url(&repo.web_url);
+            let repo_web = crate::model::browser_web_url(&repo.web_url);
+
+            hover(&mut runtime, "sidebar-project-toggle-proj-platform");
+            click(&mut runtime, "sidebar-project-more-proj-platform");
+            settle(&mut runtime);
+            assert!(runtime.find("sidebar-menu-card").is_some(), "{size:?}");
+            assert!(runtime.find("sidebar-menu-copy").is_some(), "{size:?}");
+            assert!(runtime.find("sidebar-menu-copy-web").is_some(), "{size:?}");
+            click(&mut runtime, "sidebar-menu-copy");
+            settle(&mut runtime);
+            assert!(runtime.state.sidebar_menu.is_none(), "{size:?}");
+            let content = clipboard.content().expect("clipboard content");
+            assert_eq!(content.text(), project_url, "{size:?}");
+            assert_eq!(content.url(), Some(project_url.as_str()), "{size:?}");
+            assert!(!project_url.contains("devbridge"), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text == "Project link copied"),
+                "{size:?}"
+            );
+
+            // Web variant through keyboard traversal: the menu opens on Close, Up lands on Open
+            // in Azure DevOps, Up on Copy project web link.
+            hover(&mut runtime, "sidebar-project-toggle-proj-platform");
+            click(&mut runtime, "sidebar-project-more-proj-platform");
+            settle(&mut runtime);
+            press(&mut runtime, plain_key(rune::Key::Up));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("sidebar-menu-ado"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Up));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("sidebar-menu-copy-web"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            settle(&mut runtime);
+            assert!(runtime.state.sidebar_menu.is_none(), "{size:?}");
+            let content = clipboard.content().expect("clipboard content");
+            assert_eq!(content.text(), project_web, "{size:?}");
+            assert_eq!(content.url(), Some(project_web.as_str()), "{size:?}");
+            assert!(project_web.contains("devbridge=web"), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text == "Project web link copied"),
+                "{size:?}"
+            );
+
+            hover(&mut runtime, "repo-nav-repo-gateway");
+            click(&mut runtime, "sidebar-repo-more-repo-gateway");
+            settle(&mut runtime);
+            click(&mut runtime, "sidebar-menu-copy");
+            settle(&mut runtime);
+            assert!(runtime.state.sidebar_menu.is_none(), "{size:?}");
+            assert_eq!(
+                clipboard.text().map(|text| text.to_string()).as_deref(),
+                Some(repo_url.as_str()),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text == "Repository link copied"),
+                "{size:?}"
+            );
+
+            hover(&mut runtime, "repo-nav-repo-gateway");
+            click(&mut runtime, "sidebar-repo-more-repo-gateway");
+            settle(&mut runtime);
+            click(&mut runtime, "sidebar-menu-copy-web");
+            settle(&mut runtime);
+            assert!(runtime.state.sidebar_menu.is_none(), "{size:?}");
+            let content = clipboard.content().expect("clipboard content");
+            assert_eq!(content.text(), repo_web, "{size:?}");
+            assert_eq!(content.url(), Some(repo_web.as_str()), "{size:?}");
+            assert!(repo_web.contains("devbridge=web"), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text == "Repository web link copied"),
+                "{size:?}"
+            );
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn sidebar_repo_copy_link_items_disable_an_empty_url() {
+        let mut runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.update(|s, _| {
+            for snapshot in s.snapshots.values_mut() {
+                for repo in &mut snapshot.repos {
+                    if repo.id == "repo-gateway" {
+                        repo.web_url.clear();
+                    }
+                }
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        hover(&mut runtime, "repo-nav-repo-gateway");
+        click(&mut runtime, "sidebar-repo-more-repo-gateway");
+        settle(&mut runtime);
+        for key in ["sidebar-menu-copy", "sidebar-menu-copy-web"] {
+            assert!(runtime.find(key).is_some(), "keeps {key}");
+            assert!(disabled(&runtime, key), "disables {key}");
+            click(&mut runtime, key);
+            settle(&mut runtime);
+            assert!(clipboard.text().is_none());
+            assert!(
+                runtime.state.sidebar_menu.is_some(),
+                "a disabled item leaves the menu open"
+            );
+        }
+        assert!(runtime.state.shared.drain().is_empty());
     }
 
     #[test]
@@ -15840,7 +16064,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_detail_copies_the_azure_devops_link() {
+    fn pr_detail_copies_the_plain_azure_devops_link() {
         let mut runtime = render(fixtures::pr_detail);
         let clipboard = rune::clipboard::memory();
         runtime.use_clipboard(&clipboard);
@@ -15848,12 +16072,123 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
+        let copied = clipboard
+            .text()
+            .map(|text| text.to_string())
+            .expect("copied link");
         assert_eq!(
-            clipboard.text().map(|text| text.to_string()).as_deref(),
-            Some(
-                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915?devbridge=web"
-            )
+            copied,
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915"
         );
+        assert!(!copied.contains("devbridge"));
+    }
+
+    #[test]
+    fn pr_detail_copy_link_menu_offers_plain_and_web_variants() {
+        for (scene, theme) in [
+            (fixtures::pr_detail as fn(&mut State), "dark"),
+            (fixtures::pr_detail_light, "light"),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized(scene, size);
+                let clipboard = rune::clipboard::memory();
+                runtime.use_clipboard(&clipboard);
+                let pr = runtime
+                    .state
+                    .selected_pr_ref()
+                    .expect("selected fixture PR")
+                    .clone();
+                let plain = crate::model::canonical_web_url(&pr.web_url);
+                let web = crate::model::browser_web_url(&pr.web_url);
+                assert!(!plain.contains("devbridge"), "{theme} {size:?}");
+                assert!(web.contains("devbridge=web"), "{theme} {size:?}");
+
+                click(&mut runtime, "pr-copy-link-menu");
+                settle(&mut runtime);
+                assert!(
+                    runtime.find("pr-copy-link-menu-card").is_some(),
+                    "{theme} {size:?}"
+                );
+                assert!(runtime.find("pr-copy-link-plain").is_some());
+                assert!(runtime.find("pr-copy-link-web").is_some());
+                assert_eq!(
+                    runtime.presented_focus_key(),
+                    Some("pr-copy-link-plain"),
+                    "{theme} {size:?} opens on the default Copy link item"
+                );
+
+                press(&mut runtime, plain_key(rune::Key::Down));
+                assert_eq!(
+                    runtime.presented_focus_key(),
+                    Some("pr-copy-link-web"),
+                    "{theme} {size:?}"
+                );
+                press(&mut runtime, plain_key(rune::Key::Enter));
+                settle(&mut runtime);
+                assert!(
+                    runtime.state.pr_copy_link_menu.is_none(),
+                    "{theme} {size:?} choosing an item closes the menu"
+                );
+                let content = clipboard.content().expect("clipboard content");
+                assert_eq!(content.text(), web, "{theme} {size:?}");
+                assert_eq!(content.url(), Some(web.as_str()), "{theme} {size:?}");
+                assert!(
+                    content
+                        .url_title()
+                        .is_some_and(|title| title.starts_with(&format!("#{} ", pr.id))),
+                    "{theme} {size:?}"
+                );
+                assert!(runtime.state.copy_copied("pr-copy-link-web"));
+                assert!(
+                    runtime
+                        .state
+                        .toast
+                        .as_ref()
+                        .is_some_and(|toast| !toast.error && toast.text.contains("web link copied")),
+                    "{theme} {size:?}"
+                );
+                assert!(runtime.take_url_requests().is_empty(), "{theme} {size:?}");
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{theme} {size:?} copying starts no worker or network work"
+                );
+
+                // The menu's plain Copy link item also copies the canonical URL without any
+                // browser override, and Escape closes the menu without writing.
+                click(&mut runtime, "pr-copy-link-menu");
+                settle(&mut runtime);
+                press(&mut runtime, plain_key(rune::Key::Escape));
+                assert!(runtime.state.pr_copy_link_menu.is_none());
+                click(&mut runtime, "pr-copy-link-menu");
+                click(&mut runtime, "pr-copy-link-plain");
+                settle(&mut runtime);
+                assert!(runtime.state.pr_copy_link_menu.is_none());
+                assert_eq!(
+                    clipboard.text().map(|text| text.to_string()).as_deref(),
+                    Some(plain.as_str()),
+                    "{theme} {size:?}"
+                );
+                assert!(runtime.state.copy_copied("pr-copy-link-plain"));
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pr_detail_copy_link_controls_disable_an_empty_url() {
+        let mut runtime = render(fixtures::pr_detail);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.update(|s, _| edit_pr(s, 31_915, |pr| pr.web_url.clear()));
+        runtime.frame(1.0 / 60.0);
+        assert!(disabled(&runtime, "pr-copy-link"));
+        assert!(disabled(&runtime, "pr-copy-link-menu"));
+        click(&mut runtime, "pr-copy-link");
+        click(&mut runtime, "pr-copy-link-menu");
+        settle(&mut runtime);
+        assert!(clipboard.text().is_none());
+        assert!(runtime.state.pr_copy_link_menu.is_none());
+        assert!(runtime.state.shared.drain().is_empty());
     }
 
     #[test]
@@ -27229,6 +27564,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
             assert!(copied.contains("pullrequest/31931"), "{size:?}");
+            assert!(
+                !copied.contains("devbridge"),
+                "{size:?} Markdown keeps the canonical link: {copied}"
+            );
             assert!(runtime.state.pr_row_menu.is_none(), "{size:?}");
             assert!(
                 runtime
@@ -27274,13 +27613,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         let content = clipboard.content().expect("clipboard content");
         assert_eq!(
             content.text(),
-            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915?devbridge=web"
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915"
         );
         assert_eq!(
             content.url(),
-            Some(
-                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915?devbridge=web"
-            ),
+            Some("https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915"),
             "the native URL format is offered beside plain text"
         );
         assert!(
@@ -27342,6 +27679,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(html.contains("<strong>#31931"), "{html}");
         assert!(html.contains("<strong>Status:</strong>"), "{html}");
         assert!(html.contains("<a href=\"https://dev.azure.com/"), "{html}");
+        assert!(!html.contains("devbridge"), "{html}");
 
         // Failure is reported instead of the success toast.
         clipboard.fail_writes(Some("denied"));

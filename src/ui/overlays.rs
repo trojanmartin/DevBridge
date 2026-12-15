@@ -6,11 +6,14 @@ use rune_kit::{
     IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface, ScrollBar, Spinner,
     TextArea, TextInput, popover,
 };
+use std::rc::Rc;
 
 use super::components::*;
 use super::shortcut_label;
 use crate::icons;
-use crate::model::{MergeStrategy, external_web_url, project_web_url, relative_time};
+use crate::model::{
+    MergeStrategy, browser_web_url, canonical_web_url, project_web_url, relative_time,
+};
 use crate::state::{PrActionKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase};
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
@@ -59,6 +62,9 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     }
     if s.pr_action_menu.is_some() {
         out.push(pr_action_menu(s, k));
+    }
+    if s.pr_copy_link_menu.is_some() && s.selected_pr.is_some() {
+        out.push(pr_copy_link_menu(s, k));
     }
     if s.pr_row_menu.is_some() && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
         out.push(pr_row_menu(s, k));
@@ -873,8 +879,13 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
     let actions = super::prs::row_actions(s, pr);
     let busy = s.vote_busy(pr) || s.merge_busy(pr);
     let pr_number = format!("#{}", pr.id);
+    let mut order = Vec::new();
     let mut rows = col().w_full().gap(1.0);
     if actions.complete {
+        let key = format!("pr-row-complete-{}", pr.id);
+        if !busy {
+            order.push(key.clone());
+        }
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -884,7 +895,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             false,
             busy,
             false,
-            format!("pr-row-complete-{}", pr.id),
+            key,
             "Complete this pull request with an explicit merge strategy",
             move |s: &mut State| {
                 s.close_pr_row_menu();
@@ -893,6 +904,10 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         ));
     }
     if actions.reactivate {
+        let key = format!("pr-row-reactivate-{}", pr.id);
+        if !busy {
+            order.push(key.clone());
+        }
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -902,7 +917,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             false,
             busy,
             false,
-            format!("pr-row-reactivate-{}", pr.id),
+            key,
             "Reopen this abandoned pull request as active",
             move |s: &mut State| {
                 s.close_pr_row_menu();
@@ -911,6 +926,10 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         ));
     }
     if actions.reject {
+        let key = format!("pr-row-reject-{}", pr.id);
+        if !busy {
+            order.push(key.clone());
+        }
         let target = pr.clone();
         rows = rows.child(action_menu_item(
             k,
@@ -920,7 +939,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             false,
             busy,
             true,
-            format!("pr-row-reject-{}", pr.id),
+            key,
             "Reject this pull request in Azure DevOps, with confirmation",
             move |s: &mut State| {
                 s.close_pr_row_menu();
@@ -930,13 +949,27 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
     }
     {
         // Copy and follow are app-local actions that always apply to the row owning this menu.
-        // The link copy shares the row button's URL/title path and feedback key family, so the
-        // action stays keyboard-reachable when the hover cluster is not visible.
+        // The link copies share the row button's URL/title path and feedback key family, so both
+        // stay keyboard-reachable when the hover cluster is not visible.
         let target = pr.clone();
-        let url = external_web_url(&pr.web_url);
+        let plain_url = canonical_web_url(&pr.web_url);
+        let web_url = browser_web_url(&pr.web_url);
         let title = format!("#{} {}", pr.id, pr.title);
         let copy_key = format!("pr-row-copy-link-menu-{}", pr.id);
+        let web_key = format!("pr-row-copy-web-link-menu-{}", pr.id);
+        let disabled = pr.web_url.trim().is_empty();
+        if !disabled {
+            order.push(copy_key.clone());
+            order.push(web_key.clone());
+        }
+        let markdown_key = format!("pr-row-copy-markdown-{}", pr.id);
+        order.push(markdown_key.clone());
+        let follow_key = format!("pr-row-follow-{}", pr.id);
+        order.push(follow_key.clone());
         let feedback = copy_key.clone();
+        let web_feedback = web_key.clone();
+        let plain_title = title.clone();
+        let web_title = title;
         rows = rows
             .child(divider(k).my(3.0))
             .child(action_menu_item_tx(
@@ -945,17 +978,38 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
                 "Copy link",
                 "",
                 false,
-                pr.web_url.is_empty(),
+                disabled,
                 false,
                 copy_key,
-                "Copy the Azure DevOps pull-request link",
+                "Copy the plain Azure DevOps pull-request link",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_row_menu();
                     s.copy_link(
                         Some(&feedback),
-                        &url,
-                        Some(&title),
+                        &plain_url,
+                        Some(&plain_title),
                         Some("Pull request link copied".into()),
+                        tx,
+                    );
+                },
+            ))
+            .child(action_menu_item_tx(
+                k,
+                &icons::GLOBE,
+                "Copy web link",
+                "",
+                false,
+                disabled,
+                false,
+                web_key,
+                "Copy an Azure DevOps pull-request link that opens in the browser",
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_pr_row_menu();
+                    s.copy_link(
+                        Some(&web_feedback),
+                        &web_url,
+                        Some(&web_title),
+                        Some("Pull request web link copied".into()),
                         tx,
                     );
                 },
@@ -968,7 +1022,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
                 false,
                 false,
                 false,
-                format!("pr-row-copy-markdown-{}", pr.id),
+                markdown_key,
                 "Copy this pull request as Markdown for a handoff",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     let markdown = crate::pr_markdown::pr_markdown(&target);
@@ -992,7 +1046,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             followed,
             false,
             false,
-            format!("pr-row-follow-{}", pr.id),
+            follow_key,
             if followed {
                 "Stop following this pull request"
             } else {
@@ -1004,29 +1058,32 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             },
         ));
     }
-    let body = col()
-        .key("pr-row-menu-card")
-        .w(280.0)
-        .padding(6.0)
-        .gap(3.0)
-        .role("menu")
-        .label("Pull request row actions")
-        .child(
-            row()
-                .w_full()
-                .padding(6.0)
-                .pb(2.0)
-                .gap(7.0)
-                .center_y()
-                .child(
-                    text(format!("{pr_number} · {}", pr.title))
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .truncate(),
-                ),
-        )
-        .child(rows);
+    let body = with_menu_key_nav(
+        col()
+            .key("pr-row-menu-card")
+            .w(280.0)
+            .padding(6.0)
+            .gap(3.0)
+            .role("menu")
+            .label("Pull request row actions")
+            .child(
+                row()
+                    .w_full()
+                    .padding(6.0)
+                    .pb(2.0)
+                    .gap(7.0)
+                    .center_y()
+                    .child(
+                        text(format!("{pr_number} · {}", pr.title))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_faint)
+                            .grow(1.0)
+                            .truncate(),
+                    ),
+            )
+            .child(rows),
+        order,
+    );
     let anchor = format!("pr-row-more-{}", pr.id);
     popover::anchored(
         k,
@@ -1403,11 +1460,151 @@ fn action_menu_item_tx(
             el()
         })
         .key(key)
-        .help(help);
+        .help(help)
+        .role("menuitem")
+        .disabled(disabled);
     if !disabled {
-        item = k.interactive(item).on_press(on_press);
+        let press = Rc::new(on_press);
+        let pointer = press.clone();
+        let keyboard = press;
+        item = k
+            .interactive(item)
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .no_focus_ring()
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| pointer(s, tx))
+            .on_key(
+                move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    if ev.mods != rune::Mods::default() {
+                        return false;
+                    }
+                    if ev.key == rune::Key::Enter
+                        || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                    {
+                        keyboard(s, tx);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
     }
     item
+}
+
+/// Arrow, Home and End traversal for rows inside an app popover menu. Enter/Space activation
+/// lives on each enabled item, so a menu opened by pointer or keyboard can be driven without it.
+fn with_menu_key_nav(body: El, order: Vec<String>) -> El {
+    let order = Rc::new(order);
+    body.on_key(
+        move |_: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if order.is_empty() || ev.mods != rune::Mods::default() {
+                return false;
+            }
+            let focused = tx.focused();
+            let current = focused.and_then(|focused| order.iter().position(|key| key == focused));
+            let target = match ev.key {
+                rune::Key::Down => match current {
+                    Some(index) => order.get((index + 1) % order.len()),
+                    None => order.first(),
+                },
+                rune::Key::Up => match current {
+                    Some(index) => order.get((index + order.len() - 1) % order.len()),
+                    None => order.last(),
+                },
+                rune::Key::Home => order.first(),
+                rune::Key::End => order.last(),
+                _ => None,
+            };
+            let Some(target) = target else {
+                return false;
+            };
+            tx.focus(target.clone(), true);
+            true
+        },
+    )
+}
+
+/// The PR detail header's copy-link menu: the default plain link and the explicit web link that
+/// adds `devbridge=web`. Both items close the menu and copy only on press.
+fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
+    let Some(pr) = &s.pr_copy_link_menu else {
+        return el();
+    };
+    let plain_url = canonical_web_url(&pr.web_url);
+    let web_url = browser_web_url(&pr.web_url);
+    let title = format!("#{} {}", pr.id, pr.title);
+    let disabled = pr.web_url.trim().is_empty();
+    let plain_key = "pr-copy-link-plain";
+    let web_key = "pr-copy-link-web";
+    let plain_feedback = plain_key.to_string();
+    let web_feedback = web_key.to_string();
+    let plain_title = title.clone();
+    let web_title = title;
+    let rows = with_menu_key_nav(
+        col()
+            .w_full()
+            .gap(1.0)
+            .child(action_menu_item_tx(
+                k,
+                &icons::LINK,
+                "Copy link",
+                "",
+                false,
+                disabled,
+                false,
+                plain_key,
+                "Copy the plain Azure DevOps pull-request link",
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_pr_copy_link_menu();
+                    s.copy_link(
+                        Some(&plain_feedback),
+                        &plain_url,
+                        Some(&plain_title),
+                        Some("Pull request link copied".into()),
+                        tx,
+                    );
+                },
+            ))
+            .child(action_menu_item_tx(
+                k,
+                &icons::GLOBE,
+                "Copy web link",
+                "",
+                false,
+                disabled,
+                false,
+                web_key,
+                "Copy an Azure DevOps pull-request link that opens in the browser",
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_pr_copy_link_menu();
+                    s.copy_link(
+                        Some(&web_feedback),
+                        &web_url,
+                        Some(&web_title),
+                        Some("Pull request web link copied".into()),
+                        tx,
+                    );
+                },
+            )),
+        vec![plain_key.to_string(), web_key.to_string()],
+    );
+    let body = col()
+        .key("pr-copy-link-menu-card")
+        .w(240.0)
+        .padding(6.0)
+        .gap(1.0)
+        .role("menu")
+        .label("Copy pull request link")
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_pr_copy_link_menu()),
+        "pr-copy-link-menu",
+        Placement::BottomEnd,
+        4.0,
+    )
 }
 
 fn repo_actions_menu(s: &State, k: &Kit) -> El {
@@ -1619,7 +1816,7 @@ fn repo_search_scope_menu(s: &State, k: &Kit) -> El {
 }
 
 fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
-    let (title, subtitle, anchor, width, rows) = match menu {
+    let (title, subtitle, anchor, width, rows, order) = match menu {
         SidebarMenu::Project(project) => {
             let collapsed = s.is_sidebar_project_collapsed(&project.key());
             let refresh_disabled = s.sync.in_flight > 0 || !s.ready();
@@ -1629,8 +1826,24 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
             let choose_project = project.name.clone();
             let refresh_org = project.org_url.clone();
             let refresh_project = project.name.clone();
-            let copy_link = link.clone();
+            let copy_disabled = link.trim().is_empty();
+            let plain_link = canonical_web_url(&link);
+            let web_link = browser_web_url(&link);
             let open_link = link;
+            let mut order = Vec::new();
+            let filter_active = s.sidebar_filter_active();
+            if !filter_active {
+                order.push("sidebar-menu-toggle".to_string());
+            }
+            order.push("sidebar-menu-repos".to_string());
+            if !refresh_disabled {
+                order.push("sidebar-menu-refresh".to_string());
+            }
+            if !copy_disabled {
+                order.push("sidebar-menu-copy".to_string());
+                order.push("sidebar-menu-copy-web".to_string());
+            }
+            order.push("sidebar-menu-ado".to_string());
             let rows = col()
                 .w_full()
                 .gap(1.0)
@@ -1648,7 +1861,7 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                     },
                     "",
                     false,
-                    s.sidebar_filter_active(),
+                    filter_active,
                     false,
                     "sidebar-menu-toggle",
                     "Show or hide this project's repositories",
@@ -1695,17 +1908,38 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                     "Copy project link",
                     "",
                     false,
-                    false,
+                    copy_disabled,
                     false,
                     "sidebar-menu-copy",
-                    "Copy the Azure DevOps project URL",
+                    "Copy the plain Azure DevOps project URL",
                     move |s: &mut State, tx: &mut rune::Tx| {
                         s.close_sidebar_menu();
                         s.copy_link(
                             None,
-                            &copy_link,
+                            &plain_link,
                             None,
                             Some("Project link copied".into()),
+                            tx,
+                        );
+                    },
+                ))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::GLOBE,
+                    "Copy project web link",
+                    "",
+                    false,
+                    copy_disabled,
+                    false,
+                    "sidebar-menu-copy-web",
+                    "Copy an Azure DevOps project URL that opens in the browser",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        s.copy_link(
+                            None,
+                            &web_link,
+                            None,
+                            Some("Project web link copied".into()),
                             tx,
                         );
                     },
@@ -1731,6 +1965,7 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                 format!("sidebar-project-more-{}", project.id),
                 280.0,
                 rows,
+                order,
             )
         }
         SidebarMenu::Repo(repo) => {
@@ -1741,8 +1976,24 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
             let refresh_org = repo.org_url.clone();
             let refresh_project = repo.project.clone();
             let hide_repo = repo.clone();
-            let copy_link = repo.web_url.clone();
-            let open_link = repo.web_url.clone();
+            let link = repo.web_url.clone();
+            let copy_disabled = link.trim().is_empty();
+            let plain_link = canonical_web_url(&link);
+            let web_link = browser_web_url(&link);
+            let open_link = link;
+            let mut order = vec![
+                "sidebar-menu-open".to_string(),
+                "sidebar-menu-favourite".to_string(),
+            ];
+            if !copy_disabled {
+                order.push("sidebar-menu-copy".to_string());
+                order.push("sidebar-menu-copy-web".to_string());
+            }
+            order.push("sidebar-menu-ado".to_string());
+            if !refresh_disabled {
+                order.push("sidebar-menu-refresh".to_string());
+            }
+            order.push("sidebar-menu-hide".to_string());
             let rows = col()
                 .w_full()
                 .gap(1.0)
@@ -1793,17 +2044,38 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                     "Copy repository link",
                     "",
                     false,
-                    false,
+                    copy_disabled,
                     false,
                     "sidebar-menu-copy",
-                    "Copy the Azure DevOps repository URL",
+                    "Copy the plain Azure DevOps repository URL",
                     move |s: &mut State, tx: &mut rune::Tx| {
                         s.close_sidebar_menu();
                         s.copy_link(
                             None,
-                            &copy_link,
+                            &plain_link,
                             None,
                             Some("Repository link copied".into()),
+                            tx,
+                        );
+                    },
+                ))
+                .child(action_menu_item_tx(
+                    k,
+                    &icons::GLOBE,
+                    "Copy repository web link",
+                    "",
+                    false,
+                    copy_disabled,
+                    false,
+                    "sidebar-menu-copy-web",
+                    "Copy an Azure DevOps repository URL that opens in the browser",
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_sidebar_menu();
+                        s.copy_link(
+                            None,
+                            &web_link,
+                            None,
+                            Some("Repository web link copied".into()),
                             tx,
                         );
                     },
@@ -1860,51 +2132,55 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                 format!("sidebar-repo-more-{}", repo.id),
                 300.0,
                 rows,
+                order,
             )
         }
     };
-    let body = col()
-        .key("sidebar-menu-card")
-        .w(width)
-        .padding(6.0)
-        .gap(3.0)
-        .role("menu")
-        .label("Sidebar actions")
-        .child(
-            row()
-                .w_full()
-                .padding(6.0)
-                .gap(7.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(1.0)
-                        .child(
-                            text(title)
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .grow(1.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(subtitle)
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    IconButton::new(&icons::CLOSE)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help("Close actions")
-                        .on_press(|s: &mut State| s.close_sidebar_menu())
-                        .build(k)
-                        .key("sidebar-menu-close"),
-                ),
-        )
-        .child(rows);
+    let body = with_menu_key_nav(
+        col()
+            .key("sidebar-menu-card")
+            .w(width)
+            .padding(6.0)
+            .gap(3.0)
+            .role("menu")
+            .label("Sidebar actions")
+            .child(
+                row()
+                    .w_full()
+                    .padding(6.0)
+                    .gap(7.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(1.0)
+                            .child(
+                                text(title)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .grow(1.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(subtitle)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        IconButton::new(&icons::CLOSE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Close actions")
+                            .on_press(|s: &mut State| s.close_sidebar_menu())
+                            .build(k)
+                            .key("sidebar-menu-close"),
+                    ),
+            )
+            .child(rows),
+        order,
+    );
     popover::anchored(
         k,
         popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_sidebar_menu()),

@@ -205,10 +205,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if pr_nav_blocked(s) || s.diff_view_open() || ev.mods != rune::Mods::default() {
             return false;
         }
-        let focused = tx.focused();
+        let focused = tx.focused().map(str::to_owned);
         // Sidebar rows own Enter, Space and type-to-filter; j/k/a/m must never fire from the
         // navigation column just because a repository row has focus.
-        if let Some(key) = focused {
+        if let Some(key) = focused.as_deref() {
             let sidebar_row = key.starts_with("sidebar-project-toggle-")
                 || key.starts_with("repo-nav-")
                 || key.starts_with("sidebar-favourite-");
@@ -238,12 +238,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             rune::Key::Text(text) if text.eq_ignore_ascii_case("k") => prs::pr_prev(s),
             rune::Key::Text(text) if text.eq_ignore_ascii_case("j") => prs::pr_next(s),
             rune::Key::Text(text) if text.eq_ignore_ascii_case("a") => {
-                prs::approve_focused_pr(s, focused)
+                prs::approve_focused_pr(s, focused.as_deref())
             }
             rune::Key::Text(text) if text.eq_ignore_ascii_case("m") => {
-                prs::open_focused_row_menu(s, focused)
+                prs::open_focused_row_menu(s, focused.as_deref(), tx)
             }
-            rune::Key::Enter => prs::open_focused_pr(s, focused),
+            rune::Key::Enter => prs::open_focused_pr(s, focused.as_deref()),
             rune::Key::Text(text) if text.eq_ignore_ascii_case("v") => s.open_selected_diff(),
             _ => false,
         }
@@ -1528,6 +1528,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     if ev.key == rune::Key::Escape && !pr_nav_blocked(s) && s.close_comment_menus() {
         tx.instant();
+        return true;
+    }
+
+    if s.pr_copy_link_menu.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.close_pr_copy_link_menu();
+        }
         return true;
     }
 
