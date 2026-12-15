@@ -85,26 +85,22 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
     })
 }
 
-/// The selected run row stays focused beside the definition at wide sizes. The compact layout
-/// replaces the run list with the definition, so focus its visible back control instead.
+/// The definition is an explicit secondary surface with its own back control; otherwise the
+/// selected preview run keeps focus beside the overview.
 fn pipeline_definition_focus(s: &State, compact: bool) -> String {
-    if compact {
-        if s.pipeline_detail_open && s.selected_pipeline.is_some() {
-            return "pipeline-detail-back".into();
-        }
-        // The compact list is showing, so definition navigation belongs to its run rows.
-        return super::pipeline_view::selected_run_row_key(s)
-            .or_else(|| super::pipeline_view::first_run_row_key(s))
-            .unwrap_or_else(|| "pipeline-runs".into());
+    if s.pipeline_detail_open && s.selected_pipeline.is_some() {
+        // Wide sizes keep the primary Run action focused; the compact surface focuses its
+        // visible back control first.
+        return if compact {
+            "pipeline-detail-back".into()
+        } else {
+            "pipeline-run".into()
+        };
     }
     if let Some(row) = super::pipeline_view::selected_run_row_key(s) {
         return row;
     }
-    if s.selected_pipeline.is_some() {
-        "pipeline-run".into()
-    } else {
-        "pipeline-filter".into()
-    }
+    super::pipeline_view::first_run_row_key(s).unwrap_or_else(|| "pipeline-runs".into())
 }
 
 fn repo_pr_rows_empty(s: &State) -> bool {

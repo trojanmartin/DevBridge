@@ -470,7 +470,7 @@ mod tests {
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
-    const A11Y_SCENES: [(&str, Scene); 11] = [
+    const A11Y_SCENES: [(&str, Scene); 12] = [
         ("dashboard", fixtures::dashboard),
         ("pull-requests-inbox", fixtures::pull_requests_inbox),
         ("pull-requests", fixtures::pull_requests),
@@ -478,6 +478,7 @@ mod tests {
         ("pr-conflicts", fixtures::pr_conflicts),
         ("repository-files", fixtures::repository_files),
         ("pipelines", fixtures::pipelines),
+        ("pipelines-overview", fixtures::pipelines_overview),
         ("releases", fixtures::releases),
         ("settings", fixtures::settings),
         ("shortcuts-modal", fixtures::shortcuts),
@@ -789,10 +790,14 @@ mod tests {
             20.0,
         );
         assert_page_scrolls(fixtures::pull_requests, "screen-prs", "pull requests");
-        assert_page_scrolls(
+        // The wide overview keeps its own scrollable tree/list/inspector panes, so wheel over
+        // the page gutter to prove the overview page itself still scrolls at a short height.
+        assert_page_scrolls_at(
             fixtures::pipelines_overview,
             "screen-pipelines",
             "pipelines",
+            (1348.0, 430.0),
+            40.0,
         );
         assert_page_scrolls(fixtures::pipelines, "screen-run", "run detail");
 
@@ -6130,11 +6135,10 @@ mod tests {
         }
         assert!(runtime.state.selected_pipeline.is_some());
         assert!(
-            runtime
-                .presented_focus_key()
-                .is_some_and(|key| key.starts_with("pipeline-run-")),
-            "selecting a run should open its definition while keeping run focus"
+            runtime.state.run_view.is_some(),
+            "Enter on a focused run opens the run detail directly"
         );
+        assert!(runtime.find("screen-run").is_some());
 
         runtime.update(|state, _| state.set_screen(Screen::Releases));
         for _ in 0..3 {
@@ -9475,20 +9479,40 @@ mod tests {
         let mut runtime = render(fixtures::pipelines_overview);
         let catalog_run = run_in_list_key(&runtime.state, "Platform", 8842);
         click(&mut runtime, &catalog_run);
+        assert!(
+            runtime
+                .state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.key.ends_with("|8842")),
+            "clicking a run opens its detail directly"
+        );
         assert_eq!(
             runtime.state.selected_pipeline.as_deref(),
             Some(definition_key(&runtime.state, "Platform", 101).as_str())
         );
-        assert!(runtime.state.selected_pipeline_run.is_some());
+        assert!(runtime.find("screen-run").is_some());
 
-        click(&mut runtime, "pipeline-run");
-        assert!(runtime.state.trigger.is_some());
-        press(&mut runtime, plain_key(rune::Key::Escape));
-        assert!(runtime.state.trigger.is_none());
+        click(&mut runtime, "run-back");
+        assert!(runtime.state.run_view.is_none());
+        assert!(runtime.find("pipeline-runs").is_some());
 
         click(&mut runtime, "pipeline-run-cancel-8842");
         assert!(runtime.state.confirm_cancel.is_some());
         assert!(runtime.find("cancel-modal").is_some());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.confirm_cancel.is_none());
+
+        let catalog_leaf = format!(
+            "pipeline-tree-pipeline-{}",
+            definition_key(&runtime.state, "Platform", 101)
+        );
+        click(&mut runtime, &catalog_leaf);
+        assert!(runtime.find("pipeline-detail").is_some());
+        click(&mut runtime, "pipeline-run");
+        assert!(runtime.state.trigger.is_some());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.trigger.is_none());
     }
 
     #[test]
@@ -9711,6 +9735,16 @@ mod tests {
         assert!(runtime.find(&catalog).is_none());
         assert!(runtime.find(&storefront).is_none());
 
+        click(&mut runtime, "pipeline-filters-toggle");
+        assert!(runtime.find("pipeline-filters-card").is_some());
+        for key in [
+            "pipeline-status-disabled",
+            "pipeline-only-problems",
+            "pipeline-filter-mine",
+            "pipeline-filter-recent",
+        ] {
+            assert!(runtime.find(key).is_some(), "filter popover has {key}");
+        }
         click(&mut runtime, "pipeline-status-disabled");
         assert!(runtime.find(&design).is_some());
         assert!(runtime.find(&catalog).is_none());
@@ -9734,6 +9768,9 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.find("pipeline-filters-card").is_none());
+        assert!(runtime.find("pipeline-filter-chip-problems").is_some());
 
         click(&mut runtime, "pipeline-filters-clear");
         assert!(!runtime.state.pipeline_problems_only);
@@ -9808,6 +9845,8 @@ mod tests {
         assert!(runtime.find(&project_count).is_some());
         assert!(runtime.find(&folder_count).is_some());
 
+        click(&mut runtime, "pipeline-tree-menu");
+        assert!(runtime.find("pipeline-tree-menu-panel").is_some());
         click(&mut runtime, "pipeline-collapse-all");
         assert!(
             runtime.find(&api_header).is_none(),
@@ -9823,6 +9862,7 @@ mod tests {
                 .is_pipeline_folder_collapsed(&format!("{platform_project}|Services"))
         );
 
+        click(&mut runtime, "pipeline-tree-menu");
         click(&mut runtime, "pipeline-expand-all");
         assert!(runtime.find(&api_header).is_some());
         assert!(
@@ -9835,57 +9875,25 @@ mod tests {
     #[test]
     fn pipeline_master_detail_flows_from_runs_to_definition_at_the_minimum_size() {
         let mut runtime = render_sized(fixtures::pipelines_overview, (1040.0, 680.0));
-        assert!(runtime.find("pipeline-tree").is_some());
-        assert!(runtime.find("pipeline-runs").is_some());
-        assert!(runtime.find("pipeline-detail").is_none());
-        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
-        click(&mut runtime, &catalog);
-        assert!(runtime.state.pipeline_detail_open);
-        assert!(runtime.find("pipeline-detail").is_some());
         assert!(
-            runtime.find("pipeline-runs").is_none(),
-            "the narrow layout replaces the folder/run list with the definition"
+            runtime.find("pipeline-tree").is_none(),
+            "compact overview starts with the tree tucked into a drawer"
         );
-        assert!(runtime.find("pipeline-detail-back").is_some());
-        press(&mut runtime, plain_key(rune::Key::Escape));
-        assert!(!runtime.state.pipeline_detail_open);
-        assert!(runtime.find("pipeline-runs").is_some());
-        assert!(runtime.find("pipeline-detail").is_none());
-
-        click(&mut runtime, &catalog);
-        assert!(runtime.find("pipeline-detail").is_some());
-        click(&mut runtime, "pipeline-detail-back");
-        assert!(!runtime.state.pipeline_detail_open);
-        assert!(runtime.find("pipeline-runs").is_some());
-
-        let mut wide = render(fixtures::pipelines_overview);
-        let gateway = run_in_list_key(&wide.state, "Platform", 3120);
-        click(&mut wide, &gateway);
-        assert!(wide.find("pipeline-tree").is_some());
-        assert!(wide.find("pipeline-runs").is_some());
-        assert!(wide.find("pipeline-detail").is_some());
-        assert!(wide.find("pipeline-recent-runs").is_some());
-        assert!(
-            wide.find(&run_in_definition_key(&wide.state, "Platform", 3120))
-                .is_some(),
-            "the definition lists the selected pipeline's recent runs"
-        );
-    }
-
-    #[test]
-    fn clicking_a_run_selects_its_definition_and_keeps_run_focus() {
-        let mut runtime = render(fixtures::pipelines_overview);
-        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
-        click(&mut runtime, &catalog);
-        for _ in 0..4 {
+        assert!(runtime.find("pipeline-compact-tree-toggle").is_some());
+        click(&mut runtime, "pipeline-compact-tree-toggle");
+        for _ in 0..30 {
             runtime.frame(1.0 / 60.0);
         }
+        assert!(runtime.find("pipeline-tree").is_some());
+        assert!(runtime.find("pipeline-runs").is_some());
+        assert!(runtime.find("pipeline-inspector").is_none());
+        assert!(runtime.find("pipeline-detail").is_none());
 
-        assert!(runtime.state.pipeline_detail_open);
-        assert_eq!(
-            runtime.state.selected_pipeline.as_deref(),
-            Some(definition_key(&runtime.state, "Platform", 101).as_str())
-        );
+        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
+        click(&mut runtime, &catalog);
+        assert!(runtime.state.run_view.is_some());
+        assert!(runtime.find("screen-run").is_some());
+        assert!(runtime.find("pipeline-runs").is_none());
         assert_eq!(
             runtime.state.selected_pipeline_run.as_deref(),
             Some(
@@ -9896,17 +9904,116 @@ mod tests {
                 .as_str()
             )
         );
+        click(&mut runtime, "run-back");
+        assert!(runtime.state.run_view.is_none());
         assert!(runtime.find("pipeline-runs").is_some());
-        assert!(runtime.find(&catalog).is_some());
         assert!(
             runtime.find("pipeline-run-selected").is_some(),
-            "the selected run keeps its highlighted surface"
+            "returning from a run keeps its selected highlight"
         );
+
+        let catalog_leaf = format!(
+            "pipeline-tree-pipeline-{}",
+            definition_key(&runtime.state, "Platform", 101)
+        );
+        click(&mut runtime, &catalog_leaf);
+        assert!(runtime.find("pipeline-detail").is_some());
+        assert!(runtime.find("pipeline-runs").is_none());
+        click(&mut runtime, "pipeline-detail-back");
+        assert!(runtime.find("pipeline-runs").is_some());
+
+        let mut wide = render(fixtures::pipelines_overview);
+        let gateway = run_in_list_key(&wide.state, "Platform", 3120);
+        click(&mut wide, &gateway);
+        assert!(
+            wide.state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.key.ends_with("|3120")),
+            "wide primary activation opens run detail directly"
+        );
+        click(&mut wide, "run-back");
+        assert!(wide.find("pipeline-tree").is_some());
+        assert!(wide.find("pipeline-runs").is_some());
+        assert!(wide.find("pipeline-inspector").is_some());
+        assert!(wide.find("pipeline-run-selected").is_some());
+
+        let gateway_leaf = format!(
+            "pipeline-tree-pipeline-{}",
+            definition_key(&wide.state, "Platform", 102)
+        );
+        click(&mut wide, &gateway_leaf);
+        assert!(wide.find("pipeline-detail").is_some());
+        assert!(wide.find("pipeline-recent-runs").is_some());
+        assert!(
+            wide.find(&run_in_definition_key(&wide.state, "Platform", 3120))
+                .is_some(),
+            "the definition lists recent runs"
+        );
+        let recent_run = run_in_definition_key(&wide.state, "Platform", 3120);
+        click(&mut wide, &recent_run);
+        assert!(
+            wide.state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.key.ends_with("|3120")),
+            "recent run rows open detail directly"
+        );
+    }
+
+    #[test]
+    fn clicking_a_run_opens_detail_directly_and_focus_updates_the_inspector() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        runtime.update(|state, _| {
+            state.set_screen(Screen::Dashboard);
+            state.set_screen(Screen::Pipelines);
+        });
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let selected = runtime
+            .presented_focus_key()
+            .expect("pipelines focuses the selected preview run")
+            .to_owned();
+        assert!(selected.starts_with("pipeline-run-"), "{selected}");
         assert_eq!(
-            runtime.presented_focus_key(),
-            Some(catalog.as_str()),
-            "focus stays on the clicked run while the definition opens"
+            runtime
+                .state
+                .selected_pipeline_run
+                .as_deref()
+                .map(str::to_string),
+            Some(format!(
+                "{}|{}|{}",
+                "https://dev.azure.com/contoso", "Platform", 3120
+            ))
         );
+
+        press(&mut runtime, plain_key(rune::Key::Down));
+        runtime.frame(1.0 / 60.0);
+        let focused = runtime
+            .presented_focus_key()
+            .expect("Down moves to the next run")
+            .to_owned();
+        assert!(focused.starts_with("pipeline-run-"), "{focused}");
+        assert_ne!(focused, selected);
+        let preview_key = runtime
+            .state
+            .pipeline_preview
+            .as_ref()
+            .map(|preview| preview.key.clone());
+        assert_eq!(
+            preview_key.as_deref(),
+            runtime.state.selected_pipeline_run.as_deref(),
+            "keyboard focus previews the focused run in the inspector"
+        );
+        assert!(runtime.find("pipeline-inspector-run").is_some());
+
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.run_view.is_some());
+        assert!(runtime.find("screen-run").is_some());
     }
 
     #[test]
@@ -9929,9 +10036,16 @@ mod tests {
                 snapshot.runs.push(run);
             }
         });
+        let catalog_run_key = "https://dev.azure.com/contoso|Platform|8842".to_string();
+        runtime.update(|state, _| {
+            state.selected_pipeline_run = Some(catalog_run_key);
+        });
         runtime.frame(1.0 / 60.0);
-        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
-        click(&mut runtime, &catalog);
+        let catalog_leaf = format!(
+            "pipeline-tree-pipeline-{}",
+            definition_key(&runtime.state, "Platform", 101)
+        );
+        click(&mut runtime, &catalog_leaf);
 
         assert_eq!(
             keys_with_prefix(&runtime, "pipeline-definition-run-").len(),
@@ -9989,15 +10103,9 @@ mod tests {
 
     #[test]
     fn definition_open_run_action_opens_the_run_detail() {
-        let mut runtime = render(fixtures::pipelines_overview);
-        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
-        click(&mut runtime, &catalog);
-        assert!(
-            runtime.state.run_view.is_none(),
-            "selecting a run only opens its definition"
-        );
+        let mut runtime = render(fixtures::pipelines_detail);
+        assert!(runtime.find("pipeline-detail").is_some());
         assert!(runtime.find("screen-run").is_none());
-
         click(&mut runtime, "pipeline-open-run");
         assert!(
             runtime
@@ -10005,7 +10113,7 @@ mod tests {
                 .run_view
                 .as_ref()
                 .is_some_and(|view| view.key.ends_with("|8842")),
-            "the explicit Open run action opens the timeline"
+            "the definition's explicit Open run action opens the timeline"
         );
         assert!(runtime.find("screen-run").is_some());
     }
@@ -10195,6 +10303,10 @@ mod tests {
             "there is no Current scope / All projects toggle"
         );
 
+        runtime.update(|_, tx| tx.scroll_into_view(&mobile_tree_project));
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
         let (x, y) = runtime
             .find(&mobile_tree_project)
             .expect("Mobile project row in the tree");
@@ -10214,6 +10326,10 @@ mod tests {
             "the project filter narrows the list but not the tree"
         );
 
+        runtime.update(|_, tx| tx.scroll_into_view("pipeline-tree-all"));
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
         let (x, y) = runtime.find("pipeline-tree-all").expect("all projects");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -10265,8 +10381,13 @@ mod tests {
     #[test]
     fn pipelines_overview_fits_the_minimum_window_and_keeps_folders_usable() {
         for (width, height) in [(1040.0, 680.0), (1360.0, 860.0)] {
-            let runtime = render_sized(fixtures::pipelines_overview, (width, height));
-            for key in ["pipeline-filter", "pipeline-runs", "pipeline-status-all"] {
+            let mut runtime = render_sized(fixtures::pipelines_overview, (width, height));
+            for key in [
+                "pipeline-filter",
+                "pipeline-runs",
+                "pipeline-status-all",
+                "pipeline-filters-toggle",
+            ] {
                 let rect = runtime
                     .presented(key)
                     .unwrap_or_else(|| panic!("{key} at {width}×{height}"))
@@ -10282,17 +10403,28 @@ mod tests {
                     "wide layout keeps the project tree"
                 );
                 assert!(
-                    runtime.find("pipeline-detail-empty").is_some(),
-                    "wide layout has a detail pane"
+                    runtime.find("pipeline-inspector").is_some(),
+                    "wide layout replaces the definition placeholder with the inspector"
                 );
+                assert!(runtime.find("pipeline-detail").is_none());
             } else {
                 assert!(
-                    runtime.find("pipeline-tree").is_some(),
-                    "narrow layout keeps the folder scope beside the run list"
+                    runtime.find("pipeline-tree").is_none(),
+                    "narrow layout tucks the folder tree into the Projects drawer"
                 );
                 assert!(
-                    runtime.find("pipeline-detail").is_none(),
-                    "narrow layout starts on the folder/run list"
+                    runtime.find("pipeline-compact-tree-toggle").is_some(),
+                    "narrow layout exposes the tree toggle"
+                );
+                assert!(runtime.find("pipeline-inspector").is_none());
+                assert!(runtime.find("pipeline-detail").is_none());
+                click(&mut runtime, "pipeline-compact-tree-toggle");
+                for _ in 0..30 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                assert!(
+                    runtime.find("pipeline-tree").is_some(),
+                    "the compact drawer opens the tree in place"
                 );
             }
             for key in [
@@ -10321,6 +10453,470 @@ mod tests {
                 "run rows stay inside the middle column: {rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn pipeline_inspector_default_lists_attention_and_pinned_without_fetch() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        runtime.update(|state, _| {
+            state.selected_pipeline_run = None;
+            state.selected_pipeline = None;
+            state.pipeline_preview = None;
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-inspector-default").is_some());
+        assert!(
+            runtime.find("pipeline-inspector-attention-3120").is_some(),
+            "the default inspector leads with a failed run"
+        );
+        assert!(runtime.find("pipeline-inspector-attention-8842").is_some());
+        assert!(runtime.find("pipeline-inspector-pinned-101").is_some());
+        assert!(runtime.find("pipeline-inspector-pinned-301").is_some());
+        assert!(!has_text(&runtime, "Select a run"));
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "the default inspector starts no worker work"
+        );
+    }
+
+    #[test]
+    fn pipeline_preview_poll_is_lazy_and_ignores_stale_replies() {
+        let mut state = State::init();
+        fixtures::pipelines_overview(&mut state);
+        let preview = state.pipeline_preview.as_ref().expect("seeded preview");
+        let before_key = preview.key.clone();
+        let before_detail = preview.detail.clone().expect("seeded detail");
+        assert_eq!(before_detail.run.id, 3120);
+        let before_lines = preview.log.as_ref().expect("seeded log").lines.clone();
+
+        let mut stale = before_detail.clone();
+        stale.run.id = 9999;
+        stale.run.build_number = "stale".into();
+        assert!(state.apply(crate::state::Msg::RunPreviewDetail {
+            key: before_key.clone(),
+            request: 0,
+            result: Ok(stale),
+        }));
+        assert_eq!(
+            state
+                .pipeline_preview
+                .as_ref()
+                .and_then(|preview| preview.detail.as_ref())
+                .map(|detail| detail.run.id),
+            Some(3120),
+            "a stale preview detail reply is ignored"
+        );
+        assert!(state.apply(crate::state::Msg::RunPreviewLog {
+            key: before_key,
+            request: 0,
+            record: "6".into(),
+            cache_key: "stale-preview-cache".into(),
+            result: Ok(vec!["stale line".into()]),
+        }));
+        assert_eq!(
+            state
+                .pipeline_preview
+                .as_ref()
+                .and_then(|preview| preview.log.as_ref())
+                .map(|log| log.lines.clone()),
+            Some(before_lines),
+            "a stale preview log reply is ignored"
+        );
+
+        let live_run = state
+            .all_runs()
+            .into_iter()
+            .find(|run| run.id == 8842)
+            .cloned()
+            .expect("running Catalog run");
+        state.preview_pipeline_run(&live_run);
+        assert_eq!(
+            state.selected_pipeline_run.as_deref(),
+            Some(live_run.key().as_str())
+        );
+        assert_eq!(
+            state
+                .pipeline_preview
+                .as_ref()
+                .map(|preview| preview.key.as_str()),
+            Some(live_run.key().as_str())
+        );
+        let mut tx = rune::Tx::default();
+        state.poll(1.0, &mut tx);
+        assert!(
+            state.shared.drain().is_empty(),
+            "polling without a provider starts no worker or request"
+        );
+    }
+
+    #[test]
+    fn pipeline_filter_toolbar_popover_chips_and_reset_fit_at_compact() {
+        let runtime = render(fixtures::pipelines_overview);
+        let runs = runtime.state.all_runs();
+        for (key, label, count) in [
+            ("pipeline-status-all", "All", runs.len()),
+            (
+                "pipeline-status-failed",
+                "Failed",
+                runs.iter().filter(|run| run.failed()).count(),
+            ),
+            (
+                "pipeline-status-running",
+                "Running",
+                runs.iter().filter(|run| run.running()).count(),
+            ),
+            (
+                "pipeline-status-succeeded",
+                "Succeeded",
+                runs.iter().filter(|run| run.succeeded()).count(),
+            ),
+        ] {
+            assert!(runtime.find(key).is_some(), "{key}");
+            assert!(
+                has_text(&runtime, &format!("{label} {count}")),
+                "status control shows {label} {count}"
+            );
+        }
+        assert!(
+            runtime.find("pipeline-status-disabled").is_none(),
+            "Disabled lives in the Filters popover, not the main row"
+        );
+
+        let mut runtime = render_sized(fixtures::pipelines_overview, (1040.0, 680.0));
+        let platform = project_key(&runtime.state, "Platform");
+        runtime.update(|state, _| {
+            state.select_pipeline_group(Some(platform.clone()), None);
+        });
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        for key in [
+            "pipeline-filter",
+            "pipeline-status-all",
+            "pipeline-filters-toggle",
+            "pipeline-project-filter-active",
+            "pipeline-filters-clear",
+        ] {
+            let rect = runtime
+                .presented(key)
+                .unwrap_or_else(|| panic!("{key} at compact"))
+                .0;
+            assert!(
+                rect[0] >= 0.0 && rect[0] + rect[2] <= 1040.5,
+                "{key} must stay reachable without clipping: {rect:?}"
+            );
+        }
+        click(&mut runtime, "pipeline-filters-toggle");
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let card = runtime
+            .presented("pipeline-filters-card")
+            .expect("filters popover")
+            .0;
+        assert!(
+            card[0] >= 0.0 && card[0] + card[2] <= 1040.5,
+            "the compact filter popover stays inside the window: {card:?}"
+        );
+        click(&mut runtime, "pipeline-only-problems");
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("pipeline_only_problems")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(runtime.find("pipeline-filter-chip-problems").is_some());
+        click(&mut runtime, "pipeline-filters-clear");
+        assert!(!runtime.state.pipeline_problems_only);
+        assert!(runtime.state.pipeline_project.is_none());
+        assert!(runtime.state.pipeline_filter.text.is_empty());
+    }
+
+    #[test]
+    fn pipeline_tree_pinned_summary_and_no_run_definition_are_reachable() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        assert!(runtime.find("pipeline-tree-pinned-section").is_some());
+        assert!(runtime.find("pipeline-tree-pinned-101").is_some());
+        assert!(runtime.find("pipeline-tree-pinned-301").is_some());
+        let platform = project_key(&runtime.state, "Platform");
+        let project_summary = element_text(&runtime, &format!("pipeline-project-count-{platform}"))
+            .expect("project summary");
+        assert!(
+            project_summary.starts_with("5 pipelines ·"),
+            "project summary leads with pipeline count: {project_summary}"
+        );
+        assert!(
+            project_summary.contains("failed") || project_summary.contains("running"),
+            "project summary names the worst attention state: {project_summary}"
+        );
+        assert!(
+            !project_summary.contains(" runs"),
+            "project summary is one meaningful count, not a truncated run string"
+        );
+        let services = folder_collapse_key(&runtime.state, "Platform", "Services");
+        let folder_summary =
+            element_text(&runtime, &format!("pipeline-tree-folder-count-{services}"))
+                .expect("folder summary");
+        assert!(
+            folder_summary.starts_with("3 pipelines ·"),
+            "{folder_summary}"
+        );
+
+        click(&mut runtime, "pipeline-tree-pinned-101");
+        assert!(runtime.find("pipeline-detail").is_some());
+        click(&mut runtime, "pipeline-detail-back");
+        assert!(runtime.find("pipeline-runs").is_some());
+
+        let no_run = runtime
+            .state
+            .all_pipelines()
+            .into_iter()
+            .find(|pipeline| runtime.state.pipeline_runs(pipeline).is_empty())
+            .cloned()
+            .expect("fixture has a pipeline with no runs");
+        let leaf = format!("pipeline-tree-pipeline-{}", no_run.key());
+        runtime.update(|_, tx| tx.scroll_into_view(&leaf));
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        click(&mut runtime, &leaf);
+        assert!(runtime.find("pipeline-detail").is_some());
+        assert!(has_text(&runtime, "No runs yet"));
+        click(&mut runtime, "pipeline-run");
+        assert_eq!(
+            runtime.state.trigger.as_ref().map(|form| form.pipeline_id),
+            Some(no_run.id),
+            "a pipeline with no runs still triggers from its definition surface"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.trigger.is_none());
+    }
+
+    #[test]
+    fn pipeline_run_rows_show_state_hints_and_row_actions() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        let gateway_status = runtime
+            .find("pipeline-run-status-https://dev.azure.com/contoso|Platform|3120")
+            .is_some();
+        assert!(gateway_status);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref().is_some_and(|text| text
+                    .contains("Build solution")
+                    && text.contains("Build FAILED."))),
+            "the previewed failed run shows its failed task and error hint"
+        );
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref()
+                    == Some("Run failed · Open run to inspect failure")),
+            "a failed run without loaded detail offers the open-run hint"
+        );
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Open run for live progress")),
+            "a running run without loaded detail shows its progress hint"
+        );
+        assert!(runtime.find("pipeline-run-cancel-8842").is_some());
+        assert!(runtime.find("pipeline-run-more-3120").is_some());
+
+        click(&mut runtime, "pipeline-run-more-3120");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-run-menu-card").is_some());
+        assert!(runtime.find("pipeline-run-menu-open-3120").is_some());
+        assert!(runtime.find("pipeline-run-menu-rerun-3120").is_some());
+        assert!(runtime.find("pipeline-run-menu-ado-3120").is_some());
+        assert!(runtime.find("pipeline-run-menu-pipeline-3120").is_some());
+        assert!(runtime.find("pipeline-run-menu-cancel-3120").is_none());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-run-menu-card").is_none());
+
+        click(&mut runtime, "pipeline-run-more-8842");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-run-menu-cancel-8842").is_some());
+        click(&mut runtime, "pipeline-run-menu-cancel-8842");
+        assert!(
+            runtime
+                .state
+                .confirm_cancel
+                .as_ref()
+                .is_some_and(|run| run.id == 8842)
+        );
+        assert!(runtime.find("cancel-modal").is_some());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.confirm_cancel.is_none());
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "row menus and hints never fetch"
+        );
+    }
+
+    #[test]
+    fn run_detail_stage_stepper_failure_callout_jump_and_timeline_collapse() {
+        let mut runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
+        assert!(runtime.find("run-stage-stepper").is_some());
+        assert!(runtime.find("run-stage-0").is_some());
+        assert!(runtime.find("run-stage-1").is_some());
+        assert!(has_text(&runtime, "Succeeded"));
+        assert!(has_text(&runtime, "Failed"));
+        assert!(has_text(&runtime, "Skipped"));
+        assert!(!has_text(&runtime, "COMPLETED · FAILED"));
+        assert!(runtime.find("run-record-6").is_some());
+        assert!(runtime.find("run-failure-callout").is_some());
+        assert_eq!(
+            element_text(&runtime, "run-failure-line").as_deref(),
+            Some("Build FAILED.")
+        );
+
+        click(&mut runtime, "run-log-jump-error");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let log = runtime
+            .state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("run log");
+        assert!(
+            log.error_jump.is_some(),
+            "Jump to error selects the first error line"
+        );
+        assert!(runtime.find("run-log-error-jump-line").is_some());
+
+        click(&mut runtime, "run-stage-toggle-1");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(
+            runtime.find("run-record-6").is_none(),
+            "collapsing a stage hides its child tasks"
+        );
+        assert!(runtime.find("run-stage-toggle-1").is_some());
+        click(&mut runtime, "run-stage-toggle-1");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-record-6").is_some());
+    }
+
+    #[test]
+    fn run_log_find_navigation_highlights_the_current_match_and_clears_without_fetch() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            runtime.update(|_, tx| tx.scroll_into_view("run-log-search"));
+            for _ in 0..6 {
+                runtime.frame(1.0 / 60.0);
+            }
+            click(&mut runtime, "run-log-search");
+            type_text(&mut runtime, "error");
+            let first = element_text(&runtime, "run-log-match-position")
+                .unwrap_or_else(|| panic!("{size:?} match position"));
+            assert!(first.starts_with("1 / "), "{size:?} {first}");
+            assert!(runtime.find("filter-hit-run-log").is_some(), "{size:?}");
+            click(&mut runtime, "run-log-search-next");
+            let second = element_text(&runtime, "run-log-match-position")
+                .unwrap_or_else(|| panic!("{size:?} next position"));
+            assert_ne!(second, first, "{size:?} next advances the current match");
+            assert!(runtime.find("filter-hit-run-log").is_some(), "{size:?}");
+            click(&mut runtime, "run-log-search-prev");
+            assert_eq!(
+                element_text(&runtime, "run-log-match-position"),
+                Some(first),
+                "{size:?} previous wraps back"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn run_detail_compact_switches_between_timeline_and_log_and_cancels() {
+        let mut runtime = render_sized(fixtures::pipelines, (1040.0, 680.0));
+        assert!(runtime.find("run-detail-tabs").is_some());
+        assert!(runtime.find("run-log").is_some());
+        assert!(runtime.find("run-timeline").is_none());
+        click(&mut runtime, "run-detail-tab-timeline");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-timeline").is_some());
+        assert!(runtime.find("run-log").is_none());
+        click(&mut runtime, "run-detail-tab-log");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-log").is_some());
+        assert!(runtime.find("run-timeline").is_none());
+
+        let mut live = render_sized(fixtures::pipelines_live, (1360.0, 860.0));
+        assert!(live.find("run-live").is_some());
+        assert!(live.find("run-cancel").is_some());
+        click(&mut live, "run-cancel");
+        assert!(live.state.confirm_cancel.is_some());
+        assert!(live.find("cancel-modal").is_some());
+        press(&mut live, plain_key(rune::Key::Escape));
+        assert!(live.state.confirm_cancel.is_none());
+    }
+
+    #[test]
+    fn returning_from_run_detail_preserves_filters_tree_state_and_selection() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        let platform = project_key(&runtime.state, "Platform");
+        let services = folder_collapse_key(&runtime.state, "Platform", "Services");
+        runtime.update(|state, _| {
+            state.pipeline_filter = rune::TextEdit::new("gateway");
+            state.select_pipeline_group(Some(platform.clone()), None);
+            state.toggle_pipeline_folder(&services);
+        });
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
+        click(&mut runtime, &gateway);
+        assert!(runtime.find("screen-run").is_some());
+        click(&mut runtime, "run-back");
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-runs").is_some());
+        assert_eq!(runtime.state.pipeline_filter.text, "gateway");
+        assert_eq!(
+            runtime.state.pipeline_project.as_deref(),
+            Some(platform.as_str())
+        );
+        assert!(runtime.state.is_pipeline_folder_collapsed(&services));
+        assert_eq!(
+            runtime.state.selected_pipeline_run.as_deref(),
+            Some(
+                format!(
+                    "{}|{}|{}",
+                    "https://dev.azure.com/contoso", "Platform", 3120
+                )
+                .as_str()
+            )
+        );
+        assert!(runtime.find("pipeline-run-selected").is_some());
+        assert!(runtime.find("pipeline-project-filter-active").is_some());
     }
 
     #[test]

@@ -14,7 +14,7 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 - **Review-first PR detail** with checks, policies, reviewers, comment filters, inline comment editing, multi-line threads, mentions, commits, updates, a visual merge-conflict resolver, linked Jira issue details (priority, assignee, epic, components, fix versions and a bounded description preview) and explicit completion, abandon/reactivate, draft and auto-complete actions.
 - **Visual conflict resolver** in PR details: lists conflicted files with statuses, shows a 2/3-way target/source/base line merge for text conflicts with per-region Use target / Use source / Keep both choices, an editable result preview with reset, and explicit pick-one/binary whole-file choices; resolves through Azure DevOps REST conflict PATCHes without pushing to the source branch. Exotic path conflicts link out to Azure DevOps.
 - **Diff viewer** with unified/split, whole-file/source modes that land on the first diff when you open Whole file, inline threads, comment filters, multi-line comments (hover a line, select code lines and click the gutter comment action, or Shift-click to extend) in both Diff and Whole file, viewed tracking and per-push scopes.
-- **Pipelines** with project/folder grouping, run detail, bounded log search, manual triggering and cancellation.
+- **Pipelines** as a live run triage queue: a wide project/folder tree with pinned pipelines and worst-status summaries, a single search/status/Filters toolbar, a run list with failure/running hints, and a 360-point run inspector with attention defaults, stage progress and explicit Open run, Run again, Cancel, Azure DevOps and pipeline actions. Primary activation opens run detail directly; definitions open from tree leaves or favourites. Run detail adds a stage stepper, collapsible timeline stages, a failure callout with Jump to error, severity-styled log search with next/previous match navigation, and a compact Timeline/Log toggle. Bounded logs, explicit triggering/cancellation and live polling are unchanged.
 - **Platform releases** from ReleaseTracker, including service evidence and Jira issue pairings.
 - **Desktop extras**: command palette, keyboard-first navigation, themes, session restore and in-app updates.
 
@@ -37,6 +37,10 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 | Releases | Links routing |
 | --- | --- |
 | ![Release evidence](docs/releases-detail-dark-1360x860.png) | ![Windows link routing](docs/settings-links-windows-1360x860.png) |
+
+| Pipelines triage | Run detail |
+| --- | --- |
+| ![Pipelines overview](docs/pipelines-overview-1360x860.png) | ![Pipeline run detail](docs/pipelines-run-1040x680.png) |
 
 ## Requirements
 

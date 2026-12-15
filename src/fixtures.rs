@@ -1106,7 +1106,7 @@ fn failed_run_detail() -> RunDetail {
         .find(|r| r.id == 3120)
         .expect("fixture run");
     let records = vec![
-        record("1", None, "Build", "Build", "completed", "failed", 0, 0.0),
+        record("1", None, "Stage", "Build", "completed", "failed", 0, 0.0),
         record(
             "2",
             Some("1"),
@@ -2761,21 +2761,38 @@ pub fn pipelines(s: &mut State) {
         s.selected_pipeline = Some(pipeline.key());
     }
     let detail = failed_run_detail();
+    s.selected_pipeline_run = Some(detail.run.key());
+    s.run_detail_tab = crate::state::RunDetailTab::Log;
     s.run_view = Some(RunView {
         key: detail.run.key(),
         detail: Some(detail),
         loading: false,
         error: None,
         log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
+        stage_overrides: std::collections::HashMap::new(),
     });
 }
 
+/// Wide three-pane overview with a previewed failed run so the inspector exercise failure hints.
 pub fn pipelines_overview(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
+    let detail = failed_run_detail();
+    let key = detail.run.key();
+    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|102".into());
+    s.selected_pipeline_run = Some(key.clone());
+    s.pipeline_preview = Some(crate::state::RunPreview {
+        key,
+        detail: Some(detail),
+        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
+        loading: false,
+        error: None,
+        request: 1,
+        ..crate::state::RunPreview::default()
+    });
 }
 
-/// The overview with a selected pipeline, for the wide master-detail layout.
+/// The pipeline definition surface opened from the tree leaf, inspector or favourite.
 pub fn pipelines_detail(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
@@ -4647,6 +4664,7 @@ pub fn live_run(s: &mut State) {
                         loading: false,
                         error: None,
                         log: None,
+                        stage_overrides: Default::default(),
                     });
                 }
                 Err(err) => {

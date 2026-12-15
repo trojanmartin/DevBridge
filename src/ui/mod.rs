@@ -260,6 +260,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if !pr_nav_blocked(s) && ev.key == rune::Key::Escape && find::close_open(s, tx) {
             return true;
         }
+        // Pipelines popovers are modal to the keyboard, but Escape closes the closest one even
+        // while a focused menu item or the search field owns the key.
+        if s.screen == Screen::Pipelines && ev.key == rune::Key::Escape {
+            if s.pipeline_filters_open {
+                s.close_pipeline_filters();
+                return true;
+            }
+            if s.pipeline_tree_menu {
+                s.close_pipeline_tree_menu();
+                return true;
+            }
+            if s.pipeline_run_menu.is_some() {
+                s.close_pipeline_run_menu();
+                return true;
+            }
+        }
         // The saved-views popover is inline, not a modal overlay. Escape closes it even while its
         // name field owns focus; the list shortcuts stay available otherwise.
         if !pr_nav_blocked(s) && s.pr_presets_open && ev.key == rune::Key::Escape {
@@ -1585,6 +1601,27 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if s.pipeline_filters_open {
+        if ev.key == rune::Key::Escape {
+            s.close_pipeline_filters();
+        }
+        return true;
+    }
+
+    if s.pipeline_tree_menu {
+        if ev.key == rune::Key::Escape {
+            s.close_pipeline_tree_menu();
+        }
+        return true;
+    }
+
+    if s.pipeline_run_menu.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.close_pipeline_run_menu();
+        }
+        return true;
+    }
+
     if s.pr_copy_link_menu.is_some() {
         if ev.key == rune::Key::Escape {
             s.close_pr_copy_link_menu();
@@ -1861,23 +1898,42 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         } else {
             let focused = tx.focused().map(str::to_owned);
+            let jk_delta = match &ev.key {
+                rune::Key::Text(text) if text.eq_ignore_ascii_case("j") => Some(1isize),
+                rune::Key::Text(text) if text.eq_ignore_ascii_case("k") => Some(-1isize),
+                _ => None,
+            };
+            if let Some(delta) = jk_delta {
+                let current = match focused.as_deref() {
+                    Some(key) if key.starts_with("pipeline-run-") => Some(key.to_string()),
+                    None => pipeline_view::selected_run_row_key(s)
+                        .or_else(|| pipeline_view::first_run_row_key(s)),
+                    _ => None,
+                };
+                if let Some(current) = current
+                    && let Some(next) = pipeline_view::adjacent_run_row_key(s, &current, delta)
+                {
+                    tx.focus(&next, false);
+                    return true;
+                }
+            }
             match ev.key {
                 rune::Key::Escape => {
                     if s.pipeline_detail_open {
                         s.close_pipeline_detail();
                         return true;
                     }
-                    if s.selected_pipeline.is_some() {
+                    if s.selected_pipeline_run.is_some() || s.selected_pipeline.is_some() {
                         s.clear_pipeline_selection();
                         return true;
                     }
                 }
                 rune::Key::Up | rune::Key::Down => {
-                    if let Some(current) = focused
+                    let current = focused
                         .as_deref()
-                        .filter(|key| key.starts_with("pipeline-run-"))
-                    {
-                        let delta = if ev.key == rune::Key::Up { -1 } else { 1 };
+                        .filter(|key| key.starts_with("pipeline-run-"));
+                    if let Some(current) = current {
+                        let delta = if ev.key == rune::Key::Down { 1 } else { -1 };
                         if let Some(next) = pipeline_view::adjacent_run_row_key(s, current, delta) {
                             tx.focus(&next, false);
                             return true;

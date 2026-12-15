@@ -1,15 +1,17 @@
-//! Pipeline run detail: timeline/logs, trigger and cancel actions. The grouped overview lives
-//! in `pipeline_view.rs`; both share the explicit action flows in `State`.
+//! Pipeline run detail: stage summary, timeline, log reader, trigger and cancel actions. The
+//! triage overview and inspector live in `pipeline_view.rs`; both share explicit `State` writes.
 
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, Span, TextHighlight, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner,
+    TextInput,
 };
 
 use super::components::*;
+use super::pipeline_view::timeline_status;
 use crate::icons;
-use crate::model::{PipelineRun, TimelineRecord, relative_time};
-use crate::state::{RunLog, RunView, State};
+use crate::model::{PipelineRun, RunDetail, TimelineRecord, relative_time};
+use crate::state::{RunDetailTab, RunLog, RunView, State, first_error_line};
 
 pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     if s.run_view.is_some() {
@@ -24,7 +26,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
     let detail = view.detail.as_ref();
     let run = detail.map(|d| &d.run);
 
-    let mut page = col().key("screen-run").gap(18.0);
+    let mut page = col().key("screen-run").w_full().gap(14.0);
     let mut status = row().gap(8.0).center_y();
     if let Some(run) = run {
         status = status.child(badge(k, run_label(run), run_tone(run)));
@@ -41,12 +43,13 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .help("Back to pipelines")
                 .on_press(|s: &mut State| s.close_run())
-                .build(k),
+                .build(k)
+                .key("run-back"),
         )
         .child(status)
         .child(el().grow(1.0));
 
-    let mut actions = row().gap(8.0).center_y();
+    let mut actions = row().gap(8.0).center_y().wrap();
     if view.loading {
         actions = actions.child(Spinner::new().size(14.0).build(k));
     }
@@ -56,6 +59,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 Button::new("Refresh")
                     .variant(ButtonVariant::GhostMuted)
                     .icon(&icons::REFRESH)
+                    .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| s.reload_run())
                     .build(k),
             )
@@ -63,6 +67,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 Button::new("Run again")
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::PLAY)
+                    .control_size(ControlSize::Small)
                     .on_press({
                         let run = run.clone();
                         move |s: &mut State| s.rerun_run(&run)
@@ -74,6 +79,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 Button::new("Open")
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::EXTERNAL)
+                    .control_size(ControlSize::Small)
                     .help("Open this run in Azure DevOps in the default browser")
                     .on_press({
                         let url = run.web_url.clone();
@@ -90,8 +96,10 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 Button::new("Cancel")
                     .variant(ButtonVariant::Danger)
                     .icon(&icons::STOP)
+                    .control_size(ControlSize::Small)
                     .on_press(move |s: &mut State| s.request_cancel(&run))
-                    .build(k),
+                    .build(k)
+                    .key("run-cancel"),
             );
         }
     }
@@ -135,20 +143,45 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             ));
         }
         page = page.child(meta_strip(k, &detail.run));
+        if let Some(stepper) = stage_stepper(k, detail) {
+            page = page.child(stepper);
+        }
     }
 
-    let timeline = timeline_card(k, view);
-    let log = log_card(k, view);
     if compact {
-        page.child(col().w_full().gap(16.0).child(timeline).child(log))
+        let mut tabs = segmented_compact(k).key("run-detail-tabs").gap(2.0);
+        for tab in [RunDetailTab::Timeline, RunDetailTab::Log] {
+            let label = match tab {
+                RunDetailTab::Timeline => "Timeline",
+                RunDetailTab::Log => "Log",
+            };
+            tabs = tabs.child(
+                segment_button(
+                    k,
+                    label,
+                    s.run_detail_tab == tab,
+                    format!("run-detail-tab-{}", tab.slug()),
+                    move |s: &mut State| s.set_run_detail_tab(tab),
+                )
+                .help(match tab {
+                    RunDetailTab::Timeline => "Show the run timeline",
+                    RunDetailTab::Log => "Show the selected task log",
+                }),
+            );
+        }
+        page = page.child(tabs);
+        page.child(match s.run_detail_tab {
+            RunDetailTab::Timeline => timeline_card(k, view, true),
+            RunDetailTab::Log => log_card(k, view, true),
+        })
     } else {
         page.child(
             row()
                 .w_full()
-                .gap(16.0)
+                .gap(14.0)
                 .items_start()
-                .child(timeline.grow(3.0).min_w(0.0))
-                .child(log.grow(2.0).min_w(280.0)),
+                .child(timeline_card(k, view, false).grow(3.0).min_w(0.0))
+                .child(log_card(k, view, false).grow(2.0).min_w(280.0)),
         )
     }
 }
@@ -171,14 +204,22 @@ fn meta_strip(k: &Kit, run: &PipelineRun) -> El {
     let item = |label: &str, value: String| {
         col()
             .grow(1.0)
+            .min_w(0.0)
             .gap(2.0)
             .child(section_label(k, label))
-            .child(text(value).font(k.ty.ui).color(k.c.text_base).truncate())
+            .child(
+                text(value)
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .help(label.to_string()),
+            )
     };
-    padded_card(k).gap(0.0).child(
+    padded_card(k).padding(12.0).gap(0.0).child(
         row()
             .w_full()
             .gap(14.0)
+            .wrap()
             .child(item("Duration", run.duration()))
             .child(item("Branch", run.source_branch.clone()))
             .child(item("Requested by", run.requested_by.clone()))
@@ -187,7 +228,84 @@ fn meta_strip(k: &Kit, run: &PipelineRun) -> El {
     )
 }
 
-fn timeline_card(k: &Kit, view: &RunView) -> El {
+fn stage_records(detail: &RunDetail) -> Vec<&TimelineRecord> {
+    detail
+        .records
+        .iter()
+        .filter(|record| record.kind.eq_ignore_ascii_case("stage"))
+        .collect()
+}
+
+/// One compact stage summary at the top of run detail, derived from the timeline's stage
+/// records: `Build ✓ 4s → Test ✗ 27s → Deploy skipped`.
+fn stage_stepper(k: &Kit, detail: &RunDetail) -> Option<El> {
+    let stages = stage_records(detail);
+    if stages.is_empty() {
+        return None;
+    }
+    let mut steps = row().w_full().gap(6.0).center_y().wrap();
+    for (index, stage) in stages.into_iter().enumerate() {
+        if index > 0 {
+            steps = steps.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
+        }
+        let (label, tone) = timeline_status(stage);
+        let short = match label {
+            "Succeeded" => "✓",
+            "Failed" => "✗",
+            "Skipped" => "skipped",
+            "Running" => "running",
+            "Queued" => "queued",
+            _ => label,
+        };
+        let mut chip = row()
+            .h(28.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(tone_fg(k, tone).alpha(if tone == Tone::Muted { 0.06 } else { 0.10 }))
+            .border(
+                1.0,
+                tone_fg(k, tone).alpha(if tone == Tone::Muted { 0.18 } else { 0.26 }),
+            )
+            .child(
+                icon(
+                    match tone {
+                        Tone::Danger => &icons::ERROR,
+                        Tone::Success => &icons::CHECK,
+                        Tone::Info => &icons::CLOCK,
+                        _ => &icons::STOP,
+                    },
+                    12.0,
+                )
+                .color(tone_fg(k, tone)),
+            )
+            .child(
+                text(stage.name.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(short.to_string())
+                    .font(k.ty.small_medium)
+                    .color(tone_fg(k, tone)),
+            );
+        let duration = stage.duration();
+        if !duration.is_empty() {
+            chip = chip.child(text(duration).font(k.ty.small).color(k.c.text_faint));
+        }
+        steps = steps.child(chip.key(format!("run-stage-{}", index)));
+    }
+    Some(
+        padded_card(k)
+            .padding(10.0)
+            .gap(0.0)
+            .key("run-stage-stepper")
+            .child(steps),
+    )
+}
+
+fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut card = focus_list(padded_card(k).key("run-timeline"), "Timeline");
     card = card.child(
         row()
@@ -222,69 +340,109 @@ fn timeline_card(k: &Kit, view: &RunView) -> El {
     }
 
     let selected_log = view.log.as_ref().map(|l| l.record.clone());
+    let records = &detail.records;
     let mut list = col().w_full().gap(1.0);
-    for record in &detail.records {
+    let mut index = 0usize;
+    while index < records.len() {
+        let record = &records[index];
         if record.kind.eq_ignore_ascii_case("checkpoint") {
+            index += 1;
             continue;
         }
+        let is_stage = record.kind.eq_ignore_ascii_case("stage");
+        let (label, _) = timeline_status(record);
+        let compactable = is_stage && matches!(label, "Succeeded" | "Skipped");
+        let has_children = records
+            .get(index + 1)
+            .is_some_and(|next| next.depth > record.depth);
+        let expanded = view.stage_expanded(&record.id, compactable);
         list = list.child(timeline_row(
             k,
             record,
             selected_log.as_deref() == Some(record.id.as_str()),
+            is_stage && has_children,
+            expanded,
         ));
+        if is_stage && !expanded && has_children {
+            let depth = record.depth;
+            index += 1;
+            while index < records.len() && records[index].depth > depth {
+                index += 1;
+            }
+            continue;
+        }
+        index += 1;
     }
 
+    let height = if compact { 380.0 } else { 500.0 };
     card.child(
         col()
             .w_full()
-            .h(520.0)
+            .h(height)
             .scroll(ScrollSpec::default())
             .child(list)
             .scroll_bar(k),
     )
 }
 
-fn timeline_row(k: &Kit, record: &TimelineRecord, selected: bool) -> El {
-    let tone = if record.result.eq_ignore_ascii_case("failed") {
-        Tone::Danger
-    } else if record.result.eq_ignore_ascii_case("succeeded") {
-        Tone::Success
-    } else if matches!(
-        record.state.to_ascii_lowercase().as_str(),
-        "inprogress" | "queued"
-    ) {
-        Tone::Info
+fn timeline_row(
+    k: &Kit,
+    record: &TimelineRecord,
+    selected: bool,
+    is_stage: bool,
+    stage_expanded: bool,
+) -> El {
+    let (label, tone) = timeline_status(record);
+    let failed = tone == Tone::Danger;
+    let is_stage = is_stage || record.kind.eq_ignore_ascii_case("stage");
+    let indent = 8.0 + record.depth as f32 * 14.0;
+    let branch_color = if failed {
+        k.c.danger.fg.alpha(0.55)
     } else {
-        Tone::Muted
+        k.c.border_muted
     };
-    let is_stage = record.kind.eq_ignore_ascii_case("stage");
     let mut node = row()
         .w_full()
         .padding(7.0)
-        .pl(8.0 + record.depth as f32 * 14.0)
+        .pl(indent)
         .gap(8.0)
         .center_y()
         .radius(k.radius.sm)
+        .border_sides(
+            [0.0, 0.0, 0.0, if record.depth > 0 { 2.0 } else { 0.0 }],
+            branch_color,
+        )
         .fill(if selected {
             selection_fill(k)
+        } else if failed {
+            k.c.danger.fg.alpha(0.09)
         } else if is_stage {
             k.c.layer_01
         } else {
             Color::TRANSPARENT
-        })
-        .child(
+        });
+    if is_stage && record.kind.eq_ignore_ascii_case("stage") {
+        node = node.child(
             icon(
-                if record.result.eq_ignore_ascii_case("failed") {
-                    &icons::ERROR
-                } else if record.result.eq_ignore_ascii_case("succeeded") {
-                    &icons::CHECK
+                if stage_expanded {
+                    &icons::CHEVRON_DOWN
                 } else {
-                    &icons::CLOCK
+                    &icons::CHEVRON_RIGHT
                 },
-                13.0,
+                11.0,
             )
-            .color(tone_fg(k, tone)),
-        )
+            .color(k.c.icon_faint),
+        );
+    }
+    let icon_el = match tone {
+        Tone::Danger => &icons::ERROR,
+        Tone::Success => &icons::CHECK,
+        Tone::Info => &icons::CLOCK,
+        Tone::Muted => &icons::STOP,
+        _ => &icons::CLOCK,
+    };
+    node = node
+        .child(icon(icon_el, 13.0).color(tone_fg(k, tone)))
         .child(
             col()
                 .grow(1.0)
@@ -292,63 +450,73 @@ fn timeline_row(k: &Kit, record: &TimelineRecord, selected: bool) -> El {
                 .gap(1.0)
                 .child(
                     text(record.name.clone())
-                        .font(if is_stage { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if is_stage {
+                        .font(if is_stage || failed {
+                            k.ty.ui_medium
+                        } else {
+                            k.ty.ui
+                        })
+                        .color(if is_stage || failed {
                             k.c.text_base
                         } else {
                             k.c.text_muted
                         })
                         .truncate(),
                 )
-                .child(
-                    text(
-                        if record.result.is_empty() || record.result.eq_ignore_ascii_case("none") {
-                            format!("{} · {}", record.kind, record.state.to_uppercase())
-                        } else {
-                            format!(
-                                "{} · {} · {}",
-                                record.kind,
-                                record.state.to_uppercase(),
-                                record.result.to_uppercase()
-                            )
-                        },
-                    )
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-                ),
+                .child(text(label).font(k.ty.small).color(tone_fg(k, tone))),
         )
         .child(
             text(record.duration())
                 .font(k.ty.mono)
                 .color(k.c.text_faint),
         );
-    if record.log_id.is_some() {
+
+    if record.kind.eq_ignore_ascii_case("stage") {
+        let stage_id = record.id.clone();
+        let (label, _) = timeline_status(record);
+        let compactable = matches!(label, "Succeeded" | "Skipped");
+        node = k
+            .interactive(node)
+            .on_press(move |s: &mut State| s.toggle_run_stage(&stage_id, !compactable))
+            .help(if stage_expanded {
+                "Collapse this stage"
+            } else {
+                "Expand this stage"
+            })
+            .key(format!("run-stage-toggle-{}", record.id))
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .no_focus_ring();
+    } else if record.log_id.is_some() {
         let record = record.clone();
         let record_key = format!("run-record-{}", record.id);
         node = k
             .interactive(node)
             .on_press(move |s: &mut State| s.load_log(&record))
-            .help("Show log")
+            .help(if failed {
+                "Show the failed task log"
+            } else {
+                "Show log"
+            })
             .key(record_key)
             .focusable(true)
             .focus_selected(selected)
             .focus_fill(k.c.hover)
             .no_focus_ring();
+    } else {
+        node = node.key(format!("run-record-{}", record.id));
     }
     node
 }
 
-fn log_card(k: &Kit, view: &RunView) -> El {
-    let mut card = padded_card(k);
-    let selected_record_name = view.detail.as_ref().and_then(|detail| {
-        view.log.as_ref().and_then(|log| {
-            detail
-                .records
-                .iter()
-                .find(|r| r.id == log.record)
-                .map(|r| r.name.clone())
-        })
+fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
+    let mut card = padded_card(k).key("run-log");
+    let selected_record = view.detail.as_ref().and_then(|detail| {
+        view.log
+            .as_ref()
+            .and_then(|log| detail.records.iter().find(|r| r.id == log.record))
+            .or_else(|| failed_record(detail))
     });
+    let selected_record_name = selected_record.map(|record| record.name.clone());
     card = card.child(
         row()
             .w_full()
@@ -363,6 +531,7 @@ fn log_card(k: &Kit, view: &RunView) -> El {
                     .child(
                         text(
                             selected_record_name
+                                .clone()
                                 .unwrap_or_else(|| "Select a task to read its log".into()),
                         )
                         .font(k.ty.small)
@@ -377,7 +546,62 @@ fn log_card(k: &Kit, view: &RunView) -> El {
             }),
     );
 
-    let Some(log) = &view.log else {
+    let log = view.log.as_ref();
+    if let Some(record) = selected_record {
+        let error_line = log.and_then(|log| {
+            first_error_line(&log.lines).and_then(|index| log.lines.get(index).cloned())
+        });
+        let tone = tone_fg(k, Tone::Danger);
+        let can_jump = error_line.is_some();
+        let callout = col()
+            .w_full()
+            .key("run-failure-callout")
+            .padding(9.0)
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(tone.alpha(0.09))
+            .border(1.0, tone.alpha(0.22))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::ERROR, 13.0).color(tone))
+                    .child(
+                        text(format!("Failed task · {}", record.name))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        Button::new("Jump to error")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(!can_jump)
+                            .on_press(|s: &mut State| s.jump_run_log_to_error())
+                            .build(k)
+                            .key("run-log-jump-error"),
+                    ),
+            )
+            .child(
+                text(error_line.unwrap_or_else(|| {
+                    if log.is_some_and(|log| log.loading) {
+                        "Loading the failed task log…".into()
+                    } else {
+                        "Open the failed task log to read the first error.".into()
+                    }
+                }))
+                .font(k.ty.mono)
+                .color(tone)
+                .wrap_anywhere()
+                .key("run-failure-line"),
+            );
+        card = card.child(callout);
+    }
+
+    let Some(log) = log else {
         return card.child(
             text("No failed task log to show. Click a task in the timeline to load its log lines.")
                 .font(k.ty.ui)
@@ -426,10 +650,23 @@ fn log_card(k: &Kit, view: &RunView) -> El {
         );
     }
 
+    let visible = log.visible_text().to_string();
+    let spans = log_line_spans(k, &visible);
+    let highlights = log_highlights(k, log, &visible);
+    let log_text = text(visible)
+        .key("run-log-text")
+        .font(k.ty.mono)
+        .color(k.c.text_base)
+        .wrap_anywhere()
+        .selectable(true)
+        .selection_color(k.selection())
+        .spans(spans)
+        .text_highlights(highlights);
+    let height = if compact { 380.0 } else { 500.0 };
     card.child(
         col()
             .w_full()
-            .h(520.0)
+            .h(height)
             .scroll(ScrollSpec::default())
             .child(
                 col()
@@ -438,21 +675,111 @@ fn log_card(k: &Kit, view: &RunView) -> El {
                     .radius(k.radius.md)
                     .fill(k.c.layer_01)
                     .selection_group(true)
-                    .child(highlight_filter_matches(
-                        text(log.visible_text())
-                            .key("run-log-text")
-                            .font(k.ty.mono)
-                            .color(k.c.text_base)
-                            .wrap_anywhere()
-                            .selectable(true)
-                            .selection_color(k.selection()),
-                        k,
-                        &[log.query.text.as_str()],
-                        "filter-hit-run-log",
-                    )),
+                    .child(log_text),
             )
             .scroll_bar(k),
     )
+}
+
+fn failed_record(detail: &RunDetail) -> Option<&TimelineRecord> {
+    let mut fallback = None;
+    for record in &detail.records {
+        if !matches!(
+            record.result.to_ascii_lowercase().as_str(),
+            "failed" | "partiallysucceeded"
+        ) {
+            continue;
+        }
+        if record.kind.eq_ignore_ascii_case("task") || record.kind.eq_ignore_ascii_case("step") {
+            return Some(record);
+        }
+        fallback.get_or_insert(record);
+    }
+    fallback
+}
+
+fn log_line_spans(k: &Kit, visible: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for line in visible.split('\n') {
+        let start = offset;
+        offset += line.len() + 1;
+        let end = start + line.len();
+        if end <= start {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("failed") || lower.starts_with("##[error]") {
+            spans.push(Span::new(start, end).color(k.c.danger.fg));
+            if lower.starts_with("##[error]") || lower.contains("build failed") {
+                spans.push(Span::new(start, end).bold());
+            }
+        } else if lower.contains("warning") || lower.starts_with("##[warning]") {
+            spans.push(Span::new(start, end).color(k.c.warning.fg));
+        } else if lower.starts_with("##[section]") {
+            spans.push(Span::new(start, end).bold().color(k.c.text_base));
+        } else if lower.starts_with("##[command]") {
+            spans.push(Span::new(start, end).color(k.c.text_faint));
+        }
+    }
+    spans
+}
+
+fn log_highlights(k: &Kit, log: &RunLog, visible: &str) -> Vec<TextHighlight> {
+    let tint = if k.dark {
+        k.alpha(k.c.warning.icon, 0.28)
+    } else {
+        k.alpha(k.c.warning.icon, 0.34)
+    };
+    let active_bg = if k.dark {
+        k.alpha(k.c.warning.icon, 0.48)
+    } else {
+        k.alpha(k.c.warning.icon, 0.56)
+    };
+    let mut out = Vec::new();
+    let query = log.query.text.trim().to_lowercase();
+    let active_line = log.active_line();
+    let mut offset = 0usize;
+    if !query.is_empty() {
+        let mut match_line_index = 0usize;
+        for line in visible.split('\n') {
+            let start_line = offset;
+            offset += line.len() + 1;
+            let lower = line.to_lowercase();
+            if lower.len() != line.len() || !lower.contains(&query) {
+                continue;
+            }
+            let is_active_line = log.active_match == match_line_index && active_line.is_some();
+            for (start, _) in lower.match_indices(&query) {
+                let range = start_line + start..start_line + start + query.len();
+                if is_active_line {
+                    out.push(
+                        TextHighlight::new(range, active_bg)
+                            .ring(k.c.warning.icon, 1.2)
+                            .key("filter-hit-run-log"),
+                    );
+                } else {
+                    out.push(TextHighlight::new(range, tint));
+                }
+            }
+            match_line_index += 1;
+        }
+    } else if let Some(index) = log.error_jump {
+        let mut line_start = 0usize;
+        for (line_index, line) in visible.split('\n').enumerate() {
+            let end = line_start + line.len();
+            if line_index == index && end > line_start {
+                out.push(
+                    TextHighlight::new(line_start..end, active_bg)
+                        .ring(k.c.warning.icon, 1.2)
+                        .key("run-log-error-jump-line"),
+                );
+                break;
+            }
+            line_start = end + 1;
+        }
+    }
+    out
 }
 
 fn log_search(k: &Kit, log: &RunLog) -> El {
@@ -463,38 +790,70 @@ fn log_search(k: &Kit, log: &RunLog) -> El {
     } else {
         format!("{} lines", log.total_lines())
     };
-    row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            TextInput::new(&log.query)
-                .label("Search log")
-                .placeholder("Search log…")
-                .leading_icon(&icons::SEARCH)
-                .clear_button()
-                .width(None)
-                .height(30.0)
-                .on_edit(|s: &mut State| {
-                    &mut s
-                        .run_view
-                        .as_mut()
-                        .and_then(|view| view.log.as_mut())
-                        .expect("run log card")
-                        .query
-                })
-                .on_change(|s: &mut State, _: &mut rune::Tx| s.apply_run_log_filter())
-                .on_action(|s: &mut State, _: &mut rune::Tx| {
-                    s.clear_run_log_query();
-                })
-                .build(k)
-                .key("run-log-search")
-                .grow(1.0),
-        )
-        .child(
-            text(count)
+    let searching = log.searching();
+    let has_matches = log.matched_lines() > 0;
+    let mut controls = row().w_full().gap(6.0).center_y();
+    controls = controls.child(
+        TextInput::new(&log.query)
+            .label("Search log")
+            .placeholder("Search log…")
+            .leading_icon(&icons::SEARCH)
+            .clear_button()
+            .width(None)
+            .height(30.0)
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.log.as_mut())
+                    .expect("run log card")
+                    .query
+            })
+            .on_change(|s: &mut State, _: &mut rune::Tx| s.apply_run_log_filter())
+            .on_action(|s: &mut State, _: &mut rune::Tx| {
+                s.clear_run_log_query();
+            })
+            .build(k)
+            .key("run-log-search")
+            .grow(1.0),
+    );
+    if searching {
+        controls = controls
+            .child(
+                text(format!(
+                    "{} / {}",
+                    log.active_match_number(),
+                    log.matched_lines()
+                ))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
-                .key("run-log-count"),
-        )
+                .key("run-log-match-position"),
+            )
+            .child(
+                IconButton::new(&icons::ARROW_UP)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Previous match")
+                    .disabled(!has_matches)
+                    .on_press(|s: &mut State| s.move_run_log_match(-1))
+                    .build(k)
+                    .key("run-log-search-prev"),
+            )
+            .child(
+                IconButton::new(&icons::ARROW_DOWN)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Next match")
+                    .disabled(!has_matches)
+                    .on_press(|s: &mut State| s.move_run_log_match(1))
+                    .build(k)
+                    .key("run-log-search-next"),
+            );
+    }
+    controls.child(
+        text(count)
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .key("run-log-count"),
+    )
 }

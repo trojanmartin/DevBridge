@@ -12,7 +12,7 @@ use super::components::*;
 use super::shortcut_label;
 use crate::icons;
 use crate::model::{
-    MergeStrategy, browser_web_url, canonical_web_url, project_web_url, relative_time,
+    MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url, relative_time,
 };
 use crate::state::{PrActionKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase};
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
@@ -68,6 +68,15 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     }
     if s.pr_row_menu.is_some() && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
         out.push(pr_row_menu(s, k));
+    }
+    if s.pipeline_filters_open && s.screen == Screen::Pipelines && s.run_view.is_none() {
+        out.push(pipeline_filters_popover(s, k));
+    }
+    if let Some(run) = &s.pipeline_run_menu
+        && s.screen == Screen::Pipelines
+        && s.run_view.is_none()
+    {
+        out.push(pipeline_run_menu(s, k, run));
     }
     if s.workspace_menu {
         out.push(super::sidebar::workspace_popover(s, k));
@@ -1089,6 +1098,218 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
         k,
         popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_pr_row_menu()),
         &anchor,
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// The Pipelines filter popover. Secondary facets (Disabled definition runs, saved Only problems,
+/// My pipelines, Has recent run) live here so the overview keeps one compact toolbar row.
+fn pipeline_filters_popover(s: &State, k: &Kit) -> El {
+    let mut rows = col().w(268.0).gap(2.0);
+    rows = rows
+        .child(action_menu_item(
+            k,
+            &icons::STOP,
+            "Disabled pipelines",
+            "",
+            s.pipeline_status == crate::state::PipelineStatusFilter::Disabled
+                && !s.pipeline_problems_only,
+            false,
+            false,
+            "pipeline-status-disabled",
+            "Show runs from definitions paused or disabled in Azure DevOps",
+            |s: &mut State| {
+                s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Disabled)
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::WARNING,
+            "Only problems",
+            "",
+            s.pipeline_problems_only,
+            false,
+            false,
+            "pipeline-only-problems",
+            "Saved view: failed or currently running runs",
+            |s: &mut State| s.set_pipeline_problems_only(!s.pipeline_problems_only),
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::CHECK,
+            "My pipelines",
+            "",
+            s.pipeline_mine_only,
+            false,
+            false,
+            "pipeline-filter-mine",
+            "Pipelines with a cached run requested by you",
+            |s: &mut State| s.pipeline_mine_only = !s.pipeline_mine_only,
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::CLOCK,
+            "Has recent run",
+            "",
+            s.pipeline_recent_only,
+            false,
+            false,
+            "pipeline-filter-recent",
+            "Runs queued in the last 24 hours",
+            |s: &mut State| s.pipeline_recent_only = !s.pipeline_recent_only,
+        ));
+    let body = col()
+        .key("pipeline-filters-card")
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Pipeline filters")
+        .child(
+            row().w_full().padding(6.0).pb(2.0).child(
+                text("Pipeline filters")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .grow(1.0),
+            ),
+        )
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_pipeline_filters()),
+        "pipeline-filters-toggle",
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// A run row's compact overflow actions. Cancel remains reachable through the row's subtle icon
+/// as well, while run again, ADO and pipeline details avoid a loud inline action strip.
+fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
+    let run_key = run.key();
+    let pipeline = s
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.pipelines.iter())
+        .find(|pipeline| {
+            pipeline.org_url == run.org_url
+                && pipeline.project == run.project
+                && pipeline.id == run.pipeline_id
+        })
+        .cloned();
+    let run_open = run.clone();
+    let run_again = run.clone();
+    let open_url = run.web_url.clone();
+    let running = run.running();
+    let cancel_run = run.clone();
+    let mut rows = col().gap(2.0).w_full();
+    rows = rows
+        .child(action_menu_item(
+            k,
+            &icons::CLOCK,
+            "Open run",
+            "",
+            false,
+            false,
+            false,
+            format!("pipeline-run-menu-open-{}", run.id),
+            "Open this run's timeline and logs",
+            move |s: &mut State| {
+                s.close_pipeline_run_menu();
+                s.select_run(&run_open);
+            },
+        ))
+        .child(action_menu_item_tx(
+            k,
+            &icons::PLAY,
+            "Run again",
+            "",
+            false,
+            false,
+            false,
+            format!("pipeline-run-menu-rerun-{}", run.id),
+            "Open the trigger form prefilled from this run",
+            {
+                let run = run_again;
+                move |s: &mut State, _: &mut rune::Tx| {
+                    s.close_pipeline_run_menu();
+                    s.rerun_run(&run);
+                }
+            },
+        ))
+        .child(action_menu_item_tx(
+            k,
+            &icons::EXTERNAL,
+            "Open in Azure DevOps",
+            "",
+            false,
+            false,
+            false,
+            format!("pipeline-run-menu-ado-{}", run.id),
+            "Open this run in Azure DevOps in the default browser",
+            move |s: &mut State, tx: &mut rune::Tx| {
+                s.close_pipeline_run_menu();
+                open_external(tx, &open_url);
+            },
+        ));
+    if let Some(pipeline) = pipeline {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::PIPELINE,
+            "View pipeline details",
+            "",
+            false,
+            false,
+            false,
+            format!("pipeline-run-menu-pipeline-{}", run.id),
+            "Open the pipeline definition, action buttons and recent runs",
+            move |s: &mut State| {
+                s.close_pipeline_run_menu();
+                s.select_pipeline(&pipeline);
+            },
+        ));
+    }
+    if running {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::STOP,
+            "Cancel",
+            "",
+            false,
+            false,
+            true,
+            format!("pipeline-run-menu-cancel-{}", run.id),
+            "Cancel this running run",
+            move |s: &mut State| {
+                s.close_pipeline_run_menu();
+                s.request_cancel(&cancel_run);
+            },
+        ));
+    }
+    let body = col()
+        .key("pipeline-run-menu-card")
+        .w(256.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Run actions")
+        .child(
+            row().w_full().padding(6.0).pb(2.0).child(
+                text(format!("{} · #{}", run.pipeline_name, run.build_number))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+        )
+        .child(rows);
+    let _ = run_key;
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_pipeline_run_menu()),
+        &format!("pipeline-run-more-{}", run.id),
         Placement::BottomEnd,
         6.0,
     )

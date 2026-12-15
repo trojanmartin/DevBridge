@@ -1536,14 +1536,6 @@ pub enum PipelineStatusFilter {
 }
 
 impl PipelineStatusFilter {
-    pub const ALL: [PipelineStatusFilter; 5] = [
-        PipelineStatusFilter::All,
-        PipelineStatusFilter::Failed,
-        PipelineStatusFilter::Running,
-        PipelineStatusFilter::Succeeded,
-        PipelineStatusFilter::Disabled,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             PipelineStatusFilter::All => "All",
@@ -3820,6 +3812,13 @@ pub struct RunLog {
     /// Cached filtered text for the current query, so render does not rescan the log.
     visible: String,
     matched: usize,
+    /// Zero-based active match among the filtered lines, moved by the log's previous/next
+    /// controls. Every match stays painted; only this one carries the strong current-match ring.
+    pub active_match: usize,
+    /// Original zero-based line selected by Jump to error. Cleared by a new search or jump.
+    pub error_jump: Option<usize>,
+    /// Original line indexes that matched the query, in visible order.
+    matched_original: Vec<usize>,
 }
 
 impl RunLog {
@@ -3860,23 +3859,87 @@ impl RunLog {
         !self.query.text.trim().is_empty()
     }
 
+    /// Move the active match through the filtered lines, wrapping at both ends.
+    pub fn move_match(&mut self, delta: isize) {
+        if self.matched == 0 {
+            return;
+        }
+        self.error_jump = None;
+        self.active_match =
+            (self.active_match as isize + delta).rem_euclid(self.matched as isize) as usize;
+    }
+
+    /// Jump to the first error-looking line in the complete log. Search is cleared so the line
+    /// is visible in the unfiltered log; render highlights it and poll scrolls it into view.
+    pub fn jump_to_error(&mut self) -> bool {
+        let Some(index) = first_error_line(&self.lines) else {
+            return false;
+        };
+        self.query = TextEdit::default();
+        self.error_jump = Some(index);
+        self.refilter();
+        true
+    }
+
+    /// Original line index highlighted as the active search match or error jump.
+    pub fn active_line(&self) -> Option<usize> {
+        if self.searching() {
+            self.matched_original.get(self.active_match).copied()
+        } else {
+            self.error_jump
+        }
+    }
+
+    /// Count of matching lines and the one-based active match for the navigator.
+    pub fn active_match_number(&self) -> usize {
+        if self.matched == 0 {
+            0
+        } else {
+            self.active_match.min(self.matched - 1) + 1
+        }
+    }
+
     fn refilter(&mut self) {
         let query = self.query.text.trim();
         if query.is_empty() {
             self.visible = self.lines.join("\n");
             self.matched = self.lines.len();
+            self.matched_original = (0..self.lines.len()).collect();
+            self.active_match = 0;
             return;
         }
         let query = query.to_lowercase();
-        let matching: Vec<&str> = self
+        let matching: Vec<(usize, &str)> = self
             .lines
             .iter()
-            .filter(|line| line.to_lowercase().contains(&query))
-            .map(String::as_str)
+            .enumerate()
+            .filter(|(_, line)| line.to_lowercase().contains(&query))
+            .map(|(index, line)| (index, line.as_str()))
             .collect();
         self.matched = matching.len();
-        self.visible = matching.join("\n");
+        self.matched_original = matching.iter().map(|(index, _)| *index).collect();
+        self.active_match = 0;
+        self.error_jump = None;
+        self.visible = matching
+            .iter()
+            .map(|(_, line)| *line)
+            .collect::<Vec<_>>()
+            .join("\n");
     }
+}
+
+/// The first line that looks like an error in an Azure DevOps task log.
+pub(crate) fn first_error_line(lines: &[String]) -> Option<usize> {
+    lines.iter().position(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("##[error]")
+            || lower.contains(" error ")
+            || lower.contains("error cs")
+            || lower.contains("error :")
+            || lower.contains("build failed")
+            || lower.contains("failed.")
+            || lower.trim_start().starts_with("error")
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3886,6 +3949,9 @@ pub struct RunView {
     pub loading: bool,
     pub error: Option<String>,
     pub log: Option<RunLog>,
+    /// Explicit expand/collapse overrides for timeline stage groups. Succeeded stages start
+    /// collapsed; failed and running paths stay open unless the user toggles them.
+    pub stage_overrides: HashMap<String, bool>,
 }
 
 impl RunView {
@@ -3894,6 +3960,49 @@ impl RunView {
         self.detail
             .as_ref()
             .is_some_and(|detail| detail.run.running())
+    }
+
+    /// A stage group is expanded when the user toggled it, otherwise every non-succeeded stage
+    /// keeps its children open while succeeded stages stay compact.
+    pub fn stage_expanded(&self, record_id: &str, succeeded: bool) -> bool {
+        self.stage_overrides
+            .get(record_id)
+            .copied()
+            .unwrap_or(!succeeded)
+    }
+}
+
+/// The wide overview inspector's lazily loaded run summary. Kept apart from `run_view` so
+/// keyboard focus through the run list never opens the full detail surface.
+#[derive(Clone, Debug, Default)]
+pub struct RunPreview {
+    pub key: String,
+    pub detail: Option<RunDetail>,
+    pub log: Option<RunLog>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub request: u64,
+    /// A detail or failed-task log read still needs to be started by `poll`.
+    pub need_detail: bool,
+    pub need_log: bool,
+    pub detail_requested: bool,
+    pub log_requested: bool,
+}
+
+/// The compact run detail's Timeline / Log switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunDetailTab {
+    #[default]
+    Timeline,
+    Log,
+}
+
+impl RunDetailTab {
+    pub fn slug(self) -> &'static str {
+        match self {
+            RunDetailTab::Timeline => "timeline",
+            RunDetailTab::Log => "log",
+        }
     }
 }
 
@@ -4000,6 +4109,18 @@ pub enum Msg {
         result: Result<RunDetail, String>,
     },
     RunLog {
+        record: String,
+        cache_key: String,
+        result: Result<Vec<String>, String>,
+    },
+    RunPreviewDetail {
+        key: String,
+        request: u64,
+        result: Result<RunDetail, String>,
+    },
+    RunPreviewLog {
+        key: String,
+        request: u64,
         record: String,
         cache_key: String,
         result: Result<Vec<String>, String>,
@@ -4645,8 +4766,22 @@ pub struct State {
     pub pipeline_recent_only: bool,
     /// A saved preset that shows failed or running pipelines regardless of the status facet.
     pub pipeline_problems_only: bool,
-    /// Narrow layouts show either the run list or the selected pipeline definition.
+    /// Explicit pipeline definition surface opened from the tree leaf, inspector or a favourite.
     pub pipeline_detail_open: bool,
+    /// Transient Pipelines filter popover, tree overflow menu and run-row action menu.
+    pub pipeline_filters_open: bool,
+    pub pipeline_tree_menu: bool,
+    pub pipeline_run_menu: Option<PipelineRun>,
+    /// Compact layout's collapsible Projects drawer.
+    pub pipeline_compact_tree_open: bool,
+    /// Wide overview inspector preview, populated from focus/selection and poll reads only.
+    pub pipeline_preview: Option<RunPreview>,
+    pipeline_preview_seq: u64,
+    /// Compact run detail Timeline / Log switch; user tab choices survive later polls.
+    pub run_detail_tab: RunDetailTab,
+    run_detail_tab_user: bool,
+    run_log_scroll_pending: bool,
+    run_failed_scroll_pending: Option<String>,
     /// Collapsed project sections in the Pipelines overview, keyed by `Project::key()`.
     pub collapsed_pipeline_projects: HashSet<String>,
     /// Collapsed folder paths, normalized by [`normalize_pipeline_folder`]. Persisted as a pref.
@@ -5346,6 +5481,16 @@ impl State {
             pipeline_recent_only: false,
             pipeline_problems_only,
             pipeline_detail_open: false,
+            pipeline_filters_open: false,
+            pipeline_tree_menu: false,
+            pipeline_run_menu: None,
+            pipeline_compact_tree_open: false,
+            pipeline_preview: None,
+            pipeline_preview_seq: 0,
+            run_detail_tab: RunDetailTab::Timeline,
+            run_detail_tab_user: false,
+            run_log_scroll_pending: false,
+            run_failed_scroll_pending: None,
             collapsed_pipeline_projects: HashSet::new(),
             collapsed_pipeline_folders,
             run_view: None,
@@ -6998,6 +7143,12 @@ impl State {
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
+        self.pipeline_run_menu = None;
+        self.pipeline_tree_menu = false;
+        self.pipeline_preview = None;
+        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
+        self.run_failed_scroll_pending = None;
+        self.run_log_scroll_pending = false;
     }
 
     pub fn clear_pipeline_filters(&mut self) {
@@ -7025,13 +7176,53 @@ impl State {
         self.request_focus(FocusTarget::PipelineList);
     }
 
-    /// Escape from the definition returns to the run list; a second Escape clears the selected
-    /// definition and run so the list reads as the parent group again.
+    /// Escape from the definition returns to the overview; Escape again clears the selected
+    /// preview run so the inspector shows its default attention list.
     pub fn clear_pipeline_selection(&mut self) {
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
+        self.pipeline_preview = None;
+        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
+        self.pipeline_run_menu = None;
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+        self.request_focus(FocusTarget::PipelineList);
+    }
+
+    pub fn open_pipeline_filters(&mut self) {
+        self.pipeline_filters_open = true;
+        self.pipeline_tree_menu = false;
+        self.pipeline_run_menu = None;
+    }
+
+    pub fn close_pipeline_filters(&mut self) {
+        self.pipeline_filters_open = false;
+    }
+
+    pub fn toggle_pipeline_tree_menu(&mut self) {
+        self.pipeline_tree_menu = !self.pipeline_tree_menu;
+        self.pipeline_filters_open = false;
+        self.pipeline_run_menu = None;
+    }
+
+    pub fn close_pipeline_tree_menu(&mut self) {
+        self.pipeline_tree_menu = false;
+    }
+
+    pub fn toggle_pipeline_compact_tree(&mut self) {
+        self.pipeline_compact_tree_open = !self.pipeline_compact_tree_open;
+    }
+
+    pub fn open_pipeline_run_menu(&mut self, run: &PipelineRun) {
+        self.pipeline_run_menu = Some(run.clone());
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+    }
+
+    pub fn close_pipeline_run_menu(&mut self) {
+        self.pipeline_run_menu = None;
     }
 
     /// The latest run for a pipeline, matching the repo sync selection.
@@ -8382,6 +8573,7 @@ impl State {
             loading: true,
             error: None,
             log: None,
+            stage_overrides: HashMap::new(),
         });
         self.next_run_refresh = None;
         self.confirm_cancel = None;
@@ -9814,6 +10006,10 @@ impl State {
         self.run_view = None;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+        self.pipeline_run_menu = None;
+        self.pipeline_detail_open = false;
         if screen == Screen::Setup {
             self.clear_history();
         }
@@ -9969,6 +10165,9 @@ impl State {
             || self.pr_reviewers_form.is_some()
             || self.merge_form.is_some()
             || self.link_form.open
+            || self.pipeline_filters_open
+            || self.pipeline_tree_menu
+            || self.pipeline_run_menu.is_some()
             || self.diff_view.as_ref().is_some_and(DiffView::menu_open)
     }
 
@@ -19971,12 +20170,16 @@ impl State {
         self.set_repo_files_view(RepoFilesView::Browse);
     }
 
+    /// Open the explicit pipeline definition surface (Run, Pin, metadata and recent runs). The
+    /// overview keeps its selected preview run so returning restores the same context.
     pub fn select_pipeline(&mut self, pipeline: &Pipeline) {
         self.begin_navigation(false);
         self.selected_pipeline = Some(pipeline.key());
-        self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = true;
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+        self.pipeline_run_menu = None;
         self.touch_recent(
             "pipeline",
             &pipeline.org_url,
@@ -19987,25 +20190,10 @@ impl State {
         self.request_focus(FocusTarget::PipelineDefinition);
     }
 
-    /// Select a run from the middle list. The definition opens beside the run list and the run
-    /// only becomes the full run detail after an explicit action.
+    /// Primary run activation opens the run detail directly. There is no select-then-Open step.
+    #[allow(dead_code)]
     pub fn select_pipeline_run(&mut self, run: &PipelineRun) {
-        self.begin_navigation(false);
-        self.selected_pipeline = Some(format!(
-            "{}|{}|{}",
-            run.org_url, run.project, run.pipeline_id
-        ));
-        self.selected_pipeline_run = Some(run.key());
-        self.run_view = None;
-        self.pipeline_detail_open = true;
-        self.touch_recent(
-            "pipeline",
-            &run.org_url,
-            &run.project,
-            &run.pipeline_id.to_string(),
-            &run.pipeline_name,
-        );
-        self.request_focus(FocusTarget::PipelineDefinition);
+        self.select_run(run);
     }
 
     /// Open a pipeline from a favourite. The definition opens beside the run list, which keeps
@@ -20014,6 +20202,156 @@ impl State {
         self.select_pipeline(pipeline);
         self.reveal_pipeline_in_overview(pipeline);
         self.request_focus(FocusTarget::PipelineDefinition);
+    }
+
+    /// Update the wide overview's inspector preview from keyboard focus or a cursor move. This
+    /// only touches local state and the SQLite cache; any missing REST read is started by
+    /// `poll`, so focus changes and render never start network work.
+    pub fn preview_pipeline_run(&mut self, run: &PipelineRun) {
+        let key = run.key();
+        let pipeline_key = format!("{}|{}|{}", run.org_url, run.project, run.pipeline_id);
+        if self.selected_pipeline_run.as_deref() == Some(key.as_str())
+            && self
+                .pipeline_preview
+                .as_ref()
+                .is_some_and(|preview| preview.key == key)
+        {
+            self.selected_pipeline = Some(pipeline_key);
+            return;
+        }
+        self.selected_pipeline = Some(pipeline_key);
+        self.selected_pipeline_run = Some(key.clone());
+        self.pipeline_detail_open = false;
+        // Returning to the overview after detail reuses the open view instead of refetching.
+        if let Some(view) = &self.run_view
+            && view.key == key
+        {
+            self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
+            self.pipeline_preview = Some(RunPreview {
+                key: key.clone(),
+                detail: view.detail.clone(),
+                log: view.log.clone(),
+                request: self.pipeline_preview_seq,
+                ..RunPreview::default()
+            });
+            self.hydrate_preview_log(false);
+            return;
+        }
+        if self
+            .pipeline_preview
+            .as_ref()
+            .is_some_and(|preview| preview.key == key)
+        {
+            return;
+        }
+        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
+        let request = self.pipeline_preview_seq;
+        let cached_detail = self
+            .db
+            .cache_get(&format!("run|{key}"))
+            .ok()
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
+        let mut preview = RunPreview {
+            key,
+            loading: true,
+            request,
+            ..RunPreview::default()
+        };
+        if let Some(detail) = cached_detail {
+            preview.detail = Some(detail);
+            preview.loading = false;
+        } else {
+            preview.need_detail = true;
+        }
+        self.pipeline_preview = Some(preview);
+        self.hydrate_preview_log(true);
+    }
+
+    /// Seed the preview's failed-task log from the existing cache or mark it for a poll read.
+    /// `replace` lets a freshly loaded detail reset the log choice; returning from detail keeps
+    /// the log the user already read.
+    fn hydrate_preview_log(&mut self, replace: bool) {
+        let Some(preview) = &self.pipeline_preview else {
+            return;
+        };
+        if !replace && preview.log.is_some() {
+            return;
+        }
+        let Some(detail) = preview.detail.clone() else {
+            return;
+        };
+        let Some(record) = choose_auto_log(&detail).cloned() else {
+            if let Some(preview) = &mut self.pipeline_preview {
+                preview.need_log = false;
+                preview.log_requested = false;
+                if replace {
+                    preview.log = None;
+                }
+            }
+            return;
+        };
+        let Some(log_id) = record.log_id else {
+            return;
+        };
+        let cache_key = format!(
+            "runlog|{}|{}|{}|{log_id}",
+            detail.run.org_url, detail.run.project, detail.run.id
+        );
+        let cached = self
+            .db
+            .cache_get(&cache_key)
+            .ok()
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<RunLogCache>(&payload).ok());
+        let fresh = cached
+            .as_ref()
+            .and_then(|cache| age_secs(&cache.fetched_at))
+            .is_some_and(|age| age < 600);
+        let lines = cached.map(|cache| cache.lines).unwrap_or_default();
+        if let Some(preview) = &mut self.pipeline_preview {
+            if fresh
+                && preview
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| log.record == record.id)
+            {
+                preview.need_log = false;
+                preview.log_requested = false;
+                return;
+            }
+            preview.log = Some(RunLog::new(record.id.clone(), lines, !fresh, None, true));
+            preview.need_log = !fresh;
+            preview.log_requested = false;
+        }
+    }
+
+    /// The detail cached/loaded for one run, checking the open detail before the preview slot.
+    pub fn run_detail_for_key(&self, key: &str) -> Option<&RunDetail> {
+        if let Some(view) = &self.run_view
+            && view.key == key
+            && let Some(detail) = &view.detail
+        {
+            return Some(detail);
+        }
+        self.pipeline_preview
+            .as_ref()
+            .filter(|preview| preview.key == key)
+            .and_then(|preview| preview.detail.as_ref())
+    }
+
+    /// The log cached/loaded for one run, checking the open detail before the preview slot.
+    pub fn run_log_for_key(&self, key: &str) -> Option<&RunLog> {
+        if let Some(view) = &self.run_view
+            && view.key == key
+            && let Some(log) = &view.log
+        {
+            return Some(log);
+        }
+        self.pipeline_preview
+            .as_ref()
+            .filter(|preview| preview.key == key)
+            .and_then(|preview| preview.log.as_ref())
     }
 
     /// Clearing only the filters that exclude this pipeline keeps the rest of the overview's
@@ -20518,8 +20856,18 @@ impl State {
             run.org_url, run.project, run.pipeline_id
         ));
         self.selected_pipeline_run = Some(run.key());
-        self.pipeline_detail_open = true;
+        self.pipeline_detail_open = false;
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+        self.pipeline_run_menu = None;
         let key = run.key();
+        self.touch_recent(
+            "pipeline",
+            &run.org_url,
+            &run.project,
+            &run.pipeline_id.to_string(),
+            &run.pipeline_name,
+        );
         let cached = self
             .db
             .cache_get(&format!("run|{key}"))
@@ -20532,7 +20880,12 @@ impl State {
             loading: true,
             error: None,
             log: None,
+            stage_overrides: HashMap::new(),
         });
+        self.run_detail_tab = RunDetailTab::Timeline;
+        self.run_detail_tab_user = false;
+        self.run_log_scroll_pending = false;
+        self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
         self.confirm_cancel = None;
         self.auto_select_log();
@@ -20540,10 +20893,45 @@ impl State {
         self.request_focus(FocusTarget::RunDetail);
     }
 
-    /// Leave the run detail. Background polling stops with it.
+    /// Leave the run detail. Background polling stops with it; the last loaded detail and log
+    /// seed the overview inspector so returning keeps the selection, scroll and failure hint.
     pub fn close_run(&mut self) {
+        if let Some(view) = self.run_view.take() {
+            self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
+            let key = view.key.clone();
+            let existing = self
+                .pipeline_preview
+                .take()
+                .filter(|preview| preview.key == key);
+            let detail = view
+                .detail
+                .or_else(|| existing.as_ref().and_then(|preview| preview.detail.clone()));
+            let log = view
+                .log
+                .or_else(|| existing.as_ref().and_then(|preview| preview.log.clone()));
+            let mut preview = RunPreview {
+                key: key.clone(),
+                detail,
+                log,
+                request: self.pipeline_preview_seq,
+                ..RunPreview::default()
+            };
+            // No failed log selected while detail is known: seed from cache/pending.
+            if preview.detail.is_some() && preview.log.is_none() {
+                self.pipeline_preview = Some(preview);
+                self.hydrate_preview_log(true);
+            } else {
+                preview.loading = false;
+                preview.need_detail = preview.detail.is_none();
+                preview.need_log = false;
+                self.pipeline_preview = Some(preview);
+            }
+            self.selected_pipeline_run = Some(key);
+        }
         self.run_view = None;
         self.next_run_refresh = None;
+        self.run_failed_scroll_pending = None;
+        self.run_log_scroll_pending = false;
         self.request_focus(FocusTarget::PipelineList);
     }
 
@@ -20607,6 +20995,44 @@ impl State {
         log.query = TextEdit::default();
         log.refilter();
         true
+    }
+
+    /// Move the active log match forward or backward through the filtered lines.
+    pub fn move_run_log_match(&mut self, delta: isize) {
+        if let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+            log.move_match(delta);
+        }
+    }
+
+    /// Jump the open log to its first error-looking line and scroll it into view from `poll`.
+    pub fn jump_run_log_to_error(&mut self) {
+        let jumped = self
+            .run_view
+            .as_mut()
+            .and_then(|view| view.log.as_mut())
+            .is_some_and(RunLog::jump_to_error);
+        if jumped {
+            self.run_log_scroll_pending = true;
+        }
+    }
+
+    /// Select the compact run detail's Timeline or Log panel.
+    pub fn set_run_detail_tab(&mut self, tab: RunDetailTab) {
+        self.run_detail_tab = tab;
+        self.run_detail_tab_user = true;
+    }
+
+    /// Expand or collapse one timeline stage group.
+    pub fn toggle_run_stage(&mut self, stage_id: &str, default_expanded: bool) {
+        let Some(view) = &mut self.run_view else {
+            return;
+        };
+        let current = view
+            .stage_overrides
+            .get(stage_id)
+            .copied()
+            .unwrap_or(default_expanded);
+        view.stage_overrides.insert(stage_id.to_string(), !current);
     }
 
     fn select_log(&mut self, record: &crate::model::TimelineRecord, auto_selected: bool) {
@@ -20691,6 +21117,10 @@ impl State {
         }
         let record = record.clone();
         self.select_log(&record, true);
+        if !self.run_detail_tab_user {
+            self.run_detail_tab = RunDetailTab::Log;
+        }
+        self.run_failed_scroll_pending = Some(record.id.clone());
     }
 
     pub fn begin_trigger(&mut self, pipeline: &Pipeline) {
@@ -20959,6 +21389,7 @@ impl State {
 
     pub fn request_cancel(&mut self, run: &PipelineRun) {
         self.confirm_cancel = Some(run.clone());
+        self.pipeline_run_menu = None;
         self.clear_pending_focus();
     }
 
@@ -21351,6 +21782,82 @@ impl State {
                         Err(err) => {
                             log.loading = false;
                             log.error = Some(err);
+                        }
+                    }
+                }
+                true
+            }
+            Msg::RunPreviewDetail {
+                key,
+                request,
+                result,
+            } => {
+                let current = self
+                    .pipeline_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.key == key && preview.request == request);
+                match result {
+                    Ok(detail) => {
+                        if let Ok(payload) = serde_json::to_string(&detail) {
+                            let _ = self.db.cache_put(&format!("run|{key}"), &payload);
+                        }
+                        if current {
+                            if let Some(preview) = &mut self.pipeline_preview {
+                                preview.detail = Some(detail);
+                                preview.loading = false;
+                                preview.error = None;
+                                preview.need_detail = false;
+                                preview.detail_requested = false;
+                            }
+                            self.hydrate_preview_log(true);
+                        }
+                    }
+                    Err(err) => {
+                        if current && let Some(preview) = &mut self.pipeline_preview {
+                            preview.loading = false;
+                            preview.error = Some(err);
+                            preview.need_detail = false;
+                            preview.detail_requested = false;
+                        }
+                    }
+                }
+                true
+            }
+            Msg::RunPreviewLog {
+                key,
+                request,
+                record,
+                cache_key,
+                result,
+            } => {
+                if let Ok(lines) = &result
+                    && let Ok(payload) = serde_json::to_string(&RunLogCache {
+                        fetched_at: now_iso(),
+                        lines: lines.clone(),
+                    })
+                {
+                    let _ = self.db.cache_put(&cache_key, &payload);
+                }
+                let current = self.pipeline_preview.as_ref().is_some_and(|preview| {
+                    preview.key == key
+                        && preview.request == request
+                        && preview.log.as_ref().is_some_and(|log| log.record == record)
+                });
+                if current && let Some(preview) = &mut self.pipeline_preview {
+                    preview.need_log = false;
+                    preview.log_requested = false;
+                    if let Some(log) = &mut preview.log {
+                        match result {
+                            Ok(lines) => {
+                                log.lines = lines;
+                                log.loading = false;
+                                log.error = None;
+                                log.refilter();
+                            }
+                            Err(err) => {
+                                log.loading = false;
+                                log.error = Some(err);
+                            }
                         }
                     }
                 }
@@ -23740,6 +24247,134 @@ impl State {
         }
     }
 
+    /// Start at most one missing preview detail or failed-task log read for the current cursor.
+    /// The request generation on `RunPreview` lets stale replies be ignored; render only reads
+    /// the preview and never starts worker work.
+    fn poll_pipeline_preview(&mut self) -> bool {
+        let Some(preview) = &self.pipeline_preview else {
+            return false;
+        };
+        if !preview.need_detail && !preview.need_log {
+            return false;
+        }
+        let backend = self.backend.clone();
+        let mut changed = false;
+
+        let key = preview.key.clone();
+        let request = preview.request;
+        let want_detail = preview.need_detail && !preview.detail_requested;
+        let want_log = preview.need_log && !preview.log_requested;
+        let log_record = preview.log.as_ref().map(|log| log.record.clone());
+        let log_target = log_record.as_deref().and_then(|record_id| {
+            preview.detail.as_ref().and_then(|detail| {
+                let record = detail
+                    .records
+                    .iter()
+                    .find(|record| record.id == record_id)?;
+                let log_id = record.log_id?;
+                Some((
+                    record_id.to_string(),
+                    detail.run.org_url.clone(),
+                    detail.run.project.clone(),
+                    detail.run.id,
+                    log_id,
+                ))
+            })
+        });
+
+        if want_detail {
+            if let Some(backend) = backend.clone()
+                && let Some((org_url, project, id)) = split_key(&key)
+                && let Ok(id) = id.parse::<i64>()
+            {
+                if let Some(preview) = &mut self.pipeline_preview {
+                    preview.detail_requested = true;
+                    preview.loading = true;
+                }
+                let shared = Arc::clone(&self.shared);
+                let worker_key = key.clone();
+                let spawned = thread::Builder::new()
+                    .name("devbridge-run-preview-detail".into())
+                    .spawn(move || {
+                        let result = backend
+                            .run_detail(&org_url, &project, id)
+                            .map_err(|err| err.message());
+                        shared.post(Msg::RunPreviewDetail {
+                            key: worker_key,
+                            request,
+                            result,
+                        });
+                    });
+                if spawned.is_err()
+                    && let Some(preview) = &mut self.pipeline_preview
+                {
+                    preview.detail_requested = false;
+                    preview.loading = false;
+                    preview.error = Some("Could not start the run detail reader.".into());
+                }
+                changed = true;
+            } else if let Some(preview) = &mut self.pipeline_preview {
+                preview.need_detail = false;
+                preview.loading = false;
+                if backend.is_none() && preview.error.is_none() {
+                    preview.error = Some("No Azure DevOps provider is available.".into());
+                }
+            }
+        }
+
+        if want_log {
+            if let Some((record, org_url, project, build_id, log_id)) = log_target {
+                if let Some(backend) = backend {
+                    if let Some(preview) = &mut self.pipeline_preview {
+                        preview.log_requested = true;
+                        if let Some(log) = &mut preview.log {
+                            log.loading = true;
+                        }
+                    }
+                    let cache_key = format!("runlog|{org_url}|{project}|{build_id}|{log_id}");
+                    let shared = Arc::clone(&self.shared);
+                    let worker_key = key.clone();
+                    let spawned = thread::Builder::new()
+                        .name("devbridge-run-preview-log".into())
+                        .spawn(move || {
+                            let result = backend
+                                .run_log(&org_url, &project, build_id, log_id)
+                                .map_err(|err| err.message());
+                            shared.post(Msg::RunPreviewLog {
+                                key: worker_key,
+                                request,
+                                record,
+                                cache_key,
+                                result,
+                            });
+                        });
+                    if spawned.is_err()
+                        && let Some(preview) = &mut self.pipeline_preview
+                    {
+                        preview.log_requested = false;
+                        preview.need_log = false;
+                        if let Some(log) = &mut preview.log {
+                            log.loading = false;
+                            log.error = Some("Could not start the run log reader.".into());
+                        }
+                    }
+                    changed = true;
+                } else if let Some(preview) = &mut self.pipeline_preview {
+                    preview.need_log = false;
+                    if let Some(log) = &mut preview.log {
+                        log.loading = false;
+                    }
+                }
+            } else if let Some(preview) = &mut self.pipeline_preview {
+                preview.need_log = false;
+                if let Some(log) = &mut preview.log {
+                    log.loading = false;
+                }
+            }
+        }
+        changed
+    }
+
     /// Whether the open run's background refresh is due. A settled or closed run clears the
     /// schedule so polling stops. The deadline is consumed before the request starts, which
     /// keeps a slow reply from overlapping the next poll.
@@ -23875,6 +24510,18 @@ impl State {
         }
         for msg in self.shared.drain() {
             changed |= self.apply(msg);
+        }
+        changed |= self.poll_pipeline_preview();
+        if self.screen == Screen::Pipelines && self.run_view.is_some() {
+            if let Some(record_id) = self.run_failed_scroll_pending.take() {
+                tx.scroll_into_view(format!("run-record-{record_id}"));
+                changed = true;
+            }
+            if self.run_log_scroll_pending {
+                self.run_log_scroll_pending = false;
+                tx.scroll_into_view("run-log-error-jump-line");
+                changed = true;
+            }
         }
 
         // Image handles decode on Rune's worker, so the before/after pair can be placed before
