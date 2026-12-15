@@ -3607,6 +3607,25 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: Rep
 /// The wide repository diff workspace keeps the same queue column and splitter as PR detail.
 /// Compact layouts keep the existing master-detail behaviour: the diff owns the content and the
 /// queue is reached through the left-edge queue rail.
+/// The wide repository Conflicts workspace keeps the same queue column and splitter as PR detail.
+pub(crate) fn conflicts_workspace(s: &State, k: &Kit, compact: bool) -> El {
+    let detail = super::prs::conflicts_shell(s, k, compact);
+    let Some(repo) = s.selected_repo_ref() else {
+        return col().w_full().grow(1.0).min_h(0.0).child(detail);
+    };
+    if compact || s.repo_pr_list_collapsed {
+        return row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_stretch()
+            .child(repo_pr_queue_rail(s, k, compact))
+            .child(detail.grow(1.0).min_w(0.0));
+    }
+    let list = repo_pr_list_card(s, k, repo, compact);
+    repo_pr_split(s, k, "repo-conflicts-workspace", list, detail)
+}
+
 pub(crate) fn diff_workspace(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let detail = super::prs::diff_shell(s, k, compact, layers);
     let Some(repo) = s.selected_repo_ref() else {

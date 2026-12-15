@@ -6,6 +6,7 @@
 
 use crate::az_rest::{AzRest, AzRestError, RepoCodeSearchRequest, RepoCommitsRequest};
 use crate::comments::{self, PrThread, ThreadStatus, ThreadTarget};
+use crate::conflicts::{self, ConflictBlob, PrConflict};
 use crate::diff::{FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration};
 use crate::explorer::{
     BranchStats, RepoCodeSearchPage, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage,
@@ -424,6 +425,70 @@ impl Backend {
     ) -> Result<Vec<PrCommit>, AzRestError> {
         self.rest
             .pr_commits(org_url, project, repository, pull_request_id)
+    }
+
+    /// Read-only merge-conflict list for the Conflicts tab. Lazily called after an explicit tab
+    /// open/refresh; never during render.
+    pub fn pr_conflicts(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<PrConflict>, AzRestError> {
+        let values = self
+            .rest
+            .pr_conflicts(org_url, project, repository, pull_request_id)?;
+        Ok(conflicts::parse_conflicts(&serde_json::Value::Array(
+            values,
+        )))
+    }
+
+    /// The signed-in user's Azure DevOps identity id, read-only and cached in memory.
+    pub fn current_user_id(&self, org_url: &str) -> Result<String, AzRestError> {
+        self.rest.current_user_id(org_url)
+    }
+
+    /// Resolve one conflict through an explicit PATCH. The caller builds and validates the body
+    /// with [`crate::conflicts::resolution_body`] and never invokes this during refresh/render.
+    pub fn update_pr_conflict(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        conflict_id: i64,
+        body: &serde_json::Value,
+    ) -> Result<PrConflict, AzRestError> {
+        let value = self.rest.update_pr_conflict(
+            org_url,
+            project,
+            repository,
+            pull_request_id,
+            conflict_id,
+            body,
+        )?;
+        conflicts::parse_conflict(&value).ok_or_else(|| {
+            AzRestError::Malformed(
+                "Azure DevOps accepted the conflict resolution but returned an unusable conflict."
+                    .into(),
+            )
+        })
+    }
+
+    /// Read one conflict blob (bounded GET) and decode it as text/binary/oversized.
+    pub fn conflict_blob(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        blob_id: &str,
+    ) -> Result<ConflictBlob, AzRestError> {
+        let fetch = self
+            .rest
+            .conflict_blob(org_url, project, repository, blob_id)?;
+        Ok(conflicts::decode_conflict_blob(path, fetch))
     }
 
     /// Read-only iteration history for the Updates tab.

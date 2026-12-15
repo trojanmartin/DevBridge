@@ -9,6 +9,7 @@ mod az;
 mod az_rest;
 mod backend;
 mod comments;
+mod conflicts;
 mod db;
 mod deep_links;
 mod diff;
@@ -226,6 +227,10 @@ fn main() {
             ("pr-merge", fixtures::pr_merge),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
+            ("pr-conflicts", fixtures::pr_conflicts),
+            ("pr-conflicts-light", fixtures::pr_conflicts_light),
+            ("pr-conflicts", fixtures::pr_conflicts),
+            ("pr-conflicts-light", fixtures::pr_conflicts_light),
             ("empty", fixtures::empty),
             ("error", fixtures::error),
             ("light", fixtures::light),
@@ -350,7 +355,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
-    use state::Screen;
+    use state::{Msg, Screen};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -465,11 +470,12 @@ mod tests {
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
-    const A11Y_SCENES: [(&str, Scene); 10] = [
+    const A11Y_SCENES: [(&str, Scene); 11] = [
         ("dashboard", fixtures::dashboard),
         ("pull-requests-inbox", fixtures::pull_requests_inbox),
         ("pull-requests", fixtures::pull_requests),
         ("diff-viewer", fixtures::diff_viewer),
+        ("pr-conflicts", fixtures::pr_conflicts),
         ("repository-files", fixtures::repository_files),
         ("pipelines", fixtures::pipelines),
         ("releases", fixtures::releases),
@@ -2275,6 +2281,8 @@ mod tests {
             ("pr-merge", fixtures::pr_merge),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
+            ("pr-conflicts", fixtures::pr_conflicts),
+            ("pr-conflicts-light", fixtures::pr_conflicts_light),
             ("empty", fixtures::empty),
             ("error", fixtures::error),
             ("light", fixtures::light),
@@ -30136,6 +30144,980 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 detail.find("pr-back-to-list").is_some(),
                 "the detail keeps the explicit way back to the inbox at {size:?}"
             );
+        }
+    }
+
+    // ---- Pull-request visual merge-conflict resolver -------------------------------------
+
+    fn conflicts_state() -> State {
+        let mut state = State::init();
+        fixtures::pr_conflicts(&mut state);
+        state
+    }
+
+    fn conflict_by_id(state: &State, id: i64) -> crate::conflicts::PrConflict {
+        state
+            .pr_conflicts
+            .as_ref()
+            .expect("conflicts state")
+            .conflict(id)
+            .cloned()
+            .expect("conflict")
+    }
+
+    fn resolved_conflict(conflict: &crate::conflicts::PrConflict) -> crate::conflicts::PrConflict {
+        let mut raw = conflict.raw.clone();
+        raw["resolutionStatus"] = serde_json::json!(2);
+        raw["resolution"] = serde_json::json!({
+            "mergeType": 4,
+            "userMergedBlob": null,
+            "userMergedContent": [111],
+            "author": { "id": "user-alex" }
+        });
+        crate::conflicts::parse_conflict(&raw).expect("updated conflict")
+    }
+
+    #[test]
+    fn conflicts_scene_renders_loaded_conflict_workspace_at_both_sizes_and_themes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+                let runtime = render_a11y(fixtures::pr_conflicts, size, 1.0, false, theme);
+                assert!(runtime.find("pr-tab-conflicts").is_some(), "{size:?}");
+                assert_eq!(
+                    element_text(&runtime, "pr-tab-conflicts-count").as_deref(),
+                    Some("2")
+                );
+                assert!(runtime.find("conflicts-workspace").is_some(), "{size:?}");
+                assert!(runtime.find("conflicts-summary").is_some());
+                assert_eq!(
+                    element_text(&runtime, "conflicts-summary").as_deref(),
+                    Some("2 unresolved · 1 resolved")
+                );
+                assert!(runtime.find("conflict-region-101-0").is_some(), "{size:?}");
+                assert!(runtime.find("conflict-region-101-1").is_some(), "{size:?}");
+                assert!(runtime.find("conflict-region-101-0-target").is_some());
+                assert!(runtime.find("conflict-region-101-0-source").is_some());
+                assert!(runtime.find("conflict-region-101-0-both").is_some());
+                assert!(runtime.find("conflict-result-editor-101").is_some());
+                assert!(runtime.find("conflict-apply-101").is_some());
+                assert!(disabled(&runtime, "conflict-apply-101"));
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "rendering conflicts starts no worker"
+                );
+            }
+        }
+        // Wide shows the file list beside the detail; compact shows master-detail detail with back.
+        let wide = render_sized(fixtures::pr_conflicts, (1360.0, 860.0));
+        assert!(wide.find("conflicts-list").is_some());
+        assert!(wide.find("conflict-detail").is_some());
+        let compact = render_a11y(
+            fixtures::pr_conflicts,
+            (1040.0, 680.0),
+            1.0,
+            false,
+            state::ThemeChoice::Dark,
+        );
+        assert!(compact.find("conflicts-list").is_none());
+        assert!(compact.find("conflict-detail").is_some());
+        assert!(compact.find("conflict-detail-back").is_some());
+    }
+
+    #[test]
+    fn conflicts_scene_fits_text_scale_and_theme_bounds() {
+        for scale in [1.0, 1.1, 1.25] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+                    let runtime = render_a11y(fixtures::pr_conflicts, size, scale, false, theme);
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "pr-conflicts clips text at {scale}x {theme:?} {size:?}: {problems:#?}"
+                    );
+                    assert!(runtime.state.shared.drain().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conflicts_tab_is_visible_for_conflict_prs_and_hidden_for_clean_or_completed_prs() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let clean = render_sized(fixtures::pr_detail, size);
+            assert!(
+                clean.find("pr-tab-conflicts").is_none(),
+                "clean active PR hides Conflicts at {size:?}"
+            );
+
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            // Mark the cached PR as conflicting: the tab appears before any load.
+            runtime.update(|s, _| {
+                for snapshot in s.snapshots.values_mut() {
+                    if let Some(row) = snapshot
+                        .prs_open
+                        .iter_mut()
+                        .find(|row| Some(row.key()) == s.selected_pr)
+                    {
+                        row.merge_status = "conflicts".into();
+                    }
+                }
+            });
+            settle(&mut runtime);
+            assert!(runtime.find("pr-tab-conflicts").is_some(), "{size:?}");
+            assert!(
+                runtime.find("pr-tab-conflicts-count").is_none(),
+                "no count is invented before the list is loaded"
+            );
+
+            click(&mut runtime, "pr-tab-conflicts");
+            assert_eq!(runtime.state.pr_tab, crate::state::PrTab::Conflicts);
+            assert!(runtime.find("screen-conflicts").is_some(), "{size:?}");
+            assert!(
+                runtime.find("conflicts-error").is_some(),
+                "no backend is a visible retryable error"
+            );
+            assert!(runtime.find("conflicts-retry").is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            // Completed/abandoned PRs without conflict state hide the tab.
+            let mut completed = render_sized(fixtures::pr_detail, size);
+            completed.update(|s, _| {
+                let key = s.selected_pr.clone().expect("selected PR");
+                for snapshot in s.snapshots.values_mut() {
+                    if let Some(row) = snapshot.prs_open.iter_mut().find(|row| row.key() == key) {
+                        row.status = "completed".into();
+                        row.merge_status = "succeeded".into();
+                    }
+                    snapshot.prs_open.retain(|row| row.key() != key);
+                    if let Some(row) = snapshot.prs_merged.iter_mut().find(|row| row.key() == key) {
+                        row.status = "completed".into();
+                        row.merge_status = "succeeded".into();
+                    }
+                }
+            });
+            settle(&mut completed);
+            assert!(completed.find("pr-tab-conflicts").is_none(), "{size:?}");
+
+            // Completed with existing conflict state keeps the tab visible.
+            let mut with_state = render_sized(fixtures::pr_conflicts, size);
+            with_state.update(|s, _| {
+                let key = s.selected_pr.clone().expect("selected PR");
+                for snapshot in s.snapshots.values_mut() {
+                    if let Some(row) = snapshot.prs_open.iter_mut().find(|row| row.key() == key) {
+                        row.status = "completed".into();
+                        row.merge_status = "succeeded".into();
+                    }
+                    snapshot.prs_open.retain(|row| row.key() != key);
+                    if let Some(row) = snapshot.prs_merged.iter_mut().find(|row| row.key() == key) {
+                        row.status = "completed".into();
+                        row.merge_status = "succeeded".into();
+                    }
+                }
+            });
+            settle(&mut with_state);
+            assert!(with_state.find("pr-tab-conflicts").is_some(), "{size:?}");
+            assert!(with_state.find("conflicts-workspace").is_some());
+        }
+    }
+
+    #[test]
+    fn conflicts_show_tab_action_starts_one_load_and_back_forward_restores_it() {
+        let mut state = State::init();
+        fixtures::pr_detail(&mut state);
+        state.backend = None;
+        let pr = state.selected_pr_ref().cloned().expect("PR");
+        let key = pr.key();
+        for snapshot in state.snapshots.values_mut() {
+            if let Some(row) = snapshot.prs_open.iter_mut().find(|row| row.key() == key) {
+                row.merge_status = "conflicts".into();
+            }
+        }
+        state.show_pr_conflicts_tab();
+        assert_eq!(state.pr_tab, crate::state::PrTab::Conflicts);
+        let first = state.pr_conflicts.as_ref().expect("conflicts state");
+        assert_eq!(first.key, key);
+        assert!(first.request >= 1);
+        assert!(!first.loading);
+        assert!(
+            first
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Back/Forward in the rendered workspace restores the Conflicts tab and workspace.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_conflicts, size);
+            click(&mut runtime, "pr-tab-overview");
+            assert_eq!(runtime.state.pr_tab, crate::state::PrTab::Overview);
+            click(&mut runtime, "nav-back");
+            assert_eq!(runtime.state.pr_tab, crate::state::PrTab::Conflicts);
+            assert!(runtime.find("conflicts-workspace").is_some(), "{size:?}");
+            assert!(runtime.find("pr-tab-conflicts").is_some(), "{size:?}");
+            click(&mut runtime, "nav-forward");
+            assert_eq!(runtime.state.pr_tab, crate::state::PrTab::Overview);
+            assert!(runtime.find("conflicts-workspace").is_none());
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn conflicts_state_clears_on_pr_switch_and_scope_reset_and_ignores_stale_replies() {
+        let mut state = conflicts_state();
+        let old_key = state.selected_pr.clone().expect("PR");
+        let request = state.pr_conflicts.as_ref().expect("state").request;
+        state.backend = None;
+        let other = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.key() != old_key)
+            .cloned()
+            .expect("another PR");
+        state.select_pr(&other);
+        assert!(
+            state.pr_conflicts.is_none(),
+            "switching PR clears conflicts"
+        );
+        assert!(state.apply(Msg::PrConflicts {
+            key: old_key.clone(),
+            request,
+            result: Ok(Vec::new()),
+        }));
+        assert!(state.pr_conflicts.is_none(), "stale conflict list ignored");
+        assert!(state.apply(Msg::PrConflictBlob {
+            key: old_key.clone(),
+            request: 99,
+            blob_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            result: Ok(crate::conflicts::ConflictBlob::Text("stale".into())),
+        }));
+        assert!(state.pr_conflicts.is_none());
+        let updated = resolved_conflict(&conflict_by_id(&conflicts_state(), 101));
+        assert!(state.apply(Msg::PrConflictApplied {
+            key: old_key,
+            request: 99,
+            conflict_id: 101,
+            result: Ok(updated),
+        }));
+        assert!(state.pr_conflicts.is_none());
+
+        let mut scoped = conflicts_state();
+        let first_org = scoped.orgs[0].url.clone();
+        scoped.select_project(first_org, "Platform".into());
+        assert!(scoped.pr_conflicts.is_none());
+        assert_eq!(scoped.pr_tab, crate::state::PrTab::Overview);
+    }
+
+    #[test]
+    fn conflicts_loading_error_empty_and_all_resolved_states_are_read_only() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_conflicts, size);
+
+            runtime.update(|s, _| {
+                if let Some(state) = s.pr_conflicts.as_mut() {
+                    state.conflicts.clear();
+                    state.selected = None;
+                    state.draft = None;
+                    state.loaded = false;
+                    state.loading = true;
+                    state.error = None;
+                }
+            });
+            settle(&mut runtime);
+            assert!(runtime.find("conflicts-loading").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty());
+
+            runtime.update(|s, _| {
+                if let Some(state) = s.pr_conflicts.as_mut() {
+                    state.loading = false;
+                    state.error = Some("HTTP 500 while listing conflicts".into());
+                }
+            });
+            settle(&mut runtime);
+            assert!(runtime.find("conflicts-error").is_some(), "{size:?}");
+            assert!(runtime.find("conflicts-retry").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty());
+
+            runtime.update(|s, _| {
+                if let Some(state) = s.pr_conflicts.as_mut() {
+                    state.error = None;
+                    state.loaded = true;
+                }
+            });
+            settle(&mut runtime);
+            assert!(runtime.find("conflicts-empty").is_some(), "{size:?}");
+            assert!(runtime.find("conflicts-refresh").is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            let mut resolved = render_sized(fixtures::pr_conflicts, size);
+            resolved.update(|s, _| {
+                if let Some(state) = s.pr_conflicts.as_mut() {
+                    for conflict in &mut state.conflicts {
+                        if !conflict.resolved() {
+                            let raw = resolved_conflict(conflict);
+                            *conflict = raw;
+                        }
+                    }
+                }
+            });
+            settle(&mut resolved);
+            assert_eq!(
+                element_text(&resolved, "conflicts-summary").as_deref(),
+                Some("0 unresolved · 3 resolved")
+            );
+            assert_eq!(
+                element_text(&resolved, "pr-tab-conflicts-count").as_deref(),
+                Some("0")
+            );
+            assert!(resolved.find("conflict-resolved-summary").is_some());
+            assert!(resolved.find("pr-tab-conflicts").is_some());
+            assert!(resolved.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn conflicts_selecting_file_reads_blobs_lazily_and_applies_stale_guarded_messages() {
+        let mut state = conflicts_state();
+        state.backend = None;
+        let key = state.selected_pr.clone().expect("PR");
+        {
+            let conflicts = state.pr_conflicts.as_mut().expect("state");
+            conflicts.conflicts = conflicts
+                .conflicts
+                .iter()
+                .filter(|conflict| conflict.id == 101)
+                .cloned()
+                .collect();
+            conflicts.selected = Some(101);
+            conflicts.show_detail = true;
+            conflicts.blobs.clear();
+            conflicts.blob_requests.clear();
+            conflicts.draft = None;
+        }
+        let target_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let source_id = "cccccccccccccccccccccccccccccccccccccccc".to_string();
+        let base_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        {
+            let conflicts = state.pr_conflicts.as_mut().expect("state");
+            conflicts.selected = None;
+            conflicts.draft = None;
+        }
+        state.select_conflict(101);
+        {
+            let conflicts = state.pr_conflicts.as_ref().expect("state");
+            assert!(matches!(
+                conflicts.blobs.get(&target_id),
+                Some(crate::state::ConflictBlobState::Error(_))
+            ));
+            assert!(conflicts.draft.is_none(), "no merge without target/source");
+            assert!(
+                state.shared.drain().is_empty(),
+                "no provider starts no worker"
+            );
+        }
+        // Simulate in-flight blob replies arriving out of order and one stale reply.
+        {
+            let conflicts = state.pr_conflicts.as_mut().expect("state");
+            conflicts.blobs.clear();
+            conflicts.blob_requests.clear();
+            conflicts.draft = None;
+            for (blob, request) in [(&base_id, 1u64), (&target_id, 2), (&source_id, 3)] {
+                conflicts
+                    .blobs
+                    .insert(blob.clone(), crate::state::ConflictBlobState::Loading);
+                conflicts.blob_requests.insert(blob.clone(), request);
+            }
+        }
+        let base_text = "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nvar app = builder.Build();\napp.MapLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n";
+        let target_text = "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddResponseCompression();\nvar app = builder.Build();\napp.MapTargetLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n";
+        let source_text = "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddOutputCache();\nvar app = builder.Build();\napp.MapSourceLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n";
+        state.apply(Msg::PrConflictBlob {
+            key: key.clone(),
+            request: 2,
+            blob_id: target_id.clone(),
+            result: Ok(crate::conflicts::ConflictBlob::Text(target_text.into())),
+        });
+        state.apply(Msg::PrConflictBlob {
+            key: key.clone(),
+            request: 3,
+            blob_id: source_id.clone(),
+            result: Ok(crate::conflicts::ConflictBlob::Text(source_text.into())),
+        });
+        assert!(
+            state.pr_conflicts.as_ref().unwrap().draft.is_none(),
+            "waits for base blob"
+        );
+        state.apply(Msg::PrConflictBlob {
+            key: key.clone(),
+            request: 1,
+            blob_id: base_id.clone(),
+            result: Ok(crate::conflicts::ConflictBlob::Text(base_text.into())),
+        });
+        let draft = state
+            .pr_conflicts
+            .as_ref()
+            .unwrap()
+            .draft
+            .as_ref()
+            .expect("merge draft");
+        assert_eq!(draft.merge.as_ref().unwrap().regions.len(), 2);
+        assert!(draft.choices.iter().all(Option::is_none));
+
+        // A stale reply with an old request id must not replace the cached blob.
+        state.apply(Msg::PrConflictBlob {
+            key: key.clone(),
+            request: 2,
+            blob_id: target_id.clone(),
+            result: Ok(crate::conflicts::ConflictBlob::Text("stale".into())),
+        });
+        assert!(matches!(
+            state.pr_conflicts.as_ref().unwrap().blobs.get(&target_id),
+            Some(crate::state::ConflictBlobState::Ready(
+                crate::conflicts::ConflictBlob::Text(text)
+            )) if text == target_text
+        ));
+        assert!(state.shared.drain().is_empty());
+
+        // Selecting another file in the UI triggers its lazy blob read too.
+        let mut runtime = render_sized(fixtures::pr_conflicts, (1360.0, 860.0));
+        runtime.update(|s, _| {
+            s.backend = None;
+            if let Some(state) = s.pr_conflicts.as_mut()
+                && let Some(blob) = state
+                    .conflict(102)
+                    .and_then(|conflict| conflict.target_blob.as_ref())
+                    .map(|blob| blob.object_id.clone())
+            {
+                state.blobs.remove(&blob);
+            }
+        });
+        settle(&mut runtime);
+        click(&mut runtime, "conflict-file-102");
+        settle(&mut runtime);
+        assert_eq!(
+            runtime
+                .state
+                .pr_conflicts
+                .as_ref()
+                .and_then(|state| state.selected),
+            Some(102)
+        );
+        assert!(
+            runtime
+                .state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .blobs
+                .values()
+                .any(|blob| matches!(blob, crate::state::ConflictBlobState::Error(_)))
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn conflicts_region_choices_manual_edit_and_reset_only_mutate_local_draft() {
+        let mut state = conflicts_state();
+        state.backend = None;
+        let key = state.selected_pr.clone().expect("PR");
+        // Draft starts incomplete; choices are local and never enqueue work.
+        assert!(
+            !state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .complete()
+        );
+        state.set_conflict_region_choice(101, 0, crate::conflicts::MergeChoice::Target);
+        assert!(
+            !state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .complete()
+        );
+        state.set_conflict_region_choice(101, 1, crate::conflicts::MergeChoice::Source);
+        let draft = state.pr_conflicts.as_ref().unwrap().draft.as_ref().unwrap();
+        assert!(draft.complete());
+        assert_eq!(
+            draft.result_text(),
+            "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddResponseCompression();\nvar app = builder.Build();\napp.MapSourceLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n"
+        );
+        assert!(!draft.result_text().contains("<<<<<<<"));
+
+        // Keep both orders target then source.
+        state.set_conflict_region_choice(101, 1, crate::conflicts::MergeChoice::Both);
+        let draft = state.pr_conflicts.as_ref().unwrap().draft.as_ref().unwrap();
+        assert!(
+            draft
+                .result_text()
+                .contains("app.MapTargetLegacyEndpoints();\napp.MapSourceLegacyEndpoints();\n")
+        );
+
+        // Manual editing marks the draft dirty; reset restores the generated preview.
+        state.edit_conflict_result("manually merged\n");
+        let draft = state.pr_conflicts.as_ref().unwrap().draft.as_ref().unwrap();
+        assert!(draft.manual_dirty);
+        assert_eq!(draft.result_text(), "manually merged\n");
+        state.reset_conflict_draft();
+        let draft = state.pr_conflicts.as_ref().unwrap().draft.as_ref().unwrap();
+        assert!(!draft.manual_dirty);
+        assert!(
+            draft
+                .result_text()
+                .contains("app.MapTargetLegacyEndpoints();")
+        );
+        {
+            let draft = state.pr_conflicts.as_mut().unwrap().draft.as_mut().unwrap();
+            draft.editor = rune::TextEdit::new("typed in the editor");
+        }
+        state.sync_conflict_result_edit();
+        assert!(
+            state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .manual_dirty
+        );
+        state.reset_conflict_draft();
+        assert!(
+            !state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .manual_dirty
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // In the UI clicking a region button highlights it and enables Apply only once complete.
+        let mut runtime = render_sized(fixtures::pr_conflicts, (1040.0, 680.0));
+        settle(&mut runtime);
+        assert!(disabled(&runtime, "conflict-apply-101"));
+        click(&mut runtime, "conflict-region-101-0-target");
+        settle(&mut runtime);
+        assert!(
+            disabled(&runtime, "conflict-apply-101"),
+            "one of two chosen"
+        );
+        runtime.update(|s, _| {
+            s.set_conflict_region_choice(101, 1, crate::conflicts::MergeChoice::Source);
+        });
+        settle(&mut runtime);
+        assert!(!disabled(&runtime, "conflict-apply-101"));
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "choices never write"
+        );
+
+        // Manual typing into the result editor enables Apply/reset locally.
+        runtime.update(|s, _| s.edit_conflict_result("manual result\n"));
+        settle(&mut runtime);
+        assert!(runtime.find("conflict-result-dirty").is_some());
+        assert!(!disabled(&runtime, "conflict-reset-101"));
+        assert!(!disabled(&runtime, "conflict-apply-101"));
+        click(&mut runtime, "conflict-reset-101");
+        settle(&mut runtime);
+        assert!(runtime.find("conflict-result-dirty").is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+        let _ = key;
+    }
+
+    #[test]
+    fn conflicts_apply_failure_keeps_draft_and_success_updates_state_and_summary() {
+        let mut state = conflicts_state();
+        state.backend = None;
+        let key = state.selected_pr.clone().expect("PR");
+        state.set_conflict_region_choice(101, 0, crate::conflicts::MergeChoice::Target);
+        state.set_conflict_region_choice(101, 1, crate::conflicts::MergeChoice::Source);
+        let result_text = state
+            .pr_conflicts
+            .as_ref()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .result_text();
+        // Explicit apply with no provider records an inline error and never writes.
+        state.apply_conflict_resolution(101);
+        assert!(state.shared.drain().is_empty());
+        assert!(
+            state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .apply_error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.pr_conflicts.as_ref().unwrap().draft.is_some());
+
+        // Simulate the worker reply: failure keeps the draft and shows the error.
+        {
+            let conflicts = state.pr_conflicts.as_mut().unwrap();
+            conflicts.apply_error = None;
+            conflicts.saving = Some(crate::state::ConflictSaving {
+                conflict_id: 101,
+                request: 7,
+            });
+        }
+        state.apply(Msg::PrConflictApplied {
+            key: key.clone(),
+            request: 7,
+            conflict_id: 101,
+            result: Err("PATCH failed: 409 conflict".into()),
+        });
+        {
+            let conflicts = state.pr_conflicts.as_ref().unwrap();
+            assert!(conflicts.saving.is_none());
+            assert_eq!(
+                conflicts.apply_error.as_deref(),
+                Some("PATCH failed: 409 conflict")
+            );
+            assert!(conflicts.draft.is_some(), "failure keeps the draft");
+            assert_eq!(conflicts.draft.as_ref().unwrap().result_text(), result_text);
+        }
+
+        // Simulate success: server conflict replaces the stored one, draft clears, notice shows.
+        let mut updated = resolved_conflict(&conflict_by_id(&state, 101));
+        updated.raw["resolution"]["userMergedContent"] = serde_json::json!(
+            result_text
+                .bytes()
+                .map(serde_json::Value::from)
+                .collect::<Vec<_>>()
+        );
+        updated = crate::conflicts::parse_conflict(&updated.raw).unwrap();
+        {
+            let conflicts = state.pr_conflicts.as_mut().unwrap();
+            conflicts.apply_error = None;
+            conflicts.saving = Some(crate::state::ConflictSaving {
+                conflict_id: 101,
+                request: 8,
+            });
+        }
+        state.apply(Msg::PrConflictApplied {
+            key: key.clone(),
+            request: 8,
+            conflict_id: 101,
+            result: Ok(updated),
+        });
+        {
+            let conflicts = state.pr_conflicts.as_ref().unwrap();
+            assert!(conflicts.saving.is_none());
+            assert_eq!(conflicts.apply_error, None);
+            assert!(conflicts.notice.as_deref().unwrap().contains("Program.cs"));
+            let conflict = conflicts.conflict(101).unwrap();
+            assert!(conflict.resolved());
+            assert_eq!(conflicts.unresolved_count(), 1);
+            assert_eq!(conflicts.resolved_count(), 2);
+            let draft = conflicts
+                .draft
+                .as_ref()
+                .expect("fresh draft for resolved file");
+            assert!(draft.choices.iter().all(Option::is_none));
+            assert!(!draft.complete());
+        }
+        // A stale apply reply for an old request does nothing.
+        state.apply(Msg::PrConflictApplied {
+            key: key.clone(),
+            request: 7,
+            conflict_id: 101,
+            result: Err("late".into()),
+        });
+        assert_eq!(state.pr_conflicts.as_ref().unwrap().apply_error, None);
+
+        // The rendered summary updates and the resolved conflict stays viewable and re-resolvable.
+        let mut runtime = render_state(state, (1360.0, 860.0));
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "conflicts-summary").as_deref(),
+            Some("1 unresolved · 2 resolved")
+        );
+        assert!(
+            text_in_keyed_row(&runtime, "Resolved", "conflict-detail-status"),
+            "resolved status badge is shown"
+        );
+        assert!(runtime.find("conflict-resolved-summary").is_some());
+        assert!(runtime.find("conflict-apply-notice").is_some());
+        assert!(disabled(&runtime, "conflict-apply-101"));
+        assert!(!disabled(&runtime, "conflict-use-target-101"));
+
+        // The post-apply metadata refresh updates merge status without dropping the tab state.
+        let mut refreshed = runtime.state.selected_pr_ref().cloned().expect("PR");
+        refreshed.merge_status = "succeeded".into();
+        runtime.state.apply(Msg::PrMetadataRefreshed {
+            key: key.clone(),
+            result: Ok(refreshed),
+        });
+        assert_eq!(
+            runtime
+                .state
+                .selected_pr_ref()
+                .map(|pr| pr.merge_status.as_str()),
+            Some("succeeded")
+        );
+        assert!(runtime.state.pr_conflicts.is_some());
+        assert_eq!(runtime.state.pr_tab, crate::state::PrTab::Conflicts);
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn conflicts_pick_one_binary_and_unsupported_states_guidel_and_only_expose_safe_actions() {
+        // Pick-one conflict: explanation, side preview/deleted metadata, choose buttons, no regions.
+        let mut runtime = render_sized(fixtures::pr_conflicts, (1360.0, 860.0));
+        settle(&mut runtime);
+        click(&mut runtime, "conflict-file-102");
+        settle(&mut runtime);
+        assert!(runtime.find("conflict-pick-target").is_some());
+        assert!(runtime.find("conflict-pick-source").is_some());
+        assert!(runtime.find("conflict-pick-code-target").is_some());
+        assert!(runtime.find("conflict-region-102-0").is_none());
+        assert!(runtime.find("conflict-apply-102").is_none());
+        assert!(!disabled(&runtime, "conflict-use-target-102"));
+        assert!(!disabled(&runtime, "conflict-use-source-102"));
+        assert!(runtime.state.shared.drain().is_empty());
+
+        // A failed side read shows a retry and still allows choosing target/source.
+        runtime.update(|s, _| {
+            if let Some(state) = s.pr_conflicts.as_mut() {
+                state.blobs.insert(
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                    crate::state::ConflictBlobState::Error("network down".into()),
+                );
+            }
+        });
+        settle(&mut runtime);
+        assert!(runtime.find("conflict-blob-error-target").is_some());
+        assert!(runtime.find("conflict-blob-retry-target").is_some());
+        assert!(!disabled(&runtime, "conflict-use-target-102"));
+        assert!(!disabled(&runtime, "conflict-use-source-102"));
+        assert!(runtime.state.shared.drain().is_empty());
+
+        // Binary resolved conflict: fallback note, whole-file choices, no apply or regions.
+        runtime.update(|s, _| s.select_conflict(103));
+        settle(&mut runtime);
+        assert!(runtime.find("conflict-fallback").is_some());
+        assert!(runtime.find("conflict-resolved-summary").is_some());
+        assert!(runtime.find("conflict-unsupported-103").is_none());
+        assert!(runtime.find("conflict-region-103-0").is_none());
+        assert!(runtime.find("conflict-apply-103").is_none());
+        assert!(!disabled(&runtime, "conflict-use-target-103"));
+        assert!(!disabled(&runtime, "conflict-use-source-103"));
+
+        // Unsupported path conflict: explanation + open link only, no apply/choices.
+        runtime.update(|s, _| {
+            if let Some(state) = s.pr_conflicts.as_mut() {
+                let raw = serde_json::json!({
+                    "conflictId": 104,
+                    "conflictPath": "src/Catalog.Api/Generated",
+                    "conflictType": 5,
+                    "resolutionStatus": 0
+                });
+                state
+                    .conflicts
+                    .push(crate::conflicts::parse_conflict(&raw).unwrap());
+                state.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+                s.select_conflict(104);
+            }
+        });
+        settle(&mut runtime);
+        assert!(runtime.find("conflict-unsupported-104").is_some());
+        assert!(runtime.find("conflict-open-ado-104").is_some());
+        assert!(runtime.find("conflict-use-target-104").is_none());
+        assert!(runtime.find("conflict-use-source-104").is_none());
+        assert!(runtime.find("conflict-apply-104").is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+        runtime.update(|s, _| {
+            s.backend = None;
+            s.apply_conflict_whole(104, crate::conflicts::ConflictSide::Target);
+        });
+        assert!(
+            runtime
+                .state
+                .pr_conflicts
+                .as_ref()
+                .unwrap()
+                .apply_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Azure DevOps"))
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn conflicts_apply_bodies_cover_target_source_both_and_pick_one() {
+        let state = conflicts_state();
+        let text_conflict = conflict_by_id(&state, 101);
+        let pick_conflict = conflict_by_id(&state, 102);
+        let draft = state.pr_conflicts.as_ref().unwrap().draft.as_ref().unwrap();
+        let choices = vec![
+            Some(crate::conflicts::MergeChoice::Target),
+            Some(crate::conflicts::MergeChoice::Both),
+        ];
+        let merged = draft.merge.as_ref().unwrap().build_result(&choices);
+        let user_merged = crate::conflicts::resolution_body(
+            &text_conflict,
+            &crate::conflicts::ConflictResolutionInput::UserMerged(merged.clone()),
+            "user-alex",
+        )
+        .expect("user merged body");
+        assert_eq!(user_merged["resolutionStatus"], serde_json::json!(2));
+        assert_eq!(user_merged["resolution"]["mergeType"], serde_json::json!(4));
+        assert_eq!(
+            user_merged["resolution"]["userMergedContent"],
+            serde_json::json!(
+                merged
+                    .bytes()
+                    .map(serde_json::Value::from)
+                    .collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(user_merged["customServerField"], "kept-on-round-trip");
+
+        let target = crate::conflicts::resolution_body(
+            &text_conflict,
+            &crate::conflicts::ConflictResolutionInput::TakeTarget,
+            "user-alex",
+        )
+        .unwrap();
+        assert_eq!(target["resolution"]["mergeType"], serde_json::json!(2));
+        let source = crate::conflicts::resolution_body(
+            &text_conflict,
+            &crate::conflicts::ConflictResolutionInput::TakeSource,
+            "user-alex",
+        )
+        .unwrap();
+        assert_eq!(source["resolution"]["mergeType"], serde_json::json!(1));
+
+        let pick_target = crate::conflicts::resolution_body(
+            &pick_conflict,
+            &crate::conflicts::ConflictResolutionInput::TakeTarget,
+            "user-alex",
+        )
+        .unwrap();
+        assert_eq!(pick_target["resolution"]["action"], serde_json::json!(2));
+        assert_eq!(pick_target["resolution"]["author"]["id"], "user-alex");
+        let pick_source = crate::conflicts::resolution_body(
+            &pick_conflict,
+            &crate::conflicts::ConflictResolutionInput::TakeSource,
+            "user-alex",
+        )
+        .unwrap();
+        assert_eq!(pick_source["resolution"]["action"], serde_json::json!(1));
+        assert!(
+            crate::conflicts::resolution_body(
+                &pick_conflict,
+                &crate::conflicts::ConflictResolutionInput::UserMerged("x".into()),
+                "user-alex"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn conflicts_compact_master_detail_controls_stay_reachable() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            let mut runtime =
+                render_a11y(fixtures::pr_conflicts, (1040.0, 680.0), 1.0, false, theme);
+            settle(&mut runtime);
+            assert!(runtime.find("conflict-detail").is_some());
+            assert!(runtime.find("conflicts-list").is_none());
+            let apply = keyed_rect(&runtime, "conflict-apply-101");
+            assert!(
+                apply[0] >= 0.0
+                    && apply[1] >= 0.0
+                    && apply[0] + apply[2] <= 1040.5
+                    && apply[1] + apply[3] <= 680.5,
+                "apply stays inside the compact window: {apply:?}"
+            );
+            for key in [
+                "conflicts-refresh",
+                "conflicts-open-ado",
+                "pr-tab-conflicts",
+                "conflict-use-target-101",
+                "conflict-use-source-101",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= -0.5
+                        && rect[0] + rect[2] <= 1040.5
+                        && rect[1] >= -0.5
+                        && rect[1] + rect[3] <= 680.5,
+                    "{key} stays inside the compact window: {rect:?}"
+                );
+            }
+            click(&mut runtime, "conflict-detail-back");
+            settle(&mut runtime);
+            assert!(runtime.find("conflicts-list").is_some());
+            assert!(runtime.find("conflict-detail").is_none());
+            for key in [
+                "conflict-file-101",
+                "conflict-file-102",
+                "conflict-file-103",
+            ] {
+                assert!(runtime.find(key).is_some(), "{key}");
+            }
+            click(&mut runtime, "conflict-file-102");
+            settle(&mut runtime);
+            assert!(runtime.find("conflict-pick-target").is_some());
+            let target = keyed_rect(&runtime, "conflict-use-target-102");
+            let source = keyed_rect(&runtime, "conflict-use-source-102");
+            assert!(
+                target[0] + target[2] <= 1040.5 && source[0] + source[2] <= 1040.5,
+                "pick-one actions fit at 1040"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn conflicts_workspace_renders_in_repository_context_and_escape_returns_to_overview() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut state = conflicts_state();
+            state.screen = Screen::Repositories;
+            let repo_key = state
+                .snapshots
+                .values()
+                .flat_map(|snapshot| snapshot.repos.iter())
+                .find(|repo| repo.name == "Catalog")
+                .map(|repo| repo.key())
+                .expect("Catalog repo");
+            state.selected_repo = Some(repo_key);
+            state.repo_mode = crate::state::RepoMode::PullRequests;
+            let runtime = render_state(state, size);
+            assert!(runtime.find("screen-conflicts").is_some(), "{size:?}");
+            assert!(runtime.find("conflicts-workspace").is_some(), "{size:?}");
+            assert!(runtime.find("conflict-region-101-0").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_conflicts, size);
+            settle(&mut runtime);
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.state.pr_tab,
+                crate::state::PrTab::Overview,
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-detail").is_some(), "{size:?}");
+            assert!(runtime.find("conflicts-workspace").is_none());
+            assert!(runtime.state.shared.drain().is_empty());
         }
     }
 }

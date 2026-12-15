@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 mod components;
+mod conflicts;
 mod dashboard;
 mod diff;
 mod find;
@@ -306,6 +307,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         {
             return true;
         }
+        if s.conflicts_view_open() && !pr_nav_blocked(s) && ev.key == rune::Key::Escape {
+            s.show_pr_overview_tab();
+            return true;
+        }
         if s.diff_view_open() && !pr_nav_blocked(s) && ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl
         {
             match ev.key {
@@ -524,6 +529,19 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
                 repos::diff_workspace(s, k, compact, layers)
             } else {
                 prs::diff_shell(s, k, compact, layers)
+            });
+    }
+    if s.conflicts_view_open() && matches!(s.screen, Screen::PullRequests | Screen::Repositories) {
+        return col()
+            .key("screen-conflicts")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(24.0)
+            .child(if s.screen == Screen::Repositories {
+                repos::conflicts_workspace(s, k, compact)
+            } else {
+                prs::conflicts_shell(s, k, compact)
             });
     }
     let body = match s.screen {
@@ -1661,6 +1679,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && let Some(repo) = s.selected_repo_ref().cloned()
         && s.clear_repo_code_search(&repo)
     {
+        return true;
+    }
+
+    if s.conflicts_view_open() && !pr_nav_blocked(s) && ev.key == rune::Key::Escape {
+        s.show_pr_overview_tab();
         return true;
     }
 

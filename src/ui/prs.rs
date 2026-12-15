@@ -2560,6 +2560,33 @@ pub(crate) fn detail_wide(s: &State, k: &Kit, pr: &PullRequest, layers: &mut Vec
 
 /// Full-content PR shell for the Diff tab. The shared header and tab strip stay above the
 /// workspace, so review actions and PR identity do not disappear while reviewing code.
+/// Full-content PR shell for the Conflicts tab, mirroring the Diff workspace frame.
+pub(crate) fn conflicts_shell(s: &State, k: &Kit, compact: bool) -> El {
+    let Some(pr) = s
+        .selected_pr_ref()
+        .or_else(|| s.pr_conflicts.as_ref().map(|state| &state.pr))
+    else {
+        return el();
+    };
+    let mut shell = col()
+        .key("pr-shell-conflicts")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0);
+    if s.screen == Screen::PullRequests {
+        shell = shell.child(pr_back_row(
+            k,
+            "pr-back-to-list",
+            "Return to the pull-request list",
+        ));
+    }
+    shell
+        .child(pr_shell_header(s, k, pr, compact))
+        .child(pr_tabs(s, k, pr))
+        .child(super::conflicts::page(s, k, compact))
+}
+
 pub(crate) fn diff_shell(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let Some(view) = &s.diff_view else {
         return el();
@@ -3243,11 +3270,29 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .filter(|state| state.key == pr.key() && state.loaded)
         .map(|state| state.iterations.len());
     let active_tab = s.pr_tab.normalized();
+    let conflict_state = s
+        .pr_conflicts
+        .as_ref()
+        .filter(|state| state.key == pr.key());
+    let conflicts_visible = conflict_state.is_some()
+        || (pr.is_active() && (pr.has_conflicts() || active_tab == PrTab::Conflicts));
+    let conflicts_count = conflict_state
+        .filter(|state| state.loaded)
+        .map(|state| state.unresolved_count());
     let mut tabs = page_tab_strip(k)
         .key("pr-tabs")
         .role("tablist")
         .label("Pull request sections");
-    for tab in [PrTab::Overview, PrTab::Diff, PrTab::Commits, PrTab::Updates] {
+    for tab in [
+        PrTab::Overview,
+        PrTab::Diff,
+        PrTab::Conflicts,
+        PrTab::Commits,
+        PrTab::Updates,
+    ] {
+        if tab == PrTab::Conflicts && !conflicts_visible {
+            continue;
+        }
         let (label, count, key, help) = match tab {
             PrTab::Overview => (
                 "Overview".to_string(),
@@ -3260,6 +3305,12 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 (diff_count > 0).then_some(diff_count),
                 "pr-tab-diff",
                 "View changed files, diffs and line comments",
+            ),
+            PrTab::Conflicts => (
+                "Conflicts".to_string(),
+                conflicts_count,
+                "pr-tab-conflicts",
+                "View and resolve merge conflicts",
             ),
             PrTab::Commits => (
                 "Commits".to_string(),
@@ -3287,6 +3338,7 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 move |s: &mut State| match tab {
                     PrTab::Overview => s.show_pr_overview_tab(),
                     PrTab::Diff => s.open_diff_view(&pr),
+                    PrTab::Conflicts => s.show_pr_conflicts_tab(),
                     PrTab::Commits => s.show_pr_commits_tab(),
                     PrTab::Updates => s.show_pr_updates_tab(),
                     PrTab::Comments => {}
@@ -3554,6 +3606,7 @@ fn detail_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool, layers: &mut 
     let tabs = pr_tabs(s, k, pr);
     let content = match s.pr_tab.normalized() {
         PrTab::Overview | PrTab::Comments => overview_layout(s, k, pr, wide),
+        PrTab::Conflicts => super::conflicts::page(s, k, !wide),
         PrTab::Commits => pr_commits_view(s, k, pr),
         PrTab::Updates => pr_updates_view(s, k, pr),
         PrTab::Diff => super::diff::page(s, k, !wide, layers),

@@ -25,6 +25,10 @@ use crate::comments::{
     CommentSide, PrThread, PrThreadFilter, ThreadIndex, ThreadStatus, ThreadTarget, mention_token,
     normalize_path, thread_matches_filter,
 };
+use crate::conflicts::{
+    self, ConflictBlob, ConflictKind, ConflictResolutionInput, ConflictSide, MergeChoice,
+    PrConflict,
+};
 use crate::db::{CacheStats, Store};
 use crate::deep_links::ConfigState;
 use crate::diff::{
@@ -312,6 +316,7 @@ pub(crate) enum FocusTarget {
     PrList,
     PrDetail,
     DiffView,
+    PrConflicts,
     PrCommits,
     PrUpdates,
     PipelineList,
@@ -352,6 +357,7 @@ pub enum PrTab {
     #[default]
     Overview,
     Diff,
+    Conflicts,
     Commits,
     Updates,
     /// Legacy value from the retired Comments tab. It is never rendered or offered in the tab
@@ -2776,6 +2782,115 @@ pub struct PrUpdatesState {
     pub request: u64,
 }
 
+/// One lazily-read conflict blob. Blobs are cached by content-addressed object id and never
+/// persisted to SQLite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictBlobState {
+    Loading,
+    Ready(ConflictBlob),
+    Error(String),
+}
+
+/// Local draft for the selected text conflict. Choices and manual edits live only in memory; no
+/// worker starts until the explicit Apply action.
+#[derive(Clone, Debug, Default)]
+pub struct ConflictDraft {
+    pub conflict_id: i64,
+    pub merge: Option<conflicts::MergeResult>,
+    /// Set when the file is binary/oversized/over-cap and only whole-file choices are offered.
+    pub fallback_note: Option<String>,
+    pub choices: Vec<Option<MergeChoice>>,
+    pub editor: TextEdit,
+    pub manual_dirty: bool,
+    pub editor_revision: u64,
+}
+
+impl ConflictDraft {
+    pub fn preview(&self) -> String {
+        self.merge
+            .as_ref()
+            .map(|merge| merge.build_result(&self.choices))
+            .unwrap_or_default()
+    }
+
+    pub fn complete(&self) -> bool {
+        if self.manual_dirty {
+            return true;
+        }
+        self.merge
+            .as_ref()
+            .is_some_and(|merge| merge.all_chosen(&self.choices))
+    }
+
+    pub fn result_text(&self) -> String {
+        if self.manual_dirty {
+            self.editor.text.clone()
+        } else {
+            self.preview()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictSaving {
+    pub conflict_id: i64,
+    pub request: u64,
+}
+
+/// The PR Conflicts tab: server conflicts plus lazy blob cache and the local resolution draft.
+#[derive(Clone, Debug, Default)]
+pub struct PrConflictsState {
+    pub key: String,
+    pub pr: PullRequest,
+    pub conflicts: Vec<PrConflict>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub request: u64,
+    pub selected: Option<i64>,
+    pub show_detail: bool,
+    pub blobs: HashMap<String, ConflictBlobState>,
+    pub blob_requests: HashMap<String, u64>,
+    pub draft: Option<ConflictDraft>,
+    pub saving: Option<ConflictSaving>,
+    pub apply_error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl PrConflictsState {
+    pub fn conflict(&self, id: i64) -> Option<&PrConflict> {
+        self.conflicts.iter().find(|conflict| conflict.id == id)
+    }
+
+    pub fn selected_conflict(&self) -> Option<&PrConflict> {
+        self.selected.and_then(|id| self.conflict(id))
+    }
+
+    pub fn unresolved_count(&self) -> usize {
+        self.conflicts
+            .iter()
+            .filter(|conflict| !conflict.resolved())
+            .count()
+    }
+
+    pub fn resolved_count(&self) -> usize {
+        self.conflicts
+            .iter()
+            .filter(|conflict| conflict.resolved())
+            .count()
+    }
+
+    pub fn blob_state(&self, blob_id: &str) -> Option<&ConflictBlobState> {
+        self.blobs.get(blob_id)
+    }
+
+    pub fn saving_conflict(&self, id: i64) -> bool {
+        self.saving
+            .as_ref()
+            .is_some_and(|saving| saving.conflict_id == id)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CachedThreads {
     pub fetched_at: Instant,
@@ -3993,6 +4108,29 @@ pub enum Msg {
         request: u64,
         result: Result<Vec<PrIteration>, String>,
     },
+    PrConflicts {
+        key: String,
+        request: u64,
+        result: Result<Vec<PrConflict>, String>,
+    },
+    PrConflictBlob {
+        key: String,
+        request: u64,
+        blob_id: String,
+        result: Result<ConflictBlob, String>,
+    },
+    PrConflictApplied {
+        key: String,
+        request: u64,
+        conflict_id: i64,
+        result: Result<PrConflict, String>,
+    },
+    /// Quiet PR metadata refresh after a conflict resolution (updates merge status without a
+    /// toast or dropping the Conflicts tab state).
+    PrMetadataRefreshed {
+        key: String,
+        result: Result<PullRequest, String>,
+    },
     PrActionDone {
         key: String,
         request: u64,
@@ -4601,8 +4739,13 @@ pub struct State {
     /// Lazy, read-only commit and update history for the selected PR.
     pub pr_commits: Option<PrCommitsState>,
     pub pr_updates: Option<PrUpdatesState>,
+    /// Visual merge-conflict resolver state for the selected PR. Memory only.
+    pub pr_conflicts: Option<PrConflictsState>,
     pr_commits_seq: u64,
     pr_updates_seq: u64,
+    pr_conflicts_seq: u64,
+    pr_conflict_blob_seq: u64,
+    pr_conflict_apply_seq: u64,
     /// Short-lived, in-memory comment-thread cache keyed by the PR diff key.
     pub pr_threads_cache: HashMap<String, CachedThreads>,
     /// Changed files and first readable diffs fetched when a PR detail opens, keyed by PR key.
@@ -5274,8 +5417,12 @@ impl State {
             pr_tab: PrTab::Overview,
             pr_commits: None,
             pr_updates: None,
+            pr_conflicts: None,
             pr_commits_seq: 0,
             pr_updates_seq: 0,
+            pr_conflicts_seq: 0,
+            pr_conflict_blob_seq: 0,
+            pr_conflict_apply_seq: 0,
             pr_threads_cache: HashMap::new(),
             diff_prefetch_cache: HashMap::new(),
             diff_prefetch_in_flight: HashMap::new(),
@@ -5615,6 +5762,7 @@ impl State {
             Screen::PullRequests => Some(if self.selected_pr.is_some() {
                 match self.pr_tab.normalized() {
                     PrTab::Diff => FocusTarget::DiffView,
+                    PrTab::Conflicts => FocusTarget::PrConflicts,
                     PrTab::Commits => FocusTarget::PrCommits,
                     PrTab::Updates => FocusTarget::PrUpdates,
                     PrTab::Overview | PrTab::Comments => FocusTarget::PrDetail,
@@ -5639,6 +5787,7 @@ impl State {
             } else if self.selected_pr.is_some() {
                 match self.pr_tab.normalized() {
                     PrTab::Diff => FocusTarget::DiffView,
+                    PrTab::Conflicts => FocusTarget::PrConflicts,
                     PrTab::Commits => FocusTarget::PrCommits,
                     PrTab::Updates => FocusTarget::PrUpdates,
                     PrTab::Overview | PrTab::Comments => FocusTarget::RepoPrDetail,
@@ -5756,6 +5905,7 @@ impl State {
     /// Restore a history entry without recording another entry. Selections that no longer
     /// exist in the cached workspace are dropped rather than navigating to a ghost.
     fn apply_location(&mut self, location: &Location) {
+        let previous_pr_key = self.selected_pr.clone();
         let scope_org = location
             .scope_org
             .clone()
@@ -5827,6 +5977,9 @@ impl State {
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.reset_jira_interaction();
+        if previous_pr_key != selected_pr {
+            self.pr_conflicts = None;
+        }
         self.selected_pr = selected_pr;
         if let Some(key) = self.selected_pr.clone() {
             match self.pr_by_key(&key) {
@@ -5859,6 +6012,10 @@ impl State {
                 && let Some(pr) = self.selected_pr_ref().cloned()
             {
                 self.load_pr_updates(&pr, false);
+            } else if self.pr_tab == PrTab::Conflicts
+                && let Some(pr) = self.selected_pr_ref().cloned()
+            {
+                self.load_pr_conflicts(&pr, false);
             }
         }
         self.selected_release = location.selected_release.clone();
@@ -9631,10 +9788,11 @@ impl State {
         self.pr_reviewers_form = None;
         self.reset_jira_interaction();
         if self.screen == screen {
-            if self.diff_view.is_some() {
-                // Selecting the current section leaves the diff for its pull-request overview
-                // without stacking a duplicate history entry.
+            if self.diff_view.is_some() || self.pr_tab == PrTab::Conflicts {
+                // Selecting the current section leaves the diff/conflicts workspace for its
+                // pull-request overview without stacking a duplicate history entry.
                 self.clear_diff_context();
+                self.pr_conflicts = None;
                 self.pr_tab = PrTab::Overview;
                 self.request_focus(self.pr_detail_focus());
             }
@@ -9642,6 +9800,7 @@ impl State {
         }
         self.begin_navigation(true);
         self.clear_diff_context();
+        self.pr_conflicts = None;
         self.pr_tab = PrTab::Overview;
         if self.screen == Screen::Repositories
             && screen != Screen::Repositories
@@ -9732,6 +9891,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_conflicts = None;
         self.run_view = None;
     }
 
@@ -9756,6 +9916,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_conflicts = None;
         self.run_view = None;
     }
 
@@ -10267,6 +10428,10 @@ impl State {
         self.pr_tab == PrTab::Diff && self.diff_view.is_some()
     }
 
+    pub fn conflicts_view_open(&self) -> bool {
+        self.pr_tab == PrTab::Conflicts && self.selected_pr.is_some()
+    }
+
     /// Open the diff for the selected PR from the keyboard. The viewer is always available for
     /// active or merged pull requests.
     pub fn open_selected_diff(&mut self) -> bool {
@@ -10509,6 +10674,14 @@ impl State {
         }
     }
 
+    pub fn show_pr_conflicts_tab(&mut self) {
+        let Some(pr) = self.selected_pr_ref().cloned() else {
+            return;
+        };
+        self.show_pr_shell_tab(PrTab::Conflicts);
+        self.load_pr_conflicts(&pr, false);
+    }
+
     fn show_pr_shell_tab(&mut self, tab: PrTab) {
         let tab = tab.normalized();
         if self.pr_tab == tab {
@@ -10522,6 +10695,7 @@ impl State {
         self.pr_tab = tab;
         self.request_focus(match tab {
             PrTab::Overview | PrTab::Diff => self.pr_detail_focus(),
+            PrTab::Conflicts => FocusTarget::PrConflicts,
             PrTab::Commits => FocusTarget::PrCommits,
             PrTab::Updates => FocusTarget::PrUpdates,
             PrTab::Comments => FocusTarget::PrDetail,
@@ -10782,6 +10956,574 @@ impl State {
         if let Some(pr) = self.pr_updates.as_ref().map(|state| state.pr.clone()) {
             self.load_pr_updates(&pr, true);
         }
+    }
+
+    /// Lazy read of the selected PR's merge conflicts. The list is memory-only and never saved to
+    /// SQLite. A force refresh keeps the current rows (and the selected draft if still valid)
+    /// visible while the background read runs.
+    pub fn load_pr_conflicts(&mut self, pr: &PullRequest, force: bool) {
+        let key = pr.key();
+        if !force
+            && self
+                .pr_conflicts
+                .as_ref()
+                .is_some_and(|state| state.key == key && (state.loading || state.loaded))
+        {
+            return;
+        }
+        let old = self
+            .pr_conflicts
+            .take()
+            .filter(|state| state.key == key && force);
+        let existing_selected = old.as_ref().and_then(|state| state.selected);
+        let existing_conflicts = old
+            .as_ref()
+            .map(|state| state.conflicts.clone())
+            .unwrap_or_default();
+        let existing_blobs = old
+            .as_ref()
+            .map(|state| state.blobs.clone())
+            .unwrap_or_default();
+        let existing_draft = old.and_then(|state| state.draft);
+        let show_detail = existing_selected.is_some();
+        self.pr_conflicts_seq = self.pr_conflicts_seq.wrapping_add(1).max(1);
+        let request = self.pr_conflicts_seq;
+        self.pr_conflicts = Some(PrConflictsState {
+            key: key.clone(),
+            pr: pr.clone(),
+            conflicts: existing_conflicts,
+            loading: true,
+            loaded: false,
+            error: None,
+            request,
+            selected: existing_selected,
+            show_detail,
+            blobs: existing_blobs,
+            blob_requests: HashMap::new(),
+            draft: existing_draft,
+            saving: None,
+            apply_error: None,
+            notice: None,
+        });
+        let Some(backend) = self.backend.clone() else {
+            if let Some(state) = self.pr_conflicts.as_mut() {
+                state.loading = false;
+                state.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let pr = pr.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-conflicts".into())
+            .spawn(move || {
+                let result = backend
+                    .pr_conflicts(&pr.org_url, &pr.project, &pr.repo, pr.id)
+                    .map_err(|err| err.message());
+                shared.post(Msg::PrConflicts {
+                    key,
+                    request,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(state) = self.pr_conflicts.as_mut()
+        {
+            state.loading = false;
+            state.error = Some("Could not start the conflicts worker.".into());
+        }
+    }
+
+    pub fn reload_pr_conflicts(&mut self) {
+        if let Some(pr) = self.pr_conflicts.as_ref().map(|state| state.pr.clone()) {
+            self.load_pr_conflicts(&pr, true);
+        }
+    }
+
+    pub fn select_conflict(&mut self, id: i64) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        if state.conflict(id).is_none() {
+            return;
+        }
+        state.selected = Some(id);
+        state.show_detail = true;
+        state.draft = None;
+        state.apply_error = None;
+        state.notice = None;
+        self.load_conflict_content();
+    }
+
+    #[allow(dead_code)]
+    pub fn select_conflict_path(&mut self, path: &str) -> bool {
+        let normalized = conflicts::normalize_path(path);
+        let Some(state) = self.pr_conflicts.as_ref() else {
+            return false;
+        };
+        let Some(id) = state
+            .conflicts
+            .iter()
+            .find(|conflict| conflict.path == normalized)
+            .map(|conflict| conflict.id)
+        else {
+            return false;
+        };
+        self.select_conflict(id);
+        true
+    }
+
+    pub fn close_conflict_detail(&mut self) {
+        if let Some(state) = self.pr_conflicts.as_mut() {
+            state.show_detail = false;
+        }
+    }
+
+    /// Ensure the selected conflict has its bounded blobs read (read-only GETs). Blob reads start
+    /// only from selection/retry/poll paths, never from render.
+    pub fn load_conflict_content(&mut self) {
+        let Some((key, pr, conflict)) = self.pr_conflicts.as_ref().and_then(|state| {
+            state
+                .selected_conflict()
+                .map(|conflict| (state.key.clone(), state.pr.clone(), conflict.clone()))
+        }) else {
+            return;
+        };
+        if conflict.kind() == ConflictKind::Unsupported {
+            return;
+        }
+        for side in [
+            ConflictSide::Base,
+            ConflictSide::Target,
+            ConflictSide::Source,
+        ] {
+            if side == ConflictSide::Base && conflict.kind() == ConflictKind::PickOne {
+                continue;
+            }
+            let Some(blob) = conflict.blob(side) else {
+                continue;
+            };
+            self.ensure_conflict_blob(&key, &pr, &conflict.path, &blob.object_id);
+        }
+        self.recompute_selected_conflict_draft();
+    }
+
+    fn ensure_conflict_blob(&mut self, key: &str, pr: &PullRequest, path: &str, blob_id: &str) {
+        let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key) else {
+            return;
+        };
+        if state.blobs.contains_key(blob_id) || state.blob_requests.contains_key(blob_id) {
+            return;
+        }
+        self.pr_conflict_blob_seq = self.pr_conflict_blob_seq.wrapping_add(1).max(1);
+        let request = self.pr_conflict_blob_seq;
+        state.blob_requests.insert(blob_id.to_string(), request);
+        state
+            .blobs
+            .insert(blob_id.to_string(), ConflictBlobState::Loading);
+        let Some(backend) = self.backend.clone() else {
+            if let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key) {
+                state.blob_requests.remove(blob_id);
+                state.blobs.insert(
+                    blob_id.to_string(),
+                    ConflictBlobState::Error("No Azure DevOps provider is available.".into()),
+                );
+            }
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let msg_key = key.to_string();
+        let msg_blob_id = blob_id.to_string();
+        let path = path.to_string();
+        let pr = pr.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-conflict-blob".into())
+            .spawn(move || {
+                let result = backend
+                    .conflict_blob(&pr.org_url, &pr.project, &pr.repo, &path, &msg_blob_id)
+                    .map_err(|err| err.message());
+                shared.post(Msg::PrConflictBlob {
+                    key: msg_key,
+                    request,
+                    blob_id: msg_blob_id,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key)
+        {
+            state.blob_requests.remove(blob_id);
+            state.blobs.insert(
+                blob_id.to_string(),
+                ConflictBlobState::Error("Could not start the conflict blob worker.".into()),
+            );
+        }
+    }
+
+    /// Retry one side's failed blob read. Read-only GET; explicit user action.
+    pub fn retry_conflict_blob(&mut self, side: ConflictSide) {
+        let Some((key, pr, conflict, blob_id)) = self.pr_conflicts.as_mut().and_then(|state| {
+            let conflict = state.selected_conflict()?.clone();
+            let blob_id = conflict.blob(side)?.object_id.clone();
+            if matches!(state.blobs.get(&blob_id), Some(ConflictBlobState::Error(_))) {
+                state.blobs.remove(&blob_id);
+                state.blob_requests.remove(&blob_id);
+            }
+            Some((state.key.clone(), state.pr.clone(), conflict, blob_id))
+        }) else {
+            return;
+        };
+        let needs = self
+            .pr_conflicts
+            .as_ref()
+            .is_some_and(|state| !state.blobs.contains_key(&blob_id));
+        if needs {
+            self.ensure_conflict_blob(&key, &pr, &conflict.path, &blob_id);
+        }
+        self.recompute_selected_conflict_draft();
+    }
+
+    /// Compute the pure three-way merge draft once every side of the selected text conflict has
+    /// loaded. Loading/error/binary/oversized states leave the draft absent or fall back to
+    /// whole-file choices. Never touches the network.
+    pub(crate) fn recompute_selected_conflict_draft(&mut self) {
+        let Some(state) = self.pr_conflicts.as_ref() else {
+            return;
+        };
+        let Some(conflict) = state.selected_conflict().cloned() else {
+            return;
+        };
+        if conflict.kind() != ConflictKind::TextMerge {
+            if state
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.conflict_id == conflict.id)
+                && let Some(state) = self.pr_conflicts.as_mut()
+            {
+                state.draft = None;
+            }
+            return;
+        }
+        if state.draft.as_ref().is_some_and(|draft| {
+            draft.conflict_id == conflict.id
+                && (draft.merge.is_some() || draft.fallback_note.is_some())
+        }) {
+            return;
+        }
+        enum SideValue {
+            Absent,
+            Pending,
+            Failed,
+            Text(String),
+            Fallback(String),
+        }
+        let side_value = |side: ConflictSide| -> SideValue {
+            let Some(blob) = conflict.blob(side) else {
+                return SideValue::Absent;
+            };
+            match state.blobs.get(&blob.object_id) {
+                None | Some(ConflictBlobState::Loading) => SideValue::Pending,
+                Some(ConflictBlobState::Error(_)) => SideValue::Failed,
+                Some(ConflictBlobState::Ready(ConflictBlob::Text(text))) => {
+                    SideValue::Text(text.clone())
+                }
+                Some(ConflictBlobState::Ready(ConflictBlob::Binary { note })) => {
+                    SideValue::Fallback(note.clone())
+                }
+                Some(ConflictBlobState::Ready(ConflictBlob::TooLarge { note })) => {
+                    SideValue::Fallback(note.clone())
+                }
+            }
+        };
+        let base = side_value(ConflictSide::Base);
+        let target = side_value(ConflictSide::Target);
+        let source = side_value(ConflictSide::Source);
+        let mut draft = ConflictDraft {
+            conflict_id: conflict.id,
+            ..ConflictDraft::default()
+        };
+        let get_text =
+            |value: SideValue, absent_ok: bool| -> Result<Option<String>, Option<String>> {
+                match value {
+                    SideValue::Pending | SideValue::Failed => Err(None),
+                    SideValue::Absent if absent_ok => Ok(Some(String::new())),
+                    SideValue::Absent => Err(Some(
+                        "One side has no content blob. Use a whole-file target or source choice."
+                            .into(),
+                    )),
+                    SideValue::Text(text) => Ok(Some(text)),
+                    SideValue::Fallback(note) => Err(Some(note)),
+                }
+            };
+        let base_text = match get_text(base, true) {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(None) => return,
+            Err(Some(note)) => {
+                draft.fallback_note = Some(note);
+                if let Some(state) = self.pr_conflicts.as_mut() {
+                    state.draft = Some(draft);
+                }
+                return;
+            }
+        };
+        let target_text = match get_text(target, false) {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(None) => return,
+            Err(Some(note)) => {
+                draft.fallback_note = Some(note);
+                if let Some(state) = self.pr_conflicts.as_mut() {
+                    state.draft = Some(draft);
+                }
+                return;
+            }
+        };
+        let source_text = match get_text(source, false) {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(None) => return,
+            Err(Some(note)) => {
+                draft.fallback_note = Some(note);
+                if let Some(state) = self.pr_conflicts.as_mut() {
+                    state.draft = Some(draft);
+                }
+                return;
+            }
+        };
+        let state_key = state.key.clone();
+        match conflicts::three_way_merge(&base_text, &target_text, &source_text) {
+            Ok(merge) => {
+                draft.choices = vec![None; merge.regions.len()];
+                draft.editor = TextEdit::new(merge.build_result(&draft.choices));
+                draft.merge = Some(merge);
+            }
+            Err(error) => draft.fallback_note = Some(error.message()),
+        }
+        if let Some(state) = self
+            .pr_conflicts
+            .as_mut()
+            .filter(|state| state.key == state_key && state.selected == Some(conflict.id))
+        {
+            state.draft = Some(draft);
+        }
+    }
+
+    pub fn set_conflict_region_choice(
+        &mut self,
+        conflict_id: i64,
+        index: usize,
+        choice: MergeChoice,
+    ) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|draft| draft.conflict_id == conflict_id)
+        else {
+            return;
+        };
+        if index >= draft.choices.len() {
+            return;
+        }
+        draft.choices[index] = Some(choice);
+        if let Some(merge) = &draft.merge {
+            draft.editor = TextEdit::new(merge.build_result(&draft.choices));
+            draft.editor_revision = draft.editor_revision.wrapping_add(1);
+        }
+        draft.manual_dirty = false;
+    }
+
+    /// Replace the manual result text (state-level helper for tests and explicit edits).
+    #[allow(dead_code)]
+    pub fn edit_conflict_result(&mut self, text: &str) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
+        draft.editor = TextEdit::new(text.to_string());
+        let preview = draft.preview();
+        draft.manual_dirty = draft.editor.text != preview;
+        draft.editor_revision = draft.editor_revision.wrapping_add(1);
+    }
+
+    /// Called by the result TextArea's change hook after the user edits the field.
+    pub fn sync_conflict_result_edit(&mut self) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
+        let preview = draft.preview();
+        draft.manual_dirty = draft.editor.text != preview;
+    }
+
+    /// Discard manual edits and restore the generated preview from the region choices.
+    pub fn reset_conflict_draft(&mut self) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
+        draft.manual_dirty = false;
+        let preview = draft.preview();
+        draft.editor = TextEdit::new(preview);
+        draft.editor_revision = draft.editor_revision.wrapping_add(1);
+    }
+
+    /// Explicit Apply for the selected text-merge draft: sends one conflict PATCH with the
+    /// current result as user-merged UTF-8 content. Never called from render or refresh.
+    pub fn apply_conflict_resolution(&mut self, conflict_id: i64) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        if state.saving.is_some() {
+            return;
+        }
+        let Some(conflict) = state.conflict(conflict_id).cloned() else {
+            return;
+        };
+        if conflict.kind() == ConflictKind::Unsupported {
+            state.apply_error = Some(conflict.explanation());
+            return;
+        }
+        if conflict.kind() != ConflictKind::TextMerge {
+            state.apply_error = Some("Choose the target or source side for this conflict.".into());
+            return;
+        }
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|d| d.conflict_id == conflict_id)
+        else {
+            state.apply_error = Some("Load the file contents before applying a resolution.".into());
+            return;
+        };
+        if !draft.complete() {
+            state.apply_error =
+                Some("Choose a resolution for every conflict region or edit the result.".into());
+            return;
+        }
+        let text = draft.result_text();
+        self.start_conflict_apply(conflict, ConflictResolutionInput::UserMerged(text));
+    }
+
+    /// Explicit whole-file target/source choice for text, binary or pick-one conflicts.
+    pub fn apply_conflict_whole(&mut self, conflict_id: i64, side: ConflictSide) {
+        let Some(state) = self.pr_conflicts.as_ref() else {
+            return;
+        };
+        if state.saving.is_some() {
+            return;
+        }
+        let Some(conflict) = state.conflict(conflict_id).cloned() else {
+            return;
+        };
+        let input = match side {
+            ConflictSide::Target => ConflictResolutionInput::TakeTarget,
+            ConflictSide::Source => ConflictResolutionInput::TakeSource,
+            ConflictSide::Base => return,
+        };
+        self.start_conflict_apply(conflict, input);
+    }
+
+    fn start_conflict_apply(&mut self, conflict: PrConflict, input: ConflictResolutionInput) {
+        let Some(state) = self.pr_conflicts.as_mut() else {
+            return;
+        };
+        if state.saving.is_some() {
+            return;
+        }
+        // Validate supported type/input before spawning any worker.
+        if let Err(error) = conflicts::resolution_body(&conflict, &input, "pending-user") {
+            state.apply_error = Some(error);
+            return;
+        }
+        let key = state.key.clone();
+        let pr = state.pr.clone();
+        self.pr_conflict_apply_seq = self.pr_conflict_apply_seq.wrapping_add(1).max(1);
+        let request = self.pr_conflict_apply_seq;
+        if let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key) {
+            state.saving = Some(ConflictSaving {
+                conflict_id: conflict.id,
+                request,
+            });
+            state.apply_error = None;
+            state.notice = None;
+        }
+        let Some(backend) = self.backend.clone() else {
+            if let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key) {
+                state.saving = None;
+                state.apply_error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let conflict_id = conflict.id;
+        let msg_key = key.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-conflict-apply".into())
+            .spawn(move || {
+                let result = (|| -> Result<PrConflict, String> {
+                    let user_id = backend
+                        .current_user_id(&pr.org_url)
+                        .map_err(|err| err.message())?;
+                    let body = conflicts::resolution_body(&conflict, &input, &user_id)?;
+                    backend
+                        .update_pr_conflict(
+                            &pr.org_url,
+                            &pr.project,
+                            &pr.repo,
+                            pr.id,
+                            conflict_id,
+                            &body,
+                        )
+                        .map_err(|err| err.message())
+                })();
+                shared.post(Msg::PrConflictApplied {
+                    key: msg_key,
+                    request,
+                    conflict_id,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key)
+        {
+            state.saving = None;
+            state.apply_error = Some("Could not start the conflict apply worker.".into());
+        }
+    }
+
+    /// Quiet background refresh of one PR's metadata after a conflict PATCH. Keeps the Conflicts
+    /// tab state untouched so the resolved list and notices stay coherent.
+    fn refresh_pr_metadata(&self, pr: &PullRequest) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let key = pr.key();
+        let (org_url, project, repository, id) = (
+            pr.org_url.clone(),
+            pr.project.clone(),
+            pr.repo.clone(),
+            pr.id,
+        );
+        let shared = Arc::clone(&self.shared);
+        thread::Builder::new()
+            .name("devbridge-pr-metadata".into())
+            .spawn(move || {
+                let result = backend
+                    .pull_request(&org_url, &project, &repository, id)
+                    .map_err(|err| err.message());
+                shared.post(Msg::PrMetadataRefreshed { key, result });
+            })
+            .ok();
     }
 
     /// Retry the selected PR's Jira lookups after an explicit card action. Read-only GETs.
@@ -15974,6 +16716,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_conflicts = None;
         self.pr_threads_cache.clear();
         self.diff_prefetch_cache.clear();
         self.diff_prefetch_in_flight.clear();
@@ -16983,6 +17726,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_conflicts = None;
         self.clear_diff_context();
         self.run_view = None;
         if self.scope_org.as_deref() == Some(org_url) {
@@ -17006,6 +17750,10 @@ impl State {
         }
         if self.selected_pr.is_some() && self.pr_tab == PrTab::Updates {
             self.reload_pr_updates();
+            return;
+        }
+        if self.selected_pr.is_some() && self.pr_tab == PrTab::Conflicts {
+            self.reload_pr_conflicts();
             return;
         }
         if self.diff_view.is_some() {
@@ -19326,6 +20074,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_conflicts = None;
         self.pr_thread_filter = PrThreadFilter::All;
         // Opening the detail is the moment the user has actually seen this revision.
         self.mark_pr_seen(pr);
@@ -19428,6 +20177,7 @@ impl State {
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
+        self.pr_conflicts = None;
         if self.screen == Screen::Repositories {
             self.request_focus(FocusTarget::RepoPrQueue);
         } else if self.screen == Screen::PullRequests {
@@ -21324,6 +22074,142 @@ impl State {
                         state.error = None;
                     }
                     Err(error) => state.error = Some(error),
+                }
+                true
+            }
+            Msg::PrConflicts {
+                key,
+                request,
+                result,
+            } => {
+                let Some(state) = self
+                    .pr_conflicts
+                    .as_mut()
+                    .filter(|state| state.key == key && state.request == request)
+                else {
+                    return true;
+                };
+                state.loading = false;
+                match result {
+                    Ok(conflicts) => {
+                        let still_selected = state
+                            .selected
+                            .is_some_and(|id| conflicts.iter().any(|conflict| conflict.id == id));
+                        if !still_selected {
+                            state.selected = conflicts.first().map(|conflict| conflict.id);
+                            state.show_detail = false;
+                            state.draft = None;
+                        }
+                        state.conflicts = conflicts;
+                        state.loaded = true;
+                        state.error = None;
+                        state.notice = None;
+                        self.load_conflict_content();
+                    }
+                    Err(error) => state.error = Some(error),
+                }
+                true
+            }
+            Msg::PrConflictBlob {
+                key,
+                request,
+                blob_id,
+                result,
+            } => {
+                let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key)
+                else {
+                    return true;
+                };
+                if state.blob_requests.get(&blob_id) != Some(&request) {
+                    return true;
+                }
+                state.blob_requests.remove(&blob_id);
+                match result {
+                    Ok(blob) => {
+                        state.blobs.insert(blob_id, ConflictBlobState::Ready(blob));
+                    }
+                    Err(error) => {
+                        state.blobs.insert(blob_id, ConflictBlobState::Error(error));
+                    }
+                }
+                self.recompute_selected_conflict_draft();
+                true
+            }
+            Msg::PrConflictApplied {
+                key,
+                request,
+                conflict_id,
+                result,
+            } => {
+                let Some(state) = self.pr_conflicts.as_mut().filter(|state| {
+                    state.key == key
+                        && state
+                            .saving
+                            .as_ref()
+                            .is_some_and(|saving| saving.request == request)
+                }) else {
+                    return true;
+                };
+                state.saving = None;
+                match result {
+                    Ok(updated) => {
+                        if let Some(slot) = state
+                            .conflicts
+                            .iter_mut()
+                            .find(|conflict| conflict.id == conflict_id)
+                        {
+                            *slot = updated.clone();
+                        } else {
+                            state.conflicts.push(updated.clone());
+                        }
+                        state.conflicts.sort_by(|a, b| {
+                            a.path
+                                .to_ascii_lowercase()
+                                .cmp(&b.path.to_ascii_lowercase())
+                                .then(a.id.cmp(&b.id))
+                        });
+                        if state
+                            .draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.conflict_id == conflict_id)
+                        {
+                            state.draft = None;
+                        }
+                        state.apply_error = None;
+                        state.notice = Some(format!(
+                            "Resolution saved for {}.",
+                            updated.path.trim_start_matches('/')
+                        ));
+                        let pr = state.pr.clone();
+                        let still_selected = state.selected == Some(updated.id);
+                        self.recompute_selected_conflict_draft();
+                        if still_selected {
+                            // Recompute is a no-op for non-text conflicts; text conflicts rebuild
+                            // a fresh draft from the cached blobs.
+                        }
+                        self.refresh_pr_metadata(&pr);
+                    }
+                    Err(error) => {
+                        state.apply_error = Some(error);
+                    }
+                }
+                true
+            }
+            Msg::PrMetadataRefreshed { key, result } => {
+                if let Ok(pr) = result {
+                    let link = AdoPrLink {
+                        org_name: pr.org_name.clone(),
+                        org_url: pr.org_url.clone(),
+                        project: pr.project.clone(),
+                        repository: pr.repo.clone(),
+                        id: pr.id,
+                        web_url: pr.web_url.clone(),
+                    };
+                    self.cache_linked_pr(&link, &pr);
+                    if let Some(state) = self.pr_conflicts.as_mut().filter(|state| state.key == key)
+                    {
+                        state.pr = pr;
+                    }
                 }
                 true
             }

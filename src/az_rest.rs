@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::az::{find_on_path, org_name_from_url};
 use crate::comments::{self, PrThread};
+use crate::conflicts::ConflictBlobFetch;
 use crate::diff::{
     self, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration,
 };
@@ -62,6 +63,9 @@ const MAX_ITEM_RESPONSE_BYTES: usize = diff::MAX_FILE_BYTES * 3 + 65_536;
 const MAX_IMAGE_RESPONSE_BYTES: usize = diff::MAX_IMAGE_BYTES + 65_536;
 /// The Accept header for a raster read. Azure DevOps streams the raw blob for octet-stream.
 const IMAGE_ACCEPT: &str = "application/octet-stream";
+/// Conflict list pages ask for this many rows at a time and stop at a short page or this bound.
+const PR_CONFLICTS_PAGE: usize = 1_000;
+const MAX_PR_CONFLICTS: usize = 2_000;
 
 /// How DevBridge authenticates to Azure DevOps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1004,6 +1008,88 @@ impl AzRest {
         );
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_iterations(&value))
+    }
+
+    /// List every merge conflict on a pull request (preview 5.2-preview.1). Raw objects are kept
+    /// so an explicit resolution PATCH can round-trip every server field. GET-only; pages with
+    /// `$skip/$top` until a short page, capped at [`MAX_PR_CONFLICTS`].
+    pub fn pr_conflicts(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+    ) -> Result<Vec<Value>, AzRestError> {
+        let mut all: Vec<Value> = Vec::new();
+        let mut skip = 0usize;
+        loop {
+            let url = pr_conflicts_url(
+                org_url,
+                project,
+                repository,
+                pull_request_id,
+                skip,
+                PR_CONFLICTS_PAGE,
+            );
+            let value = self.request(Method::GET, &url, None)?;
+            let page = parse_conflict_page(&value)?;
+            let page_len = page.len();
+            all.extend(page);
+            if all.len() >= MAX_PR_CONFLICTS {
+                all.truncate(MAX_PR_CONFLICTS);
+                break;
+            }
+            if conflict_page_finished(page_len, PR_CONFLICTS_PAGE, all.len(), MAX_PR_CONFLICTS) {
+                break;
+            }
+            skip += page_len;
+        }
+        Ok(all)
+    }
+
+    /// Resolve one pull-request conflict. Mutating: only called by an explicit Apply action after
+    /// the caller has validated the body and obtained the signed-in identity id.
+    pub fn update_pr_conflict(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        conflict_id: i64,
+        body: &Value,
+    ) -> Result<Value, AzRestError> {
+        let url = pr_conflict_url(org_url, project, repository, pull_request_id, conflict_id);
+        let value = self.request(Method::PATCH, &url, Some(body))?;
+        if !value.is_object() {
+            return Err(AzRestError::Malformed(
+                "Azure DevOps accepted the conflict resolution but returned no conflict.".into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Read one conflict blob as bounded raw bytes. The caller decodes text/binary/oversized with
+    /// [`conflicts::decode_conflict_blob`] using the conflict's path.
+    pub fn conflict_blob(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        blob_id: &str,
+    ) -> Result<ConflictBlobFetch, AzRestError> {
+        let blob_id = blob_id.trim();
+        if blob_id.is_empty() {
+            return Err(AzRestError::Command(
+                "The conflict has no blob id to read.".into(),
+            ));
+        }
+        let url = pr_conflict_blob_url(org_url, project, repository, blob_id);
+        let response =
+            self.request_limited(&url, "application/octet-stream", diff::MAX_FILE_BYTES)?;
+        Ok(ConflictBlobFetch {
+            bytes: response.body,
+            truncated: response.truncated,
+        })
     }
 
     /// Read-only pull-request commit history. The API's order is preserved and the list is
@@ -2218,6 +2304,78 @@ fn policy_evaluation_requeue_request(
         ),
         None,
     )
+}
+
+/// Pull-request conflicts page URL. Preview endpoint used by Microsoft's own conflict tab.
+fn pr_conflicts_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    pull_request_id: i64,
+    skip: usize,
+    top: usize,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullRequests/{pull_request_id}/conflicts?$skip={skip}&$top={top}&api-version=5.2-preview.1",
+            encode_component(repository)
+        ),
+    )
+}
+
+/// One pull-request conflict resolution PATCH URL.
+fn pr_conflict_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    pull_request_id: i64,
+    conflict_id: i64,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullRequests/{pull_request_id}/conflicts/{conflict_id}?api-version=5.2-preview.1",
+            encode_component(repository)
+        ),
+    )
+}
+
+/// One conflict blob read URL (Git Blobs preview endpoint).
+fn pr_conflict_blob_url(org_url: &str, project: &str, repository: &str, blob_id: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/blobs/{}?api-version=5.2-preview.1",
+            encode_component(repository),
+            encode_component(blob_id)
+        ),
+    )
+}
+
+/// Parse one conflicts listing page. Accepts a bare array or `{ "value": [...] }`; anything else
+/// is a malformed response rather than an invented empty conflict list.
+fn parse_conflict_page(value: &Value) -> Result<Vec<Value>, AzRestError> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    if let Some(items) = value.as_array() {
+        return Ok(items.clone());
+    }
+    if let Some(items) = value.get("value").and_then(Value::as_array) {
+        return Ok(items.clone());
+    }
+    Err(AzRestError::Malformed(
+        "Azure DevOps returned an unexpected pull-request conflicts response.".into(),
+    ))
+}
+
+/// Whether a conflicts page ends the unbounded list walk: an empty/short page or the safety cap.
+fn conflict_page_finished(page_len: usize, page_size: usize, loaded: usize, max: usize) -> bool {
+    page_len == 0 || page_len < page_size || loaded >= max
 }
 
 /// A one-level Git Items listing at a branch or tag. The scope path is normalized by the caller;
@@ -3894,6 +4052,67 @@ mod tests {
         assert!(url.contains("$top=100"));
         assert!(url.contains("$skip=200"));
         assert!(url.contains("api-version=7.1"));
+    }
+
+    #[test]
+    fn conflict_endpoints_use_the_preview_routes_and_encode_paths() {
+        let list = pr_conflicts_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "Catalog",
+            31915,
+            0,
+            1000,
+        );
+        assert_eq!(
+            list,
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pullRequests/31915/conflicts?$skip=0&$top=1000&api-version=5.2-preview.1"
+        );
+        let patch = pr_conflict_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "Catalog",
+            31915,
+            77,
+        );
+        assert_eq!(
+            patch,
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pullRequests/31915/conflicts/77?api-version=5.2-preview.1"
+        );
+        let blob = pr_conflict_blob_url(
+            "https://dev.azure.com/contoso/",
+            "Platform",
+            "Catalog",
+            "0123456789abcdef",
+        );
+        assert_eq!(
+            blob,
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/blobs/0123456789abcdef?api-version=5.2-preview.1"
+        );
+    }
+
+    #[test]
+    fn conflict_page_parser_and_paging_rule_are_bounded() {
+        let array = json!([{ "conflictId": 1 }]);
+        assert_eq!(parse_conflict_page(&array).unwrap().len(), 1);
+        let wrapped = json!({ "value": [{ "conflictId": 2 }, { "conflictId": 3 }] });
+        assert_eq!(parse_conflict_page(&wrapped).unwrap().len(), 2);
+        assert!(parse_conflict_page(&Value::Null).unwrap().is_empty());
+        assert!(matches!(
+            parse_conflict_page(&json!({ "unexpected": true })),
+            Err(AzRestError::Malformed(_))
+        ));
+
+        assert!(!conflict_page_finished(1000, 1000, 1000, 2000));
+        assert!(
+            conflict_page_finished(12, 1000, 1012, 2000),
+            "short page ends"
+        );
+        assert!(
+            conflict_page_finished(0, 1000, 1012, 2000),
+            "empty page ends"
+        );
+        assert!(conflict_page_finished(1000, 1000, 2000, 2000), "cap ends");
     }
 
     #[test]

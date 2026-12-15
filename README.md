@@ -11,7 +11,8 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 - **Dashboard** across every selected project: active releases, favourites and your open pull requests.
 - **Pull requests** inbox with review progress, live check status and counts, always-visible row actions, multi-select project/repository/author filters, saved views, following, number lookup, sorting, grouping and lazy merged history.
 - **Repository workspace** with a rendered README landing, a lazy read-only file browser, code search, zoomable image previews, commit history, branch/tag browsing with ahead/behind and a repository-scoped PR queue.
-- **Review-first PR detail** with checks, policies, reviewers, comment filters, inline comment editing, multi-line threads, mentions, commits, updates, linked Jira issue details (priority, assignee, epic, components, fix versions and a bounded description preview) and explicit completion, abandon/reactivate, draft and auto-complete actions.
+- **Review-first PR detail** with checks, policies, reviewers, comment filters, inline comment editing, multi-line threads, mentions, commits, updates, a visual merge-conflict resolver, linked Jira issue details (priority, assignee, epic, components, fix versions and a bounded description preview) and explicit completion, abandon/reactivate, draft and auto-complete actions.
+- **Visual conflict resolver** in PR details: lists conflicted files with statuses, shows a 2/3-way target/source/base line merge for text conflicts with per-region Use target / Use source / Keep both choices, an editable result preview with reset, and explicit pick-one/binary whole-file choices; resolves through Azure DevOps REST conflict PATCHes without pushing to the source branch. Exotic path conflicts link out to Azure DevOps.
 - **Diff viewer** with unified/split, whole-file/source modes that land on the first diff when you open Whole file, inline threads, comment filters, multi-line comments (hover a line, select code lines and click the gutter comment action, or Shift-click to extend) in both Diff and Whole file, viewed tracking and per-push scopes.
 - **Pipelines** with project/folder grouping, run detail, bounded log search, manual triggering and cancellation.
 - **Platform releases** from ReleaseTracker, including service evidence and Jira issue pairings.
@@ -28,6 +29,10 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 | Code search | Image changes |
 | --- | --- |
 | ![Repository code search](docs/repository-code-search-1360x860.png) | ![Image comparison](docs/diff-viewer-image-1360x860.png) |
+
+| Conflicts resolver | Conflicts resolver (compact, light) |
+| --- | --- |
+| ![Merge conflict resolver](docs/pr-conflicts-1360x860.png) | ![Compact light conflict resolver](docs/pr-conflicts-light-1040x680.png) |
 
 | Releases | Links routing |
 | --- | --- |

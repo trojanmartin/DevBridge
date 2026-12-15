@@ -10,6 +10,7 @@ use crate::comments::{
     CommentSide, PrLinePosition, PrThread, PrThreadAuthor, PrThreadComment, PrThreadContext,
     ThreadIndex,
 };
+use crate::conflicts::{self, ConflictBlob};
 use crate::deep_links::{ConfigState, DeepLinkStatus};
 use crate::diff::{
     DiffLine, DiffLineKind, FileContent, FileDiff, FileSide, PrChange, PrCommit, PrIteration,
@@ -31,14 +32,14 @@ use crate::release_tracker::{
     ReleaseJiraReference, ReleaseManifest, ReleasePullRequest,
 };
 use crate::state::{
-    AdoLinkForm, BranchState, CommentComposer, DashboardChecks, DiffContentMode, DiffImagePreview,
-    DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode, DiffStats, DiffView, MergeForm,
-    OrgForm, PipelineParameter, PrComments, PrCommitsState, PrDetail, PrFilterPreset, PrGroup,
-    PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState, ReleaseJiraGapState,
-    ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack,
-    RepoReadmeState, RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup,
-    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
-    WelcomeState,
+    AdoLinkForm, BranchState, CommentComposer, ConflictBlobState, ConflictDraft, DashboardChecks,
+    DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode,
+    DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments, PrCommitsState,
+    PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrSort, PrTab, PrUpdatesState, PrView,
+    ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
+    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState, RunLog,
+    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
+    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
 };
 use crate::updater;
 
@@ -4122,6 +4123,118 @@ pub fn pr_updates_tab(s: &mut State) {
         loaded: true,
         ..PrUpdatesState::default()
     });
+}
+
+/// Conflict resolver workspace with a deterministic active PR in conflict state. The first
+/// conflicted text file is selected and its three blobs are preloaded, so the scene renders two
+/// region cards and a ready result editor with no worker threads.
+pub fn pr_conflicts(s: &mut State) {
+    pull_requests(s);
+    let Some(mut pr) = catalog_pr() else {
+        return;
+    };
+    pr.merge_status = "conflicts".into();
+    let key = pr.key();
+    for snapshot in s.snapshots.values_mut() {
+        if let Some(row) = snapshot.prs_open.iter_mut().find(|row| row.key() == key) {
+            *row = pr.clone();
+        }
+    }
+    let base = "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nvar app = builder.Build();\napp.MapLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n";
+    let target = "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddResponseCompression();\nvar app = builder.Build();\napp.MapTargetLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n";
+    let source = "using Catalog.Contracts;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddOutputCache();\nvar app = builder.Build();\napp.MapSourceLegacyEndpoints();\napp.MapCatalogEndpoints();\napp.Run();\n";
+    let legacy = "namespace Catalog.Api;\n\npublic static class LegacyEndpoint\n{\n    public static void MapLegacy(this WebApplication app)\n    {\n        app.MapGet(\"/legacy/catalog\", () => Results.Ok(new { status = \"ok\" }));\n    }\n}\n";
+    let raw = serde_json::json!([
+        {
+            "conflictId": 101,
+            "conflictPath": "src/Catalog.Api/Program.cs",
+            "conflictType": 8,
+            "resolutionStatus": 0,
+            "mergeBaseCommit": { "commitId": "a5ced4cb02e5c63410b27c3dbd92750820d951a6" },
+            "mergeTargetCommit": { "commitId": "66f708c2fa07dc97e48b770bd3e1c0fa870c3263" },
+            "mergeSourceCommit": { "commitId": "213612f86b2919e08b3ea598b83ee16e321b6263" },
+            "baseBlob": { "objectId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": base.len() },
+            "targetBlob": { "objectId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "size": target.len() },
+            "sourceBlob": { "objectId": "cccccccccccccccccccccccccccccccccccccccc", "size": source.len() },
+            "customServerField": "kept-on-round-trip"
+        },
+        {
+            "conflictId": 102,
+            "conflictPath": "/src/Catalog.Api/LegacyEndpoint.cs",
+            "conflictType": 7,
+            "resolutionStatus": 0,
+            "baseBlob": { "objectId": "dddddddddddddddddddddddddddddddddddddddd", "size": legacy.len() },
+            "targetBlob": { "objectId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "size": legacy.len() }
+        },
+        {
+            "conflictId": 103,
+            "conflictPath": "assets/catalog-logo.png",
+            "conflictType": 14,
+            "resolutionStatus": 2,
+            "resolution": {
+                "mergeType": 2,
+                "userMergedBlob": null,
+                "userMergedContent": null,
+                "author": { "id": "user-alex" }
+            },
+            "resolvedBy": { "displayName": "Alex Morgan" },
+            "resolvedDate": ago(45),
+            "baseBlob": { "objectId": "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0", "size": 2048 },
+            "targetBlob": { "objectId": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "size": 4096 },
+            "sourceBlob": { "objectId": "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2", "size": 8192 }
+        }
+    ]);
+    let conflicts = conflicts::parse_conflicts(&raw);
+    let mut blobs = std::collections::HashMap::new();
+    let mut ready_text = |id: &str, text: &str| {
+        blobs.insert(
+            id.to_string(),
+            ConflictBlobState::Ready(ConflictBlob::Text(text.to_string())),
+        );
+    };
+    ready_text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", base);
+    ready_text("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", target);
+    ready_text("cccccccccccccccccccccccccccccccccccccccc", source);
+    ready_text("dddddddddddddddddddddddddddddddddddddddd", legacy);
+    ready_text("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", legacy);
+    for id in [
+        "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+        "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+        "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+    ] {
+        blobs.insert(
+            id.to_string(),
+            ConflictBlobState::Ready(ConflictBlob::Binary {
+                note: "Binary file. Choose the target or source side.".into(),
+            }),
+        );
+    }
+    s.pr_tab = PrTab::Conflicts;
+    s.pr_conflicts = Some(PrConflictsState {
+        key,
+        pr,
+        conflicts,
+        loading: false,
+        loaded: true,
+        error: None,
+        request: 0,
+        selected: Some(101),
+        show_detail: true,
+        blobs,
+        blob_requests: std::collections::HashMap::new(),
+        draft: None,
+        saving: None,
+        apply_error: None,
+        notice: None,
+    });
+    s.recompute_selected_conflict_draft();
+    let _ = ConflictDraft::default();
+}
+
+/// Light-theme variant of the conflict resolver scene for screenshots and regression checks.
+pub fn pr_conflicts_light(s: &mut State) {
+    pr_conflicts(s);
+    s.theme = ThemeChoice::Light;
 }
 
 pub fn diff_viewer_comments(s: &mut State) {

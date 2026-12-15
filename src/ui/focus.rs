@@ -62,6 +62,11 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         }
         FocusTarget::RepoPrDetail | FocusTarget::PrDetail => "pr-copy-branch".into(),
         FocusTarget::DiffView => "diff-view".into(),
+        FocusTarget::PrConflicts => s
+            .pr_conflicts
+            .as_ref()
+            .and_then(|state| state.selected.map(|id| format!("conflict-file-{id}")))
+            .unwrap_or_else(|| "conflicts-view".into()),
         FocusTarget::PrCommits => "pr-commits".into(),
         FocusTarget::PrUpdates => "pr-updates".into(),
         FocusTarget::PrList if crate::ui::prs::visible_prs(s).is_empty() => "search".into(),
