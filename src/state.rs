@@ -4768,6 +4768,9 @@ pub struct State {
     pub pipeline_problems_only: bool,
     /// Explicit pipeline definition surface opened from the tree leaf, inspector or a favourite.
     pub pipeline_detail_open: bool,
+    /// Compact layout's run inspector surface, opened by activating a run row. Clicking a run
+    /// previews it here; the full run detail only opens from an explicit Open run action.
+    pub pipeline_inspector_open: bool,
     /// Transient Pipelines filter popover, tree overflow menu and run-row action menu.
     pub pipeline_filters_open: bool,
     pub pipeline_tree_menu: bool,
@@ -5481,6 +5484,7 @@ impl State {
             pipeline_recent_only: false,
             pipeline_problems_only,
             pipeline_detail_open: false,
+            pipeline_inspector_open: false,
             pipeline_filters_open: false,
             pipeline_tree_menu: false,
             pipeline_run_menu: None,
@@ -7143,6 +7147,7 @@ impl State {
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
+        self.pipeline_inspector_open = false;
         self.pipeline_run_menu = None;
         self.pipeline_tree_menu = false;
         self.pipeline_preview = None;
@@ -7183,6 +7188,7 @@ impl State {
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
+        self.pipeline_inspector_open = false;
         self.pipeline_preview = None;
         self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.pipeline_run_menu = None;
@@ -10010,6 +10016,7 @@ impl State {
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
         self.pipeline_detail_open = false;
+        self.pipeline_inspector_open = false;
         if screen == Screen::Setup {
             self.clear_history();
         }
@@ -20177,6 +20184,7 @@ impl State {
         self.selected_pipeline = Some(pipeline.key());
         self.run_view = None;
         self.pipeline_detail_open = true;
+        self.pipeline_inspector_open = false;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
@@ -20190,10 +20198,31 @@ impl State {
         self.request_focus(FocusTarget::PipelineDefinition);
     }
 
-    /// Primary run activation opens the run detail directly. There is no select-then-Open step.
-    #[allow(dead_code)]
-    pub fn select_pipeline_run(&mut self, run: &PipelineRun) {
-        self.select_run(run);
+    /// Primary run activation previews the run in the inspector. The full run detail is only
+    /// opened from the explicit Open run action. On compact layouts the inspector is a dedicated
+    /// surface with its own Back control, so activation also opens that surface.
+    pub fn open_pipeline_inspector(&mut self, run: &PipelineRun, compact: bool) {
+        self.preview_pipeline_run(run);
+        self.pipeline_detail_open = false;
+        self.pipeline_inspector_open = compact;
+        self.request_focus(FocusTarget::PipelineList);
+    }
+
+    /// Leave the compact inspector surface and return to the run list.
+    pub fn close_pipeline_inspector(&mut self) {
+        self.pipeline_inspector_open = false;
+        self.request_focus(FocusTarget::PipelineList);
+    }
+
+    /// Whether the selected preview run still exists in the cached runs.
+    pub fn pipeline_inspector_has_run(&self) -> bool {
+        let Some(key) = self.selected_pipeline_run.as_deref() else {
+            return false;
+        };
+        self.snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.runs.iter())
+            .any(|run| run.key() == key && self.repo_allowed(&run.org_url, &run.project, &run.repo))
     }
 
     /// Open a pipeline from a favourite. The definition opens beside the run list, which keeps

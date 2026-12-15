@@ -71,6 +71,11 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         FocusTarget::PrUpdates => "pr-updates".into(),
         FocusTarget::PrList if crate::ui::prs::visible_prs(s).is_empty() => "search".into(),
         FocusTarget::PrList => "pr-inbox-list".into(),
+        FocusTarget::PipelineList
+            if compact && s.pipeline_inspector_open && s.pipeline_inspector_has_run() =>
+        {
+            "pipeline-inspector-back".into()
+        }
         FocusTarget::PipelineList => super::pipeline_view::selected_run_row_key(s)
             .or_else(|| super::pipeline_view::first_run_row_key(s))
             .unwrap_or_else(|| "pipeline-runs".into()),

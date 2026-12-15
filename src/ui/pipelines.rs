@@ -27,6 +27,9 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
     let run = detail.map(|d| &d.run);
 
     let mut page = col().key("screen-run").w_full().gap(14.0);
+    if !compact {
+        page = page.grow(1.0).min_h(0.0);
+    }
     let mut status = row().gap(8.0).center_y();
     if let Some(run) = run {
         status = status.child(badge(k, run_label(run), run_tone(run)));
@@ -170,18 +173,32 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             );
         }
         page = page.child(tabs);
-        page.child(match s.run_detail_tab {
+        let panel = match s.run_detail_tab {
             RunDetailTab::Timeline => timeline_card(k, view, true),
             RunDetailTab::Log => log_card(k, view, true),
-        })
+        };
+        page.child(panel)
     } else {
         page.child(
             row()
                 .w_full()
+                .grow(1.0)
+                .min_h(0.0)
                 .gap(14.0)
-                .items_start()
-                .child(timeline_card(k, view, false).grow(3.0).min_w(0.0))
-                .child(log_card(k, view, false).grow(2.0).min_w(280.0)),
+                .child(
+                    timeline_card(k, view, false)
+                        .grow(3.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .min_h(0.0),
+                )
+                .child(
+                    log_card(k, view, false)
+                        .grow(2.0)
+                        .min_w(280.0)
+                        .h_full()
+                        .min_h(0.0),
+                ),
         )
     }
 }
@@ -316,6 +333,9 @@ fn stage_stepper(k: &Kit, detail: &RunDetail) -> Option<El> {
 
 fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut card = focus_list(padded_card(k).key("run-timeline"), "Timeline");
+    if !compact {
+        card = card.h_full().min_h(0.0);
+    }
     card = card.child(
         row()
             .w_full()
@@ -383,15 +403,17 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
         index += 1;
     }
 
-    let height = if compact { 380.0 } else { 500.0 };
-    card.child(
-        col()
-            .w_full()
-            .h(height)
-            .scroll(ScrollSpec::default())
-            .child(list)
-            .scroll_bar(k),
-    )
+    let mut scroll = col()
+        .w_full()
+        .scroll(ScrollSpec::default())
+        .child(list)
+        .scroll_bar(k);
+    scroll = if compact {
+        scroll.h(380.0)
+    } else {
+        scroll.grow(1.0).min_h(0.0)
+    };
+    card.child(scroll)
 }
 
 fn timeline_row(
@@ -519,6 +541,9 @@ fn timeline_row(
 
 fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut card = padded_card(k).key("run-log");
+    if !compact {
+        card = card.h_full().min_h(0.0);
+    }
     let selected_record = view.detail.as_ref().and_then(|detail| {
         view.log
             .as_ref()
@@ -671,23 +696,25 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
         .selection_color(k.selection())
         .spans(spans)
         .text_highlights(highlights);
-    let height = if compact { 380.0 } else { 500.0 };
-    card.child(
-        col()
-            .w_full()
-            .h(height)
-            .scroll(ScrollSpec::default())
-            .child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .selection_group(true)
-                    .child(log_text),
-            )
-            .scroll_bar(k),
-    )
+    let mut scroll = col()
+        .w_full()
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .selection_group(true)
+                .child(log_text),
+        )
+        .scroll_bar(k);
+    scroll = if compact {
+        scroll.h(380.0)
+    } else {
+        scroll.grow(1.0).min_h(0.0)
+    };
+    card.child(scroll)
 }
 
 fn failed_record(detail: &RunDetail) -> Option<&TimelineRecord> {

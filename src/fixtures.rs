@@ -2814,6 +2814,11 @@ pub fn pipelines_overview(s: &mut State) {
     });
 }
 
+pub fn pipelines_overview_light(s: &mut State) {
+    pipelines_overview(s);
+    s.theme = crate::state::ThemeChoice::Light;
+}
+
 /// The pipeline definition surface opened from the tree leaf, inspector or favourite.
 pub fn pipelines_detail(s: &mut State) {
     install(s);

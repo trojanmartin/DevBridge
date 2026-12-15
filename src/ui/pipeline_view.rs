@@ -251,13 +251,24 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
     }
     let tree_rows = tree_rows(s, &pipelines, &runs);
     let scoped = run_rows(s, &pipelines, &runs);
+    if compact
+        && s.pipeline_inspector_open
+        && let Some(selected) = selected_run_row(s, &pipelines, &runs)
+    {
+        return inspector_surface(s, k, &pipelines, &runs, selected);
+    }
     let visible: Vec<RunRow<'_>> = scoped
         .iter()
         .copied()
         .filter(|row| run_matches_status(s, row))
         .collect();
 
-    let mut page = col().key("screen-pipelines").w_full().gap(10.0);
+    let mut page = col()
+        .key("screen-pipelines")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0);
     page = page.child(toolbar(s, k, compact, &scoped));
 
     if let Some(error) = &s.sync.error {
@@ -266,30 +277,96 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
 
     if compact {
         if s.pipeline_compact_tree_open {
-            page = page.child(tree_panel(s, k, &tree_rows).w_full().h(280.0));
+            page = page.child(
+                col()
+                    .w_full()
+                    .h(280.0)
+                    .min_h(0.0)
+                    .child(tree_panel(s, k, &tree_rows).w_full().h_full()),
+            );
         }
-        page = page.child(run_list_panel(s, k, &visible, None).w_full());
+        page = page.child(
+            run_list_panel(s, k, &visible, false, true)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
     } else {
         let selected = selected_run_row(s, &pipelines, &runs);
         page = page.child(
             row()
                 .w_full()
+                .grow(1.0)
+                .min_h(0.0)
                 .gap(10.0)
-                .items_start()
-                .child(tree_panel(s, k, &tree_rows).w(224.0).h(640.0))
+                .child(tree_panel(s, k, &tree_rows).w(224.0).h_full().min_h(0.0))
                 .child(
-                    run_list_panel(s, k, &visible, Some(640.0))
+                    run_list_panel(s, k, &visible, true, false)
                         .grow(1.0)
-                        .min_w(300.0),
+                        .min_w(300.0)
+                        .min_h(0.0),
                 )
                 .child(
                     run_inspector(s, k, &pipelines, &runs, &scoped, selected)
                         .w(360.0)
-                        .h(640.0),
+                        .h_full()
+                        .min_h(0.0),
                 ),
         );
     }
     page
+}
+
+/// Compact layout's dedicated inspector surface, opened by activating a run row. It keeps the
+/// overview out of a cramped split while still previewing the run before the explicit Open run.
+fn inspector_surface<'a>(
+    s: &State,
+    k: &Kit,
+    pipelines: &[&Pipeline],
+    runs: &[&'a PipelineRun],
+    selected: RunRow<'a>,
+) -> El {
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            IconButton::new(&icons::CHEVRON_LEFT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Back to pipeline runs")
+                .on_press(|s: &mut State| s.close_pipeline_inspector())
+                .build(k)
+                .key("pipeline-inspector-back"),
+        )
+        .child(card_title(k, "Run inspector"));
+    col()
+        .key("screen-pipeline-inspector")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(header)
+        .child(
+            card(k)
+                .key("pipeline-inspector")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .child(
+                            inspector_run(s, k, selected, pipelines, runs)
+                                .w_full()
+                                .padding(12.0)
+                                .gap(10.0),
+                        )
+                        .scroll_bar(k),
+                ),
+        )
 }
 
 fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
@@ -1413,13 +1490,13 @@ fn tree_folder_header(
 // ---------------------------------------------------------------------------------------------
 // Middle run list
 
-fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], height: Option<f32>) -> El {
-    // The tree is a base card; the run list uses the control-track layer as a recessed trough,
-    // while each run keeps the raised base-card fill. That separates the two lists without
-    // adding a second styling system.
-    let mut list = focus_list(card(k).fill(k.c.layer_02), "Pipeline runs").key("pipeline-runs");
-    if let Some(height) = height {
-        list = list.h(height);
+fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compact: bool) -> El {
+    // Every pane uses the base card surface; the selected run paints its own selection tint and
+    // rows keep the base fill, avoiding the recessed gray trough that read as a shadow in light
+    // themes.
+    let mut list = focus_list(card(k), "Pipeline runs").key("pipeline-runs");
+    if stretch {
+        list = list.h_full().min_h(0.0);
     }
     list = list.child(
         row()
@@ -1436,22 +1513,25 @@ fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], height: Option<f32>) 
     if rows.is_empty() {
         let (title, description) = empty_copy(s);
         let loading = s.sync.in_flight > 0 && !s.pipeline_filter_active();
-        return list.child(empty_state(
-            k,
-            &icons::PIPELINE,
-            if loading { "Loading runs…" } else { &title },
-            if loading {
-                "Fetching cached runs for the selected projects."
-            } else {
-                &description
-            },
-            pipeline_clear_action(s, k),
-        ));
+        return list.child(
+            empty_state(
+                k,
+                &icons::PIPELINE,
+                if loading { "Loading runs…" } else { &title },
+                if loading {
+                    "Fetching cached runs for the selected projects."
+                } else {
+                    &description
+                },
+                pipeline_clear_action(s, k),
+            )
+            .key("pipeline-runs-empty"),
+        );
     }
 
     let mut body = col().w_full().gap(0.0);
     for data in rows {
-        body = body.child(run_list_row(s, k, data));
+        body = body.child(run_list_row(s, k, data, compact));
     }
     let body = highlight_filter_matches(
         body,
@@ -1459,22 +1539,18 @@ fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], height: Option<f32>) 
         &[s.search.text.as_str(), s.pipeline_filter.text.as_str()],
         "filter-hit-pipeline-runs",
     );
-    if height.is_some() {
-        list.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(body)
-                .scroll_bar(k),
-        )
-    } else {
-        list.child(body)
-    }
+    list.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(body)
+            .scroll_bar(k),
+    )
 }
 
-fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>) -> El {
+fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
     let run = data.run;
     let tone = run_tone(run);
     let selected = s.selected_pipeline_run.as_deref() == Some(run.key().as_str());
@@ -1518,7 +1594,7 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>) -> El {
         .fill(if selected {
             selection_fill(k)
         } else {
-            Color::TRANSPARENT
+            k.c.bg_base
         });
     if selected {
         content = content.child(el().size(0.0, 0.0).key("pipeline-run-selected"));
@@ -1668,7 +1744,7 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>) -> El {
     content
         .hover(k.c.layer_02)
         .press(k.c.layer_03)
-        .on_press(move |s: &mut State| s.select_run(&run_for_press))
+        .on_press(move |s: &mut State| s.open_pipeline_inspector(&run_for_press, compact))
         .key(pipeline_run_key(data.run))
         .label(format!(
             "{} · #{} · {}",
@@ -1689,7 +1765,7 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>) -> El {
         })
         .focus_fill(k.c.layer_02)
         .no_focus_ring()
-        .help("Open this run's timeline and logs")
+        .help("Show this run in the inspector")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2385,13 +2461,13 @@ pub(super) fn timeline_status(record: &TimelineRecord) -> (&'static str, Tone) {
 // Explicit pipeline definition surface
 
 fn definition_surface(s: &State, k: &Kit, pipelines: &[&Pipeline], runs: &[&PipelineRun]) -> El {
-    let mut page = col().w_full().gap(10.0).key("screen-pipeline-definition");
+    let mut content = col().w_full().gap(10.0);
     match selected_row(s, pipelines, runs) {
         Some(data) => {
-            page = page.child(definition_pane(s, k, &data, true));
+            content = content.child(definition_pane(s, k, &data, true));
         }
         None => {
-            page = page.child(
+            content = content.child(
                 padded_card(k).key("pipeline-detail").child(
                     row()
                         .w_full()
@@ -2414,7 +2490,14 @@ fn definition_surface(s: &State, k: &Kit, pipelines: &[&Pipeline], runs: &[&Pipe
             );
         }
     }
-    page
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .key("screen-pipeline-definition")
+        .child(content)
+        .scroll_bar(k)
 }
 
 fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -> El {

@@ -560,6 +560,18 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
                 prs::conflicts_shell(s, k, compact)
             });
     }
+    // Pipelines overview and wide run detail own the full content height: their panes scroll
+    // internally rather than sitting inside a page scroller. Compact run detail keeps the page
+    // scroller so its Timeline/Log panel retains a comfortable height below the metadata.
+    if s.screen == Screen::Pipelines && (s.run_view.is_none() || !compact) {
+        return col()
+            .key("screen-pipelines-shell")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(24.0)
+            .child(pipelines::view(s, k, compact));
+    }
     let body = match s.screen {
         Screen::Dashboard => dashboard::view(s, k, compact),
         Screen::Repositories => repos::view(s, k, compact, viewport_height, layers),
@@ -1921,6 +1933,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 rune::Key::Escape => {
                     if s.pipeline_detail_open {
                         s.close_pipeline_detail();
+                        return true;
+                    }
+                    if s.pipeline_inspector_open {
+                        s.close_pipeline_inspector();
                         return true;
                     }
                     if s.selected_pipeline_run.is_some() || s.selected_pipeline.is_some() {

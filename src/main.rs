@@ -161,6 +161,10 @@ fn main() {
             ("pipelines", fixtures::pipelines),
             ("pipelines-live", fixtures::pipelines_live),
             ("pipelines-overview", fixtures::pipelines_overview),
+            (
+                "pipelines-overview-light",
+                fixtures::pipelines_overview_light,
+            ),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
             ("releases", fixtures::releases),
@@ -790,16 +794,8 @@ mod tests {
             20.0,
         );
         assert_page_scrolls(fixtures::pull_requests, "screen-prs", "pull requests");
-        // The wide overview keeps its own scrollable tree/list/inspector panes, so wheel over
-        // the page gutter to prove the overview page itself still scrolls at a short height.
-        assert_page_scrolls_at(
-            fixtures::pipelines_overview,
-            "screen-pipelines",
-            "pipelines",
-            (1348.0, 430.0),
-            40.0,
-        );
-        assert_page_scrolls(fixtures::pipelines, "screen-run", "run detail");
+        // Pipelines owns the full content height and scrolls its panes internally (covered by
+        // the dedicated pipelines full-height test), so it is not a page-scrolling surface.
 
         let mut setup = render_sized(fixtures::onboarding_projects, (1360.0, 500.0));
         let before = setup.presented("setup-content").expect("setup root").0[1];
@@ -2220,6 +2216,10 @@ mod tests {
             ("pipelines", fixtures::pipelines),
             ("pipelines-live", fixtures::pipelines_live),
             ("pipelines-overview", fixtures::pipelines_overview),
+            (
+                "pipelines-overview-light",
+                fixtures::pipelines_overview_light,
+            ),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
             ("releases", fixtures::releases),
@@ -6135,10 +6135,10 @@ mod tests {
         }
         assert!(runtime.state.selected_pipeline.is_some());
         assert!(
-            runtime.state.run_view.is_some(),
-            "Enter on a focused run opens the run detail directly"
+            runtime.state.run_view.is_none(),
+            "Enter on a focused run previews it in the inspector"
         );
-        assert!(runtime.find("screen-run").is_some());
+        assert!(runtime.find("pipeline-inspector-run").is_some());
 
         runtime.update(|state, _| state.set_screen(Screen::Releases));
         for _ in 0..3 {
@@ -9479,18 +9479,21 @@ mod tests {
         let mut runtime = render(fixtures::pipelines_overview);
         let catalog_run = run_in_list_key(&runtime.state, "Platform", 8842);
         click(&mut runtime, &catalog_run);
+        assert!(runtime.state.run_view.is_none());
         assert!(
             runtime
                 .state
-                .run_view
+                .pipeline_preview
                 .as_ref()
-                .is_some_and(|view| view.key.ends_with("|8842")),
-            "clicking a run opens its detail directly"
+                .is_some_and(|preview| preview.key.ends_with("|8842")),
+            "clicking a run previews it in the inspector"
         );
         assert_eq!(
             runtime.state.selected_pipeline.as_deref(),
             Some(definition_key(&runtime.state, "Platform", 101).as_str())
         );
+        assert!(runtime.find("pipeline-inspector-run").is_some());
+        click(&mut runtime, "pipeline-open-run");
         assert!(runtime.find("screen-run").is_some());
 
         click(&mut runtime, "run-back");
@@ -9891,9 +9894,12 @@ mod tests {
 
         let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
         click(&mut runtime, &catalog);
-        assert!(runtime.state.run_view.is_some());
-        assert!(runtime.find("screen-run").is_some());
+        assert!(runtime.state.run_view.is_none());
+        assert!(runtime.find("screen-run").is_none());
         assert!(runtime.find("pipeline-runs").is_none());
+        assert!(runtime.find("screen-pipeline-inspector").is_some());
+        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.find("pipeline-open-run").is_some());
         assert_eq!(
             runtime.state.selected_pipeline_run.as_deref(),
             Some(
@@ -9904,8 +9910,13 @@ mod tests {
                 .as_str()
             )
         );
+        click(&mut runtime, "pipeline-open-run");
+        assert!(runtime.state.run_view.is_some());
+        assert!(runtime.find("screen-run").is_some());
         click(&mut runtime, "run-back");
         assert!(runtime.state.run_view.is_none());
+        assert!(runtime.find("screen-pipeline-inspector").is_some());
+        click(&mut runtime, "pipeline-inspector-back");
         assert!(runtime.find("pipeline-runs").is_some());
         assert!(
             runtime.find("pipeline-run-selected").is_some(),
@@ -9925,16 +9936,27 @@ mod tests {
         let mut wide = render(fixtures::pipelines_overview);
         let gateway = run_in_list_key(&wide.state, "Platform", 3120);
         click(&mut wide, &gateway);
+        assert!(wide.state.run_view.is_none());
+        assert!(
+            wide.state
+                .pipeline_preview
+                .as_ref()
+                .is_some_and(|preview| preview.key.ends_with("|3120")),
+            "wide primary activation previews the run in the inspector"
+        );
+        assert!(wide.find("pipeline-tree").is_some());
+        assert!(wide.find("pipeline-runs").is_some());
+        assert!(wide.find("pipeline-inspector").is_some());
+        assert!(wide.find("pipeline-run-selected").is_some());
+        click(&mut wide, "pipeline-open-run");
         assert!(
             wide.state
                 .run_view
                 .as_ref()
                 .is_some_and(|view| view.key.ends_with("|3120")),
-            "wide primary activation opens run detail directly"
+            "Open run in the inspector opens run detail"
         );
         click(&mut wide, "run-back");
-        assert!(wide.find("pipeline-tree").is_some());
-        assert!(wide.find("pipeline-runs").is_some());
         assert!(wide.find("pipeline-inspector").is_some());
         assert!(wide.find("pipeline-run-selected").is_some());
 
@@ -9962,7 +9984,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_run_opens_detail_directly_and_focus_updates_the_inspector() {
+    fn clicking_a_run_previews_inspector_and_focus_updates_it() {
         let mut runtime = render(fixtures::pipelines_overview);
         runtime.update(|state, _| {
             state.set_screen(Screen::Dashboard);
@@ -10012,7 +10034,20 @@ mod tests {
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(runtime.state.run_view.is_some());
+        assert!(
+            runtime.state.run_view.is_none(),
+            "Enter on a focused run previews it in the inspector rather than opening detail"
+        );
+        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.find("screen-run").is_none());
+        click(&mut runtime, "pipeline-open-run");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(
+            runtime.state.run_view.is_some(),
+            "the explicit Open run button opens the full detail"
+        );
         assert!(runtime.find("screen-run").is_some());
     }
 
@@ -10628,6 +10663,68 @@ mod tests {
     }
 
     #[test]
+    fn pipelines_pages_fill_the_viewport_and_light_rows_stay_clean() {
+        for (width, height) in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::pipelines_overview, (width, height));
+            let keys: &[&str] = if width >= 1180.0 {
+                &["pipeline-tree", "pipeline-runs", "pipeline-inspector"]
+            } else {
+                &["pipeline-runs"]
+            };
+            for key in keys {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[1] >= 0.0
+                        && rect[1] + rect[3] <= height + 0.5
+                        && rect[1] + rect[3] >= height - 26.0,
+                    "{key} should fill the remaining page height at {width}×{height}: {rect:?}"
+                );
+            }
+            let light = render_sized_theme(
+                fixtures::pipelines_overview,
+                (width, height),
+                state::ThemeChoice::Light,
+            );
+            assert!(light.find("pipeline-runs").is_some());
+            assert!(
+                text_fit_problems(&light).is_empty(),
+                "light pipelines clip at {width}×{height}: {:?}",
+                text_fit_problems(&light)
+            );
+        }
+
+        let runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
+        for key in ["screen-run", "run-timeline", "run-log"] {
+            let rect = keyed_rect(&runtime, key);
+            assert!(
+                rect[1] + rect[3] <= 860.5 && rect[1] + rect[3] >= 860.0 - 26.0,
+                "wide run detail {key} should fill the page height: {rect:?}"
+            );
+        }
+        let compact_run = render_sized(fixtures::pipelines, (1040.0, 680.0));
+        let log = keyed_rect(&compact_run, "run-log");
+        assert!(
+            log[3] >= 300.0,
+            "compact run detail keeps a comfortably tall log panel: {log:?}"
+        );
+
+        let mut short = render_sized(fixtures::pipelines_overview, (1360.0, 500.0));
+        let list = keyed_rect(&short, "pipeline-runs");
+        let (x, y) = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
+        let before = keyed_rect(&short, "pipeline-run-selected")[1];
+        short.pointer_move(x, y);
+        short.wheel(x, y, -220.0);
+        for _ in 0..30 {
+            short.frame(1.0 / 60.0);
+        }
+        let after = keyed_rect(&short, "pipeline-run-selected")[1];
+        assert!(
+            after < before - 20.0,
+            "the run list should scroll inside the full-height pane: {before} -> {after}"
+        );
+    }
+
+    #[test]
     fn pipeline_filter_toolbar_popover_chips_and_reset_fit_at_compact() {
         let runtime = render(fixtures::pipelines_overview);
         let runs = runtime.state.all_runs();
@@ -10969,6 +11066,9 @@ mod tests {
         }
         let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
         click(&mut runtime, &gateway);
+        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.state.run_view.is_none());
+        click(&mut runtime, "pipeline-open-run");
         assert!(runtime.find("screen-run").is_some());
         click(&mut runtime, "run-back");
         for _ in 0..4 {
