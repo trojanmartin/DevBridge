@@ -1186,73 +1186,109 @@ pub(crate) fn open_favorite(s: &mut State, fav: &Favorite) {
     }
 }
 
-/// The keyboard shortcuts advertised in the shortcuts sheet.
-pub static SHORTCUTS: &[(&str, &str)] = &[
-    ("mod+1", "Dashboard"),
-    ("mod+2", "Pull requests"),
-    ("mod+3", "Pipelines"),
-    ("mod+4", "Platform releases"),
-    ("mod+shift+f", "Repository files (Browse)"),
-    ("mod+shift+k", "Repository file history"),
-    ("mod+shift+b", "Repository branches and tags (Refs)"),
-    ("mod+shift+p", "Repository pull requests"),
-    ("mod+[", "Back"),
-    ("mod+]", "Forward"),
-    ("mod+k", "Command palette"),
-    (
-        "mod+f",
-        "Find in the open file, or focus the page search when no file viewer is showing",
-    ),
-    ("/", "Focus the sidebar repository filter"),
-    ("mod+l", "Open Azure DevOps link"),
-    ("mod+,", "Settings"),
-    ("mod+r", "Refresh"),
-    ("mod+b", "Collapse or expand the sidebar"),
-    ("mod+shift+l", "Cycle theme"),
-    ("mod+shift+n", "Add organization"),
-    ("mod+shift+/", "Keyboard shortcuts"),
-    (
-        "alt+up",
-        "Previous pull request, diff file, or reorder the focused sidebar row up",
-    ),
-    (
-        "alt+down",
-        "Next pull request, diff file, or reorder the focused sidebar row down",
-    ),
-    ("up", "Previous repository file, pipeline, or sidebar row"),
-    ("down", "Next repository file, pipeline, or sidebar row"),
-    (
-        "left",
-        "Collapse the selected repository folder or pipeline section, or leave a sidebar repository for its project",
-    ),
-    (
-        "right",
-        "Expand or open the selected repository folder or pipeline section, or reveal a sidebar project's repositories",
-    ),
-    (
-        "escape",
-        "Close file find, fit a zoomed image, leave pipeline detail, close the diff file drawer, or clear search",
-    ),
-    (
-        "Enter",
-        "Open the focused pull request, repository file/folder, or sidebar row (no field)",
-    ),
-    ("k", "Previous pull request (no field)"),
-    ("j", "Next pull request (no field)"),
-    ("a", "Approve the focused pull request (no field)"),
-    ("m", "More actions for the focused pull request (no field)"),
-    (
-        "v",
-        "View selected pull request changes, or mark the open diff file viewed (no field)",
-    ),
-    ("n", "Next unreviewed diff file (no field)"),
-    ("1", "PR image comparison: side by side"),
-    ("2", "PR image comparison: side by side"),
-    ("3", "PR image comparison: split wipe"),
-    ("=", "PR image comparison: zoom in"),
-    ("-", "PR image comparison: zoom out"),
-    ("0", "PR image comparison: fit"),
+/// One titled section of the shortcut sheet.
+pub struct ShortcutGroup {
+    pub title: &'static str,
+    pub shortcuts: &'static [(&'static str, &'static str)],
+}
+
+/// The keyboard shortcuts advertised in the shortcuts sheet, grouped in the order the modal
+/// presents them.
+pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    ShortcutGroup {
+        title: "Navigate",
+        shortcuts: &[
+            ("mod+1", "Dashboard"),
+            ("mod+2", "Pull requests"),
+            ("mod+3", "Pipelines"),
+            ("mod+4", "Platform releases"),
+            ("mod+shift+f", "Repository files (Browse)"),
+            ("mod+shift+k", "Repository file history"),
+            ("mod+shift+b", "Repository branches and tags (Refs)"),
+            ("mod+shift+p", "Repository pull requests"),
+            ("mod+[", "Back"),
+            ("mod+]", "Forward"),
+            ("mod+k", "Command palette"),
+            ("mod+l", "Open Azure DevOps link"),
+            ("mod+,", "Settings"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Search & general",
+        shortcuts: &[
+            (
+                "mod+f",
+                "Find in the open file, or focus the page search when no file viewer is showing",
+            ),
+            ("/", "Focus the sidebar repository filter"),
+            ("mod+r", "Refresh"),
+            ("mod+b", "Collapse or expand the sidebar"),
+            ("mod+shift+l", "Cycle theme"),
+            ("mod+shift+n", "Add organization"),
+            ("mod+shift+/", "Keyboard shortcuts"),
+            (
+                "escape",
+                "Close file find, fit a zoomed image, leave pipeline detail, close the diff file drawer, or clear search",
+            ),
+        ],
+    },
+    ShortcutGroup {
+        title: "Pull requests & lists",
+        shortcuts: &[
+            (
+                "alt+up",
+                "Previous pull request, diff file, or reorder the focused sidebar row up",
+            ),
+            (
+                "alt+down",
+                "Next pull request, diff file, or reorder the focused sidebar row down",
+            ),
+            ("up", "Previous repository file, pipeline, or sidebar row"),
+            ("down", "Next repository file, pipeline, or sidebar row"),
+            (
+                "left",
+                "Collapse the selected repository folder or pipeline section, or leave a sidebar repository for its project",
+            ),
+            (
+                "right",
+                "Expand or open the selected repository folder or pipeline section, or reveal a sidebar project's repositories",
+            ),
+            (
+                "Enter",
+                "Open the focused pull request, repository file/folder, or sidebar row (no field)",
+            ),
+            ("k", "Previous pull request (no field)"),
+            ("j", "Next pull request (no field)"),
+            ("a", "Approve the focused pull request (no field)"),
+            ("m", "More actions for the focused pull request (no field)"),
+            (
+                "v",
+                "View selected pull request changes, or mark the open diff file viewed (no field)",
+            ),
+            ("n", "Next unreviewed diff file (no field)"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Image comparison",
+        shortcuts: &[
+            ("1", "PR image comparison: side by side"),
+            ("2", "PR image comparison: side by side"),
+            ("3", "PR image comparison: split wipe"),
+            ("=", "PR image comparison: zoom in"),
+            ("-", "PR image comparison: zoom out"),
+            ("0", "PR image comparison: fit"),
+        ],
+    },
 ];
+
+/// A flat view over [`SHORTCUT_GROUPS`] for validation and shortcut lookups in tests.
+#[cfg(test)]
+pub static SHORTCUTS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
+    SHORTCUT_GROUPS
+        .iter()
+        .flat_map(|group| group.shortcuts.iter().copied())
+        .collect()
+});
 
 static PALETTE: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+k").expect("valid chord"));
 static SEARCH: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+f").expect("valid chord"));

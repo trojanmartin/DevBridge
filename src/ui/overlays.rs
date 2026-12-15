@@ -3614,53 +3614,98 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
 }
 
 fn shortcuts_modal(k: &Kit) -> El {
-    let mut content = col().w_full().gap(14.0).child(modal_header(
+    let header = modal_header(
         k,
         "Keyboard shortcuts",
         "Navigate and refresh without leaving the keyboard.",
         |s: &mut State| s.shortcuts_open = false,
-    ));
-    let mut rows = col().w_full().gap(2.0);
-    for (chord, label) in super::SHORTCUTS {
-        rows = rows.child(
-            row()
+    );
+
+    let mut groups = col().w_full().gap(14.0);
+    for group in super::SHORTCUT_GROUPS {
+        let mut rows = col().w_full().gap(1.0);
+        for (chord, label) in group.shortcuts {
+            rows = rows.child(shortcut_row(k, chord, label));
+        }
+        groups = groups.child(
+            col()
                 .w_full()
-                .min_h(k.text_size(30.0))
-                .px(8.0)
-                .py(2.0)
-                .gap(12.0)
-                .center_y()
+                .gap(4.0)
+                .child(section_label(k, group.title))
+                .child(rows),
+        );
+    }
+
+    let body = groups
+        .max_h(440.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(16.0)
+        .scroll_bar_styled(
+            rune_kit::ScrollBarStyle::from_kit(k)
+                .always_visible()
+                .width(4.0)
+                .hover_width(6.0)
+                .thumb(k.c.border_strong)
+                .thumb_hover(k.c.text_muted)
+                .track(k.c.layer_02),
+        )
+        .key("shortcuts-list");
+    let hint = text(if cfg!(target_os = "macos") {
+        "⌘ is Command. ⌥↑ and ⌥↓ work even in the page filter; J/K wait until no field has focus."
+    } else {
+        "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus."
+    })
+    .font(k.ty.small)
+    .color(k.c.text_faint)
+    .w_full()
+    .wrap()
+    .key("shortcuts-hint");
+
+    let content = col()
+        .w_full()
+        .gap(14.0)
+        .child(header)
+        .child(body)
+        .child(hint);
+    modal_frame(k, "shortcuts-modal", 560.0, content, |s: &mut State| {
+        s.shortcuts_open = false
+    })
+}
+
+fn shortcut_row(k: &Kit, chord: &str, label: &str) -> El {
+    row()
+        .w_full()
+        .min_h(k.text_size(30.0))
+        .px(6.0)
+        .py(3.0)
+        .gap(16.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .key(format!("shortcut-row-{chord}"))
+        .child(
+            text(label.to_string())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .min_w(58.0)
+                .h(k.text_size(22.0))
+                .px(7.0)
+                .center()
                 .radius(k.radius.sm)
-                .child(
-                    text(*label)
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_base)
+                .key(format!("shortcut-key-{chord}"))
                 .child(
                     text(shortcut_label(chord))
                         .font(k.ty.mono)
                         .color(k.c.text_base),
                 ),
-        );
-    }
-    content = content.child(rows);
-    content = content.child(
-        text(if cfg!(target_os = "macos") {
-            "⌘ is Command. ⌥↑ and ⌥↓ work even in the page filter; J/K wait until no field has focus."
-        } else {
-            "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus."
-        })
-        .font(k.ty.small)
-        .color(k.c.text_faint)
-        .w_full()
-        .wrap(),
-    );
-    modal_frame(k, "shortcuts-modal", 480.0, content, |s: &mut State| {
-        s.shortcuts_open = false
-    })
+        )
 }
 
 fn update_modal(s: &State, k: &Kit) -> El {

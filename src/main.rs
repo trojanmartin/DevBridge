@@ -10675,7 +10675,7 @@ mod tests {
 
     #[test]
     fn declared_shortcuts_parse() {
-        for (chord, label) in ui::SHORTCUTS {
+        for (chord, label) in ui::SHORTCUTS.iter() {
             if *chord == "Escape" {
                 continue;
             }
@@ -10683,6 +10683,67 @@ mod tests {
                 rune::Chord::parse(chord).is_ok(),
                 "shortcut {label} ({chord}) must parse"
             );
+        }
+    }
+
+    #[test]
+    fn shortcuts_modal_fits_both_window_sizes_and_scrolls() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::shortcuts, size);
+            assert!(runtime.find("shortcuts-modal").is_some());
+
+            for key in ["shortcuts-list", "shortcuts-hint", "shortcut-row-mod+1"] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= 0.0
+                        && rect[1] >= 0.0
+                        && rect[0] + rect[2] <= size.0
+                        && rect[1] + rect[3] <= size.1,
+                    "{key} is clipped at {size:?}: {rect:?}"
+                );
+            }
+            for group in ui::SHORTCUT_GROUPS {
+                assert!(
+                    has_text(&runtime, &group.title.to_uppercase()),
+                    "missing shortcut group {}",
+                    group.title
+                );
+            }
+            for (chord, _) in ui::SHORTCUTS.iter() {
+                assert!(
+                    runtime.find(&format!("shortcut-row-{chord}")).is_some(),
+                    "missing shortcut row {chord}"
+                );
+            }
+
+            // The list scrolls inside a bounded body while the footer note stays fixed.
+            let list = keyed_rect(&runtime, "shortcuts-list");
+            let (x, y) = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
+            let row_before = keyed_rect(&runtime, "shortcut-row-mod+1")[1];
+            let hint_before = keyed_rect(&runtime, "shortcuts-hint")[1];
+            runtime.pointer_move(x, y);
+            runtime.wheel(x, y, -260.0);
+            for _ in 0..30 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let row_after = keyed_rect(&runtime, "shortcut-row-mod+1")[1];
+            let hint_after = keyed_rect(&runtime, "shortcuts-hint")[1];
+            assert!(
+                row_after < row_before - 20.0,
+                "shortcut list should scroll at {size:?}: {row_before} -> {row_after}"
+            );
+            assert!(
+                (hint_after - hint_before).abs() < 1.0,
+                "shortcut hint must not scroll with the list at {size:?}"
+            );
+
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.0);
+            assert!(!runtime.state.shortcuts_open);
+            assert!(runtime.find("shortcuts-modal").is_none());
         }
     }
 
