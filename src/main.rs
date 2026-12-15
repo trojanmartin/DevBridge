@@ -10555,11 +10555,12 @@ mod tests {
         assert!(runtime.find("pipeline-inspector-view-pipeline").is_some());
         assert!(runtime.find("pipeline-inspector-pin").is_some());
         let actions_y = keyed_rect(&runtime, "pipeline-inspector-actions")[1];
+        let facts_y = keyed_rect(&runtime, "pipeline-inspector-facts")[1];
         let pipeline_y = keyed_rect(&runtime, "pipeline-inspector-pipeline")[1];
         let parameters_y = keyed_rect(&runtime, "pipeline-inspector-parameters")[1];
         assert!(
-            actions_y < pipeline_y && pipeline_y < parameters_y,
-            "actions, pipeline and parameters follow the run summary in order"
+            actions_y < facts_y && facts_y < pipeline_y && pipeline_y < parameters_y,
+            "actions sit at the top of the inspector before facts, pipeline and parameters"
         );
 
         let mut running = render(fixtures::pipelines_overview);

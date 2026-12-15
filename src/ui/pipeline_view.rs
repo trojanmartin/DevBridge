@@ -2085,6 +2085,63 @@ fn inspector_run(
                     .help(pipeline_path),
             ),
     );
+
+    let open_run = run.clone();
+    let mut actions = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .wrap()
+        .key("pipeline-inspector-actions");
+    actions = actions.child(
+        Button::new("Open run")
+            .variant(ButtonVariant::Submit)
+            .icon(&icons::CLOCK)
+            .control_size(ControlSize::Small)
+            .help("Open this run's full timeline and logs")
+            .on_press(move |s: &mut State| s.select_run(&open_run))
+            .build(k)
+            .key("pipeline-open-run"),
+    );
+    let rerun = run.clone();
+    actions = actions.child(
+        Button::new("Run again")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::PLAY)
+            .control_size(ControlSize::Small)
+            .help("Open the trigger form prefilled from this run")
+            .on_press(move |s: &mut State| s.rerun_run(&rerun))
+            .build(k)
+            .key("pipeline-inspector-rerun"),
+    );
+    if run.running() {
+        let cancel_run = run.clone();
+        actions = actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Danger)
+                .icon(&icons::STOP)
+                .control_size(ControlSize::Small)
+                .help("Cancel this running run")
+                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
+                .build(k)
+                .key("pipeline-inspector-cancel"),
+        );
+    }
+    let open_url = run.web_url.clone();
+    actions = actions.child(
+        Button::new("ADO")
+            .variant(ButtonVariant::GhostMuted)
+            .icon(&icons::EXTERNAL)
+            .control_size(ControlSize::Small)
+            .help("Open this run in Azure DevOps in the default browser")
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &open_url);
+            })
+            .build(k)
+            .key("pipeline-inspector-open-ado"),
+    );
+    body = body.child(actions);
+
     body = body.child(
         padded_card(k)
             .key("pipeline-inspector-facts")
@@ -2235,62 +2292,6 @@ fn inspector_run(
                 .child(text(progress).font(k.ty.small).color(k.c.info.fg).wrap()),
         );
     }
-
-    let open_run = run.clone();
-    let mut actions = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .wrap()
-        .key("pipeline-inspector-actions");
-    actions = actions.child(
-        Button::new("Open run")
-            .variant(ButtonVariant::Submit)
-            .icon(&icons::CLOCK)
-            .control_size(ControlSize::Small)
-            .help("Open this run's full timeline and logs")
-            .on_press(move |s: &mut State| s.select_run(&open_run))
-            .build(k)
-            .key("pipeline-open-run"),
-    );
-    let rerun = run.clone();
-    actions = actions.child(
-        Button::new("Run again")
-            .variant(ButtonVariant::Outline)
-            .icon(&icons::PLAY)
-            .control_size(ControlSize::Small)
-            .help("Open the trigger form prefilled from this run")
-            .on_press(move |s: &mut State| s.rerun_run(&rerun))
-            .build(k)
-            .key("pipeline-inspector-rerun"),
-    );
-    if run.running() {
-        let cancel_run = run.clone();
-        actions = actions.child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Danger)
-                .icon(&icons::STOP)
-                .control_size(ControlSize::Small)
-                .help("Cancel this running run")
-                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
-                .build(k)
-                .key("pipeline-inspector-cancel"),
-        );
-    }
-    let open_url = run.web_url.clone();
-    actions = actions.child(
-        Button::new("ADO")
-            .variant(ButtonVariant::GhostMuted)
-            .icon(&icons::EXTERNAL)
-            .control_size(ControlSize::Small)
-            .help("Open this run in Azure DevOps in the default browser")
-            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                open_external(tx, &open_url);
-            })
-            .build(k)
-            .key("pipeline-inspector-open-ado"),
-    );
-    body = body.child(actions);
 
     if let Some(pipeline) = pipeline {
         let favourite = s.is_favorite(
