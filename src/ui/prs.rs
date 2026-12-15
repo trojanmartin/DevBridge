@@ -6213,11 +6213,15 @@ fn collapse_toggle(
     .key(key)
 }
 
-fn jira_fix_version_url(issue: &JiraIssue, version: &str) -> String {
-    jira_fix_version_url_for(&issue.web_url, &issue.key, version)
+fn jira_fix_version_url_for(base_url: &str, issue_key: &str, version: &str) -> String {
+    jira_search_url_for(base_url, issue_key, "fixVersion", version)
 }
 
-fn jira_fix_version_url_for(base_url: &str, issue_key: &str, version: &str) -> String {
+fn jira_component_url_for(base_url: &str, issue_key: &str, component: &str) -> String {
+    jira_search_url_for(base_url, issue_key, "component", component)
+}
+
+fn jira_search_url_for(base_url: &str, issue_key: &str, field: &str, value: &str) -> String {
     let base = base_url
         .rsplit_once("/browse/")
         .map(|(base, _)| base)
@@ -6226,13 +6230,34 @@ fn jira_fix_version_url_for(base_url: &str, issue_key: &str, version: &str) -> S
         .split_once('-')
         .map(|(project, _)| project)
         .unwrap_or_default();
-    let version = version.replace('"', "\\\"");
+    let value = value.replace('"', "\\\"");
+    let clause = format!("{field} = \"{value}\"");
     let jql = if project.is_empty() {
-        format!("fixVersion = \"{version}\"")
+        clause
     } else {
-        format!("project = {project} AND fixVersion = \"{version}\"")
+        format!("project = {project} AND {clause}")
     };
     format!("{base}/issues/?jql={}", encode_component(&jql))
+}
+
+fn jira_issue_base_url(s: &State, issue: &JiraIssue) -> Option<String> {
+    let web = issue.web_url.trim();
+    if let Some((base, _)) = web.rsplit_once("/browse/")
+        && !base.trim().is_empty()
+    {
+        return Some(base.trim_end_matches('/').to_string());
+    }
+    let base = s.jira.base_url.text.trim().trim_end_matches('/');
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+fn jira_epic_url(s: &State, issue: &JiraIssue, epic: &str) -> Option<String> {
+    if let Some(known) = s.jira_issues.get(epic)
+        && !known.web_url.trim().is_empty()
+    {
+        return Some(known.web_url.clone());
+    }
+    jira_issue_base_url(s, issue).map(|base| format!("{base}/browse/{epic}"))
 }
 
 fn jira_issue_url(s: &State, key: &str) -> Option<String> {
@@ -6396,6 +6421,168 @@ pub(crate) fn jira_tone(issue: &JiraIssue) -> Tone {
     }
 }
 
+const JIRA_DESCRIPTION_PREVIEW_CHARS: usize = 260;
+const JIRA_DESCRIPTION_PREVIEW_LINES: usize = 4;
+const JIRA_DESCRIPTION_EXPANDED_CHARS: usize = 900;
+const JIRA_DESCRIPTION_EXPANDED_LINES: usize = 32;
+const JIRA_CHIP_LABEL_MAX_W: f32 = 216.0;
+
+/// Bound a plain-text description to a character and line budget while preserving authored line
+/// breaks. Returns the bounded text plus whether anything was cut.
+fn jira_description_preview(value: &str, max_chars: usize, max_lines: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+    for (line_index, line) in value.lines().enumerate() {
+        if line_index >= max_lines {
+            truncated = true;
+            break;
+        }
+        if line_index > 0 {
+            if used_chars >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            used_chars += 1;
+        }
+        for ch in line.chars() {
+            if used_chars >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            used_chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        while out.ends_with(|ch: char| ch.is_whitespace()) {
+            out.pop();
+        }
+        out.push('…');
+    }
+    (out, truncated)
+}
+
+fn jira_priority(issue: &JiraIssue) -> (String, Tone, Option<&'static rune::Icon>) {
+    let Some(raw) = issue
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return ("No priority".into(), Tone::Muted, None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    let (tone, icon) =
+        if lower.contains("highest") || lower.contains("blocker") || lower.contains("critical") {
+            (Tone::Danger, Some(&icons::ARROW_UP))
+        } else if lower.contains("high") {
+            (Tone::Warning, Some(&icons::ARROW_UP))
+        } else if lower.contains("low") {
+            (Tone::Muted, Some(&icons::ARROW_DOWN))
+        } else {
+            (Tone::Info, None)
+        };
+    (raw.to_string(), tone, icon)
+}
+
+fn jira_priority_badge(k: &Kit, issue: &JiraIssue, key: &str) -> El {
+    let (label, tone, icon) = jira_priority(issue);
+    let fg = tone_fg(k, tone);
+    let mut badge_el = row()
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .center_y()
+        .radius(k.radius.sm + 2.0)
+        .fill(fg.alpha(0.13));
+    match icon {
+        Some(icon) => badge_el = badge_el.child(icon_el(icon, 11.0, fg)),
+        None => badge_el = badge_el.child(dot(k, tone, 5.0)),
+    }
+    badge_el
+        .child(selectable_text(
+            k,
+            text(label)
+                .font(k.ty.small_medium)
+                .color(fg)
+                .key(format!("jira-issue-priority-{key}")),
+        ))
+        .help(format!(
+            "Priority: {}",
+            issue
+                .priority
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("No priority")
+        ))
+}
+
+fn jira_link_chip(
+    k: &Kit,
+    label: impl Into<String>,
+    help: impl Into<String>,
+    key: String,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let label = label.into();
+    let base = row()
+        .h(20.0)
+        .max_w(JIRA_CHIP_LABEL_MAX_W + 24.0)
+        .px(7.0)
+        .center_y()
+        .radius(k.radius.sm + 2.0)
+        .fill(k.c.bg_accent.alpha(0.08))
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent)
+                .max_w(JIRA_CHIP_LABEL_MAX_W)
+                .truncate(),
+        );
+    k.interactive(base)
+        .on_press(on_press)
+        .role("link")
+        .focusable(true)
+        .press_on_return()
+        .help(help)
+        .key(key)
+}
+
+fn jira_field_label(k: &Kit, label: &str) -> El {
+    selectable_text(k, text(label).font(k.ty.small).color(k.c.text_faint))
+}
+
+fn jira_description_toggle(k: &Kit, key: &str, expanded: bool, toggle_key: String) -> El {
+    let label = if expanded { "Show less" } else { "Show more" };
+    let help = if expanded {
+        "Collapse the Jira description"
+    } else {
+        "Expand the Jira description"
+    };
+    row().w_full().justify_start().child(
+        k.interactive(
+            row()
+                .h(20.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .child(text(label).font(k.ty.small_medium).color(k.c.text_accent)),
+        )
+        .on_press(move |s: &mut State| s.toggle_jira_description(&toggle_key))
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .help(help)
+        .key(format!("jira-issue-description-toggle-{key}")),
+    )
+}
+
 fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool) -> El {
     let menu_open = s.jira_issue_menu.as_deref() == Some(key);
     let unlinking = s.jira_unlink_busy.as_deref() == Some(key);
@@ -6404,6 +6591,7 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         if s.jira_loading.contains(key) {
             let mut card = col()
                 .w_full()
+                .min_w(0.0)
                 .padding(9.0)
                 .gap(4.0)
                 .radius(k.radius.md)
@@ -6437,6 +6625,7 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         }
         let mut card = col()
             .w_full()
+            .min_w(0.0)
             .padding(9.0)
             .gap(4.0)
             .radius(k.radius.md)
@@ -6487,100 +6676,298 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
     } else {
         issue.summary.clone()
     };
+
+    // Identity: key badge (tone by status category), issue type and the issue actions.
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .child(selectable_badge(k, key, tone).key(format!("jira-issue-key-{key}")));
+    if !issue.issue_type.trim().is_empty() {
+        header = header.child(selectable_text(
+            k,
+            text(issue.issue_type.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .help(format!("Issue type: {}", issue.issue_type.trim()))
+                .key(format!("jira-issue-type-{key}")),
+        ));
+    }
+    header = header.child(el().grow(1.0));
+    if !url.is_empty() {
+        header = header.child(jira_external_link(k, &url, key));
+    }
+    header = header.child(if unlinking {
+        Spinner::new().size(12.0).build(k)
+    } else {
+        jira_issue_more(k, key, menu_open)
+    });
+
+    // Summary: up to two lines, or full wrap on a wider card, with the full text in the tooltip.
+    let help = if url.is_empty() {
+        summary.clone()
+    } else {
+        format!("Open {key} in Jira · {summary}")
+    };
     let mut summary_el = text(summary.clone())
         .font(k.ty.ui)
         .color(k.c.text_base)
-        .grow(1.0)
+        .w_full()
         .min_w(0.0)
-        .truncate()
+        .wrap_anywhere()
+        .max_lines(2)
+        .radius(k.radius.sm)
         .key(format!("jira-issue-summary-{key}"))
-        .help(if url.is_empty() {
-            summary.clone()
-        } else {
-            format!("Open {key} in Jira · {summary}")
-        });
+        .help(help);
     if !url.is_empty() {
         let open_url = url.clone();
         summary_el = k
             .interactive(summary_el)
             .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                 open_external(tx, &open_url);
-            });
+            })
+            .role("link")
+            .focusable(true)
+            .press_on_return();
     }
-    let mut top = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(selectable_badge(k, key, tone))
-        .child(summary_el);
-    if !url.is_empty() {
-        top = top.child(jira_external_link(k, &url, key));
-    }
-    top = top.child(if unlinking {
-        Spinner::new().size(12.0).build(k)
-    } else {
-        jira_issue_more(k, key, menu_open)
-    });
 
-    let meta = row()
+    // Status and priority are the primary scan line; assignee and updated sit just below it.
+    let badges = row()
         .w_full()
-        .gap(6.0)
+        .min_w(0.0)
+        .gap(5.0)
         .center_y()
-        .child(selectable_text(
-            k,
-            text(issue.issue_type.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key(format!("jira-issue-type-{key}")),
-        ))
-        .child(selectable_text(
-            k,
-            text("·").font(k.ty.small).color(k.c.text_faint),
-        ))
-        .child(selectable_text(
-            k,
-            text(issue.assignee.as_deref().unwrap_or("Unassigned"))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .max_w(if compact { 150.0 } else { 180.0 })
-                .truncate()
-                .key(format!("jira-issue-assignee-{key}")),
-        ))
-        .child(el().grow(1.0))
+        .flex_wrap()
         .child(
             selectable_badge(k, jira_status_label(issue), tone)
                 .key(format!("jira-issue-status-{key}")),
+        )
+        .child(jira_priority_badge(k, issue, key));
+
+    let assignee = issue
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let assignee_label = assignee.unwrap_or("Unassigned");
+    let assignee_color = if assignee.is_some() {
+        k.c.text_muted
+    } else {
+        k.c.text_faint
+    };
+    let mut meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .flex_wrap()
+        .child(selectable_text(
+            k,
+            text(assignee_label.to_string())
+                .font(k.ty.small)
+                .color(assignee_color)
+                .max_w(if compact { 180.0 } else { 220.0 })
+                .truncate()
+                .help(format!("Assignee: {assignee_label}"))
+                .key(format!("jira-issue-assignee-{key}")),
+        ));
+    let updated = relative_time(&issue.updated);
+    if !issue.updated.trim().is_empty() && updated != "—" {
+        meta = meta
+            .child(selectable_text(
+                k,
+                text("·").font(k.ty.small).color(k.c.text_faint),
+            ))
+            .child(selectable_text(
+                k,
+                text(format!("Updated {updated}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key(format!("jira-issue-updated-{key}")),
+            ));
+    }
+
+    // Linked context: epic, components and every fix version, each as an explicit local action.
+    let mut context = col().w_full().min_w(0.0).gap(5.0);
+
+    if let Some(epic) = issue
+        .epic
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let mut epic_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .center_y()
+            .flex_wrap()
+            .child(jira_field_label(k, "Epic"));
+        match jira_epic_url(s, issue, epic) {
+            Some(epic_url) => {
+                epic_row = epic_row.child(jira_link_chip(
+                    k,
+                    epic.to_string(),
+                    format!("Open epic {epic} in Jira"),
+                    format!("jira-issue-epic-{key}"),
+                    move |_: &mut State, tx: &mut rune::Tx| {
+                        open_external(tx, &epic_url);
+                    },
+                ));
+            }
+            None => {
+                epic_row = epic_row.child(
+                    selectable_badge(k, epic, Tone::Info).key(format!("jira-issue-epic-{key}")),
+                );
+            }
+        }
+        context = context.child(epic_row);
+    }
+
+    let components: Vec<&str> = issue
+        .components
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if !components.is_empty() {
+        let mut row_el = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .key(format!("jira-issue-components-{key}"))
+            .child(jira_field_label(k, "Components"));
+        let base_url = jira_issue_base_url(s, issue);
+        for (index, component) in components.iter().enumerate() {
+            match base_url.as_deref() {
+                Some(base) => {
+                    let component_url = jira_component_url_for(base, &issue.key, component);
+                    row_el = row_el.child(jira_link_chip(
+                        k,
+                        *component,
+                        format!("Open Jira issues in component {component}"),
+                        format!("jira-issue-component-{key}-{index}"),
+                        move |_: &mut State, tx: &mut rune::Tx| {
+                            open_external(tx, &component_url);
+                        },
+                    ));
+                }
+                None => {
+                    row_el = row_el.child(
+                        selectable_badge(k, *component, Tone::Muted)
+                            .key(format!("jira-issue-component-{key}-{index}")),
+                    );
+                }
+            }
+        }
+        context = context.child(row_el);
+    }
+
+    let fix_versions: Vec<&str> = issue
+        .fix_versions
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if !fix_versions.is_empty() {
+        let mut row_el = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .key(format!("jira-fix-version-{key}"))
+            .child(jira_field_label(k, "Fix versions"));
+        let base_url = jira_issue_base_url(s, issue);
+        for (index, version) in fix_versions.iter().enumerate() {
+            match base_url.as_deref() {
+                Some(base) => {
+                    let fix_url = jira_fix_version_url_for(base, &issue.key, version);
+                    row_el = row_el.child(jira_link_chip(
+                        k,
+                        *version,
+                        format!("Open Jira issues with fix version {version}"),
+                        format!("jira-fix-version-{key}-{index}"),
+                        move |_: &mut State, tx: &mut rune::Tx| {
+                            open_external(tx, &fix_url);
+                        },
+                    ));
+                }
+                None => {
+                    row_el = row_el.child(
+                        selectable_badge(k, *version, Tone::Muted)
+                            .key(format!("jira-fix-version-{key}-{index}")),
+                    );
+                }
+            }
+        }
+        context = context.child(row_el);
+    }
+
+    // Description: a bounded plain-text preview with an explicit local expand/collapse.
+    let full_description = plain_description(&issue.description);
+    let mut description_block = None;
+    if !full_description.is_empty() {
+        let expanded = s.jira_description_is_expanded(key);
+        let (preview, preview_truncated) = jira_description_preview(
+            &full_description,
+            JIRA_DESCRIPTION_PREVIEW_CHARS,
+            JIRA_DESCRIPTION_PREVIEW_LINES,
         );
+        let body = if expanded {
+            jira_description_preview(
+                &full_description,
+                JIRA_DESCRIPTION_EXPANDED_CHARS,
+                JIRA_DESCRIPTION_EXPANDED_LINES,
+            )
+            .0
+        } else {
+            preview
+        };
+        let description_text = selectable_text(
+            k,
+            text(body)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .key(format!("jira-issue-description-{key}")),
+        );
+        let mut block = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .key(format!("jira-issue-description-block-{key}"))
+            .child(description_text);
+        if preview_truncated {
+            block = block.child(jira_description_toggle(k, key, expanded, key.to_string()));
+        }
+        description_block = Some(block);
+    }
 
     let mut card = col()
         .key(format!("jira-issue-{key}"))
         .w_full()
+        .min_w(0.0)
         .padding(9.0)
-        .gap(4.0)
+        .gap(6.0)
         .radius(k.radius.md)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
-        .child(top)
+        .child(header)
+        .child(summary_el)
+        .child(badges)
         .child(meta);
-    if let Some(version) = issue.fix_versions.first() {
-        let label = if issue.fix_versions.len() > 1 {
-            format!("Fix {version} +{}", issue.fix_versions.len() - 1)
-        } else {
-            format!("Fix {version}")
-        };
-        let fix_url = jira_fix_version_url(issue, version);
-        card = card.child(
-            text_action_tx(
-                k,
-                &label,
-                k.c.text_accent,
-                move |_: &mut State, tx: &mut rune::Tx| {
-                    open_external(tx, &fix_url);
-                },
-            )
-            .key(format!("jira-fix-version-{key}"))
-            .help(format!("Fix versions: {}", issue.fix_versions.join(", "))),
-        );
+    card = card.child(context);
+    if let Some(block) = description_block {
+        card = card.child(block);
     }
     if menu_open {
         card = card.child(jira_issue_actions(
@@ -6636,7 +7023,9 @@ fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -
                 },
             )
             .key(format!("jira-issue-menu-open-{key}"))
-            .help("Open this issue in Jira"),
+            .help("Open this issue in Jira")
+            .focusable(true)
+            .press_on_return(),
         );
     }
     let copy_key = key.to_string();
@@ -6650,7 +7039,9 @@ fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -
             },
         )
         .key(format!("jira-issue-menu-copy-{key}"))
-        .help("Copy the Jira issue key"),
+        .help("Copy the Jira issue key")
+        .focusable(true)
+        .press_on_return(),
     );
     let unlink_pr = pr.clone();
     let unlink_key = key.to_string();
@@ -6660,7 +7051,9 @@ fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -
             s.unlink_jira_issue(&unlink_pr, &unlink_key);
         })
         .key(format!("jira-issue-menu-unlink-{key}"))
-        .help("Unlink this issue and update the pull-request title"),
+        .help("Unlink this issue and update the pull-request title")
+        .focusable(true)
+        .press_on_return(),
     )
 }
 
@@ -6672,6 +7065,10 @@ fn jira_external_link(k: &Kit, url: &str, key: &str) -> El {
             .child(icon(&icons::EXTERNAL, 12.0).color(k.c.text_faint)),
     )
     .key(format!("jira-issue-open-{key}"))
+    .role("button")
+    .label("Open issue in Jira")
+    .focusable(true)
+    .press_on_return()
     .help("Open issue in Jira")
     .on_press({
         let url = url.to_string();

@@ -4345,12 +4345,24 @@ pub fn jira_prs(s: &mut State) {
                 status_category_name: category.into(),
                 issue_type: kind.into(),
                 assignee: Some("Alex Morgan".into()),
-                priority: Some("Medium".into()),
-                description: format!(
-                    "As a catalog operator I want {summary} so that storefront data stays consistent.\n\nAcceptance criteria: API, UI and tests are updated."
-                ),
-                fix_versions: vec!["1.4.59".into()],
-                components: vec!["Platform".into()],
+                priority: Some(if key == "PROJ-41851" { "High" } else { "Medium" }.into()),
+                description: if key == "PROJ-41851" {
+                    "Expose catalog pagination through the public API with cursor metadata so storefront clients can page through large catalogs without re-fetching the first page.\n\nAcceptance criteria:\n- Cursor-based paging for /catalog/items\n- Stable ordering by catalog item id\n- OpenAPI and migration notes updated".into()
+                } else {
+                    format!(
+                        "As a catalog operator I want {summary} so that storefront data stays consistent.\n\nAcceptance criteria: API, UI and tests are updated."
+                    )
+                },
+                fix_versions: if key == "PROJ-41851" {
+                    vec!["1.4.59".into(), "1.5.0".into()]
+                } else {
+                    vec!["1.4.59".into()]
+                },
+                components: if key == "PROJ-41851" {
+                    vec!["Platform".into(), "Catalog API".into()]
+                } else {
+                    vec!["Platform".into()]
+                },
                 epic: (key == "PROJ-41851").then(|| "PROJ-40000".into()),
                 updated: ago(120),
                 web_url: format!("https://contoso.atlassian.net/browse/{key}"),

@@ -16047,6 +16047,360 @@ mod tests {
     }
 
     #[test]
+    fn linked_jira_issue_card_shows_rich_fields_in_both_themes_and_sizes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(fixtures::jira_prs, size, theme);
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{theme:?} {size:?} rendering the Jira card starts no work"
+                );
+                let issue = runtime
+                    .state
+                    .jira_issues
+                    .get("PROJ-41851")
+                    .cloned()
+                    .expect("fixture issue");
+                assert!(runtime.find("jira-issue-PROJ-41851").is_some(), "{size:?}");
+                assert!(
+                    runtime.find("jira-issue-key-PROJ-41851").is_some(),
+                    "{size:?} has the key badge"
+                );
+                assert_eq!(
+                    element_text(&runtime, "jira-issue-priority-PROJ-41851").as_deref(),
+                    Some("High"),
+                    "{theme:?} {size:?} shows the priority"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Platform", "jira-issue-components-PROJ-41851"),
+                    "{theme:?} {size:?} shows the first component"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Catalog API", "jira-issue-components-PROJ-41851"),
+                    "{theme:?} {size:?} shows the second component"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Platform", "jira-issue-component-PROJ-41851-0"),
+                    "{theme:?} {size:?} first component chip"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Catalog API", "jira-issue-component-PROJ-41851-1"),
+                    "{theme:?} {size:?} second component chip"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "1.4.59", "jira-fix-version-PROJ-41851-0"),
+                    "{theme:?} {size:?} shows the first fix version"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "1.5.0", "jira-fix-version-PROJ-41851-1"),
+                    "{theme:?} {size:?} shows every fix version"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "PROJ-40000", "jira-issue-epic-PROJ-41851"),
+                    "{theme:?} {size:?} shows the epic link"
+                );
+                let updated = format!("Updated {}", crate::model::relative_time(&issue.updated));
+                assert_eq!(
+                    element_text(&runtime, "jira-issue-updated-PROJ-41851").as_deref(),
+                    Some(updated.as_str()),
+                    "{theme:?} {size:?} shows the updated relative time"
+                );
+                let preview = element_text(&runtime, "jira-issue-description-PROJ-41851")
+                    .expect("description preview");
+                assert!(
+                    preview.starts_with("Expose catalog pagination"),
+                    "{theme:?} {size:?} shows the description preview: {preview}"
+                );
+                assert!(
+                    preview.chars().count() <= 261,
+                    "{theme:?} {size:?} preview stays bounded: {preview:?}"
+                );
+                assert!(
+                    preview.ends_with('…'),
+                    "{theme:?} {size:?} preview marks truncated text: {preview:?}"
+                );
+                assert!(
+                    runtime
+                        .find("jira-issue-description-toggle-PROJ-41851")
+                        .is_some(),
+                    "{theme:?} {size:?} offers explicit expand"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linked_jira_issue_links_and_description_toggle_are_explicit_and_local() {
+        let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
+        runtime.state.backend = None;
+        runtime.update(|s, _| s.close_jira_link_search());
+        runtime.frame(1.0 / 60.0);
+        let scroll_to = |runtime: &mut Runtime<State>, key: &str| {
+            runtime.update(|_, tx| tx.scroll_into_view(key));
+            for _ in 0..10 {
+                runtime.frame(1.0 / 60.0);
+            }
+        };
+
+        scroll_to(&mut runtime, "jira-issue-epic-PROJ-41851");
+        assert_eq!(
+            click_and_take_urls(&mut runtime, "jira-issue-epic-PROJ-41851"),
+            vec!["https://contoso.atlassian.net/browse/PROJ-40000".to_string()],
+            "the epic chip opens the epic in Jira"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+
+        scroll_to(&mut runtime, "jira-fix-version-PROJ-41851-1");
+        let fix_jql = crate::model::encode_component("project = PROJ AND fixVersion = \"1.5.0\"");
+        assert_eq!(
+            click_and_take_urls(&mut runtime, "jira-fix-version-PROJ-41851-1"),
+            vec![format!(
+                "https://contoso.atlassian.net/issues/?jql={fix_jql}"
+            )],
+            "the second fix version opens its Jira issue search"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+
+        scroll_to(&mut runtime, "jira-issue-component-PROJ-41851-1");
+        let component_jql =
+            crate::model::encode_component("project = PROJ AND component = \"Catalog API\"");
+        assert_eq!(
+            click_and_take_urls(&mut runtime, "jira-issue-component-PROJ-41851-1"),
+            vec![format!(
+                "https://contoso.atlassian.net/issues/?jql={component_jql}"
+            )],
+            "the component chip opens its Jira issue search"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+
+        // The description toggle is keyboard-reachable and only changes local UI state.
+        scroll_to(&mut runtime, "jira-issue-description-toggle-PROJ-41851");
+        let preview = element_text(&runtime, "jira-issue-description-PROJ-41851")
+            .expect("description preview");
+        runtime.update(|_, tx| tx.focus("jira-issue-description-toggle-PROJ-41851", false));
+        runtime.frame(1.0 / 60.0);
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(
+            runtime.state.jira_description_is_expanded("PROJ-41851"),
+            "Enter activates the focused description toggle"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+        assert!(runtime.take_url_requests().is_empty());
+        let expanded = element_text(&runtime, "jira-issue-description-PROJ-41851")
+            .expect("expanded description");
+        assert!(
+            expanded.chars().count() > preview.chars().count(),
+            "expanding reveals more of the bounded description"
+        );
+        assert!(
+            expanded.contains("OpenAPI and migration notes updated"),
+            "the expanded fixture description shows its acceptance criteria: {expanded}"
+        );
+        assert!(
+            text_in_keyed_row(
+                &runtime,
+                "Show less",
+                "jira-issue-description-toggle-PROJ-41851"
+            ),
+            "the toggle flips to Show less"
+        );
+        scroll_to(&mut runtime, "jira-issue-description-toggle-PROJ-41851");
+        click(&mut runtime, "jira-issue-description-toggle-PROJ-41851");
+        assert!(
+            !runtime.state.jira_description_is_expanded("PROJ-41851"),
+            "pressing the toggle again collapses the description"
+        );
+        assert_eq!(
+            element_text(&runtime, "jira-issue-description-PROJ-41851").as_deref(),
+            Some(preview.as_str())
+        );
+
+        // Copy key remains an explicit local clipboard action with no network work.
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        scroll_to(&mut runtime, "jira-issue-more-PROJ-41851");
+        click(&mut runtime, "jira-issue-more-PROJ-41851");
+        scroll_to(&mut runtime, "jira-issue-menu-copy-PROJ-41851");
+        click(&mut runtime, "jira-issue-menu-copy-PROJ-41851");
+        settle(&mut runtime);
+        assert_eq!(
+            clipboard.text().map(|text| text.to_string()).as_deref(),
+            Some("PROJ-41851"),
+            "Copy key copies the Jira issue key"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+        assert!(runtime.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn linked_jira_issue_card_handles_missing_fields_and_long_descriptions() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::jira_prs, size);
+            runtime.update(|s, _| {
+                if let Some(issue) = s.jira_issues.get_mut("PROJ-41851") {
+                    issue.assignee = None;
+                    issue.priority = None;
+                    issue.description.clear();
+                    issue.fix_versions.clear();
+                    issue.components.clear();
+                    issue.epic = None;
+                    issue.updated.clear();
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "jira-issue-priority-PROJ-41851").as_deref(),
+                Some("No priority"),
+                "{size:?} shows a muted No priority fallback"
+            );
+            assert_eq!(
+                element_text(&runtime, "jira-issue-assignee-PROJ-41851").as_deref(),
+                Some("Unassigned"),
+                "{size:?} shows the Unassigned fallback"
+            );
+            assert!(
+                runtime.find("jira-issue-components-PROJ-41851").is_none(),
+                "{size:?} omits missing components"
+            );
+            assert!(
+                runtime.find("jira-issue-epic-PROJ-41851").is_none(),
+                "{size:?} omits a missing epic"
+            );
+            assert!(
+                runtime.find("jira-fix-version-PROJ-41851").is_none(),
+                "{size:?} omits missing fix versions"
+            );
+            assert!(
+                runtime.find("jira-issue-description-PROJ-41851").is_none(),
+                "{size:?} omits an empty description"
+            );
+            assert!(
+                runtime.find("jira-issue-updated-PROJ-41851").is_none(),
+                "{size:?} omits a missing updated stamp"
+            );
+            assert!(runtime.find("jira-issue-PROJ-41851").is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            // A very long description stays bounded collapsed and expanded.
+            runtime.update(|s, _| {
+                if let Some(issue) = s.jira_issues.get_mut("PROJ-41851") {
+                    issue.description = format!(
+                        "Start of a long description.\n{}TAIL_MARKER",
+                        "more detail ".repeat(400)
+                    );
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            let preview = element_text(&runtime, "jira-issue-description-PROJ-41851")
+                .expect("long description preview");
+            assert!(
+                preview.chars().count() <= 261,
+                "{size:?} collapsed preview stays bounded: {} chars",
+                preview.chars().count()
+            );
+            assert!(!preview.contains("TAIL_MARKER"), "{size:?}");
+            assert!(preview.ends_with('…'), "{size:?}");
+
+            runtime.update(|s, _| s.toggle_jira_description("PROJ-41851"));
+            runtime.frame(1.0 / 60.0);
+            let expanded = element_text(&runtime, "jira-issue-description-PROJ-41851")
+                .expect("long description expanded");
+            assert!(
+                expanded.chars().count() > preview.chars().count(),
+                "{size:?} expands beyond the collapsed preview"
+            );
+            assert!(
+                expanded.chars().count() <= 901,
+                "{size:?} expanded view stays bounded: {} chars",
+                expanded.chars().count()
+            );
+            assert!(
+                !expanded.contains("TAIL_MARKER"),
+                "{size:?} the unbounded tail is never rendered"
+            );
+            assert!(expanded.ends_with('…'), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} toggling the description starts no work"
+            );
+        }
+    }
+
+    #[test]
+    fn linked_jira_issue_card_stays_in_the_rail_with_many_chips_in_both_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::jira_prs, size, theme);
+                runtime.update(|s, _| {
+                    if let Some(issue) = s.jira_issues.get_mut("PROJ-41851") {
+                        issue.summary = "A long Jira summary that should wrap onto two lines without pushing the card outside the rail and still stay readable across both window sizes".into();
+                        issue.assignee = Some("Alexandra Maximiliana Montgomery".into());
+                        issue.priority = Some("Highest".into());
+                        issue.components = (0..14)
+                            .map(|index| {
+                                if index % 4 == 0 {
+                                    format!("Very long catalog platform component name number {index} with extra words")
+                                } else {
+                                    format!("Component {index}")
+                                }
+                            })
+                            .collect();
+                        issue.fix_versions = (0..12)
+                            .map(|index| format!("2.{index}.0-rc.{index}"))
+                            .collect();
+                        issue.description = "Line one of a long description.\nLine two.\nLine three.\nLine four.\nLine five with more detail so the preview is bounded but readable.".into();
+                    }
+                });
+                settle(&mut runtime);
+                let card = keyed_rect(&runtime, "jira-detail");
+                assert!(
+                    card[0] >= -0.5 && card[0] + card[2] <= size.0 + 0.5,
+                    "{theme:?} {size:?} card fits the window: {card:?}"
+                );
+                for index in 0..14 {
+                    assert!(
+                        runtime
+                            .find(&format!("jira-issue-component-PROJ-41851-{index}"))
+                            .is_some(),
+                        "{theme:?} {size:?} component chip {index} is rendered"
+                    );
+                }
+                for index in 0..12 {
+                    assert!(
+                        runtime
+                            .find(&format!("jira-fix-version-PROJ-41851-{index}"))
+                            .is_some(),
+                        "{theme:?} {size:?} fix version chip {index} is rendered"
+                    );
+                }
+                for element in runtime.elements() {
+                    let Some(key) = element.key.as_deref() else {
+                        continue;
+                    };
+                    if !key.starts_with("jira-") || element.exiting {
+                        continue;
+                    }
+                    let [x, _, w, _] = element.rect;
+                    assert!(
+                        x >= card[0] - 0.5 && x + w <= card[0] + card[2] + 0.5,
+                        "{theme:?} {size:?} {key} overflows the Jira card: {:?} vs {card:?}",
+                        element.rect
+                    );
+                }
+                let problems = text_fit_problems(&runtime);
+                assert!(
+                    problems.is_empty(),
+                    "{theme:?} {size:?} clipped Jira text: {problems:?}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{theme:?} {size:?} rendering the Jira card starts no work"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pr_overview_shows_jira_identifier_link_and_fix_version() {
         let mut runtime = render(fixtures::jira_prs);
         runtime.update(|state, _| state.close_pr());

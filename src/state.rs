@@ -4504,6 +4504,8 @@ pub struct State {
     pub jira_link_notice: Option<String>,
     /// The linked issue whose inline action row is expanded, if any.
     pub jira_issue_menu: Option<String>,
+    /// Linked issue descriptions expanded locally to their bounded full preview.
+    pub jira_description_expanded: HashSet<String>,
     pub jira_unlink_busy: Option<String>,
     pub jira_unlink_error: Option<String>,
     jira_link_search_seq: u64,
@@ -5185,6 +5187,7 @@ impl State {
             jira_create_metadata_seq: 0,
             jira_link_notice: None,
             jira_issue_menu: None,
+            jira_description_expanded: HashSet::new(),
             jira_unlink_busy: None,
             jira_unlink_error: None,
             jira_link_search_seq: 0,
@@ -10726,6 +10729,7 @@ impl State {
         self.jira_create = None;
         self.jira_link_notice = None;
         self.jira_issue_menu = None;
+        self.jira_description_expanded.clear();
         self.jira_link_search_due = None;
         self.jira_unlink_busy = None;
         self.jira_unlink_error = None;
@@ -10774,6 +10778,19 @@ impl State {
 
     pub fn close_jira_issue_menu(&mut self) {
         self.jira_issue_menu = None;
+    }
+
+    /// Whether one linked issue description is expanded in the card.
+    pub fn jira_description_is_expanded(&self, key: &str) -> bool {
+        self.jira_description_expanded.contains(key)
+    }
+
+    /// Expand or collapse one linked issue's bounded description preview. Local UI state only;
+    /// expanding never fetches or writes anything.
+    pub fn toggle_jira_description(&mut self, key: &str) {
+        if !self.jira_description_expanded.remove(key) {
+            self.jira_description_expanded.insert(key.to_string());
+        }
     }
 
     /// The pull-request title that linking `issue` would produce. Search results use it as a
