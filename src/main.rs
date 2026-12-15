@@ -3751,10 +3751,16 @@ mod tests {
             press(&mut runtime, command_shift_key('o'));
             assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
 
+            assert!(
+                runtime.state.selected_pr.is_some(),
+                "⌘⇧P auto-opens the first repository PR at {size:?}"
+            );
             press(&mut runtime, command_key('['));
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             press(&mut runtime, command_key(']'));
             assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.selected_pr.is_none());
             press(&mut runtime, command_shift_key('f'));
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         }
@@ -3764,6 +3770,7 @@ mod tests {
         let mut runtime = render_sized(fixtures::repository_files, (1040.0, 680.0));
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         press(&mut runtime, command_shift_key('p'));
+        press(&mut runtime, plain_key(rune::Key::Escape));
         press(&mut runtime, command_shift_key('f'));
         click(&mut runtime, "repo-explorer-search");
         type_text(&mut runtime, "main");
@@ -24049,11 +24056,32 @@ mod tests {
     fn repository_pull_requests_open_in_repo_context() {
         let mut runtime = render(fixtures::repository_files);
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        let repo = runtime
+            .state
+            .selected_repo_ref()
+            .cloned()
+            .expect("fixture repo");
+        let expected_first = runtime
+            .state
+            .repo_pr_rows(&repo, false)
+            .first()
+            .map(|pr| pr.key())
+            .expect("repository queue has an open PR");
 
         click(&mut runtime, "repo-mode-prs");
         assert_eq!(runtime.state.screen, Screen::Repositories);
         assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some(expected_first.as_str()),
+            "opening the repository PR list auto-opens its first PR"
+        );
+        assert!(runtime.find("pr-detail").is_some());
+        assert!(runtime.find("repo-pr-list").is_some());
+
+        press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.state.selected_pr.is_none());
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
         assert!(runtime.find("repo-pr-list").is_some());
 
         let (x, y) = runtime
@@ -24094,12 +24122,65 @@ mod tests {
             runtime.find("repo-mode-switch").is_some(),
             "the Files mode keeps the topbar switch"
         );
+        settle(&mut runtime);
 
         click(&mut runtime, "repo-actions-menu-toggle");
         settle(&mut runtime);
         click(&mut runtime, "repo-menu-back");
         settle(&mut runtime);
         assert!(runtime.state.selected_repo.is_none());
+    }
+
+    #[test]
+    fn repository_pr_mode_auto_opens_first_visible_pr_and_respects_empty_queue() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            let repo = runtime
+                .state
+                .selected_repo_ref()
+                .cloned()
+                .expect("fixture repo");
+            let expected_first = runtime
+                .state
+                .repo_pr_rows(&repo, false)
+                .first()
+                .map(|pr| pr.key())
+                .expect("fixture open PR");
+            click(&mut runtime, "repo-mode-prs");
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            assert_eq!(
+                runtime.state.selected_pr.as_deref(),
+                Some(expected_first.as_str()),
+                "the first visible repository PR opens automatically at {size:?}"
+            );
+            assert!(runtime.find("pr-detail").is_some(), "{size:?}");
+            if size.0 <= 1040.0 {
+                assert!(
+                    runtime.find("repo-pr-queue-rail").is_some(),
+                    "compact auto-open keeps the queue rail at {size:?}"
+                );
+                assert!(runtime.find("repo-pr-list").is_none(), "{size:?}");
+            } else {
+                assert!(runtime.find("repo-pr-list").is_some(), "{size:?}");
+            }
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(runtime.find("repo-pr-list").is_some(), "{size:?}");
+        }
+
+        let mut empty = render(fixtures::repository_files);
+        empty.update(|state, _| {
+            state.repo_pr_search = rune::TextEdit::new("no-such-pull-request");
+        });
+        empty.frame(1.06 / 60.0);
+        click(&mut empty, "repo-mode-prs");
+        assert_eq!(empty.state.repo_mode, state::RepoMode::PullRequests);
+        assert!(
+            empty.state.selected_pr.is_none(),
+            "a filtered-empty queue stays on the list instead of opening an unrelated PR"
+        );
+        assert!(empty.find("repo-pr-list").is_some());
+        assert!(empty.find("repo-pr-clear-filters").is_some());
     }
 
     #[test]
@@ -24192,8 +24273,23 @@ mod tests {
 
             click(&mut runtime, "repo-mode-prs");
             assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
-            assert!(runtime.find("repo-pr-list").is_some());
+            assert!(
+                runtime.state.selected_pr.is_some(),
+                "switching to Pull requests opens the first repository PR at {size:?}"
+            );
+            assert!(runtime.find("pr-detail").is_some());
             assert!(runtime.find("repo-detail-tabs").is_none());
+            if compact {
+                assert!(runtime.find("repo-pr-list").is_none());
+                assert!(runtime.find("repo-pr-queue-rail").is_some());
+            } else {
+                assert!(runtime.find("repo-pr-list").is_some());
+            }
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.selected_pr.is_none());
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            assert!(runtime.find("repo-pr-list").is_some());
+            assert!(runtime.find("repo-mode-switch").is_some());
 
             click(&mut runtime, "repo-mode-files");
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
@@ -30958,7 +31054,15 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
         assert!(
-            runtime.find("repo-pr-queue").is_some(),
+            runtime.state.selected_pr.is_some(),
+            "opening the repository PR list from the sidebar auto-opens its first PR"
+        );
+        assert!(
+            runtime.find("pr-detail").is_some(),
+            "the auto-opened PR detail is visible"
+        );
+        assert!(
+            runtime.find("repo-pr-list").is_some() || runtime.find("repo-pr-queue").is_some(),
             "the repository PR workspace is open"
         );
     }

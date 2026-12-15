@@ -6945,7 +6945,9 @@ impl State {
     pub fn open_sidebar_repo_pull_requests(&mut self, repo: &Repo) {
         self.open_sidebar_repo(repo);
         self.set_repo_mode(RepoMode::PullRequests);
-        self.request_focus(FocusTarget::RepoPrQueue);
+        if self.selected_pr.is_none() {
+            self.request_focus(FocusTarget::RepoPrQueue);
+        }
     }
 
     /// Hide a repository from sync using the current project list for the selection payload.
@@ -18487,15 +18489,79 @@ impl State {
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         if self.repo_mode == mode {
+            if mode == RepoMode::PullRequests
+                && self.screen == Screen::Repositories
+                && self.selected_pr.is_none()
+            {
+                self.open_first_repo_pr_if_needed();
+            }
             return;
         }
         // Mode switches are real locations: Back/Forward and the browser-style history must
-        // restore the previous repository surface, not just the previous screen.
-        self.begin_navigation(false);
+        // restore the previous repository surface, not just the previous screen. An auto-opened
+        // first PR is the destination of the switch, so it does not add a throwaway list stop.
         match mode {
-            RepoMode::Files => self.show_repo_files(),
-            RepoMode::PullRequests => self.show_repo_pull_requests(),
+            RepoMode::Files => {
+                self.begin_navigation(false);
+                self.show_repo_files();
+            }
+            RepoMode::PullRequests => {
+                let first = self
+                    .first_repo_pr_in_queue()
+                    .filter(|_| self.selected_pr.is_none());
+                if let Some(pr) = first {
+                    // The mode switch + auto-opened first PR is one destination. Seed the
+                    // previous Files location when starting from an empty history, then merge
+                    // select_pr into that transaction so no intermediate list stop is stored.
+                    if !self.history_pending {
+                        self.begin_navigation(true);
+                    }
+                    self.history_merge = true;
+                    self.show_repo_pull_requests();
+                    self.pending_pr_list_stop = Some(false);
+                    self.open_repo_pr(&pr);
+                    // The inner select_pr began a normal transaction; a later mode switch must
+                    // commit this PR detail instead of merging into it.
+                    self.history_merge = false;
+                } else {
+                    self.begin_navigation(false);
+                    self.show_repo_pull_requests();
+                }
+            }
         }
+    }
+
+    /// First row in the repository PR queue's displayed order, or `None` when the current
+    /// filter/search leaves it empty. Used to auto-open a PR when entering Pull requests mode.
+    fn first_repo_pr_in_queue(&self) -> Option<PullRequest> {
+        if self.screen != Screen::Repositories {
+            return None;
+        }
+        let repo = self.selected_repo_ref()?;
+        for status in self.repo_pr_filter.statuses() {
+            if let Some(pr) = self.repo_pr_rows_for_view(repo, *status).into_iter().next() {
+                return Some(pr.clone());
+            }
+        }
+        None
+    }
+
+    /// Opening a repository's Pull requests list without a selected PR lands on the first PR in
+    /// the currently visible queue (filter/search/sort aware). Restoring history keeps the
+    /// passive list state instead, so Back can still reach the list without reopening a PR.
+    fn open_first_repo_pr_if_needed(&mut self) -> bool {
+        if self.screen != Screen::Repositories
+            || self.repo_mode != RepoMode::PullRequests
+            || self.selected_pr.is_some()
+        {
+            return false;
+        }
+        let Some(pr) = self.first_repo_pr_in_queue() else {
+            return false;
+        };
+        self.pending_pr_list_stop = Some(false);
+        self.open_repo_pr(&pr);
+        true
     }
 
     /// Switch the Files sub-view. Browse keeps the current ref and tree; History and Refs use the
