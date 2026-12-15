@@ -23,6 +23,7 @@ mod pr_markdown;
 mod pr_title;
 mod prose;
 mod release_tracker;
+mod single_instance;
 mod state;
 mod ui;
 mod updater;
@@ -36,19 +37,90 @@ use state::State;
 /// The running app, so a link the system opens with DevBridge can bring its window forward.
 static APP_HANDLE: OnceLock<rune::AppHandle<State>> = OnceLock::new();
 
+/// macOS dev-artifact Launch Services cleanup runs once shortly after the first frame is ready,
+/// after AppKit has finished registering the running app with Launch Services. Running it before
+/// AppKit's registration lets a `dist/`/`target/` artifact get re-registered right after the
+/// unregister. The short wake is scheduled through Rune's `poll` hook, not a sleeping thread.
+#[cfg(target_os = "macos")]
+static REMOVE_DEV_ARTIFACT_ONCE: std::sync::Once = std::sync::Once::new();
+#[cfg(target_os = "macos")]
+static REMOVE_DEV_ARTIFACT_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static REMOVE_DEV_ARTIFACT_DUE: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static REMOVE_DEV_ARTIFACT_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn poll_dev_artifact_cleanup(tx: &mut Tx) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    if !REMOVE_DEV_ARTIFACT_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !REMOVE_DEV_ARTIFACT_STARTED.swap(true, Ordering::Relaxed) {
+        let delay = Duration::from_secs(2);
+        *REMOVE_DEV_ARTIFACT_DUE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now() + delay);
+        tx.wake_after(delay);
+        return;
+    }
+    let due = {
+        let mut slot = REMOVE_DEV_ARTIFACT_DUE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match *slot {
+            Some(due) if Instant::now() >= due => {
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
+    };
+    if due {
+        REMOVE_DEV_ARTIFACT_ONCE.call_once(single_instance::remove_dev_artifact_registration);
+    }
+}
+
 fn main() {
     // One normal launch per user session. Browser Picker starts a new process for each link, so a
-    // later launch hands its raw Azure DevOps URL to the running instance through Rune's
-    // single-instance pipe and exits. Headless snapshots and explicit dev scenes stay separate so
-    // tooling never steals or blocks the running app.
-    rune::url_schemes(["devbridge", "https", "http"]);
-    if !is_dev_launch() {
-        let instance = std::env::var("DEBRIDGE_INSTANCE_ID")
-            .unwrap_or_else(|_| "com.trojanmartin.devbridge".to_string());
-        if !rune::single_instance(&instance) {
-            return;
-        }
+    // later launch hands its raw Azure DevOps URL to the running instance and exits. Windows and
+    // Linux use Rune's single-instance pipe; macOS uses DevBridge's own socket because Rune treats
+    // a bundled app as Launch Services-single-instance and ignores direct executable launches
+    // (the bundle also sets LSMultipleInstancesProhibited in Info.plist). Headless snapshots and
+    // explicit dev scenes stay separate so tooling never steals or blocks the running app.
+    rune::url_schemes(single_instance::LINK_SCHEMES);
+    let dev_launch = is_dev_launch();
+    #[cfg(target_os = "macos")]
+    {
+        let dev_artifact_cleanup =
+            !dev_launch && single_instance::begin_launch_services_self_heal();
+        REMOVE_DEV_ARTIFACT_ENABLED
+            .store(dev_artifact_cleanup, std::sync::atomic::Ordering::Relaxed);
     }
+    let _instance_guard: Option<single_instance::InstanceGuard> = if dev_launch {
+        None
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            match single_instance::claim_or_forward(&single_instance::instance_id(), &args) {
+                single_instance::Claim::First(guard) => Some(guard),
+                single_instance::Claim::Forwarded => return,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !rune::single_instance(&single_instance::instance_id()) {
+                return;
+            }
+            None
+        }
+    };
     let app = rune::App::new(AppSpec::<State> {
         scenes: &[
             ("dashboard", fixtures::dashboard),
@@ -181,6 +253,21 @@ fn main() {
     // Content under the transparent titlebar stays clickable; only `.window_drag()` bands move
     // the window.
     let _ = APP_HANDLE.set(app.handle());
+    #[cfg(target_os = "macos")]
+    {
+        single_instance::set_receiver(receive_secondary_instance);
+        // Rune only reads launch-argument links for macOS executables outside a bundle. A direct
+        // launch of an app-bundle executable with a URL needs to open it here.
+        if !dev_launch && single_instance::executable_is_bundled() {
+            let links = single_instance::links_in_os_args(std::env::args_os().skip(1));
+            if !links.is_empty() {
+                receive_secondary_instance(single_instance::Received {
+                    links,
+                    reopen: false,
+                });
+            }
+        }
+    }
     let app = app
         .chrome(rune::Chrome {
             drag_regions: true,
@@ -214,6 +301,27 @@ fn is_dev_arg(arg: &str) -> bool {
         || arg.starts_with("--window-script=")
 }
 
+/// A link or reopen forwarded from a second process on macOS. The listener thread may run before
+/// the app starts, so the receiver is installed right after `APP_HANDLE` and `AppHandle::update`
+/// queues the work for the UI thread.
+#[cfg(target_os = "macos")]
+fn receive_secondary_instance(launch: single_instance::Received) {
+    let Some(handle) = APP_HANDLE.get() else {
+        return;
+    };
+    if launch.links.is_empty() {
+        handle.open();
+        handle.focus();
+        crate::deep_links::activate_app();
+        return;
+    }
+    handle.update(move |state, tx| {
+        for url in &launch.links {
+            handle_open_url(state, url, tx);
+        }
+    });
+}
+
 /// Handle a `devbridge://open?url=...` link the system opened with DevBridge. The link comes
 /// from outside the app, so `State::open_deep_link` validates it before navigating.
 fn handle_open_url(s: &mut State, url: &str, tx: &mut Tx) {
@@ -233,6 +341,8 @@ fn record_panic(s: &mut State, report: &rune::PanicReport, _tx: &mut Tx) {
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    #[cfg(target_os = "macos")]
+    poll_dev_artifact_cleanup(tx);
     s.poll(now, tx)
 }
 

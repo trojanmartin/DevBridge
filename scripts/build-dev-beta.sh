@@ -54,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
+  <key>LSMultipleInstancesProhibited</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
@@ -66,6 +68,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
       <key>CFBundleURLSchemes</key>
       <array>
         <string>devbridge</string>
+        <string>https</string>
+        <string>http</string>
       </array>
     </dict>
   </array>
@@ -102,6 +106,14 @@ TEXT
 
 cp -R "$APP" "$STAGE/$APP_NAME.app"
 ditto -c -k --norsrc --keepParent "$STAGE" "$ZIP"
+
+# Packaging/copying can make Launch Services discover dist bundles. Unregister the produced
+# artifacts so a dist build never becomes the active devbridge:// handler over an installed app.
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
+  "$LSREGISTER" -u "$STAGE/$APP_NAME.app" >/dev/null 2>&1 || true
+fi
 
 (
   cd "$DIST"

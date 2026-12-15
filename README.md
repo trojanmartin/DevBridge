@@ -68,6 +68,15 @@ cargo install dioxus-cli --version 0.7.10 --locked
 
 macOS beta build: `./scripts/install-dev-beta.sh` (unsigned arm64, installs `~/Applications/DevBridge Beta.app`).
 
+macOS production package and install:
+
+```sh
+./scripts/package-macos.sh
+./scripts/install-macos.sh
+```
+
+`package-macos.sh` writes `dist/DevBridge.app` and unregisters that dist artifact from Launch Services; `install-macos.sh` installs it to `/Applications/DevBridge.app`, unregisters stale Launch Services registrations for `dist/` copies with `com.trojanmartin.devbridge`, and registers the installed bundle. Use `--no-launch` to install without opening.
+
 ## First launch
 
 1. Pick **Azure CLI** or **Personal access token**. The page shows the install/sign-in steps for the CLI, or a scope checklist and org-specific token link for a PAT.
@@ -101,7 +110,7 @@ Architecture: UI in `src/ui/`, state and actions in `src/state.rs`, REST clients
 
 ## Links from other apps
 
-**Settings → Links** registers the `devbridge://` scheme. macOS uses [Finicky](https://finicky.dev); Windows uses [Browser Picker](https://github.com/mortenn/BrowserPicker) and writes only the per-user scheme registration plus its own managed portable settings. On Windows, setup downloads Browser Picker's self-contained portable build into `%LOCALAPPDATA%\DevBridge\BrowserPicker`, verifies GitHub's SHA-256 digest, adds the DevBridge browser and the same precise Azure DevOps link rule used by the macOS Finicky config, sets the previous default browser as the fallback, then opens it — no .NET runtime and no administrator prompt. Only pull request, pipeline-run and repository links — including Microsoft SafeLinks/Teams wrappers that target Azure DevOps — open in DevBridge; every other link keeps opening in the fallback browser. Normal app startup refreshes the managed Browser Picker rule automatically. Make Browser Picker the default browser once. The onboarding welcome offers the same optional setup. If DevBridge is already running, the link opens in that existing window and no second instance starts.
+**Settings → Links** registers the `devbridge://` scheme. macOS uses [Finicky](https://finicky.dev); Windows uses [Browser Picker](https://github.com/mortenn/BrowserPicker) and writes only the per-user scheme registration plus its own managed portable settings. On Windows, setup downloads Browser Picker's self-contained portable build into `%LOCALAPPDATA%\DevBridge\BrowserPicker`, verifies GitHub's SHA-256 digest, adds the DevBridge browser and the same precise Azure DevOps link rule used by the macOS Finicky config, sets the previous default browser as the fallback, then opens it — no .NET runtime and no administrator prompt. Only pull request, pipeline-run and repository links — including Microsoft SafeLinks/Teams wrappers that target Azure DevOps — open in DevBridge; every other link keeps opening in the fallback browser. Normal app startup refreshes the managed Browser Picker rule automatically. Make Browser Picker the default browser once. The onboarding welcome offers the same optional setup. If DevBridge is already running, the link opens in that existing window and no second instance starts. On macOS the app bundle sets `LSMultipleInstancesProhibited` and declares `devbridge`, `https` and `http`; Launch Services routes links to the running app, and a direct `DevBridge.app/Contents/MacOS/devbridge` launch forwards its URL through a per-user socket before creating a window. Installed bundles in `/Applications` or `~/Applications` re-register themselves with `lsregister -f` on startup; `dist/` and `target/` copies never register over the installed app and unregister their own artifact path. `DEBRIDGE_INSTANCE_ID` isolates development instances (the default is the bundle's `CFBundleIdentifier` when bundled, otherwise `com.trojanmartin.devbridge`).
 
 Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to force DevBridge. In-app Azure DevOps links opened in the browser already add `devbridge=web`. **Copy link** actions copy the plain canonical Azure DevOps URL without `devbridge`; the explicit **Copy web link** action adds `devbridge=web` so the pasted link opens in the browser.
 

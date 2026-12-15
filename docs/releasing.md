@@ -97,8 +97,22 @@ runs after the portable package so the installed README is available.
 Both scripts write to `dist/` by default and print the produced zip path.
 `dist/` is ignored by Git. `package-macos.sh` creates `DevBridge.app` under
 `dist/`; it does not install anything and does not touch the developer beta in
-`~/Applications`. `package-windows.ps1` creates `DevBridge.exe` and
-`README-WINDOWS.txt` under `dist/`.
+`~/Applications`. Install the packaged macOS app with:
+
+```sh
+./scripts/install-macos.sh
+```
+
+`package-macos.sh` unregisters its produced `dist/DevBridge.app` after
+packaging/signing so the dist artifact cannot stay the active handler.
+`install-macos.sh` installs `dist/DevBridge.app` to `/Applications/DevBridge.app`,
+unregisters stale Launch Services registrations for `dist/` copies with
+`com.trojanmartin.devbridge`, and registers the installed bundle. Installed
+macOS bundles also re-register themselves with `lsregister -f` on startup, while
+`dist/` and `target/` artifact launches unregister their own path and never
+register over the installed app.
+`package-windows.ps1` creates `DevBridge.exe` and `README-WINDOWS.txt` under
+`dist/`.
 
 ## Signing caveats
 

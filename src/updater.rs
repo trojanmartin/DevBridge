@@ -720,6 +720,9 @@ if ! mv "$new" "$target"; then
 fi
 rm -rf "$old"
 /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
+if [ -x "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister" ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target" >/dev/null 2>&1 || true
+fi
 /usr/bin/open -n "$target" >/dev/null 2>&1 || /usr/bin/open "$target" >/dev/null 2>&1 || true
 cleanup
 "#
@@ -1078,6 +1081,7 @@ mod tests {
             "the running target is never removed before a replacement is ready"
         );
         assert!(script.contains("/usr/bin/xattr -dr com.apple.quarantine \"$target\""));
+        assert!(script.contains("lsregister -f \"$target\""));
         assert!(script.contains("/usr/bin/open -n \"$target\""));
     }
 }
