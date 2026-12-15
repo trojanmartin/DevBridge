@@ -5288,6 +5288,10 @@ impl State {
         // wait until a Jira-aware surface actually needs the token; those paths call
         // `load_jira_token` themselves.
         if self.deep_links.enabled && !rune::is_headless() {
+            // Refresh the managed Windows Browser Picker settings on launch so existing installs
+            // pick up newer match rules (for example SafeLinks/Teams wrappers) without requiring
+            // the user to run Links setup again. Local file work only; no network.
+            let _ = crate::deep_links::refresh_managed_browser_picker();
             self.probe_deep_links();
         }
         // Warm the restored PR detail through the regular click path so policies and Jira load

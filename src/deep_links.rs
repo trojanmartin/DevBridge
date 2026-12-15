@@ -48,6 +48,9 @@ pub const BROWSER_PICKER_URL: &str = "https://github.com/mortenn/BrowserPicker/r
 /// DevBridge's deep-link parser unwraps the SafeLinks URL after Browser Picker hands it over.
 /// Every other URL goes to the fallback browser.
 pub const BROWSER_PICKER_RULE: &str = r"(?i)^https?://(?:(?:dev\.azure\.com|[^/]+\.visualstudio\.com)/(?!.*[?&]devbridge=web(?:[&#]|$))(?:(?:.*?/)?_git/[^/]+/pullrequest/\d+/?(?:[?#].*)?|(?:.*?/)?_build(?:/results)?/?\?[^#]*\bbuildId=[^&#]*(?:[&#].*)?|(?:.*?/)?_git/[^/]+/?(?:[?#].*)?)|(?:teams\.public\.onecdn\.static\.microsoft|statics\.teams\.cdn\.office\.net|[^/]+\.safelinks\.protection\.outlook\.com)(?:/[^?#]*)?\?(?:[^#]*&)?url=[^&#]*(?:dev\.azure\.com|visualstudio\.com)[^&#]*(?:[&#].*)?)$";
+/// The direct-link-only rule written by earlier DevBridge versions. Startup refresh replaces it.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LEGACY_BROWSER_PICKER_RULE: &str = r"(?i)^https?://(?:dev\.azure\.com|[^/]+\.visualstudio\.com)/(?!.*[?&]devbridge=web(?:[&#]|$))(?:(?:.*?/)?_git/[^/]+/pullrequest/\d+/?(?:[?#].*)?|(?:.*?/)?_build(?:/results)?/?\?[^#]*\bbuildId=[^&#]*(?:[&#].*)?|(?:.*?/)?_git/[^/]+/?(?:[?#].*)?)$";
 /// The public release API used to locate and verify the self-contained portable build.
 #[cfg(windows)]
 const BROWSER_PICKER_RELEASE_API: &str =
@@ -200,6 +203,20 @@ pub fn setup(fallback_browser: Option<&str>) -> Result<SetupOutcome, String> {
     {
         let _ = fallback_browser;
         Err("Link routing is available on macOS and Windows only.".into())
+    }
+}
+
+/// Refresh DevBridge's managed Windows Browser Picker settings on app startup so an existing
+/// install picks up newer matching rules without the user re-running Links setup. Local file work
+/// only: missing or user-owned Browser Picker installs are left untouched. No-op elsewhere.
+pub fn refresh_managed_browser_picker() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        configure_managed_browser_picker()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
     }
 }
 
@@ -692,19 +709,26 @@ fn configure_browser_picker_settings(
             _ => None,
         })
         .unwrap_or_default();
-    // Older DevBridge setup used hostname rules that routed every dev.azure.com page. Replace
-    // them with the precise link rule below, but leave hostname rules owned by other browsers.
+    // Older DevBridge setup used hostname rules that routed every dev.azure.com page, and
+    // earlier versions wrote a direct-link-only Regex rule. Replace both with the current link
+    // rule below, but leave hostname rules owned by other browsers.
     defaults.retain(|rule| {
-        !(browser_picker_rule_is(rule, "Hostname")
+        let devbridge = browser_picker_rule_browser(rule)
+            .is_some_and(|value| value.eq_ignore_ascii_case(BROWSER_PICKER_BROWSER_ID));
+        let legacy_hostname = browser_picker_rule_is(rule, "Hostname")
             && rule
                 .get("Pattern")
                 .and_then(|value| value.as_str())
                 .is_some_and(|value| {
                     value.eq_ignore_ascii_case("dev.azure.com")
                         || value.eq_ignore_ascii_case("visualstudio.com")
-                })
-            && browser_picker_rule_browser(rule)
-                .is_some_and(|value| value.eq_ignore_ascii_case(BROWSER_PICKER_BROWSER_ID)))
+                });
+        let legacy_regex = browser_picker_rule_is(rule, "Regex")
+            && rule
+                .get("Pattern")
+                .and_then(|value| value.as_str())
+                .is_some_and(|value| value == LEGACY_BROWSER_PICKER_RULE);
+        !(devbridge && (legacy_hostname || legacy_regex))
     });
     let existing_fallback = defaults
         .iter()
@@ -2347,6 +2371,48 @@ mod tests {
             )
             .expect_err("invalid settings")
             .contains("left unchanged")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn browser_picker_startup_refresh_replaces_the_legacy_direct_rule() {
+        let existing = serde_json::json!({
+            "BrowserList": [
+                {"Id": "Chrome", "Name": "Chrome", "Command": "C:\\Chrome.exe", "Profiles": []}
+            ],
+            "Defaults": [
+                {"Type": "Regex", "Pattern": LEGACY_BROWSER_PICKER_RULE, "Browser": "DevBridge", "PrivateMode": false, "Action": "Open"},
+                {"Type": "Default", "Pattern": "", "Browser": "Chrome", "PrivateMode": false, "Action": "Open"}
+            ]
+        })
+        .to_string();
+        let output = configure_browser_picker_settings(
+            Some(&existing),
+            r"C:\Tools\DevBridge\devbridge.exe",
+            None,
+        )
+        .expect("refreshed settings");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        let defaults = value["Defaults"].as_array().expect("defaults");
+        assert!(
+            !defaults
+                .iter()
+                .any(|rule| rule["Pattern"] == LEGACY_BROWSER_PICKER_RULE),
+            "the old direct-only rule is removed"
+        );
+        assert_eq!(
+            defaults
+                .iter()
+                .filter(|rule| rule["Pattern"] == BROWSER_PICKER_RULE)
+                .count(),
+            1,
+            "the current SafeLinks-aware rule replaces it exactly once"
+        );
+        assert!(browser_picker_settings_configured(&output));
+        assert_eq!(
+            browser_picker_settings_fallback(&output).as_deref(),
+            Some("Chrome")
         );
     }
 
