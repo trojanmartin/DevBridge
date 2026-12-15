@@ -99,6 +99,9 @@ pub const REPO_PR_LIST_WIDTH_MAX: f32 = 400.0;
 const COLLAPSED_PIPELINE_FOLDERS_PREF: &str = "collapsed_pipeline_folders";
 /// The saved "Only problems" preset. Stored separately so it survives a restart.
 const PIPELINE_ONLY_PROBLEMS_PREF: &str = "pipeline_only_problems";
+/// Whether run parameter lists include Azure DevOps system parameters. Off by default; the
+/// explicit Show/Hide system toggle flips and persists it.
+const SHOW_SYSTEM_RUN_PARAMETERS_PREF: &str = "show_system_run_parameters";
 /// Named inbox view presets, serialized as one JSON array.
 const PR_FILTER_PRESETS_PREF: &str = "pr_filter_presets";
 /// A latest run is "recent" for the Pipelines filter when it queued within this window.
@@ -4766,6 +4769,9 @@ pub struct State {
     pub pipeline_recent_only: bool,
     /// A saved preset that shows failed or running pipelines regardless of the status facet.
     pub pipeline_problems_only: bool,
+    /// Include Azure DevOps system (`system.*`) parameters in run parameter lists. Hidden by
+    /// default; the explicit toggle persists this preference.
+    pub show_system_run_parameters: bool,
     /// Explicit pipeline definition surface opened from the tree leaf, inspector or a favourite.
     pub pipeline_detail_open: bool,
     /// Compact layout's run inspector surface, opened by activating a run row. Clicking a run
@@ -5308,6 +5314,12 @@ impl State {
             .flatten()
             .as_deref()
             == Some("1");
+        let show_system_run_parameters = db
+            .pref(SHOW_SYSTEM_RUN_PARAMETERS_PREF)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         let saved_session = db
             .pref(SESSION_PREF)
             .ok()
@@ -5483,6 +5495,7 @@ impl State {
             pipeline_mine_only: false,
             pipeline_recent_only: false,
             pipeline_problems_only,
+            show_system_run_parameters,
             pipeline_detail_open: false,
             pipeline_inspector_open: false,
             pipeline_filters_open: false,
@@ -7136,6 +7149,20 @@ impl State {
         self.pipeline_status = status;
         self.pipeline_problems_only = false;
         let _ = self.db.set_pref(PIPELINE_ONLY_PROBLEMS_PREF, "0");
+    }
+
+    /// Include or hide Azure DevOps `system.*` run parameters. Local display preference only;
+    /// it never fetches or mutates anything in Azure DevOps.
+    pub fn toggle_system_run_parameters(&mut self) {
+        self.show_system_run_parameters = !self.show_system_run_parameters;
+        let _ = self.db.set_pref(
+            SHOW_SYSTEM_RUN_PARAMETERS_PREF,
+            if self.show_system_run_parameters {
+                "1"
+            } else {
+                "0"
+            },
+        );
     }
 
     /// Select a project/folder group from the tree. Folder paths are canonical and include

@@ -10580,7 +10580,7 @@ mod tests {
 
     #[test]
     fn pipeline_inspector_and_run_detail_show_run_parameters() {
-        let overview = render(fixtures::pipelines_overview);
+        let mut overview = render(fixtures::pipelines_overview);
         assert!(overview.find("pipeline-inspector-parameters").is_some());
         assert!(text_in_keyed_row(
             &overview,
@@ -10613,6 +10613,41 @@ mod tests {
             "pipeline-inspector-parameter-2"
         ));
         assert!(
+            !has_text(&overview, "system.debug"),
+            "system parameters are hidden by default"
+        );
+        assert!(
+            overview
+                .find("pipeline-inspector-parameters-system-toggle")
+                .is_some(),
+            "the parameters header offers an explicit system parameter option"
+        );
+        click(&mut overview, "pipeline-inspector-parameters-system-toggle");
+        for _ in 0..3 {
+            overview.frame(1.0 / 60.0);
+        }
+        assert!(overview.state.show_system_run_parameters);
+        assert!(text_in_keyed_row(
+            &overview,
+            "system.debug",
+            "pipeline-inspector-parameter-3"
+        ));
+        assert!(text_in_keyed_row(
+            &overview,
+            "false",
+            "pipeline-inspector-parameter-3"
+        ));
+        assert_eq!(
+            overview
+                .state
+                .db
+                .pref("show_system_run_parameters")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(has_text(&overview, "Hide system (2)"));
+        assert!(
             overview.state.shared.drain().is_empty(),
             "displaying run parameters starts no worker work"
         );
@@ -10621,7 +10656,7 @@ mod tests {
             ((1360.0, 860.0), state::ThemeChoice::Dark),
             ((1040.0, 680.0), state::ThemeChoice::Light),
         ] {
-            let runtime = render_sized_theme(fixtures::pipelines, size, theme);
+            let mut runtime = render_sized_theme(fixtures::pipelines, size, theme);
             assert!(runtime.find("run-parameters").is_some(), "{size:?}");
             assert!(text_in_keyed_row(
                 &runtime,
@@ -10632,8 +10667,24 @@ mod tests {
             assert!(text_in_keyed_row(&runtime, "env", "run-parameter-1"));
             assert!(text_in_keyed_row(&runtime, "prod", "run-parameter-1"));
             assert!(
+                !has_text(&runtime, "system.debug"),
+                "system parameters are hidden by default at {size:?}"
+            );
+            assert!(
                 text_fit_problems(&runtime).is_empty(),
                 "run parameters clip at {size:?} ({theme:?}): {:?}",
+                text_fit_problems(&runtime)
+            );
+            click(&mut runtime, "run-parameters-system-toggle");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.state.show_system_run_parameters);
+            assert!(has_text(&runtime, "system.debug"), "{size:?}");
+            assert!(has_text(&runtime, "system.pipelineStartTime"), "{size:?}");
+            assert!(
+                text_fit_problems(&runtime).is_empty(),
+                "shown system parameters clip at {size:?} ({theme:?}): {:?}",
                 text_fit_problems(&runtime)
             );
             assert!(runtime.state.shared.drain().is_empty());

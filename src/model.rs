@@ -513,6 +513,16 @@ pub struct RunParameter {
     pub value: String,
 }
 
+impl RunParameter {
+    /// Azure DevOps system/template parameters use the reserved `system.*` prefix (occasionally
+    /// normalized with an underscore). They are hidden by default and only shown when the user
+    /// opts into system parameters in the Pipelines UI.
+    pub fn is_system(&self) -> bool {
+        let name = self.name.trim().to_ascii_lowercase();
+        name == "system" || name.starts_with("system.") || name.starts_with("system_")
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PipelineRun {
     pub org_url: String,

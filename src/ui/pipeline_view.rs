@@ -2399,6 +2399,7 @@ fn inspector_run(
             parameters,
             "pipeline-inspector-parameters",
             "pipeline-inspector-parameter",
+            s.show_system_run_parameters,
         ));
     }
     let _ = runs;
@@ -2413,24 +2414,60 @@ pub(super) fn run_parameters_block(
     parameters: &[RunParameter],
     container_key: &str,
     row_prefix: &str,
+    show_system: bool,
 ) -> El {
-    let block = col().w_full().gap(4.0).key(container_key).child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(section_label(k, "Parameters"))
-            .child(
-                text(parameters.len().to_string())
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-    );
+    let system_count = parameters
+        .iter()
+        .filter(|parameter| parameter.is_system())
+        .count();
+    let visible: Vec<&RunParameter> = parameters
+        .iter()
+        .filter(|parameter| show_system || !parameter.is_system())
+        .collect();
+    let mut header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(section_label(k, "Parameters"))
+        .child(
+            text(visible.len().to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        )
+        .child(el().grow(1.0));
+    if system_count > 0 {
+        header = header.child(
+            Button::new(if show_system {
+                format!("Hide system ({system_count})")
+            } else {
+                format!("Show system ({system_count})")
+            })
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.toggle_system_run_parameters())
+            .build(k)
+            .key(format!("{container_key}-system-toggle"))
+            .help(if show_system {
+                "Hide Azure DevOps system parameters from run parameter lists"
+            } else {
+                "Include Azure DevOps system parameters in run parameter lists"
+            }),
+        );
+    }
+    let block = col().w_full().gap(4.0).key(container_key).child(header);
     if parameters.is_empty() {
         return block.child(
             text("No runtime parameters")
                 .font(k.ty.small)
                 .color(k.c.text_faint),
+        );
+    }
+    if visible.is_empty() {
+        return block.child(
+            text("No user parameters; system parameters are hidden.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key(format!("{row_prefix}-system-hidden")),
         );
     }
     let mut list = col()
@@ -2440,26 +2477,28 @@ pub(super) fn run_parameters_block(
         .radius(k.radius.md)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted);
-    for (index, parameter) in parameters.iter().enumerate() {
+    for (index, parameter) in visible.iter().enumerate() {
         let value = if parameter.value.is_empty() {
             "—".to_string()
         } else {
             parameter.value.clone()
         };
+        let mut name = text(parameter.name.clone())
+            .font(k.ty.mono)
+            .color(k.c.text_muted)
+            .max_w(140.0)
+            .truncate()
+            .help(parameter.name.clone());
+        if parameter.is_system() {
+            name = name.color(k.c.text_faint);
+        }
         list = list.child(
             row()
                 .w_full()
                 .gap(6.0)
                 .items_start()
                 .key(format!("{row_prefix}-{index}"))
-                .child(
-                    text(parameter.name.clone())
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .max_w(140.0)
-                        .truncate()
-                        .help(parameter.name.clone()),
-                )
+                .child(name)
                 .child(text("=").font(k.ty.mono).color(k.c.text_faint))
                 .child(
                     text(value.clone())

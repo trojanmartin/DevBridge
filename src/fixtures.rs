@@ -479,6 +479,14 @@ fn run(
                 name: "runSmokeTests".into(),
                 value: "true".into(),
             },
+            crate::model::RunParameter {
+                name: "system.debug".into(),
+                value: "false".into(),
+            },
+            crate::model::RunParameter {
+                name: "system.pipelineStartTime".into(),
+                value: "2026-11-29T10:00:00Z".into(),
+            },
         ],
         (101, 8842) => vec![crate::model::RunParameter {
             name: "buildConfiguration".into(),

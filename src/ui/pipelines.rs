@@ -145,7 +145,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 None,
             ));
         }
-        page = page.child(meta_strip(k, &detail.run));
+        page = page.child(meta_strip(k, s.show_system_run_parameters, &detail.run));
         if let Some(stepper) = stage_stepper(k, detail) {
             page = page.child(stepper);
         }
@@ -217,7 +217,7 @@ fn live_indicator(k: &Kit) -> El {
         )
 }
 
-fn meta_strip(k: &Kit, run: &PipelineRun) -> El {
+fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
     let item = |label: &str, value: String| {
         col()
             .grow(1.0)
@@ -251,6 +251,7 @@ fn meta_strip(k: &Kit, run: &PipelineRun) -> El {
             &run.parameters,
             "run-parameters",
             "run-parameter",
+            show_system,
         ))
 }
 
