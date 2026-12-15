@@ -63,6 +63,7 @@ pub(crate) fn open(s: &mut State, target: Target, tx: &mut Tx) {
             let Some(view) = s.diff_view.as_mut() else {
                 return;
             };
+            view.cancel_first_diff_scroll();
             let was_open = view.find.open;
             view.find.open = true;
             let hits = view.find_hits();
@@ -341,6 +342,7 @@ fn diff_query_changed(s: &mut State, tx: &mut Tx) {
     let Some(view) = s.diff_view.as_mut() else {
         return;
     };
+    view.cancel_first_diff_scroll();
     view.find.sync(&hits.hits, hits.rows);
     if let Some(key) = view.find.active_key(&hits.hits, DIFF_HIT_PREFIX) {
         tx.scroll_center_in(scope, key);
@@ -359,6 +361,7 @@ fn diff_step(s: &mut State, forward: bool, tx: &mut Tx) {
     let Some(view) = s.diff_view.as_mut() else {
         return;
     };
+    view.cancel_first_diff_scroll();
     view.find.step(&hits.hits, forward);
     if let Some(key) = view.find.active_key(&hits.hits, DIFF_HIT_PREFIX) {
         tx.scroll_center_in(scope, key);

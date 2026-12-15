@@ -18718,6 +18718,848 @@ mod tests {
         assert!(runtime.state.shared.drain().is_empty());
     }
 
+    fn poll_whole_file_scroll(runtime: &mut Runtime<State>) {
+        runtime.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn install_whole_file_program_texts(runtime: &mut Runtime<State>) {
+        runtime.state.backend = None;
+        runtime.update(|s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::text(program_whole_file_text(
+                        false,
+                    ))),
+                );
+                view.file_contents.insert(
+                    crate::diff::FileSide::Base,
+                    Arc::new(crate::diff::FileContent::text(program_whole_file_text(
+                        true,
+                    ))),
+                );
+                view.file_content_loading = None;
+                view.file_content_queued = None;
+                view.file_content_error = None;
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn scroll_test_diff(
+        path: &str,
+        added: Option<u32>,
+        removed: Option<u32>,
+    ) -> crate::diff::FileDiff {
+        let mut lines = vec![crate::diff::DiffLine {
+            kind: crate::diff::DiffLineKind::Hunk,
+            ..crate::diff::DiffLine::default()
+        }];
+        if let Some(old) = removed {
+            lines.push(crate::diff::DiffLine {
+                kind: crate::diff::DiffLineKind::Removed,
+                old_no: Some(old),
+                text: format!("removed line {old}"),
+                ..crate::diff::DiffLine::default()
+            });
+        }
+        if let Some(new) = added {
+            lines.push(crate::diff::DiffLine {
+                kind: crate::diff::DiffLineKind::Added,
+                new_no: Some(new),
+                text: format!("changed line {new}"),
+                ..crate::diff::DiffLine::default()
+            });
+        }
+        crate::diff::FileDiff {
+            path: path.into(),
+            change_type: "edit".into(),
+            lines,
+            additions: usize::from(added.is_some()),
+            deletions: usize::from(removed.is_some()),
+            old_line_count: 220,
+            new_line_count: 220,
+            ..crate::diff::FileDiff::default()
+        }
+    }
+
+    fn long_changed_text(change_line: u32, needle_lines: &[u32]) -> String {
+        (1..=220)
+            .map(|line| {
+                if needle_lines.contains(&line) {
+                    format!("needle in line {line}")
+                } else if line == change_line {
+                    format!("changed line {line}")
+                } else {
+                    format!("context line {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn assert_whole_file_line_near_top(
+        runtime: &Runtime<State>,
+        line_key: &str,
+        viewport_key: &str,
+        context: &str,
+    ) -> f32 {
+        let viewport = keyed_rect(runtime, viewport_key);
+        let line = keyed_rect(runtime, line_key);
+        let relative = line[1] - viewport[1];
+        assert!(
+            (-1.0..=72.0).contains(&relative),
+            "{context}: {line_key} should land comfortably near the viewport top: relative {relative}, line {line:?}, viewport {viewport:?}"
+        );
+        relative
+    }
+
+    fn wheel_whole_file_to_top(runtime: &mut Runtime<State>, viewport_key: &str, line_key: &str) {
+        let viewport = keyed_rect(runtime, viewport_key);
+        let center = (
+            viewport[0] + viewport[2] / 2.0,
+            viewport[1] + viewport[3] / 2.0,
+        );
+        runtime.pointer_move(center.0, center.1);
+        for _ in 0..40 {
+            let line = keyed_rect(runtime, line_key);
+            let viewport = keyed_rect(runtime, viewport_key);
+            if line[1] >= viewport[1] - 1.0 && line[1] <= viewport[1] + 32.0 {
+                break;
+            }
+            runtime.wheel(center.0, center.1, 240.0);
+            runtime.frame(1.0 / 60.0);
+        }
+        settle(runtime);
+        let line = keyed_rect(runtime, line_key);
+        let viewport = keyed_rect(runtime, viewport_key);
+        assert!(
+            line[1] >= viewport[1] - 2.0 && line[1] <= viewport[1] + 40.0,
+            "manual scroll reaches the top: line {line:?}, viewport {viewport:?}"
+        );
+    }
+
+    #[test]
+    fn whole_file_first_diff_scrolls_unified_from_diff_action_at_both_sizes_and_themes() {
+        let path = "src/Catalog.Api/Program.cs";
+        let viewport_key = format!("diff-whole-file-scroll-{path}");
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+                let mut runtime = render_sized_theme(fixtures::diff_viewer, size, theme);
+                install_whole_file_program_texts(&mut runtime);
+
+                click(&mut runtime, "diff-content-file");
+                assert!(
+                    runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .is_some_and(|view| view.first_diff_scroll.is_some()),
+                    "{size:?} {theme:?}: entering Whole file arms the reveal"
+                );
+                poll_whole_file_scroll(&mut runtime);
+                let view = runtime.state.diff_view.as_ref().expect("diff open");
+                assert!(
+                    view.first_diff_scroll.is_none(),
+                    "{size:?} {theme:?}: applying consumes the reveal"
+                );
+                assert_whole_file_line_near_top(
+                    &runtime,
+                    "diff-whole-file-code-right-86",
+                    &viewport_key,
+                    &format!("{size:?} {theme:?} unified whole file"),
+                );
+                let viewport = keyed_rect(&runtime, &viewport_key);
+                let line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+                assert!(
+                    line_one[1] < viewport[1] - 10.0,
+                    "{size:?} {theme:?}: the first diff scrolled past the file top: {line_one:?} vs {viewport:?}"
+                );
+
+                wheel_whole_file_to_top(
+                    &mut runtime,
+                    &viewport_key,
+                    "diff-whole-file-code-right-1",
+                );
+                let manual = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+                for _ in 0..2 {
+                    poll_whole_file_scroll(&mut runtime);
+                }
+                let still = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+                assert!(
+                    (still[1] - manual[1]).abs() < 1.5,
+                    "{size:?} {theme:?}: a consumed reveal never re-jumps after manual scrolling: {manual:?} -> {still:?}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{size:?} {theme:?}: scrolling starts no work"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_file_first_diff_scrolls_for_endpoint_whole_file_default_open() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut state = State::init();
+            fixtures::diff_viewer(&mut state);
+            let pr = state.diff_view.as_ref().expect("fixture diff").pr.clone();
+            let iteration = state
+                .diff_view
+                .as_ref()
+                .expect("fixture diff")
+                .iteration
+                .clone()
+                .expect("fixture iteration");
+            let files = state
+                .diff_view
+                .as_ref()
+                .expect("fixture diff")
+                .files
+                .clone();
+            let path = "/src/Catalog.Api/Program.cs".to_string();
+            let diff = state
+                .diff_view
+                .as_ref()
+                .and_then(|view| view.file.clone())
+                .expect("fixture diff file");
+            let key = pr.key();
+            state.backend = None;
+            state.set_diff_default_content_mode(crate::state::DiffContentMode::File);
+            state.diff_prefetch_cache.insert(
+                key,
+                crate::state::CachedDiffPrefetch {
+                    pr: pr.clone(),
+                    fetched_at: std::time::Instant::now(),
+                    files: crate::diff::PrDiffFiles {
+                        iteration,
+                        files,
+                        iterations: Vec::new(),
+                    },
+                    prefetch_plan: vec![path.clone()],
+                    diffs: std::collections::HashMap::from([(path, diff)]),
+                },
+            );
+            state.diff_view = None;
+            state.pr_tab = crate::state::PrTab::Overview;
+            state.open_diff_view(&pr);
+            assert!(
+                state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.first_diff_scroll.is_some()),
+                "opening a Diff with the remembered default arms the reveal"
+            );
+            if let Some(view) = state.diff_view.as_mut() {
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::text(program_whole_file_text(
+                        false,
+                    ))),
+                );
+                view.file_content_loading = None;
+                view.file_content_queued = None;
+                view.file_content_error = None;
+            }
+            let mut runtime = render_state(state, size);
+            poll_whole_file_scroll(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.first_diff_scroll.is_none()),
+                "{size:?}: the default reveal applied once content existed"
+            );
+            assert_whole_file_line_near_top(
+                &runtime,
+                "diff-whole-file-code-right-86",
+                "diff-whole-file-scroll-src/Catalog.Api/Program.cs",
+                &format!("{size:?} default whole-file open"),
+            );
+            let viewport = keyed_rect(
+                &runtime,
+                "diff-whole-file-scroll-src/Catalog.Api/Program.cs",
+            );
+            let line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+            assert!(
+                line_one[1] < viewport[1] - 10.0,
+                "{size:?}: default open scrolled to the diff, not the file top"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_file_selection_side_switch_and_async_content_scroll_to_the_first_diff() {
+        let path = "src/Catalog.Api/Program.cs";
+        let viewport_key = format!("diff-whole-file-scroll-{path}");
+        let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
+        install_whole_file_program_texts(&mut runtime);
+
+        // Side switch: manually scroll to the top, then Base must reveal its first removal.
+        click(&mut runtime, "diff-content-file");
+        poll_whole_file_scroll(&mut runtime);
+        wheel_whole_file_to_top(&mut runtime, &viewport_key, "diff-whole-file-code-right-1");
+        click(&mut runtime, "diff-side-base");
+        assert_eq!(
+            runtime.state.diff_view.as_ref().unwrap().file_side,
+            crate::diff::FileSide::Base
+        );
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_some())
+        );
+        poll_whole_file_scroll(&mut runtime);
+        assert_whole_file_line_near_top(
+            &runtime,
+            "diff-whole-file-code-left-86",
+            &viewport_key,
+            "unified Base first removal",
+        );
+        let viewport = keyed_rect(&runtime, &viewport_key);
+        let base_line_one = keyed_rect(&runtime, "diff-whole-file-code-left-1");
+        assert!(
+            base_line_one[1] < viewport[1] - 10.0,
+            "switching Base lands on the first diff, not the top"
+        );
+
+        click(&mut runtime, "diff-side-source");
+        poll_whole_file_scroll(&mut runtime);
+        assert_whole_file_line_near_top(
+            &runtime,
+            "diff-whole-file-code-right-86",
+            &viewport_key,
+            "unified Source switch",
+        );
+
+        // Selecting another file while already in Whole file mode waits for its async read.
+        let second = "/src/Catalog.Api/LongSecond.cs";
+        let second_viewport = "diff-whole-file-scroll-src/Catalog.Api/LongSecond.cs";
+        runtime.update(|s, _| {
+            let Some(view) = &mut s.diff_view else {
+                return;
+            };
+            view.files.insert(
+                1,
+                crate::diff::PrChange {
+                    path: second.into(),
+                    change_type: "edit".into(),
+                    object_id: Some("long-second".into()),
+                    ..crate::diff::PrChange::default()
+                },
+            );
+            view.file_cache.insert(
+                second.into(),
+                Arc::new(scroll_test_diff(
+                    "src/Catalog.Api/LongSecond.cs",
+                    Some(100),
+                    None,
+                )),
+            );
+            s.select_diff_file(second.into());
+        });
+        runtime.update(|s, _| {
+            if let Some(view) = &mut s.diff_view {
+                assert!(
+                    view.first_diff_scroll.is_some(),
+                    "selecting a file in whole-file mode arms the reveal"
+                );
+                view.file_content_error = None;
+                view.file_content_loading = Some(crate::diff::FileSide::Source);
+                view.file_contents.remove(&crate::diff::FileSide::Source);
+            }
+        });
+        runtime.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_some()),
+            "the reveal stays pending while the whole-file read is in flight"
+        );
+        assert!(
+            runtime.find("diff-whole-file-loading").is_some(),
+            "the loading state renders without scrolling"
+        );
+        runtime.update(|s, _| {
+            let key = s.diff_view.as_ref().expect("diff open").key.clone();
+            let applied = s.apply(crate::state::Msg::DiffFileContent {
+                key,
+                path: "src/Catalog.Api/LongSecond.cs".into(),
+                side: crate::diff::FileSide::Source,
+                result: Ok(crate::diff::FileContent::text(long_changed_text(100, &[]))),
+            });
+            assert!(applied, "content reply is applied");
+        });
+        poll_whole_file_scroll(&mut runtime);
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none()),
+            "the delayed reveal applies once content arrives"
+        );
+        assert_whole_file_line_near_top(
+            &runtime,
+            "diff-whole-file-code-right-100",
+            second_viewport,
+            "async second file",
+        );
+        let viewport = keyed_rect(&runtime, second_viewport);
+        let line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+        assert!(
+            line_one[1] < viewport[1] - 10.0,
+            "the second file scrolled to its first diff"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn whole_file_first_diff_waits_for_cache_miss_content_before_scrolling() {
+        let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
+        runtime.state.backend = None;
+        runtime.update(|s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file_contents.remove(&crate::diff::FileSide::Source);
+                view.file_content_loading = None;
+                view.file_content_queued = None;
+                view.file_content_error = None;
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "diff-content-file");
+        runtime.update(|s, _| {
+            let view = s.diff_view.as_mut().expect("diff open");
+            assert!(view.first_diff_scroll.is_some());
+            view.file_content_error = None;
+            view.file_content_loading = Some(crate::diff::FileSide::Source);
+        });
+        runtime.update(|s, tx| {
+            let changed = s.poll(0.1, tx);
+            assert!(!changed, "waiting for content does not resolve the reveal");
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.find("diff-whole-file-loading").is_some(),
+            "cache miss shows loading before any scroll"
+        );
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_some()),
+            "the scroll waits for the whole-file reply"
+        );
+        runtime.update(|s, _| {
+            let key = s.diff_view.as_ref().expect("diff open").key.clone();
+            assert!(s.apply(crate::state::Msg::DiffFileContent {
+                key,
+                path: "src/Catalog.Api/Program.cs".into(),
+                side: crate::diff::FileSide::Source,
+                result: Ok(crate::diff::FileContent::text(program_whole_file_text(
+                    false
+                ))),
+            }));
+        });
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_some()),
+            "the reply still waits for poll to issue the scroll request"
+        );
+        poll_whole_file_scroll(&mut runtime);
+        assert_whole_file_line_near_top(
+            &runtime,
+            "diff-whole-file-code-right-86",
+            "diff-whole-file-scroll-src/Catalog.Api/Program.cs",
+            "content arrives",
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn whole_file_split_first_diff_scrolls_both_panes_wrapped_and_unwrapped() {
+        let path = "src/Catalog.Api/Program.cs";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for wrap in [true, false] {
+                let theme = if wrap {
+                    state::ThemeChoice::Dark
+                } else {
+                    state::ThemeChoice::Light
+                };
+                let mut runtime = render_sized_theme(fixtures::diff_viewer, size, theme);
+                install_whole_file_program_texts(&mut runtime);
+                runtime.update(|s, _| {
+                    if let Some(view) = &mut s.diff_view {
+                        view.diff_layout = crate::state::DiffLayout::SideBySide;
+                        view.wrap = Some(wrap);
+                    }
+                });
+                runtime.frame(1.0 / 60.0);
+                click(&mut runtime, "diff-content-file");
+                poll_whole_file_scroll(&mut runtime);
+                let view = runtime.state.diff_view.as_ref().expect("diff open");
+                assert!(view.whole_file_split(), "{size:?} wrap {wrap}");
+                assert!(view.first_diff_scroll.is_none());
+                assert!(
+                    runtime
+                        .find("diff-whole-file-split-source-changed-86")
+                        .is_some(),
+                    "{size:?} wrap {wrap}: first diff rows render"
+                );
+
+                if wrap {
+                    let viewport_key = format!("diff-whole-file-scroll-{path}");
+                    let base = assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-left-86",
+                        &viewport_key,
+                        &format!("{size:?} wrapped split Base"),
+                    );
+                    let source = assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-86",
+                        &viewport_key,
+                        &format!("{size:?} wrapped split Source"),
+                    );
+                    assert!(
+                        (base - source).abs() < 1.5,
+                        "{size:?}: wrapped split panes stay aligned: {base} vs {source}"
+                    );
+                    let viewport = keyed_rect(&runtime, &viewport_key);
+                    let line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+                    assert!(
+                        line_one[1] < viewport[1] - 10.0,
+                        "{size:?}: wrapped split scrolled to the first diff"
+                    );
+                } else {
+                    let base_viewport_key = format!("diff-whole-file-pane-scroll-{path}-base");
+                    let source_viewport_key = format!("diff-whole-file-pane-scroll-{path}-source");
+                    let base = assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-left-86",
+                        &base_viewport_key,
+                        &format!("{size:?} unwrapped split Base"),
+                    );
+                    let source = assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-86",
+                        &source_viewport_key,
+                        &format!("{size:?} unwrapped split Source"),
+                    );
+                    let base_top = keyed_rect(&runtime, &base_viewport_key)[1];
+                    let source_top = keyed_rect(&runtime, &source_viewport_key)[1];
+                    assert!(
+                        ((base_top + base) - (source_top + source)).abs() < 1.5,
+                        "{size:?}: unwrapped split panes land on the same row: base {} vs source {}",
+                        base_top + base,
+                        source_top + source
+                    );
+                    let base_line_one = keyed_rect(&runtime, "diff-whole-file-code-left-1");
+                    let source_line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+                    let base_top = keyed_rect(&runtime, &base_viewport_key)[1];
+                    let source_top = keyed_rect(&runtime, &source_viewport_key)[1];
+                    assert!(
+                        base_line_one[1] < base_top - 10.0
+                            && source_line_one[1] < source_top - 10.0,
+                        "{size:?}: both unwrapped panes scrolled to the first diff"
+                    );
+                }
+                for _ in 0..2 {
+                    poll_whole_file_scroll(&mut runtime);
+                }
+                assert_whole_file_line_near_top(
+                    &runtime,
+                    "diff-whole-file-code-right-86",
+                    &if wrap {
+                        format!("diff-whole-file-scroll-{path}")
+                    } else {
+                        format!("diff-whole-file-pane-scroll-{path}-source")
+                    },
+                    &format!("{size:?} wrap {wrap} stable"),
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn whole_file_first_diff_does_nothing_for_unchanged_empty_binary_or_truncated_files() {
+        let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
+        let original = runtime
+            .state
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.file.clone())
+            .expect("fixture diff");
+        runtime.state.backend = None;
+        runtime.update(|s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::text(program_whole_file_text(
+                        false,
+                    ))),
+                );
+                view.file_content_loading = None;
+                view.file_content_queued = None;
+                view.file_content_error = None;
+                view.file = Some(Arc::new(crate::diff::FileDiff {
+                    path: "src/Catalog.Api/Program.cs".into(),
+                    change_type: "edit".into(),
+                    old_line_count: 120,
+                    new_line_count: 120,
+                    lines: (1..=120)
+                        .map(|line| crate::diff::DiffLine {
+                            kind: crate::diff::DiffLineKind::Context,
+                            old_no: Some(line),
+                            new_no: Some(line),
+                            text: format!("// line {line}"),
+                            intraline: Vec::new(),
+                        })
+                        .collect(),
+                    ..crate::diff::FileDiff::default()
+                }));
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "diff-content-file");
+        poll_whole_file_scroll(&mut runtime);
+        let viewport_key = "diff-whole-file-scroll-src/Catalog.Api/Program.cs";
+        let viewport = keyed_rect(&runtime, viewport_key);
+        let line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+        assert!(
+            line_one[1] >= viewport[1] - 1.0 && line_one[1] <= viewport[1] + 32.0,
+            "an unchanged file stays at the top: {line_one:?} vs {viewport:?}"
+        );
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none())
+        );
+
+        click(&mut runtime, "diff-content-diff");
+        runtime.update(|s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file = Some(original.clone());
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::text("")),
+                );
+            }
+        });
+        click(&mut runtime, "diff-content-file");
+        poll_whole_file_scroll(&mut runtime);
+        assert!(runtime.find("diff-whole-file-empty").is_some());
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none())
+        );
+
+        click(&mut runtime, "diff-content-diff");
+        runtime.update(|s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::binary()),
+                );
+            }
+        });
+        click(&mut runtime, "diff-content-file");
+        poll_whole_file_scroll(&mut runtime);
+        assert!(runtime.find("diff-whole-file-binary").is_some());
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none())
+        );
+
+        click(&mut runtime, "diff-content-diff");
+        let mut truncated = (*original).clone();
+        truncated.truncated = true;
+        runtime.update(move |s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file = Some(Arc::new(truncated));
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::text(program_whole_file_text(
+                        false,
+                    ))),
+                );
+            }
+        });
+        click(&mut runtime, "diff-content-file");
+        poll_whole_file_scroll(&mut runtime);
+        let viewport = keyed_rect(&runtime, viewport_key);
+        let line_one = keyed_rect(&runtime, "diff-whole-file-code-right-1");
+        assert!(
+            line_one[1] >= viewport[1] - 1.0 && line_one[1] <= viewport[1] + 32.0,
+            "a truncated diff is not targeted from partial changes: {line_one:?} vs {viewport:?}"
+        );
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none())
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn whole_file_first_diff_does_not_override_find_or_explicit_line_selection() {
+        let long = long_changed_text(120, &[180, 190]);
+        let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
+        install_whole_file_program_texts(&mut runtime);
+        runtime.update(move |s, _| {
+            if let Some(view) = &mut s.diff_view {
+                view.file = Some(Arc::new(scroll_test_diff(
+                    "src/Catalog.Api/Program.cs",
+                    Some(120),
+                    None,
+                )));
+                view.file_contents.insert(
+                    crate::diff::FileSide::Source,
+                    Arc::new(crate::diff::FileContent::text(long)),
+                );
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "diff-content-file");
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_some())
+        );
+        press(&mut runtime, command_key('f'));
+        type_text(&mut runtime, "needle");
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("1 / 2")
+        );
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none()),
+            "opening find and typing cancels the pending first-diff reveal"
+        );
+        let viewport_key = "diff-whole-file-scroll-src/Catalog.Api/Program.cs";
+        let viewport = keyed_rect(&runtime, viewport_key);
+        let hit = keyed_prefix_elements(&runtime, "diff-find-hit-")
+            .first()
+            .expect("active find highlight")
+            .rect;
+        let hit_center = hit[1] + hit[3] * 0.5;
+        assert!(
+            hit_center >= viewport[1] && hit_center <= viewport[1] + viewport[3],
+            "find scrolls its active hit into view: hit {hit:?}, viewport {viewport:?}"
+        );
+        poll_whole_file_scroll(&mut runtime);
+        let viewport = keyed_rect(&runtime, viewport_key);
+        let changed = keyed_rect(&runtime, "diff-whole-file-code-right-120");
+        assert!(
+            (changed[1] - viewport[1]).abs() > 80.0,
+            "the old pending reveal cannot pull the view back to line 120: {changed:?} vs {viewport:?}"
+        );
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("2 / 2"),
+            "find navigation still steps after the cancelled reveal"
+        );
+        let viewport = keyed_rect(&runtime, viewport_key);
+        let hit = keyed_prefix_elements(&runtime, "diff-find-hit-")
+            .first()
+            .expect("second active find highlight")
+            .rect;
+        let hit_center = hit[1] + hit[3] * 0.5;
+        assert!(
+            hit_center >= viewport[1] && hit_center <= viewport[1] + viewport[3],
+            "the next find hit is visible: hit {hit:?}, viewport {viewport:?}"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+
+        // An explicit gutter line selection opens the composer and wins over the pending reveal.
+        let mut composer = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
+        install_whole_file_program_texts(&mut composer);
+        click(&mut composer, "diff-content-file");
+        assert!(
+            composer
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_some())
+        );
+        click(&mut composer, "diff-whole-file-line-right-3");
+        assert_eq!(
+            diff_composer_target(&composer),
+            Some(crate::comments::ThreadTarget::Line {
+                path: "src/Catalog.Api/Program.cs".into(),
+                side: crate::comments::CommentSide::Right,
+                line: 3,
+                end_line: 3,
+            })
+        );
+        assert!(composer.find("diff-comment-input").is_some());
+        assert!(
+            composer
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none()),
+            "comment focus cancels the pending first-diff reveal"
+        );
+        poll_whole_file_scroll(&mut composer);
+        let viewport = keyed_rect(
+            &composer,
+            "diff-whole-file-scroll-src/Catalog.Api/Program.cs",
+        );
+        let line_one = keyed_rect(&composer, "diff-whole-file-code-right-1");
+        assert!(
+            line_one[1] >= viewport[1] - 1.0 && line_one[1] <= viewport[1] + 40.0,
+            "the composer keeps the reader at the selected line: {line_one:?} vs {viewport:?}"
+        );
+        assert_eq!(
+            diff_composer_target(&composer),
+            Some(crate::comments::ThreadTarget::Line {
+                path: "src/Catalog.Api/Program.cs".into(),
+                side: crate::comments::CommentSide::Right,
+                line: 3,
+                end_line: 3,
+            }),
+            "the comment target survives polling"
+        );
+        assert!(composer.find("diff-comment-input").is_some());
+        assert!(composer.state.shared.drain().is_empty());
+    }
+
     #[test]
     fn diff_viewer_whole_file_split_shows_both_sides_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {

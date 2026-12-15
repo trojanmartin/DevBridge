@@ -2985,6 +2985,39 @@ pub struct SplitPaneScroll {
     pub applied: u64,
 }
 
+/// A one-shot pending scroll to the first diff in Whole-file mode. It is armed by the explicit
+/// mode/file/side actions and applied by `poll` only after the visible whole-file side(s) and the
+/// selected file's diff have loaded. `path` keeps a late request from landing on another file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstDiffScroll {
+    pub path: String,
+}
+
+/// How far below the viewport top a first-diff line/row lands, leaving a little context above it.
+const FIRST_DIFF_SCROLL_MARGIN: f32 = 24.0;
+
+/// The resolved action for a pending Whole-file first-diff reveal.
+enum FirstDiffTarget {
+    /// The visible content or file diff is still loading; keep the request for a later poll.
+    Wait,
+    /// Nothing to reveal, or the content is empty/binary/oversized/unchanged; consume it.
+    Drop,
+    Unified {
+        side: FileSide,
+        line: u32,
+    },
+    SplitWrapped {
+        row: usize,
+    },
+    SplitUnwrapped {
+        row: usize,
+    },
+}
+
+fn whole_file_preview_lines(text: &str) -> u32 {
+    u32::try_from(text.lines().count().min(crate::explorer::MAX_PREVIEW_LINES)).unwrap_or(u32::MAX)
+}
+
 /// The four transient toolbar menus in the diff workspace. Opening one closes the others so at
 /// most one modal popover is mounted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3136,6 +3169,10 @@ pub struct DiffView {
     pub wrap: Option<bool>,
     /// Shared vertical offset for the two unwrapped split panes. Live scroll state only.
     pub split_scroll: Rc<Cell<SplitPaneScroll>>,
+    /// Pending one-shot scroll to the first changed line when Whole-file content becomes ready.
+    /// Cleared when applied, superseded, cancelled by find/selection/composer focus, or invalidated
+    /// by a file/mode/reset change.
+    pub first_diff_scroll: Option<FirstDiffScroll>,
     /// Bumped whenever the file list or folder expansion changes.
     pub(crate) tree_revision: u64,
     pub(crate) tree_builds: std::cell::Cell<u64>,
@@ -3256,11 +3293,43 @@ impl DiffView {
         self.file_content_error = None;
         self.file_side = side;
         self.selected_line_range = None;
+        self.first_diff_scroll = None;
         self.reveal_path(&path);
         self.selected = Some(path);
         self.file = Some(diff);
         self.file_loading = false;
         self.file_error = None;
+        self.arm_first_diff_scroll();
+    }
+
+    /// Arm one one-shot scroll to the first diff for the selected file. Triggers are explicit
+    /// actions (entering Whole file, selecting a file in Whole file mode, switching side); the
+    /// request waits in `poll` until the diff and visible content exist. An active find query or
+    /// pane wins over the reveal.
+    pub fn arm_first_diff_scroll(&mut self) {
+        self.first_diff_scroll = None;
+        if self.content_mode != DiffContentMode::File {
+            return;
+        }
+        if self.find.open && self.find.has_query() {
+            return;
+        }
+        let Some(change) = self.selected_change() else {
+            return;
+        };
+        if change.is_folder || crate::diff::is_image_path(&change.path) {
+            return;
+        }
+        self.first_diff_scroll = Some(FirstDiffScroll {
+            path: change.display_path().to_string(),
+        });
+    }
+
+    /// Drop a pending first-diff scroll without consuming it. Find navigation, code/line
+    /// selection, comment composers and mode/file resets call this so an old reveal can never
+    /// override the reader's explicit action.
+    pub fn cancel_first_diff_scroll(&mut self) {
+        self.first_diff_scroll = None;
     }
 
     pub fn content(&self) -> Option<&Arc<FileContent>> {
@@ -3351,6 +3420,7 @@ impl DiffView {
         self.image_loading = false;
         self.image_error = None;
         self.image_request = self.image_request.wrapping_add(1);
+        self.first_diff_scroll = None;
     }
 
     /// Matches for the content the viewer is currently showing. This is recomputed from the
@@ -11503,6 +11573,7 @@ impl State {
         if let Some(view) = self.diff_view.as_mut() {
             view.pending_jump = Some(DiffJump { path, line });
             view.content_mode = DiffContentMode::Diff;
+            view.cancel_first_diff_scroll();
         }
         self.apply_pending_diff_jump();
         true
@@ -11537,6 +11608,7 @@ impl State {
             && let Some(view) = self.diff_view.as_mut()
         {
             view.selected_line = Some(line);
+            view.cancel_first_diff_scroll();
         }
     }
 
@@ -12035,6 +12107,9 @@ impl State {
             view.files_open = false;
             view.reveal_path(&path);
             view.file_error = None;
+            if load_content {
+                view.arm_first_diff_scroll();
+            }
             if is_image {
                 view.file = None;
                 view.file_loading = false;
@@ -12435,6 +12510,11 @@ impl State {
         }
         view.split_scroll.set(SplitPaneScroll::default());
         view.sync_find();
+        if mode == DiffContentMode::File {
+            view.arm_first_diff_scroll();
+        } else {
+            view.cancel_first_diff_scroll();
+        }
         self.note_diff_defaults_hint();
         if mode == DiffContentMode::File {
             self.load_selected_diff_file_content();
@@ -12459,6 +12539,11 @@ impl State {
         view.file_side = side;
         view.selected_line_range = None;
         view.sync_find();
+        if view.content_mode == DiffContentMode::File && !view.whole_file_split() {
+            view.arm_first_diff_scroll();
+        } else {
+            view.cancel_first_diff_scroll();
+        }
         self.load_selected_diff_file_content();
     }
 
@@ -12480,6 +12565,7 @@ impl State {
         let key = view.key.clone();
         if let Some(view) = self.diff_view.as_mut() {
             view.selected_line_range = None;
+            view.cancel_first_diff_scroll();
         }
         if is_image {
             self.reload_diff_image();
@@ -12615,6 +12701,7 @@ impl State {
         let Some(view) = self.diff_view.as_mut() else {
             return;
         };
+        view.cancel_first_diff_scroll();
         view.file_contents.remove(&side);
         if view.file_content_loading == Some(side) {
             view.file_content_loading = None;
@@ -13131,6 +13218,7 @@ impl State {
             && view.selected_change().is_some()
         {
             view.selected_line = Some(DiffLineSelection { side, line });
+            view.cancel_first_diff_scroll();
         }
     }
 
@@ -13226,6 +13314,7 @@ impl State {
         let mut blocked = false;
         let mut accepted = false;
         if let Some(view) = self.diff_view.as_mut() {
+            view.cancel_first_diff_scroll();
             if let Some(composer) = view.composer.as_mut() {
                 if composer.posting {
                     return false;
@@ -13971,6 +14060,156 @@ impl State {
         mention.results.clear();
         mention.error = None;
         was_open
+    }
+
+    /// Apply a pending one-shot Whole-file first-diff reveal once its diff and visible content
+    /// exist. `poll` owns every scroll request: render never queues or changes a scroll, an
+    /// in-flight read keeps the request waiting, and terminal empty/binary/oversized/unchanged
+    /// states simply drop it. Applying consumes the request, so a later manual scroll or find
+    /// navigation can never be pulled back.
+    fn apply_pending_diff_first_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(view) = self.diff_view.as_ref() else {
+            return false;
+        };
+        let Some(request) = view.first_diff_scroll.as_ref() else {
+            return false;
+        };
+        let target = (|| -> FirstDiffTarget {
+            let Some(change) = view.selected_change() else {
+                return FirstDiffTarget::Drop;
+            };
+            if view.content_mode != DiffContentMode::File
+                || change.display_path() != request.path
+                || change.is_folder
+                || crate::diff::is_image_path(&change.path)
+            {
+                return FirstDiffTarget::Drop;
+            }
+            let Some(diff) = view.file.as_deref() else {
+                return if view.file_loading {
+                    FirstDiffTarget::Wait
+                } else {
+                    FirstDiffTarget::Drop
+                };
+            };
+            if diff.path != change.display_path() {
+                return FirstDiffTarget::Drop;
+            }
+            if view.whole_file_split() {
+                let mut texts = [None, None];
+                let mut loading = false;
+                for side in [FileSide::Base, FileSide::Source] {
+                    let slot = match side {
+                        FileSide::Base => 0,
+                        FileSide::Source => 1,
+                    };
+                    match view.content_for(side) {
+                        Some(content) => {
+                            if content.binary || content.too_large || content.missing {
+                                return FirstDiffTarget::Drop;
+                            }
+                            match content.text.as_deref() {
+                                Some("") => return FirstDiffTarget::Drop,
+                                Some(text) => texts[slot] = Some(text),
+                                None => return FirstDiffTarget::Drop,
+                            }
+                        }
+                        None if view.is_file_content_loading(side) => loading = true,
+                        None => return FirstDiffTarget::Drop,
+                    }
+                }
+                if loading {
+                    return FirstDiffTarget::Wait;
+                }
+                let (Some(base), Some(source)) = (texts[0], texts[1]) else {
+                    return FirstDiffTarget::Drop;
+                };
+                let Some(row) = crate::diff::first_changed_split_row(
+                    diff,
+                    whole_file_preview_lines(base),
+                    whole_file_preview_lines(source),
+                ) else {
+                    return FirstDiffTarget::Drop;
+                };
+                if view.wraps() {
+                    FirstDiffTarget::SplitWrapped { row }
+                } else {
+                    FirstDiffTarget::SplitUnwrapped { row }
+                }
+            } else {
+                let side = view.file_side;
+                if !change.side_available(side) {
+                    return FirstDiffTarget::Drop;
+                }
+                match view.content_for(side) {
+                    Some(content) => {
+                        if content.binary || content.too_large || content.missing {
+                            return FirstDiffTarget::Drop;
+                        }
+                        let Some(text) = content.text.as_deref() else {
+                            return FirstDiffTarget::Drop;
+                        };
+                        if text.is_empty() {
+                            return FirstDiffTarget::Drop;
+                        }
+                        let Some(line) = crate::diff::first_changed_line(diff, side) else {
+                            return FirstDiffTarget::Drop;
+                        };
+                        if line == 0 || line > whole_file_preview_lines(text) {
+                            return FirstDiffTarget::Drop;
+                        }
+                        FirstDiffTarget::Unified { side, line }
+                    }
+                    None if view.is_file_content_loading(side) => FirstDiffTarget::Wait,
+                    None => FirstDiffTarget::Drop,
+                }
+            }
+        })();
+        match target {
+            FirstDiffTarget::Wait => false,
+            FirstDiffTarget::Drop => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    view.cancel_first_diff_scroll();
+                }
+                true
+            }
+            FirstDiffTarget::Unified { side, line } => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    view.cancel_first_diff_scroll();
+                }
+                let side_name = match side {
+                    FileSide::Source => "right",
+                    FileSide::Base => "left",
+                };
+                tx.scroll_key_to(
+                    format!("diff-whole-file-code-{side_name}-{line}"),
+                    FIRST_DIFF_SCROLL_MARGIN,
+                );
+                true
+            }
+            FirstDiffTarget::SplitWrapped { row } => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    view.cancel_first_diff_scroll();
+                }
+                tx.scroll_key_to(
+                    format!("diff-whole-file-split-row-{row}"),
+                    FIRST_DIFF_SCROLL_MARGIN,
+                );
+                true
+            }
+            FirstDiffTarget::SplitUnwrapped { row } => {
+                if let Some(view) = self.diff_view.as_mut() {
+                    view.cancel_first_diff_scroll();
+                }
+                for side in ["base", "source"] {
+                    tx.scroll_key_to(
+                        format!("diff-whole-file-split-unit-{row}-{side}"),
+                        FIRST_DIFF_SCROLL_MARGIN,
+                    );
+                }
+                true
+            }
+        }
     }
 
     /// Mirror a hand scroll from one unwrapped split pane onto the other so the paired rows and
@@ -22763,6 +23002,7 @@ impl State {
         {
             changed |= self.sync_diff_image_viewer();
         }
+        changed |= self.apply_pending_diff_first_scroll(tx);
 
         // The one-click update continues here, after the verified download was staged. Keeping the
         // install on `poll` means render never starts a process or quits the app.

@@ -526,6 +526,234 @@ impl FileDiff {
     }
 }
 
+/// The first changed line in whole-file coordinates for `side`.
+///
+/// Source uses the first added/new line; Base uses the first removed/old line. When the diff has
+/// only changes on the opposite side (a pure deletion in Source or a pure addition in Base), the
+/// nearest context line on the requested side at that change's location is used instead so the
+/// reader still lands on the diff area. Binary, oversized, truncated, empty, hunk-only and
+/// unchanged diffs return `None`: the caps make their line list an incomplete or non-text view.
+pub fn first_changed_line(diff: &FileDiff, side: FileSide) -> Option<u32> {
+    if diff.binary || diff.too_large || diff.truncated {
+        return None;
+    }
+    let target = diff.lines.iter().find_map(|line| match (side, line.kind) {
+        (FileSide::Source, DiffLineKind::Added) => line.new_no,
+        (FileSide::Base, DiffLineKind::Removed) => line.old_no,
+        _ => None,
+    });
+    if target.is_some() {
+        return target;
+    }
+    let first_opposite = diff.lines.iter().position(|line| {
+        matches!(
+            (side, line.kind),
+            (FileSide::Source, DiffLineKind::Removed) | (FileSide::Base, DiffLineKind::Added)
+        )
+    })?;
+    nearest_context_line(&diff.lines, first_opposite, side)
+}
+
+/// Map an opposite-side change at `at` to the nearest context line on `side`: first forward within
+/// the same hunk, then backward within it, and finally across the whole diff as a bounded fallback.
+fn nearest_context_line(lines: &[DiffLine], at: usize, side: FileSide) -> Option<u32> {
+    let number = |line: &DiffLine| match side {
+        FileSide::Source => line.new_no,
+        FileSide::Base => line.old_no,
+    };
+    let forward_in_hunk = lines
+        .get(at + 1..)?
+        .iter()
+        .take_while(|line| line.kind != DiffLineKind::Hunk)
+        .find(|line| line.kind == DiffLineKind::Context)
+        .and_then(number);
+    if forward_in_hunk.is_some() {
+        return forward_in_hunk;
+    }
+    let backward_in_hunk = lines
+        .get(..at)?
+        .iter()
+        .rev()
+        .take_while(|line| line.kind != DiffLineKind::Hunk)
+        .find(|line| line.kind == DiffLineKind::Context)
+        .and_then(number);
+    if backward_in_hunk.is_some() {
+        return backward_in_hunk;
+    }
+    lines[at + 1..]
+        .iter()
+        .filter(|line| line.kind == DiffLineKind::Context)
+        .find_map(number)
+        .or_else(|| {
+            lines[..at]
+                .iter()
+                .rev()
+                .filter(|line| line.kind == DiffLineKind::Context)
+                .find_map(number)
+        })
+}
+
+/// Turn a trusted diff's absolute line numbers into paired whole-file rows. Context rows advance
+/// both counters; unchanged regions between hunks are filled from the counters; a removed run is
+/// paired by index with the added run that follows, matching the existing split diff. Returns
+/// `None` when the diff does not describe the loaded text, so callers use line-number pairing.
+pub fn diff_aligned_whole_file_rows(
+    diff: &FileDiff,
+    left_total: u32,
+    right_total: u32,
+) -> Option<Vec<(Option<u32>, Option<u32>)>> {
+    if left_total == 0 || right_total == 0 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let (mut old, mut new) = (1u32, 1u32);
+    let mut index = 0usize;
+    while index < diff.lines.len() {
+        if old > left_total && new > right_total {
+            break;
+        }
+        match diff.lines[index].kind {
+            DiffLineKind::Hunk => index += 1,
+            DiffLineKind::Context => {
+                let line = &diff.lines[index];
+                let (o, n) = (line.old_no?, line.new_no?);
+                if o < old || n < new {
+                    return None;
+                }
+                while old < o || new < n {
+                    if old > left_total && new > right_total {
+                        return Some(rows);
+                    }
+                    let left = (old < o && old <= left_total).then_some(old);
+                    let right = (new < n && new <= right_total).then_some(new);
+                    if left.is_some() || right.is_some() {
+                        rows.push((left, right));
+                    }
+                    if old < o {
+                        old += 1;
+                    }
+                    if new < n {
+                        new += 1;
+                    }
+                }
+                if old > left_total && new > right_total {
+                    break;
+                }
+                let left = (o <= left_total).then_some(o);
+                let right = (n <= right_total).then_some(n);
+                if left.is_some() || right.is_some() {
+                    rows.push((left, right));
+                }
+                old = o + 1;
+                new = n + 1;
+                index += 1;
+            }
+            DiffLineKind::Removed | DiffLineKind::Added => {
+                let mut removed = Vec::new();
+                while index < diff.lines.len() && diff.lines[index].kind == DiffLineKind::Removed {
+                    let number = diff.lines[index].old_no?;
+                    removed.push(number);
+                    index += 1;
+                }
+                let mut added = Vec::new();
+                while index < diff.lines.len() && diff.lines[index].kind == DiffLineKind::Added {
+                    let number = diff.lines[index].new_no?;
+                    added.push(number);
+                    index += 1;
+                }
+                if removed.is_empty() && added.is_empty() {
+                    return None;
+                }
+                let first_old = removed.first().copied().unwrap_or(old);
+                let first_new = added.first().copied().unwrap_or(new);
+                if first_old < old || first_new < new {
+                    return None;
+                }
+                for (offset, number) in removed.iter().enumerate() {
+                    if *number != first_old.wrapping_add(offset as u32) {
+                        return None;
+                    }
+                }
+                for (offset, number) in added.iter().enumerate() {
+                    if *number != first_new.wrapping_add(offset as u32) {
+                        return None;
+                    }
+                }
+                while old < first_old || new < first_new {
+                    if old > left_total && new > right_total {
+                        return Some(rows);
+                    }
+                    let left = (old < first_old && old <= left_total).then_some(old);
+                    let right = (new < first_new && new <= right_total).then_some(new);
+                    if left.is_some() || right.is_some() {
+                        rows.push((left, right));
+                    }
+                    if old < first_old {
+                        old += 1;
+                    }
+                    if new < first_new {
+                        new += 1;
+                    }
+                }
+                let pairs = removed.len().max(added.len());
+                for pair in 0..pairs {
+                    let left = removed
+                        .get(pair)
+                        .copied()
+                        .filter(|number| *number <= left_total);
+                    let right = added
+                        .get(pair)
+                        .copied()
+                        .filter(|number| *number <= right_total);
+                    if left.is_some() || right.is_some() {
+                        rows.push((left, right));
+                    }
+                }
+                old = removed.last().map_or(old, |number| number + 1);
+                new = added.last().map_or(new, |number| number + 1);
+            }
+        }
+    }
+    while old <= left_total || new <= right_total {
+        rows.push((
+            (old <= left_total).then_some(old),
+            (new <= right_total).then_some(new),
+        ));
+        old += 1;
+        new += 1;
+    }
+    if rows.is_empty() { None } else { Some(rows) }
+}
+
+/// The paired row index of the first change for diff-aligned split whole-file views. Uses the
+/// same row pairing as rendering so both panes land together; `None` for an untrusted diff, no
+/// changes or a first change outside the rendered line caps.
+pub fn first_changed_split_row(
+    diff: &FileDiff,
+    left_total: u32,
+    right_total: u32,
+) -> Option<usize> {
+    if diff.binary || diff.too_large || diff.truncated {
+        return None;
+    }
+    let rows = diff_aligned_whole_file_rows(diff, left_total, right_total)?;
+    let first_removed = diff.lines.iter().find_map(|line| match line.kind {
+        DiffLineKind::Removed => line.old_no,
+        _ => None,
+    });
+    let first_added = diff.lines.iter().find_map(|line| match line.kind {
+        DiffLineKind::Added => line.new_no,
+        _ => None,
+    });
+    if first_removed.is_none() && first_added.is_none() {
+        return None;
+    }
+    rows.iter().position(|(left, right)| {
+        left.is_some_and(|line| Some(line) == first_removed)
+            || right.is_some_and(|line| Some(line) == first_added)
+    })
+}
+
 fn whitespace_equivalent(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
@@ -1863,6 +2091,174 @@ mod tests {
             ..PrChange::default()
         };
         assert!(!folder.split_available());
+    }
+
+    fn diff_row(kind: DiffLineKind, old_no: Option<u32>, new_no: Option<u32>) -> DiffLine {
+        DiffLine {
+            kind,
+            old_no,
+            new_no,
+            ..DiffLine::default()
+        }
+    }
+
+    fn first_diff_fixture(lines: Vec<DiffLine>) -> FileDiff {
+        let additions = lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .count();
+        let deletions = lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Removed)
+            .count();
+        FileDiff {
+            path: "src/app.rs".into(),
+            lines,
+            additions,
+            deletions,
+            old_line_count: 120,
+            new_line_count: 120,
+            ..FileDiff::default()
+        }
+    }
+
+    #[test]
+    fn first_changed_line_picks_each_sides_changed_line_and_maps_pure_changes() {
+        let mixed = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(84), Some(84)),
+            diff_row(DiffLineKind::Removed, Some(85), None),
+            diff_row(DiffLineKind::Added, None, Some(84)),
+            diff_row(DiffLineKind::Context, Some(86), Some(85)),
+        ]);
+        assert_eq!(first_changed_line(&mixed, FileSide::Source), Some(84));
+        assert_eq!(first_changed_line(&mixed, FileSide::Base), Some(85));
+
+        let pure_deletion = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(84), Some(84)),
+            diff_row(DiffLineKind::Removed, Some(85), None),
+            diff_row(DiffLineKind::Removed, Some(86), None),
+            diff_row(DiffLineKind::Context, Some(87), Some(85)),
+        ]);
+        assert_eq!(first_changed_line(&pure_deletion, FileSide::Base), Some(85));
+        assert_eq!(
+            first_changed_line(&pure_deletion, FileSide::Source),
+            Some(85),
+            "a pure deletion in Source maps to the next source context line at that location"
+        );
+
+        let pure_addition = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(84), Some(84)),
+            diff_row(DiffLineKind::Added, None, Some(85)),
+            diff_row(DiffLineKind::Added, None, Some(86)),
+            diff_row(DiffLineKind::Context, Some(85), Some(87)),
+        ]);
+        assert_eq!(
+            first_changed_line(&pure_addition, FileSide::Source),
+            Some(85)
+        );
+        assert_eq!(
+            first_changed_line(&pure_addition, FileSide::Base),
+            Some(85),
+            "a pure addition in Base maps to the next base context line at that location"
+        );
+
+        let deletion_at_end = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(84), Some(84)),
+            diff_row(DiffLineKind::Removed, Some(85), None),
+        ]);
+        assert_eq!(
+            first_changed_line(&deletion_at_end, FileSide::Source),
+            Some(84),
+            "with no following context, the previous source line is the nearest position"
+        );
+    }
+
+    #[test]
+    fn first_changed_line_is_safe_for_untrusted_and_empty_diffs() {
+        let context_only = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(1), Some(1)),
+        ]);
+        assert_eq!(first_changed_line(&context_only, FileSide::Source), None);
+        assert_eq!(first_changed_line(&context_only, FileSide::Base), None);
+
+        let hunk_only = first_diff_fixture(vec![diff_row(DiffLineKind::Hunk, None, None)]);
+        assert_eq!(first_changed_line(&hunk_only, FileSide::Source), None);
+
+        let empty = FileDiff::default();
+        assert_eq!(first_changed_line(&empty, FileSide::Source), None);
+        assert_eq!(first_changed_line(&empty, FileSide::Base), None);
+
+        let line = diff_row(DiffLineKind::Added, None, Some(42));
+        for flag in ["binary", "too_large", "truncated"] {
+            let mut diff = first_diff_fixture(vec![line.clone()]);
+            match flag {
+                "binary" => diff.binary = true,
+                "too_large" => diff.too_large = true,
+                _ => diff.truncated = true,
+            }
+            assert_eq!(
+                first_changed_line(&diff, FileSide::Source),
+                None,
+                "{flag} diffs have no trustworthy target"
+            );
+            assert_eq!(
+                first_changed_split_row(&diff, 120, 120),
+                None,
+                "{flag} split diff has no target row"
+            );
+        }
+
+        let missing_number = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Removed, None, None),
+            diff_row(DiffLineKind::Added, None, None),
+        ]);
+        assert_eq!(first_changed_line(&missing_number, FileSide::Source), None);
+        assert_eq!(first_changed_line(&missing_number, FileSide::Base), None);
+        assert_eq!(first_changed_split_row(&missing_number, 120, 120), None);
+    }
+
+    #[test]
+    fn first_changed_split_row_uses_diff_alignment_and_respects_the_preview_cap() {
+        let replacement = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(1), Some(1)),
+            diff_row(DiffLineKind::Context, Some(2), Some(2)),
+            diff_row(DiffLineKind::Removed, Some(3), None),
+            diff_row(DiffLineKind::Removed, Some(4), None),
+            diff_row(DiffLineKind::Added, None, Some(3)),
+            diff_row(DiffLineKind::Added, None, Some(4)),
+            diff_row(DiffLineKind::Added, None, Some(5)),
+            diff_row(DiffLineKind::Context, Some(5), Some(6)),
+        ]);
+        assert_eq!(first_changed_split_row(&replacement, 120, 120), Some(2));
+        assert_eq!(
+            first_changed_split_row(&replacement, 2, 120),
+            Some(2),
+            "a Source-only row still anchors when the Base preview ends first"
+        );
+        assert_eq!(
+            first_changed_split_row(&replacement, 2, 2),
+            None,
+            "a first change beyond both rendered previews is not targeted"
+        );
+
+        let pure_deletion = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(1), Some(1)),
+            diff_row(DiffLineKind::Removed, Some(2), None),
+            diff_row(DiffLineKind::Context, Some(3), Some(2)),
+        ]);
+        assert_eq!(first_changed_split_row(&pure_deletion, 3, 2), Some(1));
+        assert_eq!(
+            first_changed_split_row(&pure_deletion, 1, 2),
+            None,
+            "a deleted Base line past the preview cap is not targeted"
+        );
     }
 
     #[test]

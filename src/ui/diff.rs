@@ -3543,8 +3543,8 @@ fn whole_file_split_rows(
 ) -> Vec<(Option<u32>, Option<u32>)> {
     let left_total = whole_file_preview_lines(left);
     let right_total = whole_file_preview_lines(right);
-    if let Some(rows) =
-        diff.and_then(|diff| diff_aligned_whole_file_rows(diff, left_total, right_total))
+    if let Some(rows) = diff
+        .and_then(|diff| crate::diff::diff_aligned_whole_file_rows(diff, left_total, right_total))
     {
         return rows;
     }
@@ -3560,138 +3560,6 @@ fn whole_file_split_rows(
 
 fn whole_file_preview_lines(text: &str) -> u32 {
     u32::try_from(text.lines().count().min(MAX_PREVIEW_LINES)).unwrap_or(u32::MAX)
-}
-
-/// Turn a trusted diff's absolute line numbers into paired whole-file rows. Context rows advance
-/// both counters; unchanged regions between hunks are filled from the counters; a removed run is
-/// paired by index with the added run that follows, matching the existing split diff. Returns
-/// `None` when the diff does not describe the loaded text, so callers use line-number pairing.
-fn diff_aligned_whole_file_rows(
-    diff: &FileDiff,
-    left_total: u32,
-    right_total: u32,
-) -> Option<Vec<(Option<u32>, Option<u32>)>> {
-    if left_total == 0 || right_total == 0 {
-        return None;
-    }
-    let mut rows = Vec::new();
-    let (mut old, mut new) = (1u32, 1u32);
-    let mut index = 0usize;
-    while index < diff.lines.len() {
-        if old > left_total && new > right_total {
-            break;
-        }
-        match diff.lines[index].kind {
-            DiffLineKind::Hunk => index += 1,
-            DiffLineKind::Context => {
-                let line = &diff.lines[index];
-                let (o, n) = (line.old_no?, line.new_no?);
-                if o < old || n < new {
-                    return None;
-                }
-                while old < o || new < n {
-                    if old > left_total && new > right_total {
-                        return Some(rows);
-                    }
-                    let left = (old < o && old <= left_total).then_some(old);
-                    let right = (new < n && new <= right_total).then_some(new);
-                    if left.is_some() || right.is_some() {
-                        rows.push((left, right));
-                    }
-                    if old < o {
-                        old += 1;
-                    }
-                    if new < n {
-                        new += 1;
-                    }
-                }
-                if old > left_total && new > right_total {
-                    break;
-                }
-                let left = (o <= left_total).then_some(o);
-                let right = (n <= right_total).then_some(n);
-                if left.is_some() || right.is_some() {
-                    rows.push((left, right));
-                }
-                old = o + 1;
-                new = n + 1;
-                index += 1;
-            }
-            DiffLineKind::Removed | DiffLineKind::Added => {
-                let mut removed = Vec::new();
-                while index < diff.lines.len() && diff.lines[index].kind == DiffLineKind::Removed {
-                    let number = diff.lines[index].old_no?;
-                    removed.push(number);
-                    index += 1;
-                }
-                let mut added = Vec::new();
-                while index < diff.lines.len() && diff.lines[index].kind == DiffLineKind::Added {
-                    let number = diff.lines[index].new_no?;
-                    added.push(number);
-                    index += 1;
-                }
-                if removed.is_empty() && added.is_empty() {
-                    return None;
-                }
-                let first_old = removed.first().copied().unwrap_or(old);
-                let first_new = added.first().copied().unwrap_or(new);
-                if first_old < old || first_new < new {
-                    return None;
-                }
-                for (offset, number) in removed.iter().enumerate() {
-                    if *number != first_old.wrapping_add(offset as u32) {
-                        return None;
-                    }
-                }
-                for (offset, number) in added.iter().enumerate() {
-                    if *number != first_new.wrapping_add(offset as u32) {
-                        return None;
-                    }
-                }
-                while old < first_old || new < first_new {
-                    if old > left_total && new > right_total {
-                        return Some(rows);
-                    }
-                    let left = (old < first_old && old <= left_total).then_some(old);
-                    let right = (new < first_new && new <= right_total).then_some(new);
-                    if left.is_some() || right.is_some() {
-                        rows.push((left, right));
-                    }
-                    if old < first_old {
-                        old += 1;
-                    }
-                    if new < first_new {
-                        new += 1;
-                    }
-                }
-                let pairs = removed.len().max(added.len());
-                for pair in 0..pairs {
-                    let left = removed
-                        .get(pair)
-                        .copied()
-                        .filter(|number| *number <= left_total);
-                    let right = added
-                        .get(pair)
-                        .copied()
-                        .filter(|number| *number <= right_total);
-                    if left.is_some() || right.is_some() {
-                        rows.push((left, right));
-                    }
-                }
-                old = removed.last().map_or(old, |number| number + 1);
-                new = added.last().map_or(new, |number| number + 1);
-            }
-        }
-    }
-    while old <= left_total || new <= right_total {
-        rows.push((
-            (old <= left_total).then_some(old),
-            (new <= right_total).then_some(new),
-        ));
-        old += 1;
-        new += 1;
-    }
-    if rows.is_empty() { None } else { Some(rows) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5739,6 +5607,8 @@ pub(super) fn note_diff_selection(s: &mut State, change: &rune::SelectionChange,
         view.selected_line_range = None;
         return;
     };
+    // An explicit code selection wins over any first-diff reveal still waiting for content.
+    view.cancel_first_diff_scroll();
     let mut sides = selection
         .texts()
         .iter()
