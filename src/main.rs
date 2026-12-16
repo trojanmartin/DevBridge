@@ -7115,6 +7115,608 @@ mod tests {
         assert!(!keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
     }
 
+    /// Deterministic whole-file text for find tests: normal context lines with case-mixed
+    /// `needle` lines at the requested 1-based numbers.
+    fn whole_file_find_text(
+        total: u32,
+        needles: &[u32],
+        side: &str,
+        changed: Option<u32>,
+    ) -> String {
+        (1..=total)
+            .map(|line| {
+                if needles.contains(&line) {
+                    let tag = if changed == Some(line) {
+                        side
+                    } else {
+                        "shared"
+                    };
+                    format!("needle {tag} line {line}")
+                } else {
+                    format!("context line {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn whole_file_find_diff(path: &str, base: &str, source: &str) -> crate::diff::FileDiff {
+        let change = crate::diff::PrChange {
+            path: path.into(),
+            change_type: "edit".into(),
+            ..crate::diff::PrChange::default()
+        };
+        crate::diff::build_file_diff(
+            &change,
+            crate::diff::FileContent::text(base),
+            crate::diff::FileContent::text(source),
+        )
+    }
+
+    fn whole_file_search_state(
+        layout: crate::state::DiffLayout,
+        wrap: bool,
+        size: (f32, f32),
+        theme: crate::state::ThemeChoice,
+    ) -> (State, (f32, f32)) {
+        let path = "/src/Catalog.Api/Program.cs";
+        let base = whole_file_find_text(60, &[45, 55], "base", Some(45));
+        let source = whole_file_find_text(60, &[45, 55], "source", Some(45));
+        let diff = whole_file_find_diff(path, &base, &source);
+        let mut state = State::init();
+        state.theme = theme;
+        state.backend = None;
+        fixtures::diff_viewer(&mut state);
+        let view = state.diff_view.as_mut().expect("diff view");
+        view.diff_layout = layout;
+        view.wrap = Some(wrap);
+        let file = Arc::new(diff);
+        view.file = Some(file.clone());
+        view.file_cache.insert(path.into(), file);
+        view.file_contents.clear();
+        view.file_contents.insert(
+            crate::diff::FileSide::Base,
+            Arc::new(crate::diff::FileContent::text(base)),
+        );
+        view.file_contents.insert(
+            crate::diff::FileSide::Source,
+            Arc::new(crate::diff::FileContent::text(source)),
+        );
+        view.file_content_loading = None;
+        view.file_content_queued = None;
+        view.file_content_error = None;
+        (state, size)
+    }
+
+    /// Assert the single keyed active find highlight is painted and its centre sits inside the
+    /// viewport that owns its rendered line. Split unwrapped picks the pane for the active part.
+    fn assert_active_whole_file_find_visible(runtime: &Runtime<State>, path: &str, context: &str) {
+        let view = runtime.state.diff_view.as_ref().expect("diff view");
+        let active = view
+            .find
+            .active
+            .unwrap_or_else(|| panic!("{context}: active match"));
+        let key = format!(
+            "diff-find-hit-{}-{}-{}",
+            active.part, active.line, active.start
+        );
+        let highlights = keyed_prefix_elements(runtime, "diff-find-hit-");
+        assert_eq!(
+            highlights.len(),
+            1,
+            "{context}: exactly one keyed highlight"
+        );
+        let hit = &highlights[0];
+        assert_eq!(
+            hit.key.as_deref(),
+            Some(key.as_str()),
+            "{context}: active key"
+        );
+        let viewport_key = if view.whole_file_uses_split_panes() {
+            let side = if active.part == 0 { "base" } else { "source" };
+            format!("diff-whole-file-pane-scroll-{path}-{side}")
+        } else {
+            view.find_scroll_scope()
+        };
+        let viewport = keyed_rect(runtime, &viewport_key);
+        let center = hit.rect[1] + hit.rect[3] * 0.5;
+        assert!(
+            center >= viewport[1] - 0.5 && center <= viewport[1] + viewport[3] + 0.5,
+            "{context}: active match should be visible in {viewport_key}: hit {:?}, viewport {viewport:?}",
+            hit.rect
+        );
+    }
+
+    #[test]
+    fn whole_file_find_scrolls_and_steps_in_every_layout_wrap_size_and_theme() {
+        let path = "src/Catalog.Api/Program.cs";
+        for layout in [
+            crate::state::DiffLayout::Unified,
+            crate::state::DiffLayout::SideBySide,
+        ] {
+            for wrap in [true, false] {
+                for (size, theme) in [
+                    ((1360.0, 860.0), crate::state::ThemeChoice::Dark),
+                    ((1360.0, 860.0), crate::state::ThemeChoice::Light),
+                    ((1040.0, 680.0), crate::state::ThemeChoice::Dark),
+                    ((1040.0, 680.0), crate::state::ThemeChoice::Light),
+                ] {
+                    let context = format!("{layout:?} wrap={wrap} size={size:?} theme={theme:?}");
+                    let (state, size) = whole_file_search_state(layout, wrap, size, theme);
+                    let mut runtime = render_state(state, size);
+                    click(&mut runtime, "diff-content-file");
+                    assert!(
+                        runtime.find("diff-whole-file-text").is_some()
+                            || runtime.find("diff-whole-file-split-lines").is_some(),
+                        "{context}"
+                    );
+                    let split = runtime
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .expect("diff view")
+                        .whole_file_split();
+                    let total = if split { 4 } else { 2 };
+
+                    press(&mut runtime, command_key('f'));
+                    assert!(runtime.find("diff-find-input").is_some(), "{context}");
+                    assert_eq!(
+                        element_text(&runtime, "diff-find-count").as_deref(),
+                        Some(""),
+                        "{context}: empty query shows no count"
+                    );
+                    // Case-insensitive query over the mixed-case source text.
+                    type_text(&mut runtime, "NeEdLe");
+                    settle(&mut runtime);
+                    assert_eq!(
+                        element_text(&runtime, "diff-find-count"),
+                        Some(format!("1 / {total}")),
+                        "{context}"
+                    );
+                    assert!(!keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
+                    if !wrap && split {
+                        poll_whole_file_scroll(&mut runtime);
+                        settle(&mut runtime);
+                    }
+                    assert_active_whole_file_find_visible(&runtime, path, &context);
+                    if !wrap && split {
+                        let base = keyed_rect(&runtime, "diff-whole-file-code-left-45");
+                        let source = keyed_rect(&runtime, "diff-whole-file-code-right-45");
+                        assert!(
+                            (base[1] - source[1]).abs() < 1.5,
+                            "{context}: mirrored split panes stay level: {base:?} vs {source:?}"
+                        );
+                    }
+
+                    press(&mut runtime, plain_key(rune::Key::Enter));
+                    settle(&mut runtime);
+                    assert_eq!(
+                        element_text(&runtime, "diff-find-count"),
+                        Some(format!("2 / {total}")),
+                        "{context}: Enter advances"
+                    );
+                    if !wrap && split {
+                        poll_whole_file_scroll(&mut runtime);
+                        settle(&mut runtime);
+                    }
+                    assert_active_whole_file_find_visible(&runtime, path, &context);
+
+                    press(
+                        &mut runtime,
+                        rune::KeyEvent {
+                            key: rune::Key::Enter,
+                            mods: rune::Mods {
+                                shift: true,
+                                ..rune::Mods::default()
+                            },
+                        },
+                    );
+                    settle(&mut runtime);
+                    assert_eq!(
+                        element_text(&runtime, "diff-find-count"),
+                        Some(format!("1 / {total}")),
+                        "{context}: Shift+Enter returns"
+                    );
+                    if !wrap && split {
+                        poll_whole_file_scroll(&mut runtime);
+                        settle(&mut runtime);
+                    }
+                    assert_active_whole_file_find_visible(&runtime, path, &context);
+
+                    press(&mut runtime, plain_key(rune::Key::Escape));
+                    assert!(runtime.find("diff-find-input").is_none(), "{context}");
+                    assert!(
+                        keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty(),
+                        "{context}: closing clears highlights"
+                    );
+                    assert!(
+                        runtime.find("diff-whole-file-text").is_some()
+                            || runtime.find("diff-whole-file-split-lines").is_some(),
+                        "{context}"
+                    );
+
+                    press(&mut runtime, command_key('f'));
+                    assert_eq!(
+                        runtime
+                            .state
+                            .diff_view
+                            .as_ref()
+                            .expect("diff view")
+                            .find
+                            .query
+                            .text,
+                        "NeEdLe",
+                        "{context}: closing keeps the query for reopening"
+                    );
+                    assert_eq!(
+                        element_text(&runtime, "diff-find-count"),
+                        Some(format!("1 / {total}")),
+                        "{context}: reopening picks a match"
+                    );
+                    assert_active_whole_file_find_visible(&runtime, path, &context);
+                    press(&mut runtime, plain_key(rune::Key::Escape));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_file_find_handles_no_match_clearing_buttons_and_close() {
+        let (state, size) = whole_file_search_state(
+            crate::state::DiffLayout::Unified,
+            true,
+            (1040.0, 680.0),
+            crate::state::ThemeChoice::Light,
+        );
+        let mut runtime = render_state(state, size);
+        click(&mut runtime, "diff-content-file");
+        press(&mut runtime, command_key('f'));
+        type_text(&mut runtime, "absent");
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("No matches")
+        );
+        assert!(keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
+        assert!(disabled(&runtime, "diff-find-prev"));
+        assert!(disabled(&runtime, "diff-find-next"));
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("No matches")
+        );
+
+        for _ in 0.."absent".len() {
+            press(&mut runtime, plain_key(rune::Key::Backspace));
+        }
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("")
+        );
+        assert!(keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
+
+        type_text(&mut runtime, "needle");
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("1 / 2")
+        );
+        click(&mut runtime, "diff-find-next");
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("2 / 2")
+        );
+        click(&mut runtime, "diff-find-prev");
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("1 / 2")
+        );
+        assert_active_whole_file_find_visible(
+            &runtime,
+            "src/Catalog.Api/Program.cs",
+            "unified buttons",
+        );
+
+        // Switching the unified side recomputes matches and reveals the active Base match too.
+        click(&mut runtime, "diff-side-base");
+        poll_whole_file_scroll(&mut runtime);
+        settle(&mut runtime);
+        assert_eq!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .expect("diff view")
+                .file_side,
+            crate::diff::FileSide::Base
+        );
+        assert!(
+            element_text(&runtime, "diff-find-count")
+                .as_deref()
+                .is_some_and(|count| count.contains(" / ")),
+            "Base side still has whole-file find matches"
+        );
+        assert_active_whole_file_find_visible(
+            &runtime,
+            "src/Catalog.Api/Program.cs",
+            "unified Base side",
+        );
+
+        click(&mut runtime, "diff-find-close");
+        assert!(runtime.find("diff-find-input").is_none());
+        assert!(keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
+        press(&mut runtime, command_key('f'));
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("1 / 2"),
+            "the close button also retains the query"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.find("diff-whole-file-text").is_some());
+    }
+
+    #[test]
+    fn whole_file_find_reveals_matches_when_async_content_arrives() {
+        let path = "src/Catalog.Api/Program.cs";
+        for (layout, wrap, size, theme) in [
+            (
+                crate::state::DiffLayout::Unified,
+                true,
+                (1360.0, 860.0),
+                crate::state::ThemeChoice::Dark,
+            ),
+            (
+                crate::state::DiffLayout::SideBySide,
+                false,
+                (1040.0, 680.0),
+                crate::state::ThemeChoice::Light,
+            ),
+        ] {
+            let context = format!("async {layout:?} wrap={wrap} {size:?} {theme:?}");
+            let base_text = whole_file_find_text(60, &[], "base", Some(45));
+            let source_text = whole_file_find_text(60, &[45, 55], "source", Some(45));
+            let diff = whole_file_find_diff(path, &base_text, &source_text);
+            let mut state = State::init();
+            state.theme = theme;
+            state.backend = None;
+            fixtures::diff_viewer(&mut state);
+            let view = state.diff_view.as_mut().expect("diff view");
+            view.diff_layout = layout;
+            view.wrap = Some(wrap);
+            let file = Arc::new(diff);
+            view.file = Some(file.clone());
+            view.file_cache.insert(path.into(), file);
+            view.file_contents.clear();
+            view.file_contents.insert(
+                crate::diff::FileSide::Base,
+                Arc::new(crate::diff::FileContent::text(base_text)),
+            );
+            view.file_side = crate::diff::FileSide::Source;
+            view.file_content_loading = Some(crate::diff::FileSide::Source);
+            view.file_content_queued = None;
+            view.file_content_error = None;
+            let mut runtime = render_state(state, size);
+
+            click(&mut runtime, "diff-content-file");
+            runtime.update(|s, _| {
+                let view = s.diff_view.as_mut().expect("diff view");
+                view.file_content_loading = Some(crate::diff::FileSide::Source);
+                view.file_content_queued = None;
+                view.file_content_error = None;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                if layout == crate::state::DiffLayout::SideBySide {
+                    runtime
+                        .find("diff-whole-file-split-source-loading")
+                        .is_some()
+                } else {
+                    runtime.find("diff-whole-file-loading").is_some()
+                },
+                "{context}: loading state renders before content arrives"
+            );
+
+            press(&mut runtime, command_key('f'));
+            type_text(&mut runtime, "NeEdLe");
+            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "diff-find-count").as_deref(),
+                Some("No matches"),
+                "{context}: no source content yet"
+            );
+            assert!(keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
+
+            runtime.update(move |s, _| {
+                let key = s.diff_view.as_ref().expect("diff view").key.clone();
+                let applied = s.apply(crate::state::Msg::DiffFileContent {
+                    key,
+                    path: path.into(),
+                    side: crate::diff::FileSide::Source,
+                    result: Ok(crate::diff::FileContent::text(source_text)),
+                });
+                assert!(applied, "content reply applies");
+            });
+            poll_whole_file_scroll(&mut runtime);
+            settle(&mut runtime);
+            poll_whole_file_scroll(&mut runtime);
+            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "diff-find-count").as_deref(),
+                Some("1 / 2"),
+                "{context}: content reply recomputes matches"
+            );
+            assert_active_whole_file_find_visible(&runtime, path, &context);
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| !view.pending_find_scroll),
+                "{context}: poll consumed the pending reveal"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{context}");
+
+            // Reopening after the content is cached still finds and reveals the match.
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            press(&mut runtime, command_key('f'));
+            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "diff-find-count").as_deref(),
+                Some("1 / 2"),
+                "{context}: reopened find keeps the query"
+            );
+            assert_active_whole_file_find_visible(&runtime, path, &context);
+        }
+    }
+
+    #[test]
+    fn whole_file_find_works_when_whole_file_is_the_remembered_default() {
+        let path = "/src/Catalog.Api/Program.cs";
+        let source_text = whole_file_find_text(60, &[45, 55], "source", Some(45));
+        let base_text = whole_file_find_text(60, &[], "base", None);
+        let diff = whole_file_find_diff(path, &base_text, &source_text);
+        let mut state = State::init();
+        state.theme = crate::state::ThemeChoice::Light;
+        fixtures::diff_viewer(&mut state);
+        let pr = state.diff_view.as_ref().expect("fixture diff").pr.clone();
+        let iteration = state
+            .diff_view
+            .as_ref()
+            .expect("fixture diff")
+            .iteration
+            .clone()
+            .expect("fixture iteration");
+        let files = state
+            .diff_view
+            .as_ref()
+            .expect("fixture diff")
+            .files
+            .clone();
+        let key = pr.key();
+        state.backend = None;
+        state.set_diff_default_content_mode(crate::state::DiffContentMode::File);
+        state.set_diff_default_layout(crate::state::DiffLayout::Unified);
+        state.set_diff_default_wrap(true);
+        state.diff_prefetch_cache.insert(
+            key,
+            crate::state::CachedDiffPrefetch {
+                pr: pr.clone(),
+                fetched_at: std::time::Instant::now(),
+                files: crate::diff::PrDiffFiles {
+                    iteration,
+                    files,
+                    iterations: Vec::new(),
+                },
+                prefetch_plan: vec![path.into()],
+                diffs: std::collections::HashMap::from([(path.into(), Arc::new(diff))]),
+            },
+        );
+        state.diff_view = None;
+        state.pr_tab = crate::state::PrTab::Overview;
+        state.open_diff_view(&pr);
+        let view = state.diff_view.as_mut().expect("diff opened");
+        assert_eq!(view.content_mode, crate::state::DiffContentMode::File);
+        assert!(view.first_diff_scroll.is_some());
+        view.file_contents.clear();
+        view.file_content_loading = Some(crate::diff::FileSide::Source);
+        view.file_content_queued = None;
+        view.file_content_error = None;
+        let mut runtime = render_state(state, (1040.0, 680.0));
+        assert!(runtime.find("diff-whole-file-loading").is_some());
+
+        press(&mut runtime, command_key('f'));
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none()),
+            "opening find cancels the pending first-diff reveal"
+        );
+        type_text(&mut runtime, "NeEdLe");
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("No matches")
+        );
+
+        runtime.update(move |s, _| {
+            let key = s.diff_view.as_ref().expect("diff opened").key.clone();
+            assert!(s.apply(crate::state::Msg::DiffFileContent {
+                key,
+                path: "src/Catalog.Api/Program.cs".into(),
+                side: crate::diff::FileSide::Source,
+                result: Ok(crate::diff::FileContent::text(source_text)),
+            }));
+        });
+        poll_whole_file_scroll(&mut runtime);
+        settle(&mut runtime);
+        assert_eq!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some("1 / 2")
+        );
+        assert_active_whole_file_find_visible(
+            &runtime,
+            "src/Catalog.Api/Program.cs",
+            "remembered whole-file default",
+        );
+        assert!(
+            runtime
+                .state
+                .diff_view
+                .as_ref()
+                .is_some_and(|view| view.first_diff_scroll.is_none()),
+            "the old first-diff reveal never overrides find"
+        );
+    }
+
+    #[test]
+    fn diff_mode_split_unwrapped_find_still_scrolls() {
+        let path = "src/Catalog.Api/Program.cs";
+        let base = whole_file_find_text(60, &[45, 55], "base", Some(45));
+        let source = whole_file_find_text(60, &[45, 55], "source", Some(45));
+        let mut state = State::init();
+        state.theme = crate::state::ThemeChoice::Dark;
+        state.backend = None;
+        fixtures::diff_viewer(&mut state);
+        let view = state.diff_view.as_mut().expect("diff view");
+        view.diff_layout = crate::state::DiffLayout::SideBySide;
+        view.wrap = Some(false);
+        view.file = Some(Arc::new(whole_file_find_diff(path, &base, &source)));
+        let mut runtime = render_state(state, (1040.0, 680.0));
+        press(&mut runtime, command_key('f'));
+        type_text(&mut runtime, "NeEdLe");
+        settle(&mut runtime);
+        let count = element_text(&runtime, "diff-find-count").expect("diff find count");
+        assert!(
+            count.contains(" / "),
+            "diff mode still finds matches: {count:?}"
+        );
+        let hit = keyed_prefix_elements(&runtime, "diff-find-hit-")
+            .into_iter()
+            .next()
+            .expect("diff mode active highlight");
+        let old = keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-old"));
+        let new = keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-new"));
+        let center = hit.rect[1] + hit.rect[3] * 0.5;
+        let in_pane = |viewport: [f32; 4]| {
+            center >= viewport[1] - 0.5 && center <= viewport[1] + viewport[3] + 0.5
+        };
+        assert!(
+            in_pane(old) || in_pane(new),
+            "diff mode split unwrapped scrolls the active match into its pane: hit {:?}, old {old:?}, new {new:?}",
+            hit.rect
+        );
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        settle(&mut runtime);
+        assert_ne!(
+            element_text(&runtime, "diff-find-count").as_deref(),
+            Some(count.as_str())
+        );
+    }
+
     #[test]
     fn mod_f_finds_in_the_whole_file_view() {
         let mut runtime = render(fixtures::diff_viewer_file);

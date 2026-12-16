@@ -60,6 +60,8 @@ use crate::release_tracker::{
 };
 use crate::updater::{self, Release, StagedUpdate};
 
+/// Paint-only key prefix of the active in-file find highlight in the diff viewer.
+pub(crate) const DIFF_FIND_HIT_PREFIX: &str = "diff-find-hit";
 const SESSION_PREF: &str = "ui_session";
 const AUTH_METHOD_PREF: &str = "auth_method";
 const WELCOME_SEEN_PREF: &str = "welcome_seen";
@@ -3283,6 +3285,10 @@ pub struct DiffView {
     /// Cleared when applied, superseded, cancelled by find/selection/composer focus, or invalidated
     /// by a file/mode/reset change.
     pub first_diff_scroll: Option<FirstDiffScroll>,
+    /// Pending reveal of the active find match after content or layout changes rebuilt the
+    /// viewport (for example when whole-file content finishes loading). `poll` issues the scroll
+    /// and clears it; render and key handlers never resolve it.
+    pub pending_find_scroll: bool,
     /// Bumped whenever the file list or folder expansion changes.
     pub(crate) tree_revision: u64,
     pub(crate) tree_builds: std::cell::Cell<u64>,
@@ -3404,6 +3410,7 @@ impl DiffView {
         self.file_side = side;
         self.selected_line_range = None;
         self.first_diff_scroll = None;
+        self.pending_find_scroll = false;
         self.reveal_path(&path);
         self.selected = Some(path);
         self.file = Some(diff);
@@ -3471,6 +3478,56 @@ impl DiffView {
             && self.effective_layout() == DiffLayout::SideBySide
     }
 
+    /// Whether Whole file renders the loaded split sides in two independent unwrapped panes.
+    /// This mirrors the branch in `ui::diff::whole_file_split_body`: while either side is
+    /// loading, empty, unavailable or unreadable, the two columns share one scroll viewport.
+    pub fn whole_file_uses_split_panes(&self) -> bool {
+        if !self.whole_file_split() || self.wraps() {
+            return false;
+        }
+        let has_text = |side: FileSide| {
+            self.selected_change()
+                .is_some_and(|change| change.side_available(side))
+                && !self.is_file_content_loading(side)
+                && self.file_content_error(side).is_none()
+                && self.content_for(side).is_some_and(|content| {
+                    !content.binary
+                        && !content.too_large
+                        && !content.missing
+                        && content.text.as_deref().is_some_and(|text| !text.is_empty())
+                })
+        };
+        has_text(FileSide::Base) && has_text(FileSide::Source)
+    }
+
+    /// The element key that scopes find scrolling for the visible file content. Split unwrapped
+    /// whole-file panes are siblings under the `diff-whole-file-split-lines` row, so that row
+    /// owns both viewports; every other layout has one shared scroll viewport.
+    pub fn find_scroll_scope(&self) -> String {
+        let path = self
+            .selected_change()
+            .map(|change| change.display_path())
+            .unwrap_or("");
+        match self.content_mode {
+            DiffContentMode::File if self.whole_file_uses_split_panes() => {
+                "diff-whole-file-split-lines".to_string()
+            }
+            DiffContentMode::File => format!("diff-whole-file-scroll-{path}"),
+            DiffContentMode::Diff => format!("diff-scroll-{path}"),
+        }
+    }
+
+    /// The scroll scope and keyed highlight of the active find match, when find is open with a
+    /// query and has a current match in the visible content.
+    pub fn find_scroll_target(&self) -> Option<(String, String)> {
+        if !self.find.open || !self.find.has_query() {
+            return None;
+        }
+        let hits = self.find_hits();
+        let key = self.find.active_key(&hits.hits, DIFF_FIND_HIT_PREFIX)?;
+        Some((self.find_scroll_scope(), key))
+    }
+
     /// Whether long code lines wrap in this view. A default-constructed view (fixtures, tests)
     /// keeps today's wrapping behavior.
     pub fn wraps(&self) -> bool {
@@ -3531,6 +3588,7 @@ impl DiffView {
         self.image_error = None;
         self.image_request = self.image_request.wrapping_add(1);
         self.first_diff_scroll = None;
+        self.pending_find_scroll = false;
     }
 
     /// Matches for the content the viewer is currently showing. This is recomputed from the
@@ -3589,12 +3647,15 @@ impl DiffView {
     }
 
     /// Re-select the active match after the rendered content changes under an open find bar.
+    /// When the new content/layout exposes a match, `poll` reveals it in the current scope.
     pub fn sync_find(&mut self) {
         if !self.find.open {
+            self.pending_find_scroll = false;
             return;
         }
         let hits = self.find_hits();
         self.find.sync(&hits.hits, hits.rows);
+        self.pending_find_scroll = self.find.has_query() && self.find.active.is_some();
     }
 
     pub fn selected_change(&self) -> Option<&PrChange> {
@@ -15039,6 +15100,24 @@ impl State {
         was_open
     }
 
+    /// Reveal the active find match after content or layout changes rebuilt the file viewport.
+    /// `poll` owns this reveal so a late whole-file reply can resolve the new scroll scope without
+    /// render or key handlers doing network/DB work; a closed or empty find drops it quietly.
+    fn apply_pending_diff_find_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(view) = self.diff_view.as_mut() else {
+            return false;
+        };
+        if !view.pending_find_scroll {
+            return false;
+        }
+        view.pending_find_scroll = false;
+        let Some((scope, key)) = view.find_scroll_target() else {
+            return false;
+        };
+        tx.scroll_center_in(scope, key);
+        true
+    }
+
     /// Apply a pending one-shot Whole-file first-diff reveal once its diff and visible content
     /// exist. `poll` owns every scroll request: render never queues or changes a scroll, an
     /// in-flight read keeps the request waiting, and terminal empty/binary/oversized/unchanged
@@ -24658,6 +24737,7 @@ impl State {
             changed |= self.sync_diff_image_viewer();
         }
         changed |= self.apply_pending_diff_first_scroll(tx);
+        changed |= self.apply_pending_diff_find_scroll(tx);
 
         // The one-click update continues here, after the verified download was staged. Keeping the
         // install on `poll` means render never starts a process or quits the app.

@@ -13,13 +13,10 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use crate::find::{FindHit, FindHits};
 use crate::icons;
 use crate::model::Repo;
-use crate::state::{
-    DiffContentMode, DiffListMode, DiffView, RepoFilesView, RepoMode, Screen, State,
-};
+use crate::state::{DiffListMode, DiffView, RepoFilesView, RepoMode, Screen, State};
 
 /// The repository preview's only scroll viewport.
 pub(crate) const REPO_SCOPE: &str = "repo-explorer-preview-scroll";
-const DIFF_HIT_PREFIX: &str = "diff-find-hit";
 const REPO_HIT_PREFIX: &str = "repo-find-hit";
 
 /// Which file viewer owns `Cmd/Ctrl+F` right now.
@@ -69,13 +66,11 @@ pub(crate) fn open(s: &mut State, target: Target, tx: &mut Tx) {
             let hits = view.find_hits();
             if !was_open {
                 view.find.sync(&hits.hits, hits.rows);
+                view.pending_find_scroll = false;
             }
-            let scope = diff_scope(view);
-            let active = (!was_open)
-                .then(|| view.find.active_key(&hits.hits, DIFF_HIT_PREFIX))
-                .flatten();
+            let active = (!was_open).then(|| view.find_scroll_target()).flatten();
             tx.focus("diff-find-input", false);
-            if let Some(key) = active {
+            if let Some((scope, key)) = active {
                 tx.scroll_center_in(scope, key);
             }
         }
@@ -105,6 +100,7 @@ pub(crate) fn open(s: &mut State, target: Target, tx: &mut Tx) {
 pub(crate) fn close_open(s: &mut State, tx: &mut Tx) -> bool {
     if let Some(view) = s.diff_view.as_mut().filter(|view| view.find.open) {
         view.find.close();
+        view.pending_find_scroll = false;
         if tx.focused().is_some_and(|key| key.starts_with("diff-find")) {
             tx.blur();
         }
@@ -124,18 +120,6 @@ pub(crate) fn close_open(s: &mut State, tx: &mut Tx) -> bool {
         return true;
     }
     false
-}
-
-/// The scroll viewport that owns the active file content.
-pub(crate) fn diff_scope(view: &DiffView) -> String {
-    let path = view
-        .selected_change()
-        .map(|change| change.display_path())
-        .unwrap_or("");
-    match view.content_mode {
-        DiffContentMode::File => format!("diff-whole-file-scroll-{path}"),
-        DiffContentMode::Diff => format!("diff-scroll-{path}"),
-    }
 }
 
 /// Group matches by rendered line for one column (`0` = diff rows / single preview, `1` = split
@@ -197,6 +181,7 @@ pub(crate) fn diff_bar(k: &Kit, view: &DiffView, hits: &FindHits) -> El {
         |s: &mut State, tx: &mut Tx| {
             if let Some(view) = s.diff_view.as_mut() {
                 view.find.close();
+                view.pending_find_scroll = false;
             }
             tx.blur();
         },
@@ -338,13 +323,14 @@ fn diff_query_changed(s: &mut State, tx: &mut Tx) {
         return;
     }
     let hits = view.find_hits();
-    let scope = diff_scope(view);
     let Some(view) = s.diff_view.as_mut() else {
         return;
     };
     view.cancel_first_diff_scroll();
+    view.pending_find_scroll = false;
     view.find.sync(&hits.hits, hits.rows);
-    if let Some(key) = view.find.active_key(&hits.hits, DIFF_HIT_PREFIX) {
+    let target = view.find_scroll_target();
+    if let Some((scope, key)) = target {
         tx.scroll_center_in(scope, key);
     }
 }
@@ -357,13 +343,14 @@ fn diff_step(s: &mut State, forward: bool, tx: &mut Tx) {
         return;
     }
     let hits = view.find_hits();
-    let scope = diff_scope(view);
     let Some(view) = s.diff_view.as_mut() else {
         return;
     };
     view.cancel_first_diff_scroll();
+    view.pending_find_scroll = false;
     view.find.step(&hits.hits, forward);
-    if let Some(key) = view.find.active_key(&hits.hits, DIFF_HIT_PREFIX) {
+    let target = view.find_scroll_target();
+    if let Some((scope, key)) = target {
         tx.scroll_center_in(scope, key);
     }
 }

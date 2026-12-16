@@ -4045,6 +4045,7 @@ fn whole_file_split_panes(
         .scroll_xy()
         .scroll_anchor()
         .scroll_edge_fade(16.0)
+        .on_scroll_offset(view.find.watch_scroll())
         .on_scroll_offset(move |pos: rune::ScrollPos| {
             record_split_scroll(&sync_left, 0, pos);
         })
@@ -6019,6 +6020,7 @@ fn split_panes(
         .scroll_xy()
         .scroll_anchor()
         .scroll_edge_fade(16.0)
+        .on_scroll_offset(view.find.watch_scroll())
         .on_scroll_offset(move |pos: rune::ScrollPos| {
             record_split_scroll(&sync_left, 0, pos);
         })
