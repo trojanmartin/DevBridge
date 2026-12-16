@@ -98,6 +98,21 @@ pub const SIDEBAR_SPLITTER_WIDTH: f32 = 8.0;
 pub const REPO_PR_LIST_WIDTH_DEFAULT: f32 = 288.0;
 pub const REPO_PR_LIST_WIDTH_MIN: f32 = 220.0;
 pub const REPO_PR_LIST_WIDTH_MAX: f32 = 400.0;
+/// The diff viewer's persisted changed-files column width and its drag limits. Wide diff
+/// workspaces keep the files pane as a point-width column and convert it to the kit split ratio
+/// from the measured workspace span; compact layouts use the full-width master-detail browser.
+pub const DIFF_FILES_WIDTH_DEFAULT: f32 = 390.0;
+pub const DIFF_FILES_WIDTH_MIN: f32 = 220.0;
+pub const DIFF_FILES_WIDTH_MAX: f32 = 480.0;
+/// Minimum code area kept beside the changed-files pane at wide sizes.
+pub const DIFF_CODE_MIN_WIDTH: f32 = 360.0;
+/// The split old/new code columns' persisted ratio and the minimum width of either column. The
+/// drag bounds are the intersection of this ratio range and the minimum point width for the
+/// measured code viewport, so the two columns stay readable as the window or files pane changes.
+pub const DIFF_COLUMNS_RATIO_DEFAULT: f32 = 0.5;
+pub const DIFF_COLUMNS_RATIO_MIN: f32 = 0.2;
+pub const DIFF_COLUMNS_RATIO_MAX: f32 = 0.8;
+pub const DIFF_COLUMNS_MIN_PANE_WIDTH: f32 = 160.0;
 /// Collapsed pipeline folder paths, shared by the Pipelines overview's folder tree.
 const COLLAPSED_PIPELINE_FOLDERS_PREF: &str = "collapsed_pipeline_folders";
 /// The saved "Only problems" preset. Stored separately so it survives a restart.
@@ -179,6 +194,10 @@ const DIFF_LAYOUT_PREF: &str = "diff_layout";
 const DIFF_IGNORE_WHITESPACE_PREF: &str = "diff_ignore_whitespace";
 const DIFF_AUTO_ADVANCE_PREF: &str = "diff_auto_advance";
 const DIFF_WRAP_PREF: &str = "diff_wrap";
+/// Persisted point width of the diff viewer's changed-files column and ratio of its old/new
+/// split. Written only by explicit drag or keyboard resize handlers.
+const DIFF_FILES_WIDTH_PREF: &str = "diff_files_width";
+const DIFF_COLUMNS_RATIO_PREF: &str = "diff_columns_ratio";
 /// One-time notice shown when the first diff toolbar control is changed in a view.
 const DIFF_DEFAULTS_HINT_PREF: &str = "diff_defaults_hint_seen";
 /// Update checks use the public GitHub Releases API. Only these small preferences are stored;
@@ -3521,10 +3540,26 @@ impl DiffView {
         has_text(FileSide::Base) && has_text(FileSide::Source)
     }
 
+    /// Whether the Source browser is showing its read-only preview for an unchanged file. That
+    /// preview replaces the diff/whole-file pane even while a previous changed file remains in
+    /// `selected`, so find and content rendering must follow it first.
+    pub fn source_preview_selected(&self) -> bool {
+        self.list_mode == DiffListMode::Source
+            && self
+                .source
+                .as_ref()
+                .and_then(|source| source.selected.as_deref())
+                .is_some_and(|path| self.change_for_source_path(path).is_none())
+    }
+
     /// The element key that scopes find scrolling for the visible file content. Split unwrapped
     /// whole-file panes are siblings under the `diff-whole-file-split-lines` row, so that row
-    /// owns both viewports; every other layout has one shared scroll viewport.
+    /// owns both viewports; the source preview owns its own scroll; every other layout has one
+    /// shared scroll viewport.
     pub fn find_scroll_scope(&self) -> String {
+        if self.source_preview_selected() {
+            return "diff-source-preview-scroll".to_string();
+        }
         let path = self
             .selected_change()
             .map(|change| change.display_path())
@@ -3621,6 +3656,22 @@ impl DiffView {
             return FindHits::default();
         }
         let query = self.find.query.text.as_str();
+        // The Source browser previews an unchanged file's bounded text in place of the diff.
+        if self.source_preview_selected() {
+            return self
+                .source
+                .as_ref()
+                .and_then(|source| {
+                    let path = source.selected.as_deref()?;
+                    let content = source.content(path)?;
+                    if content.binary || content.too_large || content.missing {
+                        return None;
+                    }
+                    content.text.as_deref()
+                })
+                .map(|text| crate::find::find_in_text(text, query))
+                .unwrap_or_default();
+        }
         match self.content_mode {
             DiffContentMode::Diff => {
                 let Some(diff) = self.file.as_deref() else {
@@ -4575,6 +4626,15 @@ pub(crate) struct SidebarSplitDrag {
     pub start_width: f32,
 }
 
+/// Live drag for the wrapped diff column divider (the kit split owns the unwrapped drag). The
+/// measured available code width is captured at press so pointer travel converts to a ratio.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiffColumnsDrag {
+    pub start_x: f32,
+    pub start_ratio: f32,
+    pub available: f32,
+}
+
 /// The row whose `⋯` menu is open. The project or repository is captured so the popover keeps
 /// its labels while the row scrolls or a refresh replaces the snapshot behind it.
 #[derive(Clone, Debug)]
@@ -4805,6 +4865,10 @@ pub struct State {
     /// Persisted width and collapsed state for the repository PR queue.
     pub repo_pr_list_width: f32,
     pub repo_pr_list_collapsed: bool,
+    /// Persisted changed-files column width and old/new ratio for the diff viewer.
+    pub diff_files_width: f32,
+    pub diff_columns_ratio: f32,
+    pub(crate) diff_columns_drag: Option<DiffColumnsDrag>,
     pub repo_selection: HashMap<String, HashMap<String, Vec<String>>>,
     pub expanded_projects: HashSet<String>,
     /// Global sidebar project order as `Project::key()` values; unlisted projects sort after it.
@@ -5112,6 +5176,69 @@ pub(crate) fn load_sidebar_collapsed(db: &Store) -> bool {
     db.pref(SIDEBAR_COLLAPSED_PREF).ok().flatten().as_deref() == Some("1")
 }
 
+/// Load the persisted changed-files column width with the drag clamps applied.
+pub(crate) fn load_diff_files_width(db: &Store) -> f32 {
+    db.pref(DIFF_FILES_WIDTH_PREF)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|width| width.is_finite())
+        .unwrap_or(DIFF_FILES_WIDTH_DEFAULT)
+        .clamp(DIFF_FILES_WIDTH_MIN, DIFF_FILES_WIDTH_MAX)
+}
+
+/// Load the persisted old/new split ratio with the preference clamps applied. The measured
+/// viewport's minimum pane width is enforced per render and per drag/key step.
+pub(crate) fn load_diff_columns_ratio(db: &Store) -> f32 {
+    db.pref(DIFF_COLUMNS_RATIO_PREF)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|ratio| ratio.is_finite())
+        .unwrap_or(DIFF_COLUMNS_RATIO_DEFAULT)
+        .clamp(DIFF_COLUMNS_RATIO_MIN, DIFF_COLUMNS_RATIO_MAX)
+}
+
+/// Point minimum for either old/new column at one measured code width: the fixed minimum pane
+/// width, lifted to the ratio bounds so the stored 20–80% range is always respected.
+pub(crate) fn diff_columns_min_size(available: f32) -> f32 {
+    if available.is_finite() && available > 0.0 {
+        DIFF_COLUMNS_MIN_PANE_WIDTH.max(available * DIFF_COLUMNS_RATIO_MIN)
+    } else {
+        DIFF_COLUMNS_MIN_PANE_WIDTH
+    }
+}
+
+/// Inclusive ratio bounds for the old/new split at `available` points. Mirrors the kit split's
+/// ratio bounds so wrapped rows, overlay handles and kit `SplitPane` all clamp to the same value.
+pub fn diff_columns_bounds(available: f32) -> (f32, f32) {
+    if !available.is_finite() || available <= 0.0 {
+        return (DIFF_COLUMNS_RATIO_MIN, DIFF_COLUMNS_RATIO_MAX);
+    }
+    let min = diff_columns_min_size(available);
+    let sum = min + min;
+    let (lo, hi) = if sum >= available {
+        let mid = (min / sum).clamp(0.0, 1.0);
+        (mid, mid)
+    } else {
+        let lo = (min / available).clamp(0.0, 1.0);
+        (lo, (1.0 - min / available).clamp(lo, 1.0))
+    };
+    let lo = lo.clamp(DIFF_COLUMNS_RATIO_MIN, DIFF_COLUMNS_RATIO_MAX);
+    let hi = hi.clamp(DIFF_COLUMNS_RATIO_MIN, DIFF_COLUMNS_RATIO_MAX);
+    if lo <= hi { (lo, hi) } else { (0.5, 0.5) }
+}
+
+pub fn clamp_diff_columns_ratio(ratio: f32, available: f32) -> f32 {
+    let (lo, hi) = diff_columns_bounds(available);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        DIFF_COLUMNS_RATIO_DEFAULT
+    };
+    ratio.clamp(lo, hi)
+}
+
 /// Remembered pull-request diff defaults. Missing or unknown values fall back to Diff, Unified,
 /// whitespace visible and wrapping on, matching [`DiffView::default`].
 fn load_diff_defaults(db: &Store) -> DiffDefaults {
@@ -5358,6 +5485,8 @@ impl State {
             .clamp(REPO_PR_LIST_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX);
         let repo_pr_list_collapsed =
             db.pref("repo_pr_list_collapsed").ok().flatten().as_deref() == Some("1");
+        let diff_files_width = load_diff_files_width(&db);
+        let diff_columns_ratio = load_diff_columns_ratio(&db);
         let mut sidebar_project_order = db
             .pref(SIDEBAR_PROJECT_ORDER_PREF)
             .ok()
@@ -5552,6 +5681,9 @@ impl State {
             repo_pr_search: TextEdit::default(),
             repo_pr_list_width,
             repo_pr_list_collapsed,
+            diff_files_width,
+            diff_columns_ratio,
+            diff_columns_drag: None,
             repo_selection,
             expanded_projects: HashSet::new(),
             sidebar_project_order,
@@ -8439,6 +8571,35 @@ impl State {
         let _ = self
             .db
             .set_pref("repo_pr_list_width", &self.repo_pr_list_width.to_string());
+    }
+
+    /// Live resize for the diff viewer's changed-files column; persisted on each drag/key step
+    /// so a restart keeps the last width even if the window closes mid-drag.
+    pub fn set_diff_files_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.diff_files_width = width.clamp(DIFF_FILES_WIDTH_MIN, DIFF_FILES_WIDTH_MAX);
+        }
+    }
+
+    pub fn save_diff_files_width(&mut self) {
+        let _ = self
+            .db
+            .set_pref(DIFF_FILES_WIDTH_PREF, &self.diff_files_width.to_string());
+    }
+
+    /// Live resize for the old/new split; the UI clamps against the measured code viewport, and
+    /// the stored ratio keeps the same proportional split across window/files-pane changes.
+    pub fn set_diff_columns_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() {
+            self.diff_columns_ratio = ratio.clamp(DIFF_COLUMNS_RATIO_MIN, DIFF_COLUMNS_RATIO_MAX);
+        }
+    }
+
+    pub fn save_diff_columns_ratio(&mut self) {
+        let _ = self.db.set_pref(
+            DIFF_COLUMNS_RATIO_PREF,
+            &self.diff_columns_ratio.to_string(),
+        );
     }
 
     pub fn toggle_repo_pr_list(&mut self) {
@@ -13950,12 +14111,14 @@ impl State {
                 view.source_auto_expanded = 0;
                 view.source_auto_stopped = false;
             }
+            view.sync_find();
             self.load_diff_source_dir("/");
             self.auto_expand_diff_source();
             return;
         }
         if let Some(view) = self.diff_view.as_mut() {
             view.list_mode = DiffListMode::Changed;
+            view.sync_find();
         }
     }
 
@@ -13995,6 +14158,9 @@ impl State {
             let Some(source) = view.source.as_mut() else {
                 return;
             };
+            if source.selected.as_deref() != Some(path.as_str()) {
+                view.find.reset();
+            }
             source.selected = Some(path.clone());
             source.file_errors.remove(&path);
             source.content(&path).is_none() && !source.is_loading_file(&path)
@@ -22939,6 +23105,7 @@ impl State {
                     return false;
                 }
                 source.apply_file_result(&path, result);
+                view.sync_find();
                 true
             }
             Msg::PrCommits {
@@ -34810,6 +34977,90 @@ parameters:
                 "invalid width {invalid:?} falls back to the default"
             );
         }
+    }
+
+    #[test]
+    fn diff_resize_prefs_restore_with_bounds_and_keep_explicit_writes() {
+        let mut db = Store::open_in_memory().expect("in-memory store");
+        assert_eq!(load_diff_files_width(&db), DIFF_FILES_WIDTH_DEFAULT);
+        assert_eq!(load_diff_columns_ratio(&db), DIFF_COLUMNS_RATIO_DEFAULT);
+
+        db.set_pref("diff_files_width", "333").unwrap();
+        db.set_pref("diff_columns_ratio", "0.62").unwrap();
+        assert_eq!(load_diff_files_width(&db), 333.0);
+        assert_eq!(load_diff_columns_ratio(&db), 0.62);
+
+        db.set_pref("diff_files_width", "9999").unwrap();
+        assert_eq!(load_diff_files_width(&db), DIFF_FILES_WIDTH_MAX);
+        db.set_pref("diff_files_width", "12").unwrap();
+        assert_eq!(load_diff_files_width(&db), DIFF_FILES_WIDTH_MIN);
+        db.set_pref("diff_columns_ratio", "0.99").unwrap();
+        assert_eq!(load_diff_columns_ratio(&db), DIFF_COLUMNS_RATIO_MAX);
+        db.set_pref("diff_columns_ratio", "0.01").unwrap();
+        assert_eq!(load_diff_columns_ratio(&db), DIFF_COLUMNS_RATIO_MIN);
+        for invalid in ["", "wide", "NaN", "inf"] {
+            db.set_pref("diff_files_width", invalid).unwrap();
+            db.set_pref("diff_columns_ratio", invalid).unwrap();
+            assert_eq!(load_diff_files_width(&db), DIFF_FILES_WIDTH_DEFAULT);
+            assert_eq!(load_diff_columns_ratio(&db), DIFF_COLUMNS_RATIO_DEFAULT);
+        }
+
+        let mut state = State::init();
+        state.set_diff_files_width(12.0);
+        assert_eq!(state.diff_files_width, DIFF_FILES_WIDTH_MIN);
+        state.set_diff_files_width(9999.0);
+        assert_eq!(state.diff_files_width, DIFF_FILES_WIDTH_MAX);
+        state.save_diff_files_width();
+        assert_eq!(
+            state
+                .db
+                .pref("diff_files_width")
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(DIFF_FILES_WIDTH_MAX)
+        );
+        state.set_diff_columns_ratio(0.01);
+        assert_eq!(state.diff_columns_ratio, DIFF_COLUMNS_RATIO_MIN);
+        state.set_diff_columns_ratio(0.99);
+        assert_eq!(state.diff_columns_ratio, DIFF_COLUMNS_RATIO_MAX);
+        state.save_diff_columns_ratio();
+        assert_eq!(
+            state
+                .db
+                .pref("diff_columns_ratio")
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(DIFF_COLUMNS_RATIO_MAX)
+        );
+        state.set_diff_columns_ratio(f32::NAN);
+        assert_eq!(state.diff_columns_ratio, DIFF_COLUMNS_RATIO_MAX);
+    }
+
+    #[test]
+    fn diff_columns_bounds_respect_min_pane_width_and_ratio_range() {
+        let (lo, hi) = diff_columns_bounds(1000.0);
+        assert!((lo - DIFF_COLUMNS_RATIO_MIN).abs() < 1e-4);
+        assert!((hi - DIFF_COLUMNS_RATIO_MAX).abs() < 1e-4);
+        let (lo, hi) = diff_columns_bounds(500.0);
+        assert!((lo - 0.32).abs() < 1e-4, "min width 160 / 500 = 0.32");
+        assert!((hi - 0.68).abs() < 1e-4);
+        let (lo, hi) = diff_columns_bounds(200.0);
+        assert!((lo - 0.5).abs() < 1e-4 && (hi - 0.5).abs() < 1e-4);
+        assert_eq!(
+            clamp_diff_columns_ratio(0.9, 500.0),
+            0.68,
+            "a ratio above the measured bounds clamps to the min-second edge"
+        );
+        assert!(
+            (clamp_diff_columns_ratio(0.9, 500.0) - 0.68).abs() < 1e-4
+                && (clamp_diff_columns_ratio(0.1, 500.0) - 0.32).abs() < 1e-4,
+            "out-of-range ratios clamp to the measured min-size edges"
+        );
+        assert_eq!(
+            clamp_diff_columns_ratio(f32::NAN, 1000.0),
+            0.5,
+            "non-finite input falls back inside the ratio range"
+        );
     }
 
     #[test]

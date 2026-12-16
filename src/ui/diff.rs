@@ -22,8 +22,8 @@ use std::rc::Rc;
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextHighlight, col, el, icon, rich, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MediaViewer, Placement,
-    ScrollBar, Select, SelectAppearance, Spinner, TextArea, TextInput, ViewerMode, headless,
-    popover,
+    ScrollBar, Select, SelectAppearance, Spinner, SplitPane, TextArea, TextInput, ViewerMode,
+    headless, popover,
 };
 
 use super::components::*;
@@ -42,7 +42,8 @@ use crate::find::{FindAnchor, FindHit, FindHits};
 use crate::icons;
 use crate::model::relative_time;
 use crate::state::{
-    CommentSurface, DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState,
+    CommentSurface, DIFF_CODE_MIN_WIDTH, DIFF_FILES_WIDTH_MAX, DIFF_FILES_WIDTH_MIN,
+    DiffColumnsDrag, DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState,
     DiffLayout, DiffLineSelection, DiffListMode, DiffView, MentionSurface, RepoMode, Screen, State,
 };
 
@@ -51,8 +52,18 @@ use crate::state::{
 const INLINE_THREAD_CAP: usize = 24;
 /// Padding under the code column so inline cards line up with the code, not the line-number gutter.
 const INLINE_INDENT: f32 = 116.0;
-/// The persistent changed-file pane's width in wide windows.
-const FILE_PANE_WIDTH: f32 = 390.0;
+/// The wide diff workspace splitter: 1 pt visible rule, 10 pt grab strip, and the first-frame
+/// workspace estimate before the split has been measured once.
+const DIFF_FILES_DIVIDER_WIDTH: f32 = 1.0;
+const DIFF_FILES_SPLITTER_WIDTH: f32 = 10.0;
+const DIFF_FILES_FALLBACK_SPAN: f32 = 1052.0;
+/// Old/new split divider, grab strip, and first-frame code-width estimate. Wrapped layouts use
+/// an overlay handle at the same divider position; unwrapped layouts use the kit `SplitPane`.
+const DIFF_COLUMNS_DIVIDER_WIDTH: f32 = 1.0;
+const DIFF_COLUMNS_HANDLE_SIZE: f32 = 10.0;
+const DIFF_COLUMNS_FALLBACK_WIDTH: f32 = 650.0;
+const DIFF_COLUMNS_SPLIT_STEP: f32 = 0.02;
+const DIFF_COLUMNS_SPLIT_COARSE_STEP: f32 = 0.10;
 
 /// The change map sits inside rune-kit's 14-point scroll-bar strip, beside the thumb rather than
 /// over it. The 2-point edge inset and 7-point hover thumb leave the strip's inner 5 points free
@@ -80,6 +91,170 @@ fn pane_width(key: &str) -> Option<f32> {
     rune::memo::layout(key)
         .map(|rect| rect[2])
         .filter(|width| width.is_finite() && *width > 0.0)
+}
+
+/// The measured width of the wide diff workspace available to the changed-files and code panes.
+/// The first frame before layout falls back to the nominal workspace width and settles on the
+/// next frame from the split container itself.
+fn diff_files_available() -> f32 {
+    let span = pane_width("diff-files-split").unwrap_or(DIFF_FILES_FALLBACK_SPAN);
+    (span - DIFF_FILES_DIVIDER_WIDTH).max(1.0)
+}
+
+/// One old/new split's drawn ratio, bounds and measured column widths. Wrapped rows, the
+/// overlay handle, the header legend and the kit split all consume the same value so they clamp
+/// to the same place and stay aligned when the files pane, repo queue or window resizes.
+#[derive(Clone, Copy, Debug)]
+struct DiffColumnsLayout {
+    ratio: f32,
+    lo: f32,
+    hi: f32,
+    available: f32,
+    left_width: Option<f32>,
+    right_width: Option<f32>,
+}
+
+fn diff_columns_layout(pref_ratio: f32, measured: Option<f32>) -> DiffColumnsLayout {
+    let measured = measured.filter(|width| width.is_finite() && *width > 0.0);
+    let measured_available = measured.map(|width| (width - DIFF_COLUMNS_DIVIDER_WIDTH).max(1.0));
+    let available = measured_available
+        .unwrap_or((DIFF_COLUMNS_FALLBACK_WIDTH - DIFF_COLUMNS_DIVIDER_WIDTH).max(1.0));
+    let (lo, hi) = crate::state::diff_columns_bounds(available);
+    let ratio = crate::state::clamp_diff_columns_ratio(pref_ratio, available);
+    let left_width = measured_available.map(|available| available * ratio);
+    let right_width = measured_available.map(|available| available * (1.0 - ratio));
+    DiffColumnsLayout {
+        ratio,
+        lo,
+        hi,
+        available,
+        left_width,
+        right_width,
+    }
+}
+
+/// The overlay divider for wrapped split layouts. It mirrors the kit split's drag, keyboard,
+/// focus and separator semantics while the paired rows stay in one shared vertical scroll.
+fn diff_columns_handle(k: &Kit, columns: DiffColumnsLayout) -> El {
+    let available = columns.available;
+    let total = available + DIFF_COLUMNS_DIVIDER_WIDTH;
+    let boundary = columns.ratio * available + DIFF_COLUMNS_DIVIDER_WIDTH * 0.5;
+    let handle_left = boundary - DIFF_COLUMNS_HANDLE_SIZE * 0.5;
+    let left_frac = handle_left / total;
+    el()
+        .key("diff-columns-splitter")
+        .role("separator")
+        .orientation(rune::Orientation::Vertical)
+        .label("Resize the old and new diff columns")
+        .help(
+            "Drag the divider, or focus it and use the arrow keys, to resize the old and new code columns",
+        )
+        .range_value(
+            f64::from(columns.ratio),
+            f64::from(columns.lo),
+            f64::from(columns.hi),
+        )
+        .range_step(f64::from(DIFF_COLUMNS_SPLIT_STEP))
+        .cursor(rune::Cursor::ResizeEw)
+        .fill(rune::Color::TRANSPARENT)
+        .pin_frac(Some(left_frac), Some(0.0), None, Some(0.0))
+        .w(DIFF_COLUMNS_HANDLE_SIZE)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_drag(move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+            match drag.phase {
+                rune::Phase::Down => {
+                    let start_ratio =
+                        crate::state::clamp_diff_columns_ratio(s.diff_columns_ratio, available);
+                    s.diff_columns_drag = Some(DiffColumnsDrag {
+                        start_x: drag.window_point()[0],
+                        start_ratio,
+                        available,
+                    });
+                }
+                rune::Phase::Move => {
+                    if let Some(active) = s.diff_columns_drag {
+                        let next = crate::state::clamp_diff_columns_ratio(
+                            active.start_ratio
+                                + (drag.window_point()[0] - active.start_x) / active.available,
+                            active.available,
+                        );
+                        s.set_diff_columns_ratio(next);
+                        s.save_diff_columns_ratio();
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+                rune::Phase::Up => {
+                    if let Some(active) = s.diff_columns_drag.take() {
+                        let next = crate::state::clamp_diff_columns_ratio(
+                            active.start_ratio
+                                + (drag.window_point()[0] - active.start_x) / active.available,
+                            active.available,
+                        );
+                        s.set_diff_columns_ratio(next);
+                        s.save_diff_columns_ratio();
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+            }
+        })
+        .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+                return false;
+            }
+            let (lo, hi) = crate::state::diff_columns_bounds(available);
+            let current = crate::state::clamp_diff_columns_ratio(s.diff_columns_ratio, available);
+            let step = if ev.mods.shift {
+                DIFF_COLUMNS_SPLIT_COARSE_STEP
+            } else {
+                DIFF_COLUMNS_SPLIT_STEP
+            };
+            let next = match ev.key {
+                rune::Key::Left => (current - step).clamp(lo, hi),
+                rune::Key::Right => (current + step).clamp(lo, hi),
+                rune::Key::Home => lo,
+                rune::Key::End => hi,
+                _ => return false,
+            };
+            if (next - current).abs() <= f32::EPSILON {
+                tx.live_only();
+                return true;
+            }
+            s.set_diff_columns_ratio(next);
+            s.save_diff_columns_ratio();
+            tx.instant();
+            true
+        })
+        .on_set_value(move |s: &mut State, value: f64, tx: &mut rune::Tx| {
+            if !value.is_finite() {
+                tx.live_only();
+                return;
+            }
+            let next = crate::state::clamp_diff_columns_ratio(value as f32, available);
+            if (next - s.diff_columns_ratio).abs() > f32::EPSILON {
+                s.set_diff_columns_ratio(next);
+                s.save_diff_columns_ratio();
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_step(move |s: &mut State, steps: i32, tx: &mut rune::Tx| {
+            let (lo, hi) = crate::state::diff_columns_bounds(available);
+            let current = crate::state::clamp_diff_columns_ratio(s.diff_columns_ratio, available);
+            let next = (current + steps as f32 * DIFF_COLUMNS_SPLIT_STEP).clamp(lo, hi);
+            if (next - current).abs() > f32::EPSILON {
+                s.set_diff_columns_ratio(next);
+                s.save_diff_columns_ratio();
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
 }
 
 /// The pane width for the diff code viewport. Wrapping rows read the viewport only to keep full
@@ -351,15 +526,42 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     // Compact layouts use two full-width panes: the file browser or the code, never two cramped
     // side-by-side columns. A chosen file brings the code back; Files brings the tree back.
     let list_primary = compact && (view.files_open || !has_file);
-    let mut body = row().w_full().grow(1.0).min_h(0.0);
-    if !compact {
-        body = body.child(file_list(k, view, Some(FILE_PANE_WIDTH), false, false));
-    }
-    if list_primary {
-        body = body.child(file_list(k, view, None, has_file, true));
+    let body = if compact {
+        let mut body = row().w_full().grow(1.0).min_h(0.0);
+        if list_primary {
+            body = body.child(file_list(k, view, None, has_file, true));
+        } else {
+            body = body.child(file_panel(s, k, view, compact, queue_open, layers));
+        }
+        body
     } else {
-        body = body.child(file_panel(s, k, view, compact, queue_open, layers));
-    }
+        let available = diff_files_available();
+        let ratio = (s.diff_files_width / available).clamp(0.0, 1.0);
+        let min_second = (available - DIFF_FILES_WIDTH_MAX).max(DIFF_CODE_MIN_WIDTH);
+        let panel = file_panel(s, k, view, compact, queue_open, layers);
+        let split = SplitPane::horizontal(
+            ratio,
+            file_list(k, view, None, false, true),
+            panel,
+        )
+        .key("diff-files-split")
+        .handle_key("diff-files-splitter")
+        .label("Resize the changed-files pane")
+        .help("Drag the divider, or focus it and use the arrow keys, to resize the changed-files list")
+        .min_sizes(DIFF_FILES_WIDTH_MIN, min_second)
+        .divider_width(DIFF_FILES_DIVIDER_WIDTH)
+        .divider_color(k.c.border_base)
+        .active_color(k.c.border_focus)
+        .handle_size(DIFF_FILES_SPLITTER_WIDTH)
+        .tab_stop(true)
+        .step(DIFF_COLUMNS_SPLIT_STEP, DIFF_COLUMNS_SPLIT_COARSE_STEP)
+        .on_change(move |s: &mut State, ratio: f32| {
+            s.set_diff_files_width(ratio * available);
+            s.save_diff_files_width();
+        })
+        .build(k);
+        row().w_full().grow(1.0).min_h(0.0).child(split)
+    };
 
     let mut workspace = card(k)
         .key("diff-workspace")
@@ -511,6 +713,23 @@ fn files_toggle(k: &Kit) -> El {
         .on_press(|s: &mut State| s.toggle_diff_files())
         .build(k)
         .key("diff-files-toggle")
+}
+
+/// The visible in-file find affordance shared by the diff/whole-file header and source preview.
+fn diff_find_button(k: &Kit) -> El {
+    IconButton::new(&icons::SEARCH)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Find in this file")
+        .help(format!(
+            "Find in this file contents ({})",
+            super::shortcut_label("mod+f")
+        ))
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            find_ui::open(s, find_ui::Target::Diff, tx);
+        })
+        .build(k)
+        .key("diff-find-open")
 }
 
 /// A read-only file at the source commit is previewed instead of a changed-file diff. Compact
@@ -695,6 +914,55 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
             );
         if view.selected_hidden() {
             header = header.child(selected_hidden_hint(k));
+        }
+    } else {
+        // Source mode keeps an explicit file search in the browser header, just like the
+        // changed-file tree, so switching to All files never removes the field. The source tree
+        // filters and highlights from the same `source.search` binding.
+        if let Some(source) = &view.source {
+            header = header
+                .child(
+                    TextInput::new(&source.search)
+                        .label("Search source files")
+                        .placeholder("Search loaded folders…")
+                        .leading_icon(&icons::SEARCH)
+                        .clear_button()
+                        .width(None)
+                        .height(30.0)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .diff_view
+                                .as_mut()
+                                .expect("diff view open")
+                                .source
+                                .as_mut()
+                                .expect("source browser open")
+                                .search
+                        })
+                        .on_action(|s: &mut State, _: &mut rune::Tx| {
+                            if let Some(source) =
+                                s.diff_view.as_mut().and_then(|view| view.source.as_mut())
+                            {
+                                source.search = rune::TextEdit::default();
+                            }
+                        })
+                        .build(k)
+                        .key("diff-source-search"),
+                )
+                .child(
+                    row().w_full().center_y().child(
+                        text(format!(
+                            "{} shown",
+                            source
+                                .visible_rows_matching(source.search.text.trim())
+                                .rows
+                                .len()
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("diff-source-shown"),
+                    ),
+                );
         }
     }
 
@@ -1616,7 +1884,9 @@ fn file_panel(
     }
 
     if view.content_mode == DiffContentMode::File {
-        return panel.child(whole_file_body(k, view, change, &path, compact, &find_hits));
+        return panel.child(whole_file_body(
+            s, k, view, change, &path, compact, &find_hits,
+        ));
     }
 
     if view.file_loading {
@@ -1708,10 +1978,14 @@ fn file_panel(
         );
     } else {
         let layout = view.effective_layout();
+        let columns = diff_columns_layout(
+            s.diff_columns_ratio,
+            pane_width(&format!("diff-scroll-{path}")),
+        );
         if layout == DiffLayout::Unified {
             body = body.child(diff_columns(k));
         } else {
-            body = body.child(split_columns(k));
+            body = body.child(split_columns(k, columns.ratio));
         }
         if view.show_all_inline_threads && inline.total > INLINE_THREAD_CAP {
             body = body.child(
@@ -1758,6 +2032,7 @@ fn file_panel(
                 display_lines,
                 &inline,
                 &find_lines,
+                columns,
                 if pane_mode { map.clone() } else { None },
             )
         };
@@ -1796,7 +2071,11 @@ fn file_panel(
             if let Some(map) = map {
                 scroll = scroll.child(map);
             }
-            body = body.child(el().w_full().grow(1.0).min_h(0.0).child(scroll));
+            let mut viewport = col().w_full().grow(1.0).min_h(0.0).child(scroll);
+            if layout == DiffLayout::SideBySide {
+                viewport = viewport.child(diff_columns_handle(k, columns));
+            }
+            body = body.child(viewport);
         }
     }
     panel.child(body)
@@ -2505,6 +2784,7 @@ fn file_header(
         .build(k)
         .key("diff-file-next");
     let comments = comments_control(k, view, change, layers);
+    let find = diff_find_button(k);
     let overflow = file_overflow_menu(k, view, layers);
     let controls = view_controls(k, view, Some(change), icon_controls, layers);
 
@@ -2527,6 +2807,7 @@ fn file_header(
             .child(prev)
             .child(next)
             .child(comments)
+            .child(find)
             .child(overflow);
         let actions = row().w_full().gap(8.0).center_y();
         let actions = actions.child(el().grow(1.0)).child(controls);
@@ -2544,6 +2825,7 @@ fn file_header(
             .child(prev)
             .child(next)
             .child(comments)
+            .child(find)
             .child(overflow)
             .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
             .child(controls);
@@ -2656,6 +2938,7 @@ fn whole_file_marks<'a>(view: &'a DiffView, change: &PrChange) -> Option<WholeFi
 
 /// The whole-file pane. Split shows Base and Source together; Unified keeps one selected side.
 fn whole_file_body(
+    s: &State,
     k: &Kit,
     view: &DiffView,
     change: &PrChange,
@@ -2664,7 +2947,15 @@ fn whole_file_body(
     find_hits: &FindHits,
 ) -> El {
     if view.whole_file_split() {
-        whole_file_split_body(k, view, change, path, compact, find_hits)
+        // Align the split with the scroll viewport the user actually drags across: wrapped
+        // whole-file rows sit inside the shared scroll, while unwrapped panes own the row.
+        let measured = if view.wraps() {
+            pane_width(&format!("diff-whole-file-scroll-{path}"))
+        } else {
+            pane_width("diff-whole-file-split-lines")
+        };
+        let columns = diff_columns_layout(s.diff_columns_ratio, measured);
+        whole_file_split_body(k, view, change, path, compact, find_hits, columns)
     } else {
         whole_file_unified_body(k, view, change, path, compact, find_hits)
     }
@@ -3126,6 +3417,7 @@ fn whole_file_split_body(
     path: &str,
     compact: bool,
     find_hits: &FindHits,
+    columns: DiffColumnsLayout,
 ) -> El {
     let base = whole_file_split_side(view, change, path, FileSide::Base);
     let source = whole_file_split_side(view, change, path, FileSide::Source);
@@ -3137,7 +3429,13 @@ fn whole_file_split_body(
         .filter(|diff| !diff.binary && !diff.too_large && !diff.truncated)
         .and_then(|diff| change_map(k, diff, &diff.lines));
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
-    body = body.child(whole_file_split_header(k, view, &base, &source));
+    body = body.child(whole_file_split_header(
+        k,
+        view,
+        &base,
+        &source,
+        columns.ratio,
+    ));
 
     let both_text = matches!(
         (base.state.text(), source.state.text()),
@@ -3160,6 +3458,7 @@ fn whole_file_split_body(
             &base_find,
             &source_find,
             change_markers,
+            columns,
         );
         if truncated {
             body = body.child(
@@ -3195,13 +3494,30 @@ fn whole_file_split_body(
                 &source,
                 &base_find,
                 &source_find,
+                columns,
             )
         }
         _ => {
-            let (base_body, base_truncated) =
-                whole_file_split_column(k, view, change, path, compact, &base, &base_find);
-            let (source_body, source_truncated) =
-                whole_file_split_column(k, view, change, path, compact, &source, &source_find);
+            let (base_body, base_truncated) = whole_file_split_column(
+                k,
+                view,
+                change,
+                path,
+                compact,
+                &base,
+                &base_find,
+                columns.ratio,
+            );
+            let (source_body, source_truncated) = whole_file_split_column(
+                k,
+                view,
+                change,
+                path,
+                compact,
+                &source,
+                &source_find,
+                1.0 - columns.ratio,
+            );
             (
                 row()
                     .w_full()
@@ -3258,7 +3574,9 @@ fn whole_file_split_body(
     if let Some(map) = change_markers {
         scroll = scroll.child(map);
     }
-    body.child(el().w_full().grow(1.0).min_h(0.0).child(scroll))
+    let mut viewport = col().w_full().grow(1.0).min_h(0.0).child(scroll);
+    viewport = viewport.child(diff_columns_handle(k, columns));
+    body.child(viewport)
 }
 
 /// The fixed Base/Source row above the shared scroll. Split has no single-side selector because
@@ -3268,6 +3586,7 @@ fn whole_file_split_header(
     view: &DiffView,
     base: &WholeFileSplitSide<'_>,
     source: &WholeFileSplitSide<'_>,
+    ratio: f32,
 ) -> El {
     row()
         .key("diff-whole-file-split-header")
@@ -3276,12 +3595,21 @@ fn whole_file_split_header(
         .center_y()
         .fill(k.c.layer_02)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(whole_file_split_label(k, view, base))
-        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(whole_file_split_label(k, view, source))
+        .child(whole_file_split_label(k, view, base, ratio))
+        .child(
+            el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                .h(18.0)
+                .fill(k.c.border_muted),
+        )
+        .child(whole_file_split_label(k, view, source, 1.0 - ratio))
 }
 
-fn whole_file_split_label(k: &Kit, view: &DiffView, column: &WholeFileSplitSide<'_>) -> El {
+fn whole_file_split_label(
+    k: &Kit,
+    view: &DiffView,
+    column: &WholeFileSplitSide<'_>,
+    weight: f32,
+) -> El {
     let side = column.side;
     let commit = view
         .iteration
@@ -3293,12 +3621,12 @@ fn whole_file_split_label(k: &Kit, view: &DiffView, column: &WholeFileSplitSide<
         FileSide::Source => Tone::Info,
     };
     let mut label = row()
-        .grow(1.0)
+        .key(format!("diff-whole-file-split-{}-label", side.action_key()))
+        .w_full()
         .min_w(0.0)
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .key(format!("diff-whole-file-split-{}-label", side.action_key()))
         .child(badge(k, side.label(), tone));
     if !commit.is_empty() {
         label = label.child(
@@ -3307,7 +3635,7 @@ fn whole_file_split_label(k: &Kit, view: &DiffView, column: &WholeFileSplitSide<
                 .color(k.c.text_faint),
         );
     }
-    label.child(el().grow(1.0)).child(
+    let label = label.child(el().grow(1.0)).child(
         text(whole_file_side_summary(column))
             .font(k.ty.small)
             .color(k.c.text_faint)
@@ -3315,7 +3643,10 @@ fn whole_file_split_label(k: &Kit, view: &DiffView, column: &WholeFileSplitSide<
                 "diff-whole-file-split-{}-summary",
                 side.action_key()
             )),
-    )
+    );
+    // Keep the proportional width on an unpadded outer cell so the padding cannot bias the
+    // split boundary away from the handle and the paired rows.
+    row().grow(weight).min_w(0.0).child(label)
 }
 
 fn whole_file_side_summary(column: &WholeFileSplitSide<'_>) -> String {
@@ -3352,6 +3683,7 @@ fn whole_file_side_summary(column: &WholeFileSplitSide<'_>) -> String {
 
 /// One column's non-paired state or, when the other side is still loading, its own source rows.
 /// The shared scroll owns the viewport so both columns move together.
+#[allow(clippy::too_many_arguments)]
 fn whole_file_split_column(
     k: &Kit,
     view: &DiffView,
@@ -3360,10 +3692,11 @@ fn whole_file_split_column(
     compact: bool,
     column: &WholeFileSplitSide<'_>,
     find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+    weight: f32,
 ) -> (El, bool) {
     let side = column.side;
     let key_prefix = format!("diff-whole-file-split-{}-", side.action_key());
-    let mut body = col().w_full().grow(1.0).min_w(0.0);
+    let mut body = col().w_full().grow(weight).min_w(0.0);
     match &column.state {
         WholeFileSideState::Text(text) if !text.is_empty() => {
             let (lines, truncated) = whole_file_text_lines(
@@ -3575,6 +3908,7 @@ fn whole_file_split_lines(
     source: &WholeFileSplitSide<'_>,
     base_find: &std::collections::HashMap<usize, Vec<FindHit>>,
     source_find: &std::collections::HashMap<usize, Vec<FindHit>>,
+    columns: DiffColumnsLayout,
 ) -> (El, bool) {
     let mut left_preview = SourcePreview::new(k, path, left_text);
     let mut right_preview = SourcePreview::new(k, path, right_text);
@@ -3595,11 +3929,13 @@ fn whole_file_split_lines(
     } else {
         pane_width(&format!("diff-whole-file-scroll-{path}")).unwrap_or(0.0)
     };
-    // Annotation cards stay half the viewport so they remain readable under wide code.
-    let card_width = (!wrap)
-        .then(|| pane_width(&format!("diff-whole-file-scroll-{path}")))
-        .flatten()
-        .map(|width| ((width - 1.0) / 2.0).max(1.0));
+    // Annotation cards stay within their own column so a narrow side remains readable under wide
+    // code. Wrapped rows let the cell itself constrain its cards.
+    let (left_card_width, right_card_width) = if wrap {
+        (None, None)
+    } else {
+        (columns.left_width, columns.right_width)
+    };
     let base_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Base);
     let source_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Source);
     let mut shown_threads = 0usize;
@@ -3632,7 +3968,7 @@ fn whole_file_split_lines(
                 FileSide::Base,
                 line,
                 cap,
-                card_width,
+                left_card_width,
                 &mut shown_threads,
                 &mut show_all_added,
             )
@@ -3647,7 +3983,7 @@ fn whole_file_split_lines(
                 FileSide::Source,
                 line,
                 cap,
-                card_width,
+                right_card_width,
                 &mut shown_threads,
                 &mut show_all_added,
             )
@@ -3693,8 +4029,13 @@ fn whole_file_split_lines(
                 wrap,
                 base_highlights.as_deref(),
                 None,
+                columns.ratio,
             ))
-            .child(el().w(1.0).h_full().fill(k.c.border_muted))
+            .child(
+                el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                    .h_full()
+                    .fill(k.c.border_muted),
+            )
             .child(whole_file_split_cell(
                 k,
                 FileSide::Source,
@@ -3709,6 +4050,7 @@ fn whole_file_split_lines(
                 wrap,
                 source_highlights.as_deref(),
                 None,
+                1.0 - columns.ratio,
             ));
         row = if wrap { row.w_full() } else { row.w(content) };
         rendered = rendered.child(row);
@@ -3765,11 +4107,12 @@ fn whole_file_split_cell(
     wrap: bool,
     highlights: Option<&HashMap<u32, Vec<TextHighlight>>>,
     pane: Option<f32>,
+    weight: f32,
 ) -> El {
     let mut cell = if pane.is_some() {
         col().min_w(0.0)
     } else {
-        col().grow(1.0).min_w(0.0)
+        col().grow(weight).min_w(0.0)
     };
     let Some(line_no) = line_no else {
         return cell.child(row().w_full().min_h(18.0));
@@ -3898,6 +4241,7 @@ fn whole_file_split_panes(
     base_find: &std::collections::HashMap<usize, Vec<FindHit>>,
     source_find: &std::collections::HashMap<usize, Vec<FindHit>>,
     change_map: Option<El>,
+    columns: DiffColumnsLayout,
 ) -> (El, bool) {
     let mut left_preview = SourcePreview::new(k, path, left_text);
     let mut right_preview = SourcePreview::new(k, path, right_text);
@@ -3909,8 +4253,8 @@ fn whole_file_split_panes(
     } else {
         INLINE_THREAD_CAP
     };
-    let pane =
-        pane_width("diff-whole-file-split-lines").map(|width| ((width - 1.0) / 2.0).max(1.0));
+    let pane_left = columns.left_width;
+    let pane_right = columns.right_width;
     let base_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Base);
     let source_highlights = whole_file_intraline(k, view.file.as_deref(), FileSide::Source);
     let mut shown_threads = 0usize;
@@ -3932,7 +4276,7 @@ fn whole_file_split_panes(
                 FileSide::Base,
                 line,
                 cap,
-                pane,
+                pane_left,
                 &mut shown_threads,
                 &mut show_all_added,
             )
@@ -3947,7 +4291,7 @@ fn whole_file_split_panes(
                 FileSide::Source,
                 line,
                 cap,
-                pane,
+                pane_right,
                 &mut shown_threads,
                 &mut show_all_added,
             )
@@ -3968,7 +4312,7 @@ fn whole_file_split_panes(
             })
             .flatten()
             .map(|composer| {
-                constrain_pane_width(inline_composer_block(k, composer, compact), pane)
+                constrain_pane_width(inline_composer_block(k, composer, compact), pane_left)
             });
         let right_composer = (!view.comments_hidden)
             .then(|| {
@@ -3978,7 +4322,7 @@ fn whole_file_split_panes(
             })
             .flatten()
             .map(|composer| {
-                constrain_pane_width(inline_composer_block(k, composer, compact), pane)
+                constrain_pane_width(inline_composer_block(k, composer, compact), pane_right)
             });
         let left_key = format!("diff-whole-file-split-unit-{index}-base");
         let right_key = format!("diff-whole-file-split-unit-{index}-source");
@@ -3998,7 +4342,8 @@ fn whole_file_split_panes(
                 view.find.active,
                 false,
                 base_highlights.as_deref(),
-                pane,
+                pane_left,
+                1.0,
             )
             .key(left_key),
         );
@@ -4016,7 +4361,8 @@ fn whole_file_split_panes(
                 view.find.active,
                 false,
                 source_highlights.as_deref(),
-                pane,
+                pane_right,
+                1.0,
             )
             .key(right_key),
         );
@@ -4038,6 +4384,7 @@ fn whole_file_split_panes(
     let sync_right = Rc::clone(&view.split_scroll);
     let left_pane = col()
         .key(format!("diff-whole-file-pane-scroll-{path}-base"))
+        .w_full()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -4053,6 +4400,7 @@ fn whole_file_split_panes(
         .scroll_bars_xy_styled(style, style.horizontal());
     let mut right_pane = col()
         .key(format!("diff-whole-file-pane-scroll-{path}-source"))
+        .w_full()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -4070,6 +4418,26 @@ fn whole_file_split_panes(
         right_pane = right_pane.child(map);
     }
     let preferred_side = view.split_copy_side;
+    let min_pane = crate::state::diff_columns_min_size(columns.available);
+    let split = SplitPane::horizontal(columns.ratio, left_pane, right_pane)
+        .key("diff-whole-file-columns-split")
+        .handle_key("diff-columns-splitter")
+        .label("Resize the old and new diff columns")
+        .help(
+            "Drag the divider, or focus it and use the arrow keys, to resize the old and new code columns",
+        )
+        .min_sizes(min_pane, min_pane)
+        .divider_width(DIFF_COLUMNS_DIVIDER_WIDTH)
+        .divider_color(k.c.border_muted)
+        .active_color(k.c.border_focus)
+        .handle_size(DIFF_COLUMNS_HANDLE_SIZE)
+        .tab_stop(true)
+        .step(DIFF_COLUMNS_SPLIT_STEP, DIFF_COLUMNS_SPLIT_COARSE_STEP)
+        .on_change(|s: &mut State, ratio: f32| {
+            s.set_diff_columns_ratio(ratio);
+            s.save_diff_columns_ratio();
+        })
+        .build(k);
     (
         row()
             .key("diff-whole-file-split-lines")
@@ -4080,9 +4448,7 @@ fn whole_file_split_panes(
             .selection_group(true)
             .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
             .on_selection_change(note_diff_selection)
-            .child(left_pane)
-            .child(el().w(1.0).h_full().fill(k.c.border_muted))
-            .child(right_pane),
+            .child(split),
         truncated,
     )
 }
@@ -4182,6 +4548,8 @@ fn source_panel(
     let entry = source.entry(selected);
     let is_folder = entry.is_some_and(|entry| entry.is_folder);
     let commit = view.short_source_commit().unwrap_or("source");
+    let find_hits = view.find_hits();
+    let find_lines = find_ui::line_map(&find_hits.hits, 0);
 
     let mut header = row()
         .key("diff-source-preview-header")
@@ -4210,7 +4578,7 @@ fn source_panel(
                 .color(k.c.text_faint),
         );
     if !is_folder {
-        header = header.child(
+        header = header.child(diff_find_button(k)).child(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -4313,7 +4681,32 @@ fn source_panel(
                 .key("diff-source-preview-missing"),
             );
         } else if let Some(source_text) = content.text.as_deref() {
-            let (lines, truncated) = source_text_lines(k, selected, source_text);
+            let (lines, truncated) = if view.find.open {
+                let find = SourceFind {
+                    hits: &find_lines,
+                    active: view.find.active,
+                    key_prefix: "diff-find-hit",
+                };
+                source_text_lines_with_layout(
+                    k,
+                    selected,
+                    source_text,
+                    false,
+                    "",
+                    |_| None,
+                    |_| None,
+                    Some(&find),
+                    SourceRowLayout {
+                        wrap: true,
+                        viewport: None,
+                        content: preview_content_width(source_text),
+                        highlights: None,
+                        comments: None,
+                    },
+                )
+            } else {
+                source_text_lines(k, selected, source_text)
+            };
             if truncated {
                 body = body.child(
                     banner(
@@ -4339,6 +4732,7 @@ fn source_panel(
                     .scroll(ScrollSpec::default())
                     .scroll_edge_fade(16.0)
                     .scroll_margin(16.0)
+                    .on_scroll_offset(view.find.watch_scroll())
                     .child(lines.key("diff-source-preview-text"))
                     .scroll_bar_styled(
                         rune_kit::ScrollBarStyle::from_kit(k)
@@ -4381,15 +4775,18 @@ fn source_panel(
         );
     }
 
-    col()
+    let mut panel = col()
         .key("diff-source-preview-panel")
         .w_full()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(header)
-        .child(body)
+        .child(header);
+    if view.find.open {
+        panel = panel.child(find_ui::diff_bar(k, view, &find_hits));
+    }
+    panel.child(body)
 }
 
 fn short_commit(commit: &str) -> &str {
@@ -5340,23 +5737,33 @@ fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
     rows
 }
 
-fn split_columns(k: &Kit) -> El {
+fn split_columns(k: &Kit, ratio: f32) -> El {
+    let side = |label: &str, weight: f32| -> El {
+        row().grow(weight).min_w(0.0).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .py(3.0)
+                .pl(4.0)
+                .center_y()
+                .child(el().w(38.0).pr(6.0))
+                .child(el().w(14.0))
+                .child(el().w(20.0))
+                .child(text(label).font(k.ty.small).color(k.c.text_faint).grow(1.0)),
+        )
+    };
     row()
         .w_full()
-        .px(4.0)
-        .py(3.0)
         .center_y()
         .fill(k.c.layer_02)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(el().w(38.0).pr(6.0))
-        .child(el().w(14.0))
-        .child(el().w(20.0))
-        .child(text("OLD").font(k.ty.small).color(k.c.text_faint).grow(1.0))
-        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(el().w(38.0).pr(6.0))
-        .child(el().w(14.0))
-        .child(el().w(20.0))
-        .child(text("NEW").font(k.ty.small).color(k.c.text_faint).grow(1.0))
+        .child(side("OLD", ratio))
+        .child(
+            el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                .h(18.0)
+                .fill(k.c.border_muted),
+        )
+        .child(side("NEW", 1.0 - ratio))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5373,6 +5780,7 @@ fn split_side_row(
     range: Option<(CommentSide, u32, u32)>,
     wrap: bool,
     pane: Option<f32>,
+    weight: Option<f32>,
 ) -> El {
     let kind = line.map_or(DiffLineKind::Context, |line| line.kind);
     let anchor = line.and_then(|line| split_line_anchor(line, new_side));
@@ -5487,7 +5895,9 @@ fn split_side_row(
             .sticky_left(0.0);
     }
     let mut row = row().min_w(0.0).items_start().fill(row_fill);
-    if pane.is_none() {
+    if let Some(weight) = weight {
+        row = row.grow(weight).min_w(0.0);
+    } else if pane.is_none() {
         row = row.w_full().grow(1.0);
     }
     if comments_visible {
@@ -5743,12 +6153,13 @@ fn split_lines(
     lines: &[DiffLine],
     inline: &InlineLayout<'_>,
     find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
+    columns: DiffColumnsLayout,
     change_map: Option<El>,
 ) -> El {
     let wrap = view.wraps();
     if !wrap {
         return split_panes(
-            k, view, path, compact, lines, inline, find_lines, change_map,
+            k, view, path, compact, lines, inline, find_lines, change_map, columns,
         );
     }
     let preferred_side = view.split_copy_side;
@@ -5795,6 +6206,7 @@ fn split_lines(
             &row_threads[row_index],
             plans[row_index],
             draft_range,
+            columns.ratio,
             wrap,
             None,
         ));
@@ -5840,10 +6252,11 @@ fn split_panes(
     inline: &InlineLayout<'_>,
     find_lines: &std::collections::HashMap<usize, Vec<FindHit>>,
     change_map: Option<El>,
+    columns: DiffColumnsLayout,
 ) -> El {
     let key = format!("diff-scroll-{path}");
-    let total = pane_width(&key);
-    let pane = total.map(|width| ((width - 1.0) / 2.0).max(1.0));
+    let pane_left = columns.left_width;
+    let pane_right = columns.right_width;
     let rows = split_rows(lines);
     let mut side_threads: Vec<[Vec<&PrThread>; 2]> = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -5886,9 +6299,9 @@ fn split_panes(
                 k,
                 hunk,
                 Some(format!("diff-split-hunk-{row_index}")),
-                pane,
+                pane_left,
             ));
-            right_col = right_col.child(pane_hunk(k, hunk, None, pane));
+            right_col = right_col.child(pane_hunk(k, hunk, None, pane_right));
             continue;
         }
         let left_count = split_row
@@ -5925,7 +6338,8 @@ fn split_panes(
             left_active,
             draft_range,
             false,
-            pane,
+            pane_left,
+            None,
         ));
         let mut right_unit = col().min_w(0.0).child(split_side_row(
             k,
@@ -5939,7 +6353,8 @@ fn split_panes(
             right_active,
             draft_range,
             false,
-            pane,
+            pane_right,
+            None,
         ));
         if !view.comments_hidden
             && let Some((side, line_no)) = split_row
@@ -5952,7 +6367,13 @@ fn split_panes(
                 })
             && let Some(composer) = new_line_composer(view, path, side, line_no)
         {
-            let block = constrain_pane_width(inline_composer_block(k, composer, compact), pane);
+            let block = constrain_pane_width(
+                inline_composer_block(k, composer, compact),
+                match side {
+                    CommentSide::Left => pane_left,
+                    CommentSide::Right => pane_right,
+                },
+            );
             match side {
                 CommentSide::Left => left_unit = left_unit.child(block),
                 CommentSide::Right => right_unit = right_unit.child(block),
@@ -5975,7 +6396,13 @@ fn split_panes(
                     "new"
                 }
             ));
-            block = constrain_pane_width(block, pane);
+            block = constrain_pane_width(
+                block,
+                match side {
+                    CommentSide::Left => pane_left,
+                    CommentSide::Right => pane_right,
+                },
+            );
             for thread in threads.iter().take(plan.shown) {
                 block = block.child(inline_thread_card(k, view, thread, compact));
             }
@@ -6013,6 +6440,7 @@ fn split_panes(
     let sync_right = Rc::clone(&view.split_scroll);
     let left_pane = col()
         .key(format!("diff-pane-scroll-{path}-old"))
+        .w_full()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -6028,6 +6456,7 @@ fn split_panes(
         .scroll_bars_xy_styled(style, style.horizontal());
     let mut right_pane = col()
         .key(format!("diff-pane-scroll-{path}-new"))
+        .w_full()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -6044,6 +6473,26 @@ fn split_panes(
     if let Some(map) = change_map {
         right_pane = right_pane.child(map);
     }
+    let min_pane = crate::state::diff_columns_min_size(columns.available);
+    let split = SplitPane::horizontal(columns.ratio, left_pane, right_pane)
+        .key("diff-columns-split")
+        .handle_key("diff-columns-splitter")
+        .label("Resize the old and new diff columns")
+        .help(
+            "Drag the divider, or focus it and use the arrow keys, to resize the old and new code columns",
+        )
+        .min_sizes(min_pane, min_pane)
+        .divider_width(DIFF_COLUMNS_DIVIDER_WIDTH)
+        .divider_color(k.c.border_muted)
+        .active_color(k.c.border_focus)
+        .handle_size(DIFF_COLUMNS_HANDLE_SIZE)
+        .tab_stop(true)
+        .step(DIFF_COLUMNS_SPLIT_STEP, DIFF_COLUMNS_SPLIT_COARSE_STEP)
+        .on_change(|s: &mut State, ratio: f32| {
+            s.set_diff_columns_ratio(ratio);
+            s.save_diff_columns_ratio();
+        })
+        .build(k);
     row()
         .key(key)
         .w_full()
@@ -6053,9 +6502,7 @@ fn split_panes(
         .selection_group(true)
         .selection_copy(move |selection| split_selection_copy(selection, preferred_side))
         .on_selection_change(note_diff_selection)
-        .child(left_pane)
-        .child(el().w(1.0).h_full().fill(k.c.border_muted))
-        .child(right_pane)
+        .child(split)
 }
 
 /// Record one pane's scroll for [`State::sync_split_pane_scroll`](crate::state::State). A
@@ -6095,6 +6542,7 @@ fn split_row_el(
     threads: &[&PrThread],
     plan: ThreadPlan,
     draft_range: Option<(CommentSide, u32, u32)>,
+    columns_ratio: f32,
     wrap: bool,
     width: Option<f32>,
 ) -> El {
@@ -6155,8 +6603,13 @@ fn split_row_el(
             draft_range,
             wrap,
             None,
+            Some(columns_ratio),
         ))
-        .child(el().w(1.0).h_full().fill(k.c.border_muted))
+        .child(
+            el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                .h_full()
+                .fill(k.c.border_muted),
+        )
         .child(split_side_row(
             k,
             path,
@@ -6170,6 +6623,7 @@ fn split_row_el(
             draft_range,
             wrap,
             None,
+            Some(1.0 - columns_ratio),
         ));
     line_row = line_row.w_full();
     let composer = (!view.comments_hidden)

@@ -13,7 +13,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use crate::find::{FindHit, FindHits};
 use crate::icons;
 use crate::model::Repo;
-use crate::state::{DiffListMode, DiffView, RepoFilesView, RepoMode, Screen, State};
+use crate::state::{DiffView, RepoFilesView, RepoMode, Screen, State};
 
 /// The repository preview's only scroll viewport.
 pub(crate) const REPO_SCOPE: &str = "repo-explorer-preview-scroll";
@@ -26,16 +26,30 @@ pub(crate) enum Target {
     Repo(String),
 }
 
-/// Resolve the active file viewer. Source-list browsing keeps its existing tree search, and the
-/// compact changed-file drawer keeps the page behaviour because no file content is showing.
+/// Resolve the active file viewer. The changed-file tree, whole-file view and the Source
+/// browser's file preview all show bounded file content in the code pane; the compact
+/// changed-file drawer keeps the page behaviour because no file content is showing.
 pub(crate) fn target(s: &State) -> Option<Target> {
     if s.diff_view_open()
         && let Some(view) = s.diff_view.as_ref()
-        && view.list_mode == DiffListMode::Changed
         && !view.files_open
-        && view.selected_change().is_some()
     {
-        return Some(Target::Diff);
+        let source_preview = view.source_preview_selected()
+            && view
+                .source
+                .as_ref()
+                .and_then(|source| source.selected.as_deref())
+                .and_then(|path| view.source.as_ref().map(|source| source.entry(path)))
+                .flatten()
+                .is_none_or(|entry| !entry.is_folder);
+        let shows_content = if view.source_preview_selected() {
+            source_preview
+        } else {
+            view.selected_change().is_some()
+        };
+        if shows_content {
+            return Some(Target::Diff);
+        }
     }
     if s.screen == Screen::Repositories
         && s.repo_mode == RepoMode::Files

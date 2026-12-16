@@ -6982,10 +6982,13 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         click(&mut runtime, "diff-files-toggle");
         click(&mut runtime, "diff-list-source");
-        assert!(runtime.find("search").is_some());
+        assert!(runtime.find("diff-source-search").is_some());
+        assert!(
+            runtime.find("search").is_none(),
+            "the browser header owns the source search, not the topbar"
+        );
 
-        press(&mut runtime, command_key('f'));
-        assert_eq!(runtime.presented_focus_key(), Some("search"));
+        click(&mut runtime, "diff-source-search");
         type_text(&mut runtime, "catalog");
         assert_eq!(
             runtime
@@ -22903,8 +22906,12 @@ mod tests {
             }
             click(&mut runtime, "diff-list-source");
             assert!(
-                runtime.find("search").is_some(),
-                "{size:?} Source keeps its topbar search"
+                runtime.find("diff-source-search").is_some(),
+                "{size:?} Source keeps a file search in the browser header"
+            );
+            assert!(
+                runtime.find("search").is_none(),
+                "{size:?} the diff owns its own search, not the topbar"
             );
             assert!(
                 runtime.find("diff-file-search").is_none(),
@@ -22951,6 +22958,10 @@ mod tests {
             "a missing backend is reported on the source tree"
         );
         assert!(runtime.find("diff-source-error").is_some());
+        assert!(
+            runtime.find("diff-source-search").is_some(),
+            "the source search stays visible on the error state"
+        );
         assert!(
             runtime.state.shared.drain().is_empty(),
             "the failure path must not start a hidden network request"
@@ -33054,6 +33065,653 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.find("pr-detail").is_some(), "{size:?}");
             assert!(runtime.find("conflicts-workspace").is_none());
             assert!(runtime.state.shared.drain().is_empty());
+        }
+    }
+
+    fn drag_splitter_by(runtime: &mut Runtime<State>, key: &str, dx: f32) {
+        let rect = keyed_rect(runtime, key);
+        let x = rect[0] + rect[2] / 2.0;
+        let y = rect[1] + rect[3] / 2.0;
+        runtime.pointer_down(x, y);
+        runtime.pointer_move(x + dx, y);
+        runtime.pointer_up(x + dx, y);
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+    }
+
+    fn saved_pref(runtime: &Runtime<State>, key: &str) -> Option<f32> {
+        runtime
+            .state
+            .db
+            .pref(key)
+            .expect("pref read")
+            .and_then(|value| value.parse::<f32>().ok())
+    }
+
+    #[test]
+    fn diff_files_splitter_drags_clamps_and_persists_width() {
+        let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        settle(&mut runtime);
+        assert_eq!(
+            runtime.state.diff_files_width,
+            state::DIFF_FILES_WIDTH_DEFAULT
+        );
+        assert_eq!(
+            element_role(&runtime, "diff-files-splitter"),
+            Some("separator")
+        );
+        assert!(element_label(&runtime, "diff-files-splitter").is_some());
+        let start_list = keyed_rect(&runtime, "diff-file-list");
+        let start_header = keyed_rect(&runtime, "diff-file-header");
+        assert!(
+            (start_list[2] - state::DIFF_FILES_WIDTH_DEFAULT).abs() <= 1.0,
+            "the wide changed-files pane keeps its persisted width: {start_list:?}"
+        );
+
+        drag_splitter_by(&mut runtime, "diff-files-splitter", 64.0);
+        settle(&mut runtime);
+        let widened = runtime.state.diff_files_width;
+        assert!(
+            widened > state::DIFF_FILES_WIDTH_DEFAULT + 40.0,
+            "dragging right widens the changed-files pane: {widened}"
+        );
+        assert_eq!(saved_pref(&runtime, "diff_files_width"), Some(widened));
+        let list = keyed_rect(&runtime, "diff-file-list");
+        assert!(
+            (list[2] - widened).abs() <= 1.5,
+            "the drawn list follows the dragged point width: {list:?} vs {widened}"
+        );
+        let header = keyed_rect(&runtime, "diff-file-header");
+        assert!(
+            header[0] >= list[0] + list[2] - 0.5,
+            "the code pane starts after the wider files pane: {header:?} after {list:?}"
+        );
+        assert!(
+            header[0] > start_header[0],
+            "the code pane gives up the width the files pane gained: {header:?} vs {start_header:?}"
+        );
+        assert!(
+            runtime.find("diff-file-search").is_some()
+                && runtime.find("diff-folder-/src").is_some(),
+            "the changed-file header, search and rows stay intact"
+        );
+
+        drag_splitter_by(&mut runtime, "diff-files-splitter", -2000.0);
+        assert_eq!(runtime.state.diff_files_width, state::DIFF_FILES_WIDTH_MIN);
+        assert_eq!(
+            saved_pref(&runtime, "diff_files_width"),
+            Some(state::DIFF_FILES_WIDTH_MIN)
+        );
+        assert!(
+            (keyed_rect(&runtime, "diff-file-list")[2] - state::DIFF_FILES_WIDTH_MIN).abs() <= 1.5
+        );
+
+        drag_splitter_by(&mut runtime, "diff-files-splitter", 2000.0);
+        assert_eq!(runtime.state.diff_files_width, state::DIFF_FILES_WIDTH_MAX);
+        assert_eq!(
+            saved_pref(&runtime, "diff_files_width"),
+            Some(state::DIFF_FILES_WIDTH_MAX)
+        );
+        let workspace = keyed_rect(&runtime, "diff-workspace");
+        let header = keyed_rect(&runtime, "diff-file-header");
+        assert!(
+            header[0] + header[2] <= workspace[0] + workspace[2] + 0.5,
+            "the clamped code pane never overflows the workspace: {header:?} in {workspace:?}"
+        );
+
+        runtime.update(|_, tx| tx.focus("diff-files-splitter", false));
+        runtime.frame(1.0 / 60.0);
+        let at_max = runtime.state.diff_files_width;
+        press(&mut runtime, plain_key(rune::Key::Left));
+        let stepped = runtime.state.diff_files_width;
+        assert!(
+            stepped < at_max,
+            "Left narrows the focused files splitter: {at_max} -> {stepped}"
+        );
+        assert_eq!(
+            saved_pref(&runtime, "diff_files_width"),
+            Some(stepped),
+            "keyboard stepping persists like a drag"
+        );
+        press(&mut runtime, plain_key(rune::Key::Right));
+        assert!(
+            runtime.state.diff_files_width > stepped,
+            "Right widens it again"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn diff_columns_splitter_resizes_every_mode_and_clamps_both_sides() {
+        let path = "src/Catalog.Api/Program.cs";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for whole_file in [false, true] {
+                for wrap in [true, false] {
+                    let mut runtime = render_sized(fixtures::diff_viewer, size);
+                    runtime.update(|s, _| {
+                        let view = s.diff_view.as_mut().expect("diff fixture");
+                        view.diff_layout = state::DiffLayout::SideBySide;
+                        view.wrap = Some(wrap);
+                        if whole_file {
+                            view.content_mode = state::DiffContentMode::File;
+                            view.file_side = crate::diff::FileSide::Source;
+                            view.file_content_loading = None;
+                            view.file_content_queued = None;
+                            view.file_content_error = None;
+                        }
+                    });
+                    for _ in 0..4 {
+                        runtime.frame(1.0 / 60.0);
+                    }
+                    assert_eq!(
+                        element_role(&runtime, "diff-columns-splitter"),
+                        Some("separator"),
+                        "{size:?} whole_file={whole_file} wrap={wrap}"
+                    );
+                    let column_rects = |runtime: &Runtime<State>| {
+                        if whole_file {
+                            (
+                                keyed_rect(runtime, "diff-whole-file-split-base-label"),
+                                keyed_rect(runtime, "diff-whole-file-split-source-label"),
+                                keyed_rect(runtime, "diff-whole-file-split-header")[2],
+                            )
+                        } else if wrap {
+                            (
+                                keyed_rect(runtime, "diff-split-84-84-old"),
+                                keyed_rect(runtime, "diff-split-84-84-new"),
+                                keyed_rect(runtime, &format!("diff-scroll-{path}"))[2],
+                            )
+                        } else {
+                            (
+                                keyed_rect(runtime, &format!("diff-pane-scroll-{path}-old")),
+                                keyed_rect(runtime, &format!("diff-pane-scroll-{path}-new")),
+                                keyed_rect(runtime, &format!("diff-scroll-{path}"))[2],
+                            )
+                        }
+                    };
+                    let (old, new, total) = column_rects(&runtime);
+                    assert!(
+                        (old[2] - new[2]).abs() <= 2.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} starts even: {old:?} {new:?}"
+                    );
+                    assert!(
+                        old[0] + old[2] <= new[0] + 1.5,
+                        "{size:?} whole_file={whole_file} wrap={wrap} columns stay side by side: {old:?} {new:?}"
+                    );
+                    assert!(
+                        (old[2] + new[2] + 1.0 - total).abs() <= 3.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} columns and divider fill the code pane: {old:?} {new:?} total={total}"
+                    );
+
+                    let start_ratio = runtime.state.diff_columns_ratio;
+                    drag_splitter_by(&mut runtime, "diff-columns-splitter", 70.0);
+                    settle(&mut runtime);
+                    let dragged_ratio = runtime.state.diff_columns_ratio;
+                    assert!(
+                        dragged_ratio > start_ratio + 0.05,
+                        "{size:?} whole_file={whole_file} wrap={wrap} drag widens old: {start_ratio} -> {dragged_ratio}"
+                    );
+                    assert_eq!(
+                        saved_pref(&runtime, "diff_columns_ratio"),
+                        Some(dragged_ratio),
+                        "{size:?} whole_file={whole_file} wrap={wrap} persists the ratio"
+                    );
+                    let (old_after, new_after, total_after) = column_rects(&runtime);
+                    assert!(
+                        old_after[2] > old[2] + 25.0 && new_after[2] < new[2] - 25.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} resized both columns: old {old:?} -> {old_after:?}, new {new:?} -> {new_after:?}"
+                    );
+                    assert!(
+                        (old_after[2] + new_after[2] + 1.0 - total_after).abs() <= 3.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} resize keeps the total width: old {old_after:?} new {new_after:?} total={total_after}"
+                    );
+                    let handle = keyed_rect(&runtime, "diff-columns-splitter");
+                    let handle_center = handle[0] + handle[2] / 2.0;
+                    assert!(
+                        (handle_center - (old_after[0] + old_after[2])).abs() <= 3.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} handle follows the boundary: {handle:?} vs old {old_after:?}"
+                    );
+
+                    drag_splitter_by(&mut runtime, "diff-columns-splitter", -2000.0);
+                    settle(&mut runtime);
+                    let (old_min, new_min, _) = column_rects(&runtime);
+                    assert!(
+                        old_min[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0
+                            && new_min[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} left clamp keeps both panes usable: {old_min:?} {new_min:?}"
+                    );
+                    assert!(
+                        runtime.state.diff_columns_ratio
+                            >= state::DIFF_COLUMNS_RATIO_MIN - f32::EPSILON,
+                        "{size:?} whole_file={whole_file} wrap={wrap} ratio stays above the minimum"
+                    );
+
+                    drag_splitter_by(&mut runtime, "diff-columns-splitter", 2000.0);
+                    settle(&mut runtime);
+                    let (old_max, new_max, _) = column_rects(&runtime);
+                    assert!(
+                        old_max[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0
+                            && new_max[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0,
+                        "{size:?} whole_file={whole_file} wrap={wrap} right clamp keeps both panes usable: {old_max:?} {new_max:?}"
+                    );
+                    assert!(
+                        runtime.state.diff_columns_ratio
+                            <= state::DIFF_COLUMNS_RATIO_MAX + f32::EPSILON,
+                        "{size:?} whole_file={whole_file} wrap={wrap} ratio stays below the maximum"
+                    );
+                    assert_eq!(
+                        saved_pref(&runtime, "diff_columns_ratio"),
+                        Some(runtime.state.diff_columns_ratio)
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{size:?} whole_file={whole_file} wrap={wrap} resizing starts no work"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_columns_splitter_steps_with_the_keyboard_in_wrapped_and_unwrapped_split() {
+        let path = "src/Catalog.Api/Program.cs";
+        for wrap in [true, false] {
+            let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.diff_layout = state::DiffLayout::SideBySide;
+                    view.wrap = Some(wrap);
+                }
+            });
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            runtime.update(|_, tx| tx.focus("diff-columns-splitter", false));
+            runtime.frame(1.0 / 60.0);
+            let start = runtime.state.diff_columns_ratio;
+            press(&mut runtime, plain_key(rune::Key::Right));
+            let stepped = runtime.state.diff_columns_ratio;
+            assert!(
+                stepped > start,
+                "Right widens the old column (wrap={wrap}): {start} -> {stepped}"
+            );
+            assert_eq!(
+                saved_pref(&runtime, "diff_columns_ratio"),
+                Some(stepped),
+                "keyboard step persists (wrap={wrap})"
+            );
+            settle(&mut runtime);
+            let (old, new) = if wrap {
+                (
+                    keyed_rect(&runtime, "diff-split-84-84-old"),
+                    keyed_rect(&runtime, "diff-split-84-84-new"),
+                )
+            } else {
+                (
+                    keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-old")),
+                    keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-new")),
+                )
+            };
+            let total = keyed_rect(&runtime, &format!("diff-scroll-{path}"))[2];
+            assert!(
+                old[2] > new[2] && (old[2] + new[2] + 1.0 - total).abs() <= 3.0,
+                "keyboard resize redraws both columns (wrap={wrap}): {old:?} {new:?} total={total}"
+            );
+            for _ in 0..80 {
+                press(&mut runtime, plain_key(rune::Key::Left));
+            }
+            settle(&mut runtime);
+            let (old, new) = if wrap {
+                (
+                    keyed_rect(&runtime, "diff-split-84-84-old"),
+                    keyed_rect(&runtime, "diff-split-84-84-new"),
+                )
+            } else {
+                (
+                    keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-old")),
+                    keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-new")),
+                )
+            };
+            assert!(
+                old[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0
+                    && new[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0,
+                "repeated Left stops at the minimum (wrap={wrap}): {old:?} {new:?}"
+            );
+            for _ in 0..80 {
+                press(&mut runtime, plain_key(rune::Key::Right));
+            }
+            settle(&mut runtime);
+            let (old, new) = if wrap {
+                (
+                    keyed_rect(&runtime, "diff-split-84-84-old"),
+                    keyed_rect(&runtime, "diff-split-84-84-new"),
+                )
+            } else {
+                (
+                    keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-old")),
+                    keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-new")),
+                )
+            };
+            assert!(
+                old[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0
+                    && new[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0,
+                "repeated Right stops at the maximum (wrap={wrap}): {old:?} {new:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn diff_columns_ratio_survives_window_and_queue_changes() {
+        let path = "src/Catalog.Api/Program.cs";
+        let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
+        runtime.update(|s, _| {
+            if let Some(view) = s.diff_view.as_mut() {
+                view.diff_layout = state::DiffLayout::SideBySide;
+                view.wrap = Some(false);
+            }
+        });
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        drag_splitter_by(&mut runtime, "diff-columns-splitter", 60.0);
+        settle(&mut runtime);
+        let ratio = runtime.state.diff_columns_ratio;
+        assert!(ratio > 0.55, "fixture drag moved the ratio: {ratio}");
+
+        // A window resize changes the measured code viewport; the stored ratio still decides the
+        // split and both columns recompute from the new measurement.
+        runtime.set_viewport((1200.0, 860.0), 1.0);
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (old, new) = (
+            keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-old")),
+            keyed_rect(&runtime, &format!("diff-pane-scroll-{path}-new")),
+        );
+        let total = keyed_rect(&runtime, &format!("diff-scroll-{path}"))[2];
+        assert!(
+            (old[2] - (total - 1.0) * ratio).abs() <= 2.5
+                && (new[2] - (total - 1.0) * (1.0 - ratio)).abs() <= 2.5,
+            "window resize recomputes both widths from the measured pane: old {old:?} new {new:?} total={total} ratio={ratio}"
+        );
+        assert_eq!(
+            runtime.state.diff_columns_ratio, ratio,
+            "resizing the window does not rewrite the stored ratio"
+        );
+
+        // Repository PR diff with its queue open mounts the queue split, the changed-files split
+        // and the old/new split together without the outer splitters fighting each other.
+        let mut state = State::init();
+        fixtures::repositories(&mut state);
+        fixtures::diff_viewer(&mut state);
+        let repo_key = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .find(|repo| repo.name == "Catalog")
+            .map(|repo| repo.key())
+            .expect("Catalog repo");
+        state.screen = Screen::Repositories;
+        state.selected_repo = Some(repo_key);
+        state.repo_mode = state::RepoMode::PullRequests;
+        state.repo_pr_list_collapsed = false;
+        if let Some(view) = &mut state.diff_view {
+            view.diff_layout = state::DiffLayout::SideBySide;
+            view.wrap = Some(false);
+        }
+        let mut repo = render_state(state, (1360.0, 860.0));
+        settle(&mut repo);
+        for key in [
+            "repo-pr-splitter",
+            "diff-files-splitter",
+            "diff-columns-splitter",
+        ] {
+            assert!(repo.find(key).is_some(), "nested splitter {key}");
+        }
+        let queue_width = repo.state.repo_pr_list_width;
+        let files_width = repo.state.diff_files_width;
+        drag_splitter_by(&mut repo, "diff-columns-splitter", 24.0);
+        settle(&mut repo);
+        assert_eq!(
+            repo.state.repo_pr_list_width, queue_width,
+            "resizing code columns leaves the PR queue width alone"
+        );
+        assert_eq!(
+            repo.state.diff_files_width, files_width,
+            "resizing code columns leaves the files pane width alone"
+        );
+        let (old, new) = (
+            keyed_rect(&repo, &format!("diff-pane-scroll-{path}-old")),
+            keyed_rect(&repo, &format!("diff-pane-scroll-{path}-new")),
+        );
+        let total = keyed_rect(&repo, &format!("diff-scroll-{path}"))[2];
+        assert!(
+            old[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0
+                && new[2] >= state::DIFF_COLUMNS_MIN_PANE_WIDTH - 2.0
+                && (old[2] + new[2] + 1.0 - total).abs() <= 3.0,
+            "nested splits keep both code columns inside the detail pane: old {old:?} new {new:?} total={total}"
+        );
+        let header = keyed_rect(&repo, "diff-file-header");
+        let workspace = keyed_rect(&repo, "diff-workspace");
+        assert!(
+            header[0] >= workspace[0] - 0.5
+                && header[0] + header[2] <= workspace[0] + workspace[2] + 0.5,
+            "the diff code pane stays inside its workspace: {header:?} in {workspace:?}"
+        );
+        let ratio_before_queue = repo.state.diff_columns_ratio;
+        drag_splitter_by(&mut repo, "repo-pr-splitter", 24.0);
+        settle(&mut repo);
+        assert_ne!(
+            repo.state.repo_pr_list_width, queue_width,
+            "the queue splitter still resizes the queue"
+        );
+        assert_eq!(
+            repo.state.diff_columns_ratio, ratio_before_queue,
+            "resizing the queue leaves the code split ratio alone"
+        );
+        assert!(repo.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn diff_source_mode_keeps_its_search_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let compact = size.0 < 1180.0;
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.state.backend = None;
+            install_diff_source_browser(&mut runtime);
+            runtime.frame(1.0 / 60.0);
+            if compact {
+                click(&mut runtime, "diff-files-toggle");
+            }
+            click(&mut runtime, "diff-list-source");
+            settle(&mut runtime);
+            assert!(
+                runtime.find("diff-source-search").is_some(),
+                "{size:?} Source keeps a file search"
+            );
+            assert!(runtime.find("search").is_none(), "{size:?}");
+            assert!(runtime.find("diff-file-search").is_none(), "{size:?}");
+            let list = keyed_rect(&runtime, "diff-file-list");
+            let field = keyed_rect(&runtime, "diff-source-search");
+            assert!(
+                field[0] >= list[0] && field[0] + field[2] <= list[0] + list[2] + 0.5,
+                "{size:?} source search fits the browser: {field:?} in {list:?}"
+            );
+
+            click(&mut runtime, "diff-source-search");
+            type_text(&mut runtime, "catalog");
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.source.as_ref())
+                    .map(|source| source.search.text.as_str()),
+                Some("catalog")
+            );
+            assert!(
+                runtime.find("filter-hit-diff-source").is_some(),
+                "{size:?} source search highlights matches"
+            );
+            click(&mut runtime, "action");
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.source.as_ref())
+                    .is_some_and(|source| source.search.text.is_empty()),
+                "{size:?} clear empties the source search"
+            );
+            click(&mut runtime, "diff-source-search");
+            type_text(&mut runtime, "zzzz-no-file");
+            assert!(
+                runtime.find("diff-source-search-empty").is_some(),
+                "{size:?} source empty state still shows with the search bar"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.source.as_ref())
+                    .is_some_and(|source| source.search.text.is_empty()),
+                "{size:?} Escape clears the source search first"
+            );
+            assert!(runtime.state.diff_view_open(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+
+            // The source error state keeps the same browser header and search field.
+            runtime.update(|s, _| {
+                if let Some(view) = &mut s.diff_view
+                    && let Some(source) = &mut view.source
+                {
+                    source.dirs.clear();
+                    source.apply_tree_error("/", "Azure DevOps returned HTTP 500".into());
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("diff-source-search").is_some(), "{size:?}");
+            assert!(runtime.find("diff-source-error").is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn whole_file_find_is_visible_and_works_without_network() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.state.backend = None;
+            click(&mut runtime, "diff-content-file");
+            settle(&mut runtime);
+            assert!(runtime.find("diff-whole-file-text").is_some(), "{size:?}");
+            assert!(
+                runtime.find("diff-find-open").is_some(),
+                "{size:?} whole-file header exposes the find action"
+            );
+            click(&mut runtime, "diff-find-open");
+            assert!(runtime.find("diff-find").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.find.open && view.find.query.focused),
+                "{size:?} the find field takes focus"
+            );
+            type_text(&mut runtime, "builder");
+            let count = element_text(&runtime, "diff-find-count").expect("find count");
+            assert!(
+                count.contains(" / "),
+                "{size:?} whole-file find counts matches: {count:?}"
+            );
+            let active = keyed_prefix_elements(&runtime, "diff-find-hit-")
+                .first()
+                .and_then(|element| element.key.clone())
+                .expect("keyed whole-file find highlight");
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            let next = keyed_prefix_elements(&runtime, "diff-find-hit-")
+                .first()
+                .and_then(|element| element.key.clone())
+                .expect("next match");
+            assert_ne!(active, next, "{size:?} Enter advances in whole file");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.find("diff-find-input").is_none() && runtime.state.diff_view_open(),
+                "{size:?} Escape closes find without leaving whole file"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_source_preview_supports_visible_in_file_find() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let compact = size.0 < 1180.0;
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.state.backend = None;
+            install_diff_source_browser(&mut runtime);
+            runtime.frame(1.0 / 60.0);
+            if compact {
+                click(&mut runtime, "diff-files-toggle");
+            }
+            click(&mut runtime, "diff-list-source");
+            click(&mut runtime, "diff-source-file-/src/Unchanged.cs");
+            settle(&mut runtime);
+            assert!(
+                runtime.find("diff-source-preview-text").is_some(),
+                "{size:?} source preview is visible"
+            );
+            assert!(
+                runtime.find("diff-find-open").is_some(),
+                "{size:?} source preview header exposes find"
+            );
+            click(&mut runtime, "diff-find-open");
+            assert!(runtime.find("diff-find-input").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.find.open && view.find.query.focused),
+                "{size:?} the source preview find field takes focus"
+            );
+            type_text(&mut runtime, "Unchanged");
+            let count = element_text(&runtime, "diff-find-count").expect("find count");
+            assert!(
+                count.contains(" / "),
+                "{size:?} source preview find counts matches: {count:?}"
+            );
+            assert!(
+                !keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty(),
+                "{size:?} source preview paints find highlights"
+            );
+            let active = keyed_prefix_elements(&runtime, "diff-find-hit-")
+                .first()
+                .and_then(|element| element.key.clone())
+                .expect("keyed source find highlight");
+            runtime
+                .update(|_, tx| tx.scroll_center_in("diff-source-preview-scroll", active.clone()));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.find("diff-source-preview-text").is_some()
+                    && runtime.find("diff-find-input").is_none(),
+                "{size:?} Escape only closes source preview find"
+            );
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.list_mode == state::DiffListMode::Source),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
 }

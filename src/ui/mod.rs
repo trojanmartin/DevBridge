@@ -1052,36 +1052,34 @@ fn repo_mode_switch(s: &State, k: &Kit, compact: bool) -> El {
     group
 }
 
-/// Whether the topbar currently renders a search field. The repository Files browser has its own
-/// tree filter and in-file find, so it hides the shared field, as do an open pull request, an
-/// open pipeline run (its own log search) and Settings (its own search). The diff workspace only
-/// shows it in Source mode, where it searches the tree.
+/// Whether the topbar currently renders a search field. The repository Files browser and the
+/// diff workspace own their own file/tree filters and in-file find, so they hide the shared
+/// field, as do an open pull request, an open pipeline run (its own log search) and Settings.
 fn topbar_search_available(s: &State) -> bool {
-    if s.screen == Screen::Setup || s.settings_open {
+    if s.screen == Screen::Setup || s.settings_open || s.diff_view.is_some() {
         return false;
     }
-    match &s.diff_view {
-        Some(view) => view.list_mode == crate::state::DiffListMode::Source && view.source.is_some(),
-        None => {
-            if s.selected_pr.is_some() {
-                return false;
-            }
-            if s.screen == Screen::Repositories
-                && (s.selected_repo.is_none() || s.repo_mode == RepoMode::Files)
-            {
-                return false;
-            }
-            if s.screen == Screen::Pipelines && s.run_view.is_some() {
-                return false;
-            }
-            true
-        }
+    if s.selected_pr.is_some() {
+        return false;
     }
+    if s.screen == Screen::Repositories
+        && (s.selected_repo.is_none() || s.repo_mode == RepoMode::Files)
+    {
+        return false;
+    }
+    if s.screen == Screen::Pipelines && s.run_view.is_some() {
+        return false;
+    }
+    true
 }
 
-/// While the diff is open the topbar only hosts the Source browser's search. The changed-file
-/// tree owns its own `diff-file-search` field, so one `TextEdit` has exactly one editable input.
+/// The shared page filter. While a diff is open neither this field nor the shared `search`
+/// binding is mounted: the diff browser owns `diff-file-search` / `diff-source-search`, so one
+/// `TextEdit` always has exactly one editable input.
 fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
+    if s.diff_view.is_some() {
+        return el();
+    }
     let pull_requests = s.screen == Screen::PullRequests;
     let placeholder = if pull_requests {
         if width < 240.0 {
@@ -1094,73 +1092,42 @@ fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
     } else {
         "Filter this page…"
     };
-    let Some(view) = &s.diff_view else {
-        let help = if pull_requests {
-            format!(
-                "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a PR number like #123 · {} focuses this field · {} opens the command palette",
-                shortcut_label("mod+f"),
-                shortcut_label("mod+k")
-            )
-        } else {
-            format!(
-                "Filter this page · {} focuses this field · {} opens the command palette",
-                shortcut_label("mod+f"),
-                shortcut_label("mod+k")
-            )
-        };
-        return search_frame(
-            k,
-            width,
-            help,
-            rune::text_input(&s.search, k.ty.ui)
-                .key("search")
-                .label("Filter this page")
-                .single_line()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .color(k.c.text_base)
-                .placeholder(placeholder, k.c.text_faint)
-                .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
-                    if focused {
-                        s.disarm_pr_inbox_auto_load();
-                    }
-                })
-                .on_edit(|s: &mut State| {
-                    s.disarm_pr_inbox_auto_load();
-                    &mut s.search
-                }),
-        );
+    let help = if pull_requests {
+        format!(
+            "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a PR number like #123 · {} focuses this field · {} opens the command palette",
+            shortcut_label("mod+f"),
+            shortcut_label("mod+k")
+        )
+    } else {
+        format!(
+            "Filter this page · {} focuses this field · {} opens the command palette",
+            shortcut_label("mod+f"),
+            shortcut_label("mod+k")
+        )
     };
-    if view.list_mode == crate::state::DiffListMode::Source
-        && let Some(source) = &view.source
-    {
-        return search_frame(
-            k,
-            width,
-            "Search folders already loaded in the source tree".to_string(),
-            rune::text_input(&source.search, k.ty.ui)
-                .key("search")
-                .label("Search source files")
-                .single_line()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .color(k.c.text_base)
-                .placeholder("Search loaded folders…", k.c.text_faint)
-                .on_edit(|s: &mut State| {
-                    &mut s
-                        .diff_view
-                        .as_mut()
-                        .expect("diff view open")
-                        .source
-                        .as_mut()
-                        .expect("source browser")
-                        .search
-                }),
-        );
-    }
-    el()
+    search_frame(
+        k,
+        width,
+        help,
+        rune::text_input(&s.search, k.ty.ui)
+            .key("search")
+            .label("Filter this page")
+            .single_line()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .color(k.c.text_base)
+            .placeholder(placeholder, k.c.text_faint)
+            .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                if focused {
+                    s.disarm_pr_inbox_auto_load();
+                }
+            })
+            .on_edit(|s: &mut State| {
+                s.disarm_pr_inbox_auto_load();
+                &mut s.search
+            }),
+    )
 }
 
 fn search_frame(k: &Kit, width: f32, help: String, field: El) -> El {
@@ -1433,17 +1400,13 @@ fn diff_image_selected(s: &State) -> bool {
 
 /// Escape inside the diff workspace: cancel a draft, clear the focused filter, close the compact
 /// drawer, then leave for the pull-request detail. Returns whether it consumed the key.
-fn leave_diff_on_escape(s: &mut State, tx: &mut Tx) -> bool {
+fn leave_diff_on_escape(s: &mut State, _tx: &mut Tx) -> bool {
     if s.cancel_diff_comment() {
         return true;
     }
-    let filter_focused = tx
-        .focused()
-        .is_some_and(|key| matches!(key, "search" | "diff-file-search" | "diff-source-search"));
     if let Some(view) = s.diff_view.as_mut() {
         if view.list_mode == crate::state::DiffListMode::Source {
-            if filter_focused
-                && let Some(source) = view.source.as_mut()
+            if let Some(source) = view.source.as_mut()
                 && !source.search.text.is_empty()
             {
                 source.search = rune::TextEdit::default();
