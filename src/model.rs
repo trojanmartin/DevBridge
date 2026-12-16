@@ -608,6 +608,23 @@ impl TimelineRecord {
         };
         format_duration((end - start).num_seconds().max(0) as u64)
     }
+
+    /// Azure DevOps wraps a pipeline that declares no stages in a synthetic `default` /
+    /// `__default` stage record. It is not a stage the pipeline author defined; the UI unwraps
+    /// its children instead of displaying a stage row for the service placeholder.
+    pub fn is_implicit_stage(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("stage")
+            && self
+                .name
+                .trim()
+                .trim_start_matches('_')
+                .eq_ignore_ascii_case("default")
+    }
+
+    /// A stage the pipeline author actually defined. Only these appear in stage summaries.
+    pub fn is_defined_stage(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("stage") && !self.is_implicit_stage()
+    }
 }
 
 /// Reorder timeline records into parent-first depth-first order, with children in `order`.
@@ -1425,5 +1442,35 @@ mod tests {
             ),
             "https://dev.azure.com/contoso/Platform/_git/Catalog?path=%2Fsrc%2FMy%20File.cs&version=GBfeature%2Fcache"
         );
+    }
+
+    #[test]
+    fn synthetic_default_stage_is_not_a_defined_stage() {
+        for placeholder in ["__default", "default", "Default", " _default "] {
+            let record = TimelineRecord {
+                kind: "Stage".into(),
+                name: placeholder.into(),
+                ..TimelineRecord::default()
+            };
+            assert!(
+                record.is_implicit_stage(),
+                "{placeholder:?} is the synthetic no-stage wrapper"
+            );
+            assert!(!record.is_defined_stage());
+        }
+        let defined = TimelineRecord {
+            kind: "Stage".into(),
+            name: "Build".into(),
+            ..TimelineRecord::default()
+        };
+        assert!(defined.is_defined_stage());
+        assert!(!defined.is_implicit_stage());
+        let task = TimelineRecord {
+            kind: "Task".into(),
+            name: "__default".into(),
+            ..TimelineRecord::default()
+        };
+        assert!(!task.is_implicit_stage());
+        assert!(!task.is_defined_stage());
     }
 }

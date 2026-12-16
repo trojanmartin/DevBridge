@@ -259,7 +259,7 @@ fn stage_records(detail: &RunDetail) -> Vec<&TimelineRecord> {
     detail
         .records
         .iter()
-        .filter(|record| record.kind.eq_ignore_ascii_case("stage"))
+        .filter(|record| record.is_defined_stage())
         .collect()
 }
 
@@ -332,6 +332,37 @@ fn stage_stepper(k: &Kit, detail: &RunDetail) -> Option<El> {
     )
 }
 
+/// A timeline row after unwrapping Azure DevOps' synthetic `__default` stage (pipelines with no
+/// explicit stages). `depth` is relative to the visible roots so unwrapped children start at the
+/// top level instead of keeping the hidden stage's indentation.
+#[derive(Clone, Copy)]
+struct TimelineDisplayRow<'a> {
+    record: &'a TimelineRecord,
+    depth: usize,
+}
+
+fn timeline_display_rows(detail: &RunDetail) -> Vec<TimelineDisplayRow<'_>> {
+    let mut rows = Vec::with_capacity(detail.records.len());
+    let mut hidden_depths: Vec<usize> = Vec::new();
+    for record in &detail.records {
+        while hidden_depths
+            .last()
+            .is_some_and(|&hidden| record.depth <= hidden)
+        {
+            hidden_depths.pop();
+        }
+        if record.is_implicit_stage() {
+            hidden_depths.push(record.depth);
+            continue;
+        }
+        rows.push(TimelineDisplayRow {
+            record,
+            depth: record.depth.saturating_sub(hidden_depths.len()),
+        });
+    }
+    rows
+}
+
 fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut card = focus_list(padded_card(k).key("run-timeline"), "Timeline");
     if !compact {
@@ -360,7 +391,8 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
             .padding(12.0),
         );
     };
-    if detail.records.is_empty() {
+    let rows = timeline_display_rows(detail);
+    if rows.is_empty() {
         return card.child(
             text("This run has no timeline records.")
                 .font(k.ty.ui)
@@ -370,11 +402,12 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
     }
 
     let selected_log = view.log.as_ref().map(|l| l.record.clone());
-    let records = &detail.records;
     let mut list = col().w_full().gap(1.0);
     let mut index = 0usize;
-    while index < records.len() {
-        let record = &records[index];
+    while index < rows.len() {
+        let row = rows[index];
+        let record = row.record;
+        let depth = row.depth;
         if record.kind.eq_ignore_ascii_case("checkpoint") {
             index += 1;
             continue;
@@ -382,9 +415,7 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
         let is_stage = record.kind.eq_ignore_ascii_case("stage");
         let (label, _) = timeline_status(record);
         let compactable = is_stage && matches!(label, "Succeeded" | "Skipped");
-        let has_children = records
-            .get(index + 1)
-            .is_some_and(|next| next.depth > record.depth);
+        let has_children = rows.get(index + 1).is_some_and(|next| next.depth > depth);
         let expanded = view.stage_expanded(&record.id, compactable);
         list = list.child(timeline_row(
             k,
@@ -392,11 +423,11 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
             selected_log.as_deref() == Some(record.id.as_str()),
             is_stage && has_children,
             expanded,
+            depth,
         ));
         if is_stage && !expanded && has_children {
-            let depth = record.depth;
             index += 1;
-            while index < records.len() && records[index].depth > depth {
+            while index < rows.len() && rows[index].depth > depth {
                 index += 1;
             }
             continue;
@@ -423,11 +454,12 @@ fn timeline_row(
     selected: bool,
     is_stage: bool,
     stage_expanded: bool,
+    depth: usize,
 ) -> El {
     let (label, tone) = timeline_status(record);
     let failed = tone == Tone::Danger;
     let is_stage = is_stage || record.kind.eq_ignore_ascii_case("stage");
-    let indent = 8.0 + record.depth as f32 * 14.0;
+    let indent = 8.0 + depth as f32 * 14.0;
     let branch_color = if failed {
         k.c.danger.fg.alpha(0.55)
     } else {
@@ -441,7 +473,7 @@ fn timeline_row(
         .center_y()
         .radius(k.radius.sm)
         .border_sides(
-            [0.0, 0.0, 0.0, if record.depth > 0 { 2.0 } else { 0.0 }],
+            [0.0, 0.0, 0.0, if depth > 0 { 2.0 } else { 0.0 }],
             branch_color,
         )
         .fill(if selected {
@@ -721,6 +753,9 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
 fn failed_record(detail: &RunDetail) -> Option<&TimelineRecord> {
     let mut fallback = None;
     for record in &detail.records {
+        if record.is_implicit_stage() {
+            continue;
+        }
         if !matches!(
             record.result.to_ascii_lowercase().as_str(),
             "failed" | "partiallysucceeded"

@@ -11715,6 +11715,163 @@ mod tests {
     }
 
     #[test]
+    fn stage_less_pipelines_unwrap_the_implicit_default_stage() {
+        fn stage_less_records(running: bool) -> Vec<crate::model::TimelineRecord> {
+            let record = |id: &str,
+                          parent: Option<&str>,
+                          kind: &str,
+                          name: &str,
+                          log: Option<i64>,
+                          order: f64| {
+                crate::model::TimelineRecord {
+                    id: id.into(),
+                    parent: parent.map(str::to_owned),
+                    kind: kind.into(),
+                    name: name.into(),
+                    state: if running { "inProgress" } else { "completed" }.into(),
+                    result: if running { "" } else { "failed" }.into(),
+                    log_id: log,
+                    order,
+                    ..crate::model::TimelineRecord::default()
+                }
+            };
+            crate::model::order_timeline(vec![
+                record("implicit-stage", None, "Stage", "__default", None, 0.0),
+                record(
+                    "implicit-phase",
+                    Some("implicit-stage"),
+                    "Phase",
+                    "Run pipeline",
+                    None,
+                    1.0,
+                ),
+                record(
+                    "implicit-job",
+                    Some("implicit-phase"),
+                    "Job",
+                    "Agent job 1",
+                    None,
+                    2.0,
+                ),
+                record(
+                    "implicit-task",
+                    Some("implicit-job"),
+                    "Task",
+                    "Build solution",
+                    Some(42),
+                    3.0,
+                ),
+            ])
+        }
+
+        let has_default_text = |runtime: &Runtime<State>| {
+            runtime.elements().iter().any(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.to_ascii_lowercase().contains("default"))
+            })
+        };
+        let text_x = |runtime: &Runtime<State>, text: &str| {
+            runtime
+                .elements()
+                .iter()
+                .find(|element| element.text.as_deref() == Some(text))
+                .unwrap_or_else(|| panic!("missing timeline text {text}"))
+                .rect[0]
+        };
+
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            runtime.update(|state, _| {
+                state.run_detail_tab = crate::state::RunDetailTab::Timeline;
+                let view = state.run_view.as_mut().expect("run view");
+                view.log = None;
+                view.detail.as_mut().expect("run detail").records = stage_less_records(false);
+            });
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("run-timeline").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-stage-stepper").is_none(),
+                "an implicit stage is not a defined stage summary at {size:?}"
+            );
+            assert!(
+                runtime.find("run-stage-toggle-implicit-stage").is_none(),
+                "the synthetic default stage row is not rendered at {size:?}"
+            );
+            assert!(runtime.find("run-record-implicit-phase").is_some());
+            assert!(runtime.find("run-record-implicit-job").is_some());
+            assert!(runtime.find("run-record-implicit-task").is_some());
+            assert!(
+                !has_default_text(&runtime),
+                "no default placeholder text leaks at {size:?}"
+            );
+            let phase_x = text_x(&runtime, "Run pipeline");
+            let job_x = text_x(&runtime, "Agent job 1");
+            let task_x = text_x(&runtime, "Build solution");
+            assert!(
+                phase_x < job_x && job_x < task_x,
+                "unwrapped children start at the top level and keep their own hierarchy at {size:?}: {phase_x} < {job_x} < {task_x}"
+            );
+        }
+
+        let mut overview = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
+        overview.update(|state, _| {
+            let preview = state.pipeline_preview.as_mut().expect("run preview");
+            preview.log = None;
+            preview.detail.as_mut().expect("preview detail").records = stage_less_records(false);
+        });
+        for _ in 0..4 {
+            overview.frame(1.0 / 60.0);
+        }
+        assert!(
+            overview.find("pipeline-inspector-stages").is_none(),
+            "the inspector omits Stages when only the synthetic default stage exists"
+        );
+        assert!(overview.find("pipeline-inspector-failure").is_some());
+        assert!(has_text(&overview, "Build solution"));
+        assert!(!has_default_text(&overview));
+
+        let mut running = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
+        let run = running
+            .state
+            .all_runs()
+            .into_iter()
+            .find(|run| run.id == 8842)
+            .cloned()
+            .expect("running fixture run");
+        let key = run.key();
+        running.update(|state, _| {
+            state.selected_pipeline = Some(format!(
+                "{}|{}|{}",
+                run.org_url, run.project, run.pipeline_id
+            ));
+            state.selected_pipeline_run = Some(key.clone());
+            state.pipeline_preview = Some(crate::state::RunPreview {
+                key: key.clone(),
+                detail: Some(crate::model::RunDetail {
+                    run: run.clone(),
+                    records: stage_less_records(true),
+                    fetched_at: String::new(),
+                    error: None,
+                }),
+                loading: false,
+                error: None,
+                request: 1,
+                ..crate::state::RunPreview::default()
+            });
+        });
+        for _ in 0..4 {
+            running.frame(1.0 / 60.0);
+        }
+        assert!(running.find("pipeline-inspector-progress").is_some());
+        assert!(has_text(&running, "Run pipeline · 0/1 tasks"));
+        assert!(!has_default_text(&running));
+    }
+
+    #[test]
     fn run_log_find_navigation_highlights_the_current_match_and_clears_without_fetch() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pipelines, size);

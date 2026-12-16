@@ -721,6 +721,9 @@ fn selected_run_row<'a>(
 fn failed_record(detail: &RunDetail) -> Option<&TimelineRecord> {
     let mut fallback = None;
     for record in &detail.records {
+        if record.is_implicit_stage() {
+            continue;
+        }
         if record.log_id.is_none()
             || !matches!(
                 record.result.to_ascii_lowercase().as_str(),
@@ -746,10 +749,11 @@ fn failure_hint(s: &State, run_key: &str) -> Option<(String, Option<String>)> {
                 .records
                 .iter()
                 .find(|record| {
-                    matches!(
-                        record.result.to_ascii_lowercase().as_str(),
-                        "failed" | "partiallysucceeded"
-                    )
+                    !record.is_implicit_stage()
+                        && matches!(
+                            record.result.to_ascii_lowercase().as_str(),
+                            "failed" | "partiallysucceeded"
+                        )
                 })
                 .map(|record| record.name.clone())
         })?;
@@ -792,6 +796,7 @@ fn running_progress(s: &State, run_key: &str) -> Option<String> {
     let current = detail
         .records
         .iter()
+        .filter(|record| !record.is_implicit_stage())
         .find(|record| {
             matches!(
                 record.state.to_ascii_lowercase().as_str(),
@@ -799,9 +804,10 @@ fn running_progress(s: &State, run_key: &str) -> Option<String> {
             )
         })
         .or_else(|| {
-            detail.records.iter().find(|record| {
-                record.kind.eq_ignore_ascii_case("stage") && record.result.is_empty()
-            })
+            detail
+                .records
+                .iter()
+                .find(|record| record.is_defined_stage() && record.result.is_empty())
         });
     let name = current.map(|record| record.name.clone());
     match (name, total) {
@@ -2184,7 +2190,7 @@ fn inspector_run(
         let stages: Vec<&TimelineRecord> = detail
             .records
             .iter()
-            .filter(|record| record.kind.eq_ignore_ascii_case("stage"))
+            .filter(|record| record.is_defined_stage())
             .collect();
         if !stages.is_empty() {
             let mut stage_row = row().w_full().gap(5.0).center_y().wrap();

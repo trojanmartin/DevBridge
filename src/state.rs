@@ -25230,7 +25230,7 @@ fn task_or_step(record: &TimelineRecord) -> bool {
 fn choose_auto_log(detail: &RunDetail) -> Option<&TimelineRecord> {
     let mut fallback = None;
     for record in &detail.records {
-        if record.log_id.is_none() || !failed_record(record) {
+        if record.is_implicit_stage() || record.log_id.is_none() || !failed_record(record) {
             continue;
         }
         if task_or_step(record) {
@@ -28657,6 +28657,35 @@ mod tests {
             vec![timeline_record("ok", "Task", "Build", "succeeded", Some(5))],
         );
         assert!(choose_auto_log(&clean).is_none());
+
+        let implicit_fallback = detail_run(
+            "inProgress",
+            "none",
+            vec![
+                timeline_record("default-stage", "Stage", "__default", "failed", Some(9)),
+                timeline_record("job", "Job", "Agent job", "failed", Some(4)),
+            ],
+        );
+        assert_eq!(
+            choose_auto_log(&implicit_fallback).map(|record| record.id.as_str()),
+            Some("job"),
+            "the synthetic default stage is unwrapped and never chosen for the log header"
+        );
+        let implicit_only = detail_run(
+            "inProgress",
+            "none",
+            vec![timeline_record(
+                "default-stage",
+                "Stage",
+                "__default",
+                "failed",
+                Some(9),
+            )],
+        );
+        assert!(
+            choose_auto_log(&implicit_only).is_none(),
+            "a synthetic stage on its own has no task log to preselect"
+        );
     }
 
     #[test]
