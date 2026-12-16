@@ -18543,7 +18543,7 @@ mod tests {
     }
 
     #[test]
-    fn azure_devops_links_inside_a_pull_request_description_open_in_the_browser() {
+    fn azure_devops_pull_request_links_inside_a_pull_request_description_open_in_the_app() {
         let mut runtime = render(fixtures::pr_detail);
         runtime.update(|state, _| {
             let pr = state
@@ -18553,19 +18553,33 @@ mod tests {
                 .find(|pr| pr.id == 31915)
                 .expect("fixture PR");
             pr.description =
-                "See [the sibling pull request](https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31931)."
+                "See [the sibling pull request](https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931)."
                     .into();
         });
         runtime.frame(1.0 / 60.0);
+        let url = "https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931";
+        assert!(
+            click_and_take_urls(&mut runtime, url).is_empty(),
+            "a pull-request link in the description must not open the browser"
+        );
+        assert_eq!(runtime.state.screen, Screen::Repositories);
         assert_eq!(
-            click_and_take_urls(
-                &mut runtime,
-                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31931"
-            ),
-            vec![
-                "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31931?devbridge=web"
-                    .to_string()
-            ]
+            runtime
+                .state
+                .selected_repo_ref()
+                .map(|repo| repo.name.as_str()),
+            Some("GatewayApi"),
+            "the link opens the target pull request's repository workspace"
+        );
+        assert_eq!(
+            runtime.state.selected_pr_ref().map(|pr| pr.id),
+            Some(31931),
+            "the target pull request opens inside DevBridge"
+        );
+        assert!(runtime.find("pr-detail").is_some());
+        assert!(
+            runtime.take_url_requests().is_empty(),
+            "opening a cached pull request stays in the app"
         );
     }
 

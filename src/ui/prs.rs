@@ -3642,10 +3642,25 @@ fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool) -> El {
     }
 }
 
+/// Links in PR prose open Azure DevOps pull requests inside DevBridge through the shared
+/// deep-link path (cached PRs navigate at once, uncached ones fetch in the background, with the
+/// browser as the fallback). Every other Markdown link keeps opening externally as before.
+fn open_prose_link(s: &mut State, url: &str, tx: &mut rune::Tx) {
+    if matches!(
+        crate::ado_link::parse_deep_link(url),
+        Ok(crate::ado_link::AdoLink::PullRequest(_))
+    ) {
+        s.open_pull_request_link(url);
+    } else {
+        open_external(tx, url);
+    }
+}
+
 /// Render one pull-request comment body as Markdown. Comments are user-authored text, so
-/// links open externally, Jira keys and pull-request numbers resolve against cached state, and
-/// the rendered body remains selectable; empty system comments keep the compact dash
-/// placeholder.
+/// links open externally (except pull-request links, which navigate inside DevBridge through
+/// the same shared path as the description), Jira keys and pull-request numbers resolve against
+/// cached state, and the rendered body remains selectable; empty system comments keep the
+/// compact dash placeholder.
 pub(crate) fn comment_markdown(
     k: &Kit,
     body: &str,
@@ -3658,9 +3673,7 @@ pub(crate) fn comment_markdown(
     prose_selection(
         crate::prose::styled(k, body.to_string(), links, &key)
             .selectable(true)
-            .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
-                open_external(tx, url);
-            })
+            .on_link_tx(open_prose_link)
             .build(k)
             .w_full()
             .key(key),
@@ -4940,9 +4953,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
                     .child(prose_selection(
                         crate::prose::styled(k, description_text, &prose_links, &description_key)
                             .selectable(true)
-                            .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
-                                open_external(tx, url);
-                            })
+                            .on_link_tx(open_prose_link)
                             .build(k)
                             .w_full()
                             .key(description_key),
