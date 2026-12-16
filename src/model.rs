@@ -97,6 +97,83 @@ pub struct RepoTag {
     pub commit: String,
 }
 
+/// One branch-policy scope from Azure DevOps' Git policy configuration list. Enabled policy
+/// configurations scoped to a branch mark that branch as protected in the branch pickers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchPolicyScope {
+    pub repository_id: String,
+    pub ref_name: String,
+    pub match_kind: String,
+}
+
+impl BranchPolicyScope {
+    /// Whether this scope applies to `branch` in the repository. Project-wide scopes have an
+    /// empty repository id; `DefaultBranch` follows the repository's default branch.
+    pub fn applies_to(&self, repository_id: &str, default_branch: &str, branch: &str) -> bool {
+        let branch = branch.trim().trim_start_matches("refs/heads/");
+        if branch.is_empty() {
+            return false;
+        }
+        let scope_repo = self.repository_id.trim();
+        if !scope_repo.is_empty() && !scope_repo.eq_ignore_ascii_case(repository_id.trim()) {
+            return false;
+        }
+        let target = format!("refs/heads/{branch}");
+        let kind = self.match_kind.trim().to_ascii_lowercase();
+        if kind == "defaultbranch" {
+            let default = default_branch.trim().trim_start_matches("refs/heads/");
+            return !default.is_empty() && target == format!("refs/heads/{default}");
+        }
+        let raw_scope = self.ref_name.trim();
+        if raw_scope.is_empty() {
+            return false;
+        }
+        let scope = if raw_scope.starts_with("refs/") {
+            raw_scope.to_string()
+        } else {
+            format!("refs/heads/{}", raw_scope.trim_start_matches('/'))
+        };
+        match kind.as_str() {
+            "exact" | "" => target == scope,
+            "prefix" => target.starts_with(&scope),
+            _ => false,
+        }
+    }
+}
+
+/// Expand policy scopes into the repository's protected branch names, including the default
+/// branch when a `DefaultBranch` scope protects it.
+pub fn protected_branches(
+    scopes: &[BranchPolicyScope],
+    repository_id: &str,
+    default_branch: &str,
+    branches: &[String],
+) -> Vec<String> {
+    let default = default_branch.trim();
+    let mut out = Vec::new();
+    let candidates = branches
+        .iter()
+        .map(String::as_str)
+        .chain((!default.is_empty()).then_some(default));
+    for branch in candidates {
+        let branch = branch.trim();
+        if branch.is_empty()
+            || out
+                .iter()
+                .any(|existing: &String| existing.as_str() == branch)
+        {
+            continue;
+        }
+        if scopes
+            .iter()
+            .any(|scope| scope.applies_to(repository_id, default, branch))
+        {
+            out.push(branch.to_string());
+        }
+    }
+    out
+}
+
 /// A README found at the repository's default branch, already bounded for rendering.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoReadme {
@@ -1472,5 +1549,48 @@ mod tests {
         };
         assert!(!task.is_implicit_stage());
         assert!(!task.is_defined_stage());
+    }
+
+    #[test]
+    fn branch_policy_scopes_mark_exact_prefix_and_default_branches_protected() {
+        let scopes = vec![
+            BranchPolicyScope {
+                repository_id: "repo-1".into(),
+                ref_name: "refs/heads/release/".into(),
+                match_kind: "Prefix".into(),
+            },
+            BranchPolicyScope {
+                repository_id: "repo-1".into(),
+                ref_name: "refs/heads/hotfix".into(),
+                match_kind: "Exact".into(),
+            },
+            BranchPolicyScope {
+                repository_id: String::new(),
+                ref_name: String::new(),
+                match_kind: "DefaultBranch".into(),
+            },
+            BranchPolicyScope {
+                repository_id: "other-repo".into(),
+                ref_name: "refs/heads/other".into(),
+                match_kind: "Exact".into(),
+            },
+        ];
+        assert!(scopes[0].applies_to("repo-1", "main", "release/7.2"));
+        assert!(!scopes[0].applies_to("repo-1", "main", "feature/login"));
+        assert!(scopes[1].applies_to("repo-1", "main", "hotfix"));
+        assert!(!scopes[1].applies_to("repo-1", "main", "hotfixes"));
+        assert!(scopes[2].applies_to("repo-1", "main", "main"));
+        assert!(!scopes[2].applies_to("repo-1", "main", "release/7.2"));
+        assert!(!scopes[3].applies_to("repo-1", "main", "other"));
+
+        let branches = vec![
+            "main".to_string(),
+            "release/7.2".to_string(),
+            "feature/login".to_string(),
+        ];
+        assert_eq!(
+            protected_branches(&scopes, "repo-1", "main", &branches),
+            vec!["main".to_string(), "release/7.2".to_string()]
+        );
     }
 }

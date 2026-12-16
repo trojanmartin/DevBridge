@@ -23987,6 +23987,170 @@ mod tests {
     }
 
     #[test]
+    fn protected_source_branch_locks_auto_complete_and_complete_forms() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            runtime.update(|state, _| {
+                edit_pr(state, 31915, |pr| {
+                    pr.source = "release/7.2".into();
+                });
+            });
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-action-menu");
+            click(&mut runtime, "pr-menu-auto-complete");
+            settle(&mut runtime);
+            assert!(runtime.find("pr-auto-protected-note").is_some(), "{size:?}");
+            assert!(
+                disabled(&runtime, "pr-auto-strategy-squash")
+                    && disabled(&runtime, "pr-auto-strategy-rebase")
+                    && disabled(&runtime, "pr-auto-strategy-rebase-merge"),
+                "non-merge strategies are disabled for a protected source branch at {size:?}"
+            );
+            assert!(!disabled(&runtime, "pr-auto-strategy-no-fast-forward"));
+            assert!(
+                disabled(&runtime, "pr-auto-delete-branch"),
+                "deleting a protected source branch is disabled at {size:?}"
+            );
+            assert!(matches!(
+                runtime.state.pr_action.as_ref().map(|action| &action.kind),
+                Some(crate::state::PrActionKind::AutoComplete {
+                    strategy: crate::model::MergeStrategy::NoFastForward,
+                    delete_source_branch: false,
+                })
+            ));
+            click(&mut runtime, "pr-action-cancel");
+
+            runtime.update(|state, _| {
+                for snapshot in state.snapshots.values_mut() {
+                    for pr in snapshot.prs_open.iter_mut() {
+                        if pr.id == 31915 {
+                            for reviewer in &mut pr.reviewers {
+                                if reviewer
+                                    .unique_name
+                                    .eq_ignore_ascii_case("alex@contoso.com")
+                                {
+                                    reviewer.vote = 10;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(detail) = &mut state.pr_detail {
+                    for policy in &mut detail.policies {
+                        policy.status = "approved".into();
+                    }
+                }
+            });
+            settle(&mut runtime);
+            click(&mut runtime, "pr-complete");
+            settle(&mut runtime);
+            assert!(runtime.find("merge-pr-modal").is_some(), "{size:?}");
+            assert!(runtime.find("merge-protected-note").is_some(), "{size:?}");
+            assert!(
+                disabled(&runtime, "merge-strategy-squash")
+                    && disabled(&runtime, "merge-strategy-rebase")
+                    && disabled(&runtime, "merge-strategy-rebase-merge"),
+                "manual completion locks non-merge strategies at {size:?}"
+            );
+            assert!(!disabled(&runtime, "merge-strategy-no-fast-forward"));
+            assert!(disabled(&runtime, "merge-delete-branch"), "{size:?}");
+            let form = runtime.state.merge_form.as_ref().expect("merge form");
+            assert_eq!(form.strategy, crate::model::MergeStrategy::NoFastForward);
+            assert!(!form.delete_source_branch);
+            click(&mut runtime, "merge-cancel");
+        }
+    }
+
+    #[test]
+    fn branch_pickers_show_default_and_protected_branches() {
+        let mut create = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        click(&mut create, "repo-new-pr");
+        settle(&mut create);
+        click(&mut create, "pr-create-target-value-trigger");
+        assert!(
+            has_text(&create, "default branch · protected"),
+            "the new-PR branch picker labels the protected default branch"
+        );
+        assert!(
+            create
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("protected")),
+            "other protected branches are labelled too"
+        );
+
+        let mut explorer = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        click(&mut explorer, "repo-explorer-ref-toggle");
+        settle(&mut explorer);
+        assert!(text_in_keyed_row(
+            &explorer,
+            "default",
+            "repo-explorer-branch-main"
+        ));
+        assert!(text_in_keyed_row(
+            &explorer,
+            "protected",
+            "repo-explorer-branch-main"
+        ));
+        assert!(text_in_keyed_row(
+            &explorer,
+            "protected",
+            "repo-explorer-branch-release/7.2"
+        ));
+        assert!(!text_in_keyed_row(
+            &explorer,
+            "protected",
+            "repo-explorer-branch-feature/proj-41851-catalog"
+        ));
+        assert!(text_in_keyed_row(
+            &explorer,
+            "default",
+            "repo-explorer-ref-toggle"
+        ));
+        assert!(text_in_keyed_row(
+            &explorer,
+            "protected",
+            "repo-explorer-ref-toggle"
+        ));
+
+        let trigger = render(fixtures::trigger);
+        assert!(text_in_keyed_row(
+            &trigger,
+            "default",
+            "trigger-branch-main"
+        ));
+        assert!(text_in_keyed_row(
+            &trigger,
+            "protected",
+            "trigger-branch-main"
+        ));
+        assert!(text_in_keyed_row(
+            &trigger,
+            "protected",
+            "trigger-branch-release/7.2"
+        ));
+        assert!(!text_in_keyed_row(
+            &trigger,
+            "protected",
+            "trigger-branch-feature/login-redirect"
+        ));
+
+        let refs = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        assert!(text_in_keyed_row(&refs, "default", "repo-branch-main"));
+        assert!(text_in_keyed_row(&refs, "protected", "repo-branch-main"));
+        assert!(text_in_keyed_row(
+            &refs,
+            "protected",
+            "repo-branch-release/2.4"
+        ));
+        assert!(!text_in_keyed_row(
+            &refs,
+            "protected",
+            "repo-branch-feature/catalog-cache"
+        ));
+    }
+
+    #[test]
     fn pr_action_menu_lists_all_actions_and_opens_management_forms() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pr_actions_menu, size);
@@ -24021,11 +24185,21 @@ mod tests {
             assert!(runtime.find("pr-action-modal").is_some(), "{size:?}");
             assert!(runtime.find("pr-auto-strategy-squash").is_some());
             assert!(runtime.find("pr-auto-delete-branch").is_some());
-            click(&mut runtime, "pr-auto-strategy-squash");
+            assert!(
+                matches!(
+                    runtime.state.pr_action.as_ref().map(|action| &action.kind),
+                    Some(crate::state::PrActionKind::AutoComplete {
+                        strategy: crate::model::MergeStrategy::Squash,
+                        delete_source_branch: true,
+                    })
+                ),
+                "an unprotected source branch prefills squash + delete at {size:?}"
+            );
+            click(&mut runtime, "pr-auto-strategy-rebase");
             assert!(matches!(
                 runtime.state.pr_action.as_ref().map(|action| &action.kind),
                 Some(crate::state::PrActionKind::AutoComplete {
-                    strategy: crate::model::MergeStrategy::Squash,
+                    strategy: crate::model::MergeStrategy::Rebase,
                     ..
                 })
             ));
@@ -24033,7 +24207,7 @@ mod tests {
             assert!(matches!(
                 runtime.state.pr_action.as_ref().map(|action| &action.kind),
                 Some(crate::state::PrActionKind::AutoComplete {
-                    delete_source_branch: true,
+                    delete_source_branch: false,
                     ..
                 })
             ));

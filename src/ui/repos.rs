@@ -188,7 +188,14 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
         return body.child(loading_state(k, "Loading repository files…"));
     };
 
-    body = body.child(repo_files_toolbar(k, repo, explorer, code_search, compact));
+    body = body.child(repo_files_toolbar(
+        s,
+        k,
+        repo,
+        explorer,
+        code_search,
+        compact,
+    ));
     if explorer.picker_open {
         body = body.child(repo_ref_picker(
             s,
@@ -222,6 +229,7 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
 /// carries its own `Names`/`Code` scope, so there is no second segmented control beside it. The
 /// refresh action lives on the sub-view row above, keeping this row to the ref and the search.
 fn repo_files_toolbar(
+    s: &State,
     k: &Kit,
     repo: &Repo,
     explorer: &RepoExplorerState,
@@ -237,7 +245,7 @@ fn repo_files_toolbar(
         .grow(1.0)
         .min_w(0.0)
         .key("repo-files-source-bar")
-        .child(explorer_ref_trigger(k, repo, explorer, compact))
+        .child(explorer_ref_trigger(s, k, repo, explorer, compact))
         .child(repo_source_divider(k));
     let scope = repo_search_scope_button(k, code_mode, compact);
     if let Some(code) = code_search.filter(|_| code_mode) {
@@ -432,11 +440,13 @@ struct RefTriggerStyle {
 /// The inline branch/tag trigger shared by Browse and History. Only the open state and the
 /// toggle action differ; both read the same branch/tag caches. `style.grouped` drops its own
 /// frame so it can sit inside the shared [`repo_source_bar`] with the search field.
+#[allow(clippy::too_many_arguments)]
 fn repo_ref_trigger(
     k: &Kit,
     repo: &Repo,
     reference: Option<&RepoRef>,
     picker_open: bool,
+    is_protected: bool,
     style: RefTriggerStyle,
     key: &str,
     toggle: impl Fn(&mut State, &mut rune::Tx) + 'static,
@@ -500,8 +510,8 @@ fn repo_ref_trigger(
                     .truncate(),
             ),
     };
-    if is_default {
-        trigger = trigger.child(badge(k, "default", Tone::Muted));
+    if is_default || is_protected {
+        trigger = trigger.child(branch_badges(k, is_default, is_protected));
     }
     trigger = trigger.child(
         icon(
@@ -521,7 +531,20 @@ fn repo_ref_trigger(
     k.interactive(trigger).key(key).help(help).on_press(toggle)
 }
 
-fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, compact: bool) -> El {
+fn explorer_ref_trigger(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    explorer: &RepoExplorerState,
+    compact: bool,
+) -> El {
+    let is_protected = explorer
+        .reference
+        .as_ref()
+        .filter(|reference| reference.kind == RepoRefKind::Branch)
+        .is_some_and(|reference| {
+            s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, &reference.name)
+        });
     let trigger_repo = repo.clone();
     let toggle_repo = repo.clone();
     repo_ref_trigger(
@@ -529,6 +552,7 @@ fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, comp
         &trigger_repo,
         explorer.reference.as_ref(),
         explorer.picker_open,
+        is_protected,
         RefTriggerStyle {
             compact,
             grouped: true,
@@ -544,7 +568,20 @@ fn explorer_ref_trigger(k: &Kit, repo: &Repo, explorer: &RepoExplorerState, comp
     )
 }
 
-fn commits_ref_trigger(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact: bool) -> El {
+fn commits_ref_trigger(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    state: &RepoCommitsState,
+    compact: bool,
+) -> El {
+    let is_protected = state
+        .reference
+        .as_ref()
+        .filter(|reference| reference.kind == RepoRefKind::Branch)
+        .is_some_and(|reference| {
+            s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, &reference.name)
+        });
     let trigger_repo = repo.clone();
     let toggle_repo = repo.clone();
     repo_ref_trigger(
@@ -552,6 +589,7 @@ fn commits_ref_trigger(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact: 
         &trigger_repo,
         state.reference.as_ref(),
         state.picker_open,
+        is_protected,
         RefTriggerStyle {
             compact,
             grouped: true,
@@ -628,6 +666,8 @@ fn repo_ref_picker(
             body = body.child(ref_group_header(k, "Branches", rows.len()));
             for branch in rows {
                 let is_default = branch == repo.default_branch;
+                let is_protected =
+                    s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, &branch);
                 body = body.child(explorer_ref_row(
                     k,
                     repo,
@@ -635,6 +675,7 @@ fn repo_ref_picker(
                     &branch,
                     active,
                     is_default,
+                    is_protected,
                     target,
                 ));
             }
@@ -693,6 +734,7 @@ fn repo_ref_picker(
                     RepoRefKind::Tag,
                     &tag,
                     active,
+                    false,
                     false,
                     target,
                 ));
@@ -795,6 +837,7 @@ fn explorer_ref_row(
     name: &str,
     active: Option<&crate::explorer::RepoRef>,
     is_default: bool,
+    is_protected: bool,
     target: RefPickTarget,
 ) -> El {
     let selected = active.is_some_and(|reference| reference.kind == kind && reference.name == name);
@@ -847,8 +890,8 @@ fn explorer_ref_row(
                     .grow(1.0)
                     .truncate(),
             )
-            .child(if is_default {
-                text("default").font(k.ty.small).color(k.c.text_faint)
+            .child(if is_default || is_protected {
+                branch_badges(k, is_default, is_protected)
             } else {
                 el()
             }),
@@ -2262,7 +2305,7 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
     let Some(state) = s.repo_commits(repo) else {
         return body.child(loading_state(k, "Loading commit history…"));
     };
-    body = body.child(repo_commits_toolbar(k, repo, state, compact));
+    body = body.child(repo_commits_toolbar(s, k, repo, state, compact));
     if state.picker_open {
         body = body.child(repo_ref_picker(
             s,
@@ -2296,7 +2339,13 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
     }
 }
 
-fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact: bool) -> El {
+fn repo_commits_toolbar(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    state: &RepoCommitsState,
+    compact: bool,
+) -> El {
     let repo_key = repo.key();
     let mut bar = row()
         .w_full()
@@ -2339,7 +2388,7 @@ fn repo_commits_toolbar(k: &Kit, repo: &Repo, state: &RepoCommitsState, compact:
     let mut group = repo_source_bar(k)
         .grow(1.0)
         .min_w(0.0)
-        .child(commits_ref_trigger(k, repo, state, compact))
+        .child(commits_ref_trigger(s, k, repo, state, compact))
         .child(repo_source_divider(k))
         .child(repo_search_field(
             k,
@@ -3288,6 +3337,7 @@ fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: 
     let failed = state.stats_failed.contains(name);
     let is_default =
         name == &repo.default_branch || stats.is_some_and(|stats| stats.is_base_version);
+    let is_protected = s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, name);
     let (stats_label, stats_tone) = branch_stats_label(stats, failed);
     let author = stats
         .map(|stats| stats.author.clone())
@@ -3341,8 +3391,8 @@ fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: 
                 .truncate()
                 .help(name.clone()),
         ));
-    if is_default {
-        title = title.child(badge(k, "default", Tone::Muted));
+    if is_default || is_protected {
+        title = title.child(branch_badges(k, is_default, is_protected));
     }
     let content = row()
         .w_full()

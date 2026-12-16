@@ -36,10 +36,10 @@ use crate::explorer::{
     RepoCommitChange, RepoRefKind, RepoTreeEntry, RepoTreePage, item_name, normalize_item_path,
 };
 use crate::model::{
-    IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun, Policy, PrAutoComplete,
-    Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, RunParameter, Snapshot,
-    TimelineRecord, encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url,
-    repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
+    BranchPolicyScope, IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun,
+    Policy, PrAutoComplete, Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail,
+    RunParameter, Snapshot, TimelineRecord, encode_component, now_iso, order_timeline,
+    pipeline_web_url, pr_web_url, repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
 };
 
 /// Azure DevOps' well-known resource id, used when asking the CLI for a token.
@@ -53,6 +53,8 @@ const MAX_LOG_LINES: usize = 2_000;
 /// Changed-file lists are capped so a pathologically large PR cannot exhaust memory.
 const MAX_DIFF_FILES: usize = 2_000;
 const DIFF_CHANGES_PAGE: usize = 2_000;
+/// Policy scopes are a small read-only metadata response; keep parsing bounded regardless.
+const MAX_BRANCH_POLICY_SCOPES: usize = 2_000;
 /// README rendering is bounded independently of the 1.5 MB file read so a huge document cannot
 /// make the overview Markdown expensive to shape.
 const README_RENDER_CHARS: usize = 40_000;
@@ -546,6 +548,23 @@ impl AzRest {
         );
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_branches(&value))
+    }
+
+    /// Enabled branch-policy scopes for a repository. Read-only; used to mark protected
+    /// branches in the pickers and to keep protected source branches on merge commits.
+    pub fn branch_policy_scopes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository_id: &str,
+    ) -> Result<Vec<BranchPolicyScope>, AzRestError> {
+        let repository_id = repository_id.trim();
+        if repository_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = branch_policy_configurations_url(org_url, project, repository_id);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_branch_policy_scopes(&value, repository_id))
     }
 
     /// One bounded page of commits at a branch or tag, optionally restricted to a file path.
@@ -2717,6 +2736,20 @@ fn branch_stats_url(
     project_api(org_url, project, &path)
 }
 
+/// Repository-scoped branch policy configurations. With `repositoryId` set and `refName`
+/// omitted the endpoint returns every policy configuration that applies to the repository;
+/// `BranchPolicyScope::applies_to` resolves exact, prefix and default-branch scopes locally.
+fn branch_policy_configurations_url(org_url: &str, project: &str, repository_id: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/policy/configurations?repositoryId={}&api-version=7.1-preview.1",
+            encode_component(repository_id.trim())
+        ),
+    )
+}
+
 fn array_items(value: &Value) -> &[Value] {
     if let Some(items) = value.as_array() {
         items
@@ -2842,6 +2875,57 @@ fn parse_branches(value: &Value) -> Vec<String> {
     }
     out.sort_by_key(|branch| branch.to_ascii_lowercase());
     out.dedup();
+    out
+}
+
+/// Parse enabled, non-deleted policy configurations into their branch scopes. `settings` may be
+/// a JSON object or a JSON-encoded string depending on the endpoint version. Scopes belonging to
+/// another repository are ignored so project-level configurations cannot leak a badge into the
+/// wrong repository.
+fn parse_branch_policy_scopes(value: &Value, repository_id: &str) -> Vec<BranchPolicyScope> {
+    let repository_id = repository_id.trim();
+    let mut out = Vec::new();
+    for item in array_items(value) {
+        if item.get("isEnabled").and_then(Value::as_bool) == Some(false)
+            || item.get("isDeleted").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let settings = match item.get("settings") {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+            Some(settings) => Some(settings.clone()),
+            None => None,
+        };
+        let Some(scopes) = settings
+            .as_ref()
+            .and_then(|settings| settings.get("scope"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for scope in scopes {
+            let scope_repo = opt_s(scope, "repositoryId").unwrap_or_default();
+            if !scope_repo.trim().is_empty()
+                && !repository_id.is_empty()
+                && !scope_repo.eq_ignore_ascii_case(repository_id)
+            {
+                continue;
+            }
+            let match_kind = opt_s(scope, "matchKind").unwrap_or_else(|| "Exact".into());
+            let ref_name = opt_s(scope, "refName").unwrap_or_default();
+            if ref_name.trim().is_empty() && !match_kind.eq_ignore_ascii_case("defaultbranch") {
+                continue;
+            }
+            out.push(BranchPolicyScope {
+                repository_id: scope_repo.trim().to_string(),
+                ref_name: ref_name.trim().to_string(),
+                match_kind: match_kind.trim().to_string(),
+            });
+            if out.len() >= MAX_BRANCH_POLICY_SCOPES {
+                return out;
+            }
+        }
+    }
     out
 }
 
@@ -4347,6 +4431,53 @@ mod tests {
             parse_branches(&json!({ "value": [] })),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn branch_policy_url_and_parser_keep_enabled_repository_scopes() {
+        let url = branch_policy_configurations_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "repo-catalog",
+        );
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_apis/git/policy/configurations?repositoryId=repo-catalog&api-version=7.1-preview.1"
+        );
+        let value = json!([
+            {
+                "isEnabled": true,
+                "isDeleted": false,
+                "settings": {
+                    "scope": [
+                        { "refName": "refs/heads/main", "matchKind": "Exact", "repositoryId": "repo-catalog" },
+                        { "refName": "refs/heads/release/", "matchKind": "Prefix", "repositoryId": null },
+                        { "refName": "refs/heads/other", "matchKind": "Exact", "repositoryId": "repo-other" }
+                    ]
+                }
+            },
+            {
+                "isEnabled": false,
+                "isDeleted": false,
+                "settings": { "scope": [{ "refName": "refs/heads/disabled", "matchKind": "Exact" }] }
+            },
+            {
+                "isEnabled": true,
+                "isDeleted": true,
+                "settings": { "scope": [{ "refName": "refs/heads/deleted", "matchKind": "Exact" }] }
+            },
+            {
+                "isEnabled": true,
+                "settings": "{\"scope\":[{\"refName\":\"\",\"matchKind\":\"DefaultBranch\"}]}"
+            }
+        ]);
+        let scopes = parse_branch_policy_scopes(&value, "repo-catalog");
+        assert_eq!(scopes.len(), 3);
+        assert_eq!(scopes[0].ref_name, "refs/heads/main");
+        assert_eq!(scopes[1].match_kind, "Prefix");
+        assert!(scopes[1].repository_id.is_empty());
+        assert_eq!(scopes[2].match_kind, "DefaultBranch");
+        assert!(scopes[2].ref_name.is_empty());
     }
 
     #[test]

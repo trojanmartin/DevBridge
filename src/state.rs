@@ -51,7 +51,8 @@ use crate::model::{
     Environment, Favorite, IdentityRef, Me, MergeStrategy, NewPullRequest, Org, Pipeline,
     PipelineRun, Policy, PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme,
     RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord, age_secs, favorite_key,
-    normalize_pipeline_folder, now_iso, relative_time, sort_tags_newest_first, strip_ref,
+    normalize_pipeline_folder, now_iso, protected_branches, relative_time, sort_tags_newest_first,
+    strip_ref,
 };
 use crate::release_tracker::{
     DEFAULT_BASE_URL, DEFAULT_PLATFORM_COMPONENTS, ReleaseDetail, ReleaseJiraItem,
@@ -1758,6 +1759,9 @@ pub struct PrActionState {
     pub busy: bool,
     pub error: Option<String>,
     pub request: u64,
+    /// The auto-complete dialog opened before source-branch protection was known; update the
+    /// safe defaults once the policy read arrives unless the user changed them first.
+    pub auto_prefill_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2166,6 +2170,11 @@ struct RepoTagCache {
 #[derive(Clone, Debug, Default)]
 pub struct BranchState {
     pub branches: Vec<String>,
+    /// Branch names protected by enabled Azure DevOps branch policies. Only meaningful when
+    /// `protection_loaded` is true.
+    pub protected: HashSet<String>,
+    /// Whether the policy-scope read succeeded, so protection is known (not merely missing).
+    pub protection_loaded: bool,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -2174,6 +2183,18 @@ pub struct BranchState {
 struct BranchCache {
     fetched_at: String,
     branches: Vec<String>,
+    #[serde(default)]
+    protected: Vec<String>,
+    #[serde(default)]
+    protection_loaded: bool,
+}
+
+/// Result of one branch-list + policy-scope read. A policy failure keeps the branch list usable
+/// while leaving protection unknown for the safe completion defaults.
+pub struct BranchLoad {
+    pub branches: Vec<String>,
+    pub protected: Vec<String>,
+    pub protection_loaded: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -4428,7 +4449,7 @@ pub enum Msg {
     },
     RepoBranches {
         key: String,
-        result: Result<Vec<String>, String>,
+        result: Result<BranchLoad, String>,
     },
     RepoReadme {
         key: String,
@@ -16033,20 +16054,13 @@ impl State {
             })
     }
 
-    /// Open auto-complete with the current settings (or safe defaults). Used by both the
-    /// primary header action and the action menu.
+    /// Open auto-complete with the current settings (or smart defaults): unprotected source
+    /// branches prefill squash + delete branch, while protected source branches always use a
+    /// merge commit and keep the branch. Used by both the primary header action and the menu.
     pub fn open_pr_auto_complete(&mut self, pr: &PullRequest) {
-        let (strategy, delete_source_branch) = pr
-            .auto_complete
-            .as_ref()
-            .map(|auto| {
-                (
-                    MergeStrategy::from_api_value(&auto.merge_strategy)
-                        .unwrap_or(MergeStrategy::NoFastForward),
-                    auto.delete_source_branch,
-                )
-            })
-            .unwrap_or((MergeStrategy::NoFastForward, false));
+        self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
+        let protection_known = self.branch_protection_known(&pr.org_url, &pr.project, &pr.repo);
+        let (strategy, delete_source_branch) = self.auto_complete_prefill(pr);
         self.open_pr_action(
             pr,
             PrActionKind::AutoComplete {
@@ -16054,6 +16068,57 @@ impl State {
                 delete_source_branch,
             },
         );
+        if !protection_known
+            && let Some(action) = self.pr_action.as_mut()
+            && matches!(action.kind, PrActionKind::AutoComplete { .. })
+        {
+            action.auto_prefill_pending = true;
+        }
+    }
+
+    /// Defaults for auto-complete: existing settings win on unprotected branches, otherwise
+    /// squash + delete branch; protected source branches always stay merge commit without delete.
+    fn auto_complete_prefill(&self, pr: &PullRequest) -> (MergeStrategy, bool) {
+        if self.source_branch_must_keep(pr) {
+            return (MergeStrategy::NoFastForward, false);
+        }
+        match pr.auto_complete.as_ref() {
+            Some(auto) => (
+                MergeStrategy::from_api_value(&auto.merge_strategy)
+                    .unwrap_or(MergeStrategy::Squash),
+                auto.delete_source_branch,
+            ),
+            None => (MergeStrategy::Squash, true),
+        }
+    }
+
+    /// Refresh an auto-complete dialog that opened while protection was still loading.
+    fn sync_pending_auto_complete_prefill(&mut self) {
+        let Some(action) = self.pr_action.as_ref() else {
+            return;
+        };
+        if !action.auto_prefill_pending
+            || action.busy
+            || !matches!(action.kind, PrActionKind::AutoComplete { .. })
+        {
+            return;
+        }
+        let pr = action.pr.clone();
+        if !self.branch_protection_known(&pr.org_url, &pr.project, &pr.repo) {
+            return;
+        }
+        let (strategy, delete_source_branch) = self.auto_complete_prefill(&pr);
+        if let Some(action) = self.pr_action.as_mut() {
+            if let PrActionKind::AutoComplete {
+                strategy: current,
+                delete_source_branch: current_delete,
+            } = &mut action.kind
+            {
+                *current = strategy;
+                *current_delete = delete_source_branch;
+            }
+            action.auto_prefill_pending = false;
+        }
     }
 
     /// Open the repository's New pull request form. The target defaults to the repository's
@@ -16413,6 +16478,7 @@ impl State {
             busy: false,
             error: None,
             request: 0,
+            auto_prefill_pending: false,
         });
         self.clear_pending_focus();
     }
@@ -16425,17 +16491,34 @@ impl State {
     }
 
     pub fn set_auto_complete_strategy(&mut self, strategy: MergeStrategy) {
+        let locked = self
+            .pr_action
+            .as_ref()
+            .is_some_and(|action| self.source_branch_must_keep(&action.pr));
         if let Some(action) = &mut self.pr_action
             && !action.busy
-            && let PrActionKind::AutoComplete {
-                strategy: current, ..
-            } = &mut action.kind
         {
-            *current = strategy;
+            action.auto_prefill_pending = false;
+            if let PrActionKind::AutoComplete {
+                strategy: current,
+                delete_source_branch,
+            } = &mut action.kind
+            {
+                if locked {
+                    *current = MergeStrategy::NoFastForward;
+                    *delete_source_branch = false;
+                } else {
+                    *current = strategy;
+                }
+            }
         }
     }
 
     pub fn toggle_auto_complete_delete_branch(&mut self) {
+        let locked = self
+            .pr_action
+            .as_ref()
+            .is_some_and(|action| self.source_branch_must_keep(&action.pr));
         if let Some(action) = &mut self.pr_action
             && !action.busy
             && let PrActionKind::AutoComplete {
@@ -16443,7 +16526,12 @@ impl State {
                 ..
             } = &mut action.kind
         {
-            *delete_source_branch = !*delete_source_branch;
+            action.auto_prefill_pending = false;
+            *delete_source_branch = if locked {
+                false
+            } else {
+                !*delete_source_branch
+            };
         }
     }
 
@@ -16457,6 +16545,7 @@ impl State {
             return;
         }
         let pr = action.pr.clone();
+        let protected = self.source_branch_must_keep(&pr);
         let key = pr.key();
         let (request, outcome) = match &action.kind {
             PrActionKind::Abandon => (PrActionRequest::Abandon, PrActionOutcome::Abandoned),
@@ -16464,13 +16553,20 @@ impl State {
             PrActionKind::AutoComplete {
                 strategy,
                 delete_source_branch,
-            } => (
-                PrActionRequest::AutoComplete {
-                    strategy: *strategy,
-                    delete_source_branch: *delete_source_branch,
-                },
-                PrActionOutcome::AutoCompleteSet,
-            ),
+            } => {
+                let (strategy, delete_source_branch) = if protected {
+                    (MergeStrategy::NoFastForward, false)
+                } else {
+                    (*strategy, *delete_source_branch)
+                };
+                (
+                    PrActionRequest::AutoComplete {
+                        strategy,
+                        delete_source_branch,
+                    },
+                    PrActionOutcome::AutoCompleteSet,
+                )
+            }
             PrActionKind::CancelAutoComplete => (
                 PrActionRequest::CancelAutoComplete,
                 PrActionOutcome::AutoCompleteCancelled,
@@ -16839,19 +16935,35 @@ impl State {
     }
 
     pub fn set_merge_strategy(&mut self, strategy: MergeStrategy) {
+        let locked = self
+            .merge_form
+            .as_ref()
+            .is_some_and(|form| self.source_branch_must_keep(&form.pr));
         if let Some(form) = &mut self.merge_form
             && !form.busy
         {
-            form.strategy = strategy;
+            form.strategy = if locked {
+                MergeStrategy::NoFastForward
+            } else {
+                strategy
+            };
             form.error = None;
         }
     }
 
     pub fn toggle_merge_delete_branch(&mut self) {
+        let locked = self
+            .merge_form
+            .as_ref()
+            .is_some_and(|form| self.source_branch_must_keep(&form.pr));
         if let Some(form) = &mut self.merge_form
             && !form.busy
         {
-            form.delete_source_branch = !form.delete_source_branch;
+            form.delete_source_branch = if locked {
+                false
+            } else {
+                !form.delete_source_branch
+            };
         }
     }
 
@@ -16865,8 +16977,17 @@ impl State {
             return;
         }
         let pr = form.pr.clone();
-        let strategy = form.strategy;
-        let delete_source_branch = form.delete_source_branch;
+        let protected = self.source_branch_must_keep(&pr);
+        let strategy = if protected {
+            MergeStrategy::NoFastForward
+        } else {
+            form.strategy
+        };
+        let delete_source_branch = if protected {
+            false
+        } else {
+            form.delete_source_branch
+        };
         let bypass_policy = form.bypass_policy;
         let bypass_reason = form.bypass_reason.text.trim().to_string();
         if let Some(reason) = pr.complete_block_reason() {
@@ -18480,6 +18601,52 @@ impl State {
             .map(|repo| repo.id.clone())
     }
 
+    fn snapshot_repo_default_branch(
+        &self,
+        org_url: &str,
+        project: &str,
+        repo_name: &str,
+    ) -> String {
+        self.snapshot(org_url, project)
+            .and_then(|snapshot| snapshot.repos.iter().find(|repo| repo.name == repo_name))
+            .map(|repo| repo.default_branch.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Whether the branch has enabled Azure DevOps branch policies. Unknown protection is
+    /// reported as false here (used only for visible badges); safety-critical completion paths
+    /// use [`Self::source_branch_must_keep`] so an unread policy list stays conservative.
+    pub fn branch_is_protected(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        branch: &str,
+    ) -> bool {
+        self.repo_branches
+            .get(&branch_key(org_url, project, repository))
+            .is_some_and(|state| state.protection_loaded && state.protected.contains(branch.trim()))
+    }
+
+    /// Protected source branches must use a merge commit and never delete the source branch.
+    /// When the policy list has not loaded (or failed), stay conservative so a protected branch
+    /// cannot accidentally receive squash/delete options.
+    pub fn source_branch_must_keep(&self, pr: &PullRequest) -> bool {
+        match self
+            .repo_branches
+            .get(&branch_key(&pr.org_url, &pr.project, &pr.repo))
+        {
+            Some(state) if state.protection_loaded => state.protected.contains(pr.source.trim()),
+            _ => true,
+        }
+    }
+
+    fn branch_protection_known(&self, org_url: &str, project: &str, repository: &str) -> bool {
+        self.repo_branches
+            .get(&branch_key(org_url, project, repository))
+            .is_some_and(|state| state.protection_loaded)
+    }
+
     /// Resolve a cached repository by `Repo::key()` without touching the network.
     fn repo_for_repo_key(&self, key: &str) -> Option<Repo> {
         self.snapshots
@@ -18830,7 +18997,7 @@ impl State {
         }
         let key = branch_key(org_url, project, repository);
         if let Some(existing) = self.repo_branches.get(&key)
-            && (existing.loading || existing.error.is_none())
+            && (existing.loading || (existing.error.is_none() && existing.protection_loaded))
         {
             return;
         }
@@ -18841,17 +19008,21 @@ impl State {
             .ok()
             .flatten()
             .and_then(|payload| serde_json::from_str::<BranchCache>(&payload).ok());
-        let fresh = cached
-            .as_ref()
-            .and_then(|cache| age_secs(&cache.fetched_at))
-            .is_some_and(|age| age < BRANCH_CACHE_TTL_SECS);
+        let fresh = cached.as_ref().is_some_and(|cache| {
+            cache.protection_loaded
+                && age_secs(&cache.fetched_at).is_some_and(|age| age < BRANCH_CACHE_TTL_SECS)
+        });
         if let Some(cache) = cached {
             let branches = cache.branches;
+            let protected: HashSet<String> = cache.protected.into_iter().collect();
+            let protection_loaded = cache.protection_loaded;
             if fresh {
                 self.repo_branches.insert(
                     key,
                     BranchState {
                         branches,
+                        protected,
+                        protection_loaded,
                         ..BranchState::default()
                     },
                 );
@@ -18862,6 +19033,8 @@ impl State {
                 key.clone(),
                 BranchState {
                     branches,
+                    protected,
+                    protection_loaded,
                     loading: true,
                     error: None,
                 },
@@ -18879,13 +19052,43 @@ impl State {
             project.to_string(),
             repository.to_string(),
         );
+        let repository_id = self
+            .snapshot_repo_id(&org_url, &project, &repository)
+            .unwrap_or_default();
+        let default_branch = self.snapshot_repo_default_branch(&org_url, &project, &repository);
         let shared = Arc::clone(&self.shared);
         thread::Builder::new()
             .name("devbridge-repo-branches".into())
             .spawn(move || {
                 let result = backend
                     .branches(&org_url, &project, &repository)
-                    .map_err(|err| err.message());
+                    .map_err(|err| err.message())
+                    .map(|branches| {
+                        if repository_id.trim().is_empty() {
+                            return BranchLoad {
+                                branches,
+                                protected: Vec::new(),
+                                protection_loaded: false,
+                            };
+                        }
+                        match backend.branch_policy_scopes(&org_url, &project, &repository_id) {
+                            Ok(scopes) => BranchLoad {
+                                protected: protected_branches(
+                                    &scopes,
+                                    &repository_id,
+                                    &default_branch,
+                                    &branches,
+                                ),
+                                branches,
+                                protection_loaded: true,
+                            },
+                            Err(_) => BranchLoad {
+                                branches,
+                                protected: Vec::new(),
+                                protection_loaded: false,
+                            },
+                        }
+                    });
                 shared.post(Msg::RepoBranches { key, result });
             })
             .ok();
@@ -20660,6 +20863,7 @@ impl State {
         }
         self.pr_description_open = true;
         self.jira_detail_open = true;
+        self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
         self.load_policies(pr, false);
         self.load_jira_pr(pr, false);
         self.load_pr_comments(pr, false);
@@ -20671,6 +20875,7 @@ impl State {
         self.selected_pr = Some(pr.key());
         self.mark_pr_seen(pr);
         self.jira_detail_open = true;
+        self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
         self.load_policies(pr, true);
         self.load_jira_pr(pr, true);
         self.load_pr_comments(pr, true);
@@ -23782,12 +23987,16 @@ impl State {
                 let state = self.repo_branches.entry(key.clone()).or_default();
                 state.loading = false;
                 match result {
-                    Ok(branches) => {
-                        state.branches = branches;
+                    Ok(load) => {
+                        state.branches = load.branches;
+                        state.protected = load.protected.into_iter().collect();
+                        state.protection_loaded = load.protection_loaded;
                         state.error = None;
                         if let Ok(payload) = serde_json::to_string(&BranchCache {
                             fetched_at: now_iso(),
                             branches: state.branches.clone(),
+                            protected: state.protected.iter().cloned().collect(),
+                            protection_loaded: state.protection_loaded,
                         }) {
                             let _ = self.db.cache_put(&format!("branches|{key}"), &payload);
                         }
@@ -23806,6 +24015,7 @@ impl State {
                         self.advance_repo_branch_stats(&repo);
                     }
                 }
+                self.sync_pending_auto_complete_prefill();
                 true
             }
             Msg::RepoReadme {
@@ -28352,6 +28562,8 @@ mod tests {
         let cache = BranchCache {
             fetched_at: now_iso(),
             branches: vec!["main".into(), "feature/login".into()],
+            protected: vec!["main".into()],
+            protection_loaded: true,
         };
         state
             .db
@@ -28371,6 +28583,8 @@ mod tests {
             cached.branches,
             vec!["main".to_string(), "feature/login".to_string()]
         );
+        assert!(cached.protected.contains("main"));
+        assert!(cached.protection_loaded);
         assert!(!cached.loading);
         assert!(cached.error.is_none());
     }
@@ -28383,6 +28597,8 @@ mod tests {
         let cache = BranchCache {
             fetched_at: "2000-01-01T00:00:00Z".into(),
             branches: vec!["main".into(), "release/1.0".into()],
+            protected: vec!["main".into()],
+            protection_loaded: true,
         };
         state
             .db
@@ -32891,6 +33107,168 @@ parameters:
                 delete_source_branch: true,
             })
         ));
+    }
+
+    #[test]
+    fn auto_complete_prefills_unprotected_and_locks_protected_source_branches() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = None;
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("fixture PR");
+        assert!(!state.source_branch_must_keep(&pr));
+
+        state.open_pr_auto_complete(&pr);
+        assert!(matches!(
+            state.pr_action.as_ref().map(|action| &action.kind),
+            Some(PrActionKind::AutoComplete {
+                strategy: MergeStrategy::Squash,
+                delete_source_branch: true,
+            })
+        ));
+        assert!(!state.pr_action.as_ref().unwrap().auto_prefill_pending);
+        state.set_auto_complete_strategy(MergeStrategy::Rebase);
+        state.toggle_auto_complete_delete_branch();
+        assert!(matches!(
+            state.pr_action.as_ref().map(|action| &action.kind),
+            Some(PrActionKind::AutoComplete {
+                strategy: MergeStrategy::Rebase,
+                delete_source_branch: false,
+            })
+        ));
+        state.cancel_pr_action();
+
+        let mut protected = pr.clone();
+        protected.source = "release/7.2".into();
+        assert!(state.source_branch_must_keep(&protected));
+        state.open_pr_auto_complete(&protected);
+        assert!(matches!(
+            state.pr_action.as_ref().map(|action| &action.kind),
+            Some(PrActionKind::AutoComplete {
+                strategy: MergeStrategy::NoFastForward,
+                delete_source_branch: false,
+            })
+        ));
+        state.set_auto_complete_strategy(MergeStrategy::Squash);
+        state.toggle_auto_complete_delete_branch();
+        assert!(
+            matches!(
+                state.pr_action.as_ref().map(|action| &action.kind),
+                Some(PrActionKind::AutoComplete {
+                    strategy: MergeStrategy::NoFastForward,
+                    delete_source_branch: false,
+                })
+            ),
+            "protected branches stay locked to a merge commit without deleting the branch"
+        );
+        state.cancel_pr_action();
+
+        let mut existing = pr.clone();
+        existing.auto_complete = Some(PrAutoComplete {
+            set_by: "Alex Morgan".into(),
+            merge_strategy: "rebase".into(),
+            delete_source_branch: false,
+        });
+        state.open_pr_auto_complete(&existing);
+        assert!(
+            matches!(
+                state.pr_action.as_ref().map(|action| &action.kind),
+                Some(PrActionKind::AutoComplete {
+                    strategy: MergeStrategy::Rebase,
+                    delete_source_branch: false,
+                })
+            ),
+            "existing unprotected auto-complete settings are kept when updating"
+        );
+        state.cancel_pr_action();
+
+        let mut protected_existing = protected.clone();
+        protected_existing.auto_complete = Some(PrAutoComplete {
+            set_by: "Alex Morgan".into(),
+            merge_strategy: "squash".into(),
+            delete_source_branch: true,
+        });
+        state.open_pr_auto_complete(&protected_existing);
+        assert!(
+            matches!(
+                state.pr_action.as_ref().map(|action| &action.kind),
+                Some(PrActionKind::AutoComplete {
+                    strategy: MergeStrategy::NoFastForward,
+                    delete_source_branch: false,
+                })
+            ),
+            "protected branches override existing squash/delete settings"
+        );
+        state.cancel_pr_action();
+
+        state.merge_form = Some(MergeForm {
+            pr: protected.clone(),
+            strategy: MergeStrategy::Squash,
+            delete_source_branch: true,
+            bypass_policy: false,
+            bypass_reason: TextEdit::default(),
+            busy: false,
+            error: None,
+        });
+        state.set_merge_strategy(MergeStrategy::Squash);
+        state.toggle_merge_delete_branch();
+        let form = state.merge_form.as_ref().expect("merge form");
+        assert_eq!(form.strategy, MergeStrategy::NoFastForward);
+        assert!(!form.delete_source_branch);
+    }
+
+    #[test]
+    fn auto_complete_prefill_waits_for_branch_protection_before_choosing_defaults() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = None;
+        state.repo_branches.clear();
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("fixture PR");
+
+        state.open_pr_auto_complete(&pr);
+        assert!(
+            matches!(
+                state.pr_action.as_ref().map(|action| &action.kind),
+                Some(PrActionKind::AutoComplete {
+                    strategy: MergeStrategy::NoFastForward,
+                    delete_source_branch: false,
+                })
+            ),
+            "unknown protection starts conservative"
+        );
+        assert!(state.pr_action.as_ref().unwrap().auto_prefill_pending);
+
+        let key = branch_key(&pr.org_url, &pr.project, &pr.repo);
+        state.apply(Msg::RepoBranches {
+            key,
+            result: Ok(BranchLoad {
+                branches: vec!["main".into(), pr.source.clone()],
+                protected: vec!["main".into()],
+                protection_loaded: true,
+            }),
+        });
+        assert!(
+            matches!(
+                state.pr_action.as_ref().map(|action| &action.kind),
+                Some(PrActionKind::AutoComplete {
+                    strategy: MergeStrategy::Squash,
+                    delete_source_branch: true,
+                })
+            ),
+            "the pending dialog updates to squash + delete once protection is known"
+        );
+        assert!(!state.pr_action.as_ref().unwrap().auto_prefill_pending);
     }
 
     #[test]

@@ -421,6 +421,14 @@ fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
     let error = state.and_then(|state| state.error.as_deref());
     let suggestions =
         s.branch_suggestions(&form.org_url, &form.project, &form.repo, &form.branch.text);
+    let default_branch = s
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.repos.iter())
+        .find(|repo| {
+            repo.org_url == form.org_url && repo.project == form.project && repo.name == form.repo
+        })
+        .map(|repo| repo.default_branch.as_str());
 
     let mut content = col().w_full().gap(3.0);
     if let Some(error) = error {
@@ -460,6 +468,8 @@ fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
     for branch in &suggestions {
         let chosen = branch == form.branch.text.trim();
         let name = branch.clone();
+        let is_default = default_branch.is_some_and(|default| branch == default);
+        let is_protected = s.branch_is_protected(&form.org_url, &form.project, &form.repo, branch);
         list = list.child(
             k.interactive(
                 row()
@@ -489,7 +499,8 @@ fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
                             })
                             .truncate()
                             .grow(1.0),
-                    ),
+                    )
+                    .child(branch_badges(k, is_default, is_protected)),
             )
             .key(format!("trigger-branch-{branch}"))
             .on_press(move |s: &mut State| {
@@ -2530,23 +2541,44 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             strategy,
             delete_source_branch,
         } => {
+            let source_protected = s.source_branch_must_keep(pr);
+            let selected = if source_protected {
+                MergeStrategy::NoFastForward
+            } else {
+                *strategy
+            };
             let mut strategies = col()
                 .w_full()
                 .gap(2.0)
                 .role("radiogroup")
                 .label("Merge strategy");
             for option in MergeStrategy::ALL {
+                let locked = source_protected && option != MergeStrategy::NoFastForward;
                 strategies = strategies.child(
-                    RadioItem::new(option.label(), *strategy == option)
+                    RadioItem::new(option.label(), selected == option)
                         .description(option.description())
                         .surface(RadioSurface::Layer1)
-                        .disabled(busy)
+                        .disabled(busy || locked)
                         .on_select(move |s: &mut State| s.set_auto_complete_strategy(option))
                         .build(k)
                         .key(format!("pr-auto-strategy-{}", option.slug())),
                 );
             }
-            content
+            let mut block = col().w_full().gap(7.0);
+            if source_protected {
+                block = block.child(
+                    banner(
+                        k,
+                        Tone::Info,
+                        "Protected source branch",
+                        "Protected source branches always use a merge commit and keep the source branch.",
+                        None,
+                    )
+                    .key("pr-auto-protected-note"),
+                );
+            }
+            content = content
+                .child(block)
                 .child(
                     col()
                         .w_full()
@@ -2559,14 +2591,15 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
                         .child(strategies),
                 )
                 .child(
-                    Checkbox::new(*delete_source_branch)
+                    Checkbox::new(!source_protected && *delete_source_branch)
                         .label("Delete source branch after completing")
                         .description("Applied when auto-complete succeeds.")
-                        .disabled(busy)
+                        .disabled(busy || source_protected)
                         .on_toggle(|s: &mut State| s.toggle_auto_complete_delete_branch())
                         .build(k)
                         .key("pr-auto-delete-branch"),
-                )
+                );
+            content
         }
         PrActionKind::CancelAutoComplete => {
             let detail = pr
@@ -2837,9 +2870,14 @@ fn pr_create_branch_field(
         .iter()
         .map(|branch| {
             let mut option = ComboboxOption::new(branch.clone(), branch.clone());
-            if branch == &form.repo.default_branch {
-                option.detail = "default branch".into();
-            }
+            let is_default = branch == &form.repo.default_branch;
+            let is_protected = s.branch_is_protected(
+                &form.repo.org_url,
+                &form.repo.project,
+                &form.repo.name,
+                branch,
+            );
+            option.detail = branch_status_detail(is_default, is_protected);
             option
         })
         .collect();
@@ -3627,6 +3665,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
     let busy = form.busy;
     let force = form.bypass_policy;
     let pr = &form.pr;
+    let source_protected = s.source_branch_must_keep(pr);
     let header = modal_header(
         k,
         if force {
@@ -3701,17 +3740,36 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         );
     }
 
+    if source_protected {
+        content = content.child(
+            banner(
+                k,
+                Tone::Info,
+                "Protected source branch",
+                "Protected source branches always use a merge commit and keep the source branch.",
+                None,
+            )
+            .key("merge-protected-note"),
+        );
+    }
+
     let mut strategies = col()
         .w_full()
         .gap(2.0)
         .role("radiogroup")
         .label("Merge strategy");
     for strategy in MergeStrategy::ALL {
+        let selected = if source_protected {
+            strategy == MergeStrategy::NoFastForward
+        } else {
+            form.strategy == strategy
+        };
+        let locked = source_protected && strategy != MergeStrategy::NoFastForward;
         strategies = strategies.child(
-            RadioItem::new(strategy.label(), form.strategy == strategy)
+            RadioItem::new(strategy.label(), selected)
                 .description(strategy.description())
                 .surface(RadioSurface::Layer1)
-                .disabled(busy)
+                .disabled(busy || locked)
                 .on_select(move |s: &mut State| s.set_merge_strategy(strategy))
                 .build(k)
                 .key(format!("merge-strategy-{}", strategy.slug())),
@@ -3730,10 +3788,10 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
     );
 
     content = content.child(
-        Checkbox::new(form.delete_source_branch)
+        Checkbox::new(!source_protected && form.delete_source_branch)
             .label("Delete source branch after completing")
             .description("Only applies when Azure DevOps accepts the completion.")
-            .disabled(busy)
+            .disabled(busy || source_protected)
             .on_toggle(|s: &mut State| s.toggle_merge_delete_branch())
             .build(k)
             .key("merge-delete-branch"),

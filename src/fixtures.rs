@@ -988,6 +988,10 @@ fn install(s: &mut State) {
             crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
             BranchState {
                 branches,
+                protected: [repo.default_branch.clone(), "release/7.2".to_string()]
+                    .into_iter()
+                    .collect(),
+                protection_loaded: true,
                 loading: false,
                 error: None,
             },
@@ -2342,6 +2346,10 @@ pub fn repository_branches(s: &mut State) {
         crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
         BranchState {
             branches: names.clone(),
+            protected: ["main".to_string(), "release/2.4".to_string()]
+                .into_iter()
+                .collect(),
+            protection_loaded: true,
             loading: false,
             error: None,
         },

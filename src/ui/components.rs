@@ -247,6 +247,37 @@ pub fn badge(k: &Kit, label: impl AsRef<str>, tone: Tone) -> El {
     badge_label(k, label, tone, false)
 }
 
+/// Badges shared by every branch picker: default branch and policy-protected branch.
+pub fn branch_badges(k: &Kit, is_default: bool, is_protected: bool) -> El {
+    let mut badges = row().gap(4.0).center_y();
+    if is_default {
+        let mut badge_el = badge(k, "default", Tone::Muted);
+        if is_protected {
+            badge_el = badge_el.help("Default branch and protected by branch policies");
+        } else {
+            badge_el = badge_el.help("Repository default branch");
+        }
+        badges = badges.child(badge_el);
+    }
+    if is_protected {
+        badges = badges.child(
+            badge(k, "protected", Tone::Info)
+                .help("Protected by enabled Azure DevOps branch policies"),
+        );
+    }
+    badges
+}
+
+/// Secondary detail text for one branch option in a combobox.
+pub fn branch_status_detail(is_default: bool, is_protected: bool) -> String {
+    match (is_default, is_protected) {
+        (true, true) => "default branch · protected".into(),
+        (true, false) => "default branch".into(),
+        (false, true) => "protected".into(),
+        (false, false) => String::new(),
+    }
+}
+
 /// A [`badge`] whose label is selectable and copyable. Use it for status, merge and vote badges
 /// in read-only detail text; the fixed badge height keeps selection from moving the row.
 pub fn selectable_badge(k: &Kit, label: impl AsRef<str>, tone: Tone) -> El {

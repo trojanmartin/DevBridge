@@ -12,8 +12,8 @@ use crate::explorer::{
     BranchStats, RepoCodeSearchPage, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage,
 };
 use crate::model::{
-    IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy, Project, PullRequest,
-    Repo, RepoTag, Reviewer, RunDetail, Snapshot,
+    BranchPolicyScope, IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy,
+    Project, PullRequest, Repo, RepoTag, Reviewer, RunDetail, Snapshot,
 };
 
 #[derive(Clone)]
@@ -215,6 +215,18 @@ impl Backend {
         repository: &str,
     ) -> Result<Vec<String>, AzRestError> {
         self.rest.branches(org_url, project, repository)
+    }
+
+    /// Enabled branch-policy scopes for the repository; read-only metadata for protection badges
+    /// and safe completion defaults.
+    pub fn branch_policy_scopes(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository_id: &str,
+    ) -> Result<Vec<BranchPolicyScope>, AzRestError> {
+        self.rest
+            .branch_policy_scopes(org_url, project, repository_id)
     }
 
     /// One bounded commits page at a ref, optionally narrowed to one file path.
