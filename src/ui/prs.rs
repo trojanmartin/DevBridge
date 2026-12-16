@@ -5499,6 +5499,14 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     ));
     card = card.child(header);
 
+    if let Some(report) = s
+        .jira_followup_report
+        .as_ref()
+        .filter(|report| report.pr_key == pr.key())
+    {
+        card = card.child(jira_followup_report_banner(k, report));
+    }
+
     if !open {
         let mut summary = row()
             .w_full()
@@ -5597,6 +5605,61 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         list = list.child(jira_issue_row(s, k, pr, key, compact));
     }
     card.child(list)
+}
+
+/// The persistent in-memory outcome of an explicit Jira completion follow-up. Shown in the
+/// linked-issues card for the PR it belongs to; a running report has no actions, and failures
+/// offer a Retry that re-runs only failed actions plus a Dismiss. It never writes from render.
+fn jira_followup_report_banner(k: &Kit, report: &crate::state::JiraFollowupReport) -> El {
+    let tone = if report.running {
+        Tone::Info
+    } else if report.has_failures() {
+        Tone::Danger
+    } else {
+        Tone::Success
+    };
+    let title = if report.running {
+        "Jira follow-up in progress"
+    } else if report.has_failures() {
+        "Jira follow-up needs attention"
+    } else {
+        "Jira follow-up complete"
+    };
+    let lines = report.detail_lines();
+    let body = if lines.is_empty() {
+        if report.running {
+            "Updating Jira issues after the pull request succeeded…".to_string()
+        } else {
+            "Jira follow-up finished.".to_string()
+        }
+    } else {
+        lines.join("\n")
+    };
+    let action = if report.running {
+        None
+    } else {
+        let mut actions = row().gap(6.0).center_y();
+        if report.retry_plan().is_some() {
+            actions = actions.child(
+                Button::new("Retry failed")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.retry_jira_followup())
+                    .build(k)
+                    .key("jira-followup-report-retry"),
+            );
+        }
+        actions = actions.child(
+            Button::new("Dismiss")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.dismiss_jira_followup_report())
+                .build(k)
+                .key("jira-followup-report-dismiss"),
+        );
+        Some(actions)
+    };
+    selectable_banner(k, tone, title, &body, action).key("jira-followup-report")
 }
 
 fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> El {

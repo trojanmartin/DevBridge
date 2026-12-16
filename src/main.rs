@@ -229,6 +229,8 @@ fn main() {
                 fixtures::pr_detail_queue_collapsed,
             ),
             ("pr-merge", fixtures::pr_merge),
+            ("pr-jira-followup", fixtures::pr_jira_followup),
+            ("pr-jira-followup-light", fixtures::pr_jira_followup_light),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
             ("pr-conflicts", fixtures::pr_conflicts),
@@ -2284,6 +2286,8 @@ mod tests {
                 fixtures::pr_detail_queue_collapsed,
             ),
             ("pr-merge", fixtures::pr_merge),
+            ("pr-jira-followup", fixtures::pr_jira_followup),
+            ("pr-jira-followup-light", fixtures::pr_jira_followup_light),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
             ("pr-conflicts", fixtures::pr_conflicts),
@@ -18483,6 +18487,9 @@ mod tests {
                 delete_source_branch: true,
                 bypass_policy: false,
                 bypass_reason: rune::TextEdit::default(),
+                jira_followup: state::JiraFollowupDraft::default(),
+                pending_jira_followup: None,
+                request: 0,
                 busy: true,
                 error: None,
             });
@@ -18492,6 +18499,7 @@ mod tests {
         runtime.update(|state, _| {
             state.apply(state::Msg::PrCompleted {
                 key: pr.key(),
+                request: 0,
                 org_url: pr.org_url.clone(),
                 project: pr.project.clone(),
                 result: Err("policy blocked the completion".into()),
@@ -18506,6 +18514,7 @@ mod tests {
         runtime.update(|state, _| {
             state.apply(state::Msg::PrCompleted {
                 key: pr.key(),
+                request: 0,
                 org_url: pr.org_url.clone(),
                 project: pr.project.clone(),
                 result: Ok(()),
@@ -23998,6 +24007,368 @@ mod tests {
     }
 
     #[test]
+    fn jira_followup_section_renders_in_auto_complete_and_complete_modals_both_sizes_and_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(fixtures::pr_jira_followup, size, theme);
+                assert!(
+                    runtime.find("pr-action-modal").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                assert!(
+                    runtime.find("jira-followup-section").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                assert!(runtime.find("jira-followup-issue-PROJ-41851").is_some());
+                assert!(runtime.find("jira-followup-issue-PROJ-41053").is_some());
+                assert!(
+                    runtime
+                        .find("jira-followup-transition-PROJ-41851")
+                        .is_some()
+                );
+                assert!(
+                    runtime
+                        .find("jira-followup-transition-PROJ-41053")
+                        .is_some()
+                );
+                assert!(runtime.find("jira-followup-log-PROJ-41851").is_some());
+                assert!(runtime.find("jira-followup-log-PROJ-41053").is_some());
+                assert!(runtime.find("jira-followup-time-spent").is_some());
+                assert!(runtime.find("jira-followup-comment").is_some());
+                assert!(has_text(&runtime, "Move to Done"), "{theme:?} {size:?}");
+                assert!(has_text(&runtime, "Move to Fixed"), "{theme:?} {size:?}");
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "rendering the modal starts no work at {theme:?} {size:?}"
+                );
+
+                let mut complete = render_sized_theme(fixtures::pr_merge, size, theme);
+                complete.update(|s, _| {
+                    if let Some(form) = s.merge_form.as_ref() {
+                        let key = form.pr.key();
+                        s.jira_links
+                            .insert(key, vec!["PROJ-41851".into(), "PROJ-41053".into()]);
+                    }
+                });
+                complete.frame(1.0 / 60.0);
+                assert!(
+                    complete.find("merge-pr-modal").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                assert!(
+                    complete.find("jira-followup-section").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                assert!(
+                    complete
+                        .find("jira-followup-transition-PROJ-41851")
+                        .is_some()
+                );
+                assert!(
+                    complete
+                        .find("jira-followup-transition-PROJ-41053")
+                        .is_some()
+                );
+                assert!(
+                    complete.find("jira-followup-log-hint").is_some(),
+                    "worklog inputs stay hidden until an issue opts in"
+                );
+                complete.update(|s, _| {
+                    s.toggle_jira_followup_log_work(
+                        state::JiraFollowupSurface::Complete,
+                        "PROJ-41053",
+                    );
+                });
+                complete.frame(1.0 / 60.0);
+                assert!(complete.find("jira-followup-time-spent").is_some());
+                assert!(complete.find("jira-followup-comment").is_some());
+                assert!(complete.state.shared.drain().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn jira_followup_is_optional_and_invalid_time_spent_blocks_submit() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            click(&mut runtime, "pr-action-menu");
+            click(&mut runtime, "pr-menu-auto-complete");
+            settle(&mut runtime);
+            assert!(runtime.find("pr-action-modal").is_some(), "{size:?}");
+            assert!(runtime.find("jira-followup-section").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .find("jira-followup-transition-PROJ-41851")
+                    .is_some()
+            );
+            assert!(runtime.find("jira-followup-log-PROJ-41851").is_some());
+            assert!(runtime.find("jira-followup-time-spent").is_none());
+            assert!(runtime.find("jira-followup-error").is_none());
+
+            // Submitting with every Jira option unchecked produces no Jira error or request;
+            // the existing missing-provider error path is unchanged.
+            click(&mut runtime, "pr-action-confirm");
+            assert!(runtime.find("pr-action-error").is_some());
+            assert!(runtime.find("jira-followup-error").is_none());
+            assert!(runtime.state.jira_followup_report.is_none());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            runtime.update(|s, _| {
+                s.toggle_jira_followup_log_work(
+                    state::JiraFollowupSurface::AutoComplete,
+                    "PROJ-41851",
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("jira-followup-time-spent").is_some());
+            click(&mut runtime, "pr-action-confirm");
+            assert!(runtime.find("jira-followup-error").is_some(), "{size:?}");
+            assert!(runtime.find("pr-action-error").is_none(), "{size:?}");
+            let action = runtime.state.pr_action.as_ref().expect("modal stays open");
+            assert!(!action.busy);
+            assert!(action.pending_jira_followup.is_none());
+            assert!(
+                action
+                    .jira_followup
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("time spent")),
+                "{:?}",
+                action.jira_followup.error
+            );
+            assert!(runtime.state.jira_followup_report.is_none());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            runtime.update(|s, _| {
+                if let Some(action) = s.pr_action.as_mut() {
+                    action.jira_followup.time_spent = rune::TextEdit::new("1h 30m");
+                    action.jira_followup.comment = rune::TextEdit::new("Warm cache");
+                    action.error = None;
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-action-confirm");
+            assert!(runtime.find("jira-followup-error").is_none(), "{size:?}");
+            assert!(runtime.find("pr-action-error").is_some(), "{size:?}");
+            let action = runtime.state.pr_action.as_ref().expect("modal stays open");
+            assert!(action.pending_jira_followup.is_none());
+            assert!(runtime.state.jira_followup_report.is_none());
+            assert!(runtime.state.shared.drain().is_empty());
+            click(&mut runtime, "pr-action-cancel");
+            assert!(runtime.state.pr_action.is_none());
+        }
+    }
+
+    #[test]
+    fn jira_followup_section_hides_when_unavailable_and_withholds_unknown_details() {
+        let open_auto_complete = |runtime: &mut Runtime<State>| {
+            click(runtime, "pr-action-menu");
+            click(runtime, "pr-menu-auto-complete");
+            settle(runtime);
+        };
+
+        // No linked issues: no Jira section.
+        let mut no_links = render_sized(fixtures::pr_detail, (1040.0, 680.0));
+        let pr_key = no_links.state.selected_pr_ref().expect("selected PR").key();
+        no_links.update(|s, _| {
+            s.jira_links.insert(pr_key.clone(), Vec::new());
+        });
+        no_links.frame(1.0 / 60.0);
+        open_auto_complete(&mut no_links);
+        assert!(no_links.find("jira-followup-section").is_none());
+        assert!(no_links.state.shared.drain().is_empty());
+
+        // Jira disabled or token unavailable: no Jira section.
+        for disable in ["jira", "token"] {
+            let mut runtime = render_sized(fixtures::pr_detail, (1040.0, 680.0));
+            runtime.update(|s, _| {
+                if disable == "jira" {
+                    s.jira.enabled = false;
+                } else {
+                    s.jira_token = None;
+                    s.jira_token_checked = true;
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            open_auto_complete(&mut runtime);
+            assert!(
+                runtime.find("jira-followup-section").is_none(),
+                "{disable} hides the Jira follow-up section"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+
+        // Loading, unavailable, unsupported and already-resolved issues withhold transitions but
+        // still allow explicit worklog opt-in.
+        let mut runtime = render_sized(fixtures::pr_detail, (1040.0, 680.0));
+        runtime.update(|s, _| {
+            s.jira_issues.remove("PROJ-41851");
+            s.jira_loading.insert("PROJ-41851".into());
+        });
+        runtime.frame(1.0 / 60.0);
+        open_auto_complete(&mut runtime);
+        assert!(runtime.find("jira-followup-section").is_some());
+        assert!(runtime.find("jira-followup-loading-PROJ-41851").is_some());
+        assert!(
+            runtime
+                .find("jira-followup-transition-PROJ-41851")
+                .is_none()
+        );
+        assert!(runtime.find("jira-followup-log-PROJ-41851").is_some());
+
+        runtime.update(|s, _| {
+            s.jira_loading.remove("PROJ-41851");
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .find("jira-followup-unavailable-PROJ-41851")
+                .is_some()
+        );
+        assert!(
+            runtime
+                .find("jira-followup-transition-PROJ-41851")
+                .is_none()
+        );
+
+        runtime.update(|s, _| {
+            let mut issue = s.jira_issues.get("PROJ-41053").cloned().unwrap_or_default();
+            issue.key = "PROJ-41851".into();
+            issue.issue_type = "Epic".into();
+            issue.status = "In Progress".into();
+            s.jira_issues.insert("PROJ-41851".into(), issue);
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .find("jira-followup-unsupported-PROJ-41851")
+                .is_some()
+        );
+        assert!(
+            runtime
+                .find("jira-followup-transition-PROJ-41851")
+                .is_none()
+        );
+
+        runtime.update(|s, _| {
+            if let Some(issue) = s.jira_issues.get_mut("PROJ-41851") {
+                issue.issue_type = "Story".into();
+                issue.status = "Done".into();
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("jira-followup-already-PROJ-41851").is_some());
+        assert!(
+            runtime
+                .find("jira-followup-transition-PROJ-41851")
+                .is_none()
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn jira_followup_controls_disable_while_busy_in_both_modals() {
+        let mut auto = render_sized(fixtures::pr_jira_followup, (1040.0, 680.0));
+        auto.update(|s, _| {
+            if let Some(action) = s.pr_action.as_mut() {
+                action.busy = true;
+            }
+        });
+        auto.frame(1.0 / 60.0);
+        assert!(disabled(&auto, "jira-followup-transition-PROJ-41851"));
+        assert!(disabled(&auto, "jira-followup-log-PROJ-41851"));
+        assert!(disabled(&auto, "pr-action-confirm"));
+        assert!(auto.state.shared.drain().is_empty());
+
+        let mut complete = render_sized(fixtures::pr_merge, (1040.0, 680.0));
+        complete.update(|s, _| {
+            let key = s
+                .merge_form
+                .as_ref()
+                .map(|form| form.pr.key())
+                .expect("merge form");
+            s.jira_links
+                .insert(key, vec!["PROJ-41851".into(), "PROJ-41053".into()]);
+            if let Some(form) = s.merge_form.as_mut() {
+                form.jira_followup.log_work.insert("PROJ-41851".into());
+                form.busy = true;
+            }
+        });
+        complete.frame(1.0 / 60.0);
+        assert!(disabled(&complete, "jira-followup-transition-PROJ-41851"));
+        assert!(disabled(&complete, "jira-followup-log-PROJ-41851"));
+        assert!(disabled(&complete, "merge-confirm"));
+        assert!(complete.state.shared.drain().is_empty());
+
+        // Escape still closes the non-busy complete modal and never writes Jira.
+        complete.update(|s, _| {
+            if let Some(form) = s.merge_form.as_mut() {
+                form.busy = false;
+            }
+        });
+        complete.frame(1.0 / 60.0);
+        press(&mut complete, plain_key(rune::Key::Escape));
+        assert!(complete.state.merge_form.is_none());
+        assert!(complete.state.jira_followup_report.is_none());
+        assert!(complete.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn jira_followup_report_is_visible_with_retry_and_dismiss_in_pr_detail() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            runtime.update(|s, _| {
+                s.jira_followup_report = Some(state::JiraFollowupReport {
+                    pr_key: s.selected_pr_ref().expect("selected PR").key(),
+                    pr_id: 31915,
+                    pr_title: "feat: PROJ-41851 expose catalog pagination in the public API".into(),
+                    request: 9,
+                    plan: crate::jira::JiraCompletionPlan {
+                        time_spent: "1h 30m".into(),
+                        comment: "Warm cache".into(),
+                        items: vec![crate::jira::JiraCompletionItem {
+                            key: "PROJ-41851".into(),
+                            transition: Some(crate::jira::JiraFollowupTarget::Done),
+                            log_work: true,
+                        }],
+                    },
+                    results: Some(vec![crate::jira::JiraFollowupResult {
+                        key: "PROJ-41851".into(),
+                        transition: Some(Ok(())),
+                        worklog: Some(Err("Jira rejected the worklog".into())),
+                    }]),
+                    running: false,
+                });
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("jira-followup-report").is_some(), "{size:?}");
+            assert!(
+                runtime.find("jira-followup-report-retry").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("jira-followup-report-dismiss").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                has_text(&runtime, "Jira follow-up needs attention"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.elements().iter().any(|element| element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("PROJ-41851 moved to Done"))),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "rendering the report never starts work at {size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn protected_source_branch_locks_auto_complete_and_complete_forms() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pr_detail, size);
@@ -24583,6 +24954,9 @@ mod tests {
                     delete_source_branch: true,
                     bypass_policy: true,
                     bypass_reason: rune::TextEdit::new("release owner approved the bypass"),
+                    jira_followup: state::JiraFollowupDraft::default(),
+                    pending_jira_followup: None,
+                    request: 0,
                     busy: true,
                     error: None,
                 });
@@ -24595,6 +24969,7 @@ mod tests {
             runtime.update(|state, _| {
                 state.apply(state::Msg::PrCompleted {
                     key: pr.key(),
+                    request: 0,
                     org_url: pr.org_url.clone(),
                     project: pr.project.clone(),
                     result: Err("You do not have permission to bypass policies.".into()),

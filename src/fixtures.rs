@@ -4364,10 +4364,37 @@ pub fn pr_merge(s: &mut State) {
             delete_source_branch: false,
             bypass_policy: false,
             bypass_reason: rune::TextEdit::default(),
+            jira_followup: crate::state::JiraFollowupDraft::default(),
+            pending_jira_followup: None,
+            request: 0,
             busy: false,
             error: None,
         });
     }
+}
+
+/// Auto-complete confirmation with linked Jira issues (a Story and a Bug) and their optional
+/// transition/worklog choices selected, used for deterministic modal screenshots and tests.
+pub fn pr_jira_followup(s: &mut State) {
+    pr_detail(s);
+    if let Some(pr) = catalog_pr() {
+        s.jira_links
+            .insert(pr.key(), vec!["PROJ-41851".into(), "PROJ-41053".into()]);
+        s.open_pr_auto_complete(&pr);
+        if let Some(action) = s.pr_action.as_mut() {
+            action.jira_followup.transition.insert("PROJ-41851".into());
+            action.jira_followup.transition.insert("PROJ-41053".into());
+            action.jira_followup.log_work.insert("PROJ-41851".into());
+            action.jira_followup.time_spent = rune::TextEdit::new("1h 30m");
+            action.jira_followup.comment =
+                rune::TextEdit::new("Catalog pagination cache warmup and tests");
+        }
+    }
+}
+
+pub fn pr_jira_followup_light(s: &mut State) {
+    pr_jira_followup(s);
+    s.theme = ThemeChoice::Light;
 }
 
 /// Linked Jira issues with the inline search collapsed, so the issue list is the card's focus.

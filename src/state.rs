@@ -44,7 +44,8 @@ use crate::explorer::{
 };
 use crate::find::{FindHits, FindState};
 use crate::jira::{
-    self, JiraClient, JiraConfig, JiraError, JiraIssue, JiraIssueDraft, JiraIssueType,
+    self, JiraClient, JiraCompletionItem, JiraCompletionPlan, JiraConfig, JiraError,
+    JiraFollowupResult, JiraFollowupTarget, JiraIssue, JiraIssueDraft, JiraIssueType,
     JiraProjectMetadata, JiraUser,
 };
 use crate::model::{
@@ -1736,6 +1737,151 @@ impl AdoLinkForm {
     }
 }
 
+/// Which confirmation modal owns the shared Jira follow-up draft. UI callbacks mutate the draft
+/// through the matching state owner only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JiraFollowupSurface {
+    AutoComplete,
+    Complete,
+}
+
+/// Optional per-issue Jira follow-up choices inside the auto-complete and complete modals. Nothing
+/// is selected by default; every choice is local draft state until the explicit confirm action
+/// and only runs after Azure DevOps accepts the PR action.
+#[derive(Clone, Debug, Default)]
+pub struct JiraFollowupDraft {
+    /// Linked issue keys opted into a workflow transition.
+    pub transition: HashSet<String>,
+    /// Linked issue keys opted into a Jira worklog.
+    pub log_work: HashSet<String>,
+    pub time_spent: TextEdit,
+    pub comment: TextEdit,
+    /// Validation or follow-up preparation error shown inside the Jira section.
+    pub error: Option<String>,
+}
+
+impl JiraFollowupDraft {
+    /// Whether any issue is opted into a Jira action at all. Empty selections never write Jira.
+    pub fn wants_jira(&self) -> bool {
+        !self.transition.is_empty() || !self.log_work.is_empty()
+    }
+
+    pub fn has_log_work_for(&self, keys: &[String]) -> bool {
+        keys.iter().any(|key| self.log_work.contains(key))
+    }
+}
+
+/// The in-memory status of the most recent Jira follow-up run, shown in the PR's linked-issues
+/// card and summarized in a toast. Never persisted; holds no credentials or tokens.
+#[derive(Clone, Debug)]
+pub struct JiraFollowupReport {
+    pub pr_key: String,
+    pub pr_id: i64,
+    pub pr_title: String,
+    pub request: u64,
+    pub plan: JiraCompletionPlan,
+    /// `None` while the worker runs; `Some` once every planned issue reported back.
+    pub results: Option<Vec<JiraFollowupResult>>,
+    pub running: bool,
+}
+
+impl JiraFollowupReport {
+    pub fn failure_count(&self) -> usize {
+        self.results
+            .as_deref()
+            .map(|results| results.iter().map(JiraFollowupResult::failure_count).sum())
+            .unwrap_or(0)
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.failure_count() > 0
+    }
+
+    pub fn retry_plan(&self) -> Option<JiraCompletionPlan> {
+        let results = self.results.as_deref()?;
+        jira::retry_failed_plan(&self.plan, results)
+    }
+
+    /// One line per planned action with its outcome, bounded for the card banner and toast.
+    pub fn detail_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match (&self.results, self.running) {
+            (None, true) => {
+                for item in &self.plan.items {
+                    if let Some(target) = item.transition {
+                        lines.push(format!("{} → {} (waiting)", item.key, target.status_name()));
+                    }
+                    if item.log_work {
+                        lines.push(format!(
+                            "{} worklog {} (waiting)",
+                            item.key, self.plan.time_spent
+                        ));
+                    }
+                }
+            }
+            (Some(results), _) => {
+                for item in &self.plan.items {
+                    let result = results.iter().find(|result| result.key == item.key);
+                    if let Some(target) = item.transition {
+                        lines.push(match result.and_then(|result| result.transition.as_ref()) {
+                            Some(Ok(())) => {
+                                format!("{} moved to {}", item.key, target.status_name())
+                            }
+                            Some(Err(error)) => {
+                                format!("{} → {} failed: {error}", item.key, target.status_name())
+                            }
+                            None => {
+                                format!("{} → {} has no result", item.key, target.status_name())
+                            }
+                        });
+                    }
+                    if item.log_work {
+                        lines.push(match result.and_then(|result| result.worklog.as_ref()) {
+                            Some(Ok(())) => {
+                                format!("{} worklog {} logged", item.key, self.plan.time_spent)
+                            }
+                            Some(Err(error)) => {
+                                format!("{} worklog failed: {error}", item.key)
+                            }
+                            None => format!("{} worklog has no result", item.key),
+                        });
+                    }
+                }
+            }
+            (None, false) => {}
+        }
+        lines
+    }
+
+    /// Short failure summary for the error toast. Keeps the first concrete error and counts the
+    /// rest so the toast stays readable.
+    pub fn failure_toast(&self) -> String {
+        let failures: Vec<String> = self
+            .detail_lines()
+            .into_iter()
+            .filter(|line| line.contains("failed") || line.contains("no result"))
+            .collect();
+        let count = self.failure_count().max(failures.len());
+        match failures.first() {
+            Some(first) => {
+                let more = failures.len().saturating_sub(1);
+                if more > 0 {
+                    format!(
+                        "Jira follow-up failed ({count} error{}): {first} (+{more} more)",
+                        if count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "Jira follow-up failed ({count} error{}): {first}",
+                        if count == 1 { "" } else { "s" }
+                    )
+                }
+            }
+            None => "Jira follow-up failed.".into(),
+        }
+    }
+}
+
 /// The explicit confirmation shown before completing a pull request. Nothing is sent until the
 /// user presses Complete here.
 #[derive(Clone, Debug)]
@@ -1747,6 +1893,11 @@ pub struct MergeForm {
     pub bypass_policy: bool,
     /// Optional reason stored on the Azure DevOps completion when policies are bypassed.
     pub bypass_reason: TextEdit,
+    pub jira_followup: JiraFollowupDraft,
+    /// The validated Jira follow-up captured at submit; started only after PR success.
+    pub pending_jira_followup: Option<JiraCompletionPlan>,
+    /// Request id of the in-flight completion; stale `PrCompleted` replies are ignored.
+    pub request: u64,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -1781,6 +1932,10 @@ pub struct PrActionState {
     /// The auto-complete dialog opened before source-branch protection was known; update the
     /// safe defaults once the policy read arrives unless the user changed them first.
     pub auto_prefill_pending: bool,
+    /// Optional Jira follow-up choices; only the auto-complete kind uses them.
+    pub jira_followup: JiraFollowupDraft,
+    /// The validated Jira follow-up captured at submit; started only after PR success.
+    pub pending_jira_followup: Option<JiraCompletionPlan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4449,6 +4604,13 @@ pub enum Msg {
         request: u64,
         result: Result<JiraProjectMetadata, String>,
     },
+    /// Result of the explicit Jira follow-up worker started after Azure DevOps accepted a PR
+    /// auto-complete or completion. Stale replies for older requests/PRs are ignored.
+    JiraFollowupDone {
+        request: u64,
+        pr_key: String,
+        results: Vec<JiraFollowupResult>,
+    },
     Threads {
         key: String,
         request: u64,
@@ -4574,6 +4736,7 @@ pub enum Msg {
     BrowserPickerInstall(Result<(), String>),
     PrCompleted {
         key: String,
+        request: u64,
         org_url: String,
         project: String,
         result: Result<(), String>,
@@ -4996,6 +5159,9 @@ pub struct State {
     pub jira_links: HashMap<String, Vec<String>>,
     pub jira_link: JiraLinkState,
     pub jira_create: Option<JiraCreateForm>,
+    /// Latest explicit Jira completion follow-up status, shown in the linked-issues card.
+    pub jira_followup_report: Option<JiraFollowupReport>,
+    jira_followup_seq: u64,
     jira_project_metadata: HashMap<String, JiraProjectMetadataCache>,
     jira_create_metadata_seq: u64,
     /// The most recent explicit link/create outcome, shown in the card until the next action.
@@ -5772,6 +5938,8 @@ impl State {
             jira_links,
             jira_link: JiraLinkState::default(),
             jira_create: None,
+            jira_followup_report: None,
+            jira_followup_seq: 0,
             jira_project_metadata: HashMap::new(),
             jira_create_metadata_seq: 0,
             jira_link_notice: None,
@@ -16240,6 +16408,12 @@ impl State {
         {
             action.auto_prefill_pending = true;
         }
+        if matches!(
+            self.pr_action.as_ref().map(|action| &action.kind),
+            Some(PrActionKind::AutoComplete { .. })
+        ) {
+            self.ensure_jira_followup_details(pr);
+        }
     }
 
     /// Defaults for auto-complete: existing settings win on unprotected branches, otherwise
@@ -16645,6 +16819,8 @@ impl State {
             error: None,
             request: 0,
             auto_prefill_pending: false,
+            jira_followup: JiraFollowupDraft::default(),
+            pending_jira_followup: None,
         });
         self.clear_pending_focus();
     }
@@ -16711,9 +16887,25 @@ impl State {
             return;
         }
         let pr = action.pr.clone();
+        let kind = action.kind.clone();
+        let jira_draft = action.jira_followup.clone();
         let protected = self.source_branch_must_keep(&pr);
         let key = pr.key();
-        let (request, outcome) = match &action.kind {
+        let jira_plan = if matches!(kind, PrActionKind::AutoComplete { .. }) {
+            match self.prepare_jira_followup_plan(&pr, &jira_draft) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    if let Some(action) = self.pr_action.as_mut() {
+                        action.jira_followup.error = Some(error);
+                        action.error = None;
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (request, outcome) = match &kind {
             PrActionKind::Abandon => (PrActionRequest::Abandon, PrActionOutcome::Abandoned),
             PrActionKind::Reactivate => (PrActionRequest::Reactivate, PrActionOutcome::Reactivated),
             PrActionKind::AutoComplete {
@@ -16765,6 +16957,7 @@ impl State {
         let Some(backend) = self.backend.clone() else {
             if let Some(action) = self.pr_action.as_mut() {
                 action.error = Some("No Azure DevOps provider is available.".into());
+                action.jira_followup.error = None;
             }
             return;
         };
@@ -16774,6 +16967,8 @@ impl State {
             action.busy = true;
             action.error = None;
             action.request = request_id;
+            action.jira_followup.error = None;
+            action.pending_jira_followup = jira_plan;
         }
         let shared = Arc::clone(&self.shared);
         let spawned = thread::Builder::new()
@@ -16806,6 +17001,7 @@ impl State {
             && let Some(action) = self.pr_action.as_mut()
         {
             action.busy = false;
+            action.pending_jira_followup = None;
             action.error = Some("Could not start the pull-request action worker.".into());
         }
     }
@@ -17088,9 +17284,13 @@ impl State {
             delete_source_branch: false,
             bypass_policy,
             bypass_reason: TextEdit::default(),
+            jira_followup: JiraFollowupDraft::default(),
+            pending_jira_followup: None,
+            request: 0,
             busy: false,
             error: None,
         });
+        self.ensure_jira_followup_details(pr);
     }
 
     pub fn cancel_merge(&mut self) {
@@ -17143,6 +17343,7 @@ impl State {
             return;
         }
         let pr = form.pr.clone();
+        let jira_draft = form.jira_followup.clone();
         let protected = self.source_branch_must_keep(&pr);
         let strategy = if protected {
             MergeStrategy::NoFastForward
@@ -17171,16 +17372,32 @@ impl State {
             }
             return;
         }
+        let jira_plan = match self.prepare_jira_followup_plan(&pr, &jira_draft) {
+            Ok(plan) => plan,
+            Err(error) => {
+                if let Some(form) = &mut self.merge_form {
+                    form.jira_followup.error = Some(error);
+                    form.error = None;
+                }
+                return;
+            }
+        };
         let Some(backend) = self.backend.clone() else {
             if let Some(form) = &mut self.merge_form {
                 form.error = Some("No Azure DevOps provider is available.".into());
+                form.jira_followup.error = None;
             }
             return;
         };
 
+        self.pr_action_seq = self.pr_action_seq.wrapping_add(1).max(1);
+        let request_id = self.pr_action_seq;
         if let Some(form) = &mut self.merge_form {
             form.busy = true;
             form.error = None;
+            form.request = request_id;
+            form.jira_followup.error = None;
+            form.pending_jira_followup = jira_plan;
         }
         let key = pr.key();
         let org_url = pr.org_url.clone();
@@ -17202,6 +17419,7 @@ impl State {
                     .map_err(|err| err.message());
                 shared.post(Msg::PrCompleted {
                     key,
+                    request: request_id,
                     org_url,
                     project,
                     result,
@@ -17211,6 +17429,7 @@ impl State {
             && let Some(form) = &mut self.merge_form
         {
             form.busy = false;
+            form.pending_jira_followup = None;
             form.error = Some("Could not start the completion worker. Try again.".into());
         }
     }
@@ -17497,6 +17716,371 @@ impl State {
             return None;
         }
         JiraClient::new(&JiraConfig::new(base_url, email), token).ok()
+    }
+
+    /// Whether the auto-complete/complete modals should show the optional Jira follow-up section:
+    /// the PR has linked issues and Jira is enabled, configured and has an in-memory token. This
+    /// is read-only and never starts a read or write.
+    pub fn jira_followup_visible(&self, pr: &PullRequest) -> bool {
+        self.jira.enabled
+            && !self.jira.base_url.text.trim().is_empty()
+            && !self.jira.email.text.trim().is_empty()
+            && self.jira_token.is_some()
+            && !self.linked_jira_keys(pr).is_empty()
+    }
+
+    /// Warm cached linked-issue details for an opened confirmation modal through the existing
+    /// poll-driven Jira read path. Worker reads are skipped in automated tests; cached fixture
+    /// data is used as-is. Never called from render.
+    fn ensure_jira_followup_details(&mut self, pr: &PullRequest) {
+        if !self.jira.enabled
+            || self.jira.base_url.text.trim().is_empty()
+            || self.jira.email.text.trim().is_empty()
+            || self.linked_jira_keys(pr).is_empty()
+        {
+            return;
+        }
+        if self.jira_token.is_none() {
+            if !self.jira_token_checked && jira_network_enabled() {
+                self.load_jira_token();
+            }
+            return;
+        }
+        if jira_network_enabled() {
+            self.load_jira_pr(pr, false);
+        }
+    }
+
+    /// Once a lazily loaded token arrives, pick up missing issue details for an open auto-complete
+    /// or complete confirmation. Applied from message handling, never from render.
+    fn load_jira_for_completion_followup(&mut self) {
+        let pr = self
+            .pr_action
+            .as_ref()
+            .filter(|action| matches!(action.kind, PrActionKind::AutoComplete { .. }))
+            .map(|action| action.pr.clone())
+            .or_else(|| self.merge_form.as_ref().map(|form| form.pr.clone()));
+        if let Some(pr) = pr {
+            self.ensure_jira_followup_details(&pr);
+        }
+    }
+
+    /// Whether a linked issue currently offers the typed transition checkbox. Unknown or
+    /// unsupported issue details withhold the option instead of guessing.
+    fn jira_followup_transition_allowed(&self, pr: &PullRequest, key: &str) -> bool {
+        if !self.jira_followup_visible(pr)
+            || !self.linked_jira_keys(pr).iter().any(|linked| linked == key)
+        {
+            return false;
+        }
+        let Some(issue) = self.jira_issues.get(key) else {
+            return false;
+        };
+        let Some(target) = JiraFollowupTarget::for_issue(issue) else {
+            return false;
+        };
+        !issue
+            .status
+            .trim()
+            .eq_ignore_ascii_case(target.status_name())
+    }
+
+    fn jira_followup_log_allowed(&self, pr: &PullRequest, key: &str) -> bool {
+        self.jira_followup_visible(pr)
+            && self.linked_jira_keys(pr).iter().any(|linked| linked == key)
+    }
+
+    /// Toggle one linked issue's optional transition opt-in. Local draft state only.
+    pub fn toggle_jira_followup_transition(&mut self, surface: JiraFollowupSurface, key: &str) {
+        let allowed = match surface {
+            JiraFollowupSurface::AutoComplete => self.pr_action.as_ref().is_some_and(|action| {
+                !action.busy
+                    && matches!(action.kind, PrActionKind::AutoComplete { .. })
+                    && self.jira_followup_transition_allowed(&action.pr, key)
+            }),
+            JiraFollowupSurface::Complete => self.merge_form.as_ref().is_some_and(|form| {
+                !form.busy && self.jira_followup_transition_allowed(&form.pr, key)
+            }),
+        };
+        if !allowed {
+            return;
+        }
+        let draft = match surface {
+            JiraFollowupSurface::AutoComplete => self
+                .pr_action
+                .as_mut()
+                .map(|action| &mut action.jira_followup),
+            JiraFollowupSurface::Complete => {
+                self.merge_form.as_mut().map(|form| &mut form.jira_followup)
+            }
+        };
+        if let Some(draft) = draft {
+            draft.error = None;
+            if !draft.transition.remove(key) {
+                draft.transition.insert(key.to_string());
+            }
+        }
+    }
+
+    /// Toggle one linked issue's optional worklog opt-in. Local draft state only.
+    pub fn toggle_jira_followup_log_work(&mut self, surface: JiraFollowupSurface, key: &str) {
+        let allowed = match surface {
+            JiraFollowupSurface::AutoComplete => self.pr_action.as_ref().is_some_and(|action| {
+                !action.busy
+                    && matches!(action.kind, PrActionKind::AutoComplete { .. })
+                    && self.jira_followup_log_allowed(&action.pr, key)
+            }),
+            JiraFollowupSurface::Complete => self
+                .merge_form
+                .as_ref()
+                .is_some_and(|form| !form.busy && self.jira_followup_log_allowed(&form.pr, key)),
+        };
+        if !allowed {
+            return;
+        }
+        let draft = match surface {
+            JiraFollowupSurface::AutoComplete => self
+                .pr_action
+                .as_mut()
+                .map(|action| &mut action.jira_followup),
+            JiraFollowupSurface::Complete => {
+                self.merge_form.as_mut().map(|form| &mut form.jira_followup)
+            }
+        };
+        if let Some(draft) = draft {
+            draft.error = None;
+            if !draft.log_work.remove(key) {
+                draft.log_work.insert(key.to_string());
+            }
+        }
+    }
+
+    /// Validate the modal's explicit opt-ins before any PR action starts. Returns the bound plan
+    /// only when at least one issue/action was selected. Blank or malformed time spent, unknown
+    /// issue details for a transition, and a missing token all block the submit with a clear
+    /// message; nothing is written here.
+    fn prepare_jira_followup_plan(
+        &self,
+        pr: &PullRequest,
+        draft: &JiraFollowupDraft,
+    ) -> Result<Option<JiraCompletionPlan>, String> {
+        if !draft.wants_jira() {
+            return Ok(None);
+        }
+        if !self.jira_followup_visible(pr) {
+            return Err(
+                "Jira is not configured or its token is unavailable. Check Settings, or clear the Jira follow-up selections."
+                    .into(),
+            );
+        }
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        let mut any_log = false;
+        for key in self.linked_jira_keys(pr) {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let transition_selected = draft.transition.contains(&key);
+            let log_selected = draft.log_work.contains(&key);
+            if !transition_selected && !log_selected {
+                continue;
+            }
+            let transition = if transition_selected {
+                let Some(issue) = self.jira_issues.get(&key) else {
+                    return Err(format!(
+                        "Jira issue details for {key} are not loaded yet. Wait for them or clear its transition."
+                    ));
+                };
+                let Some(target) = JiraFollowupTarget::for_issue(issue) else {
+                    return Err(format!(
+                        "{key} is not a Task, Story or Bug, so DevBridge cannot choose a transition for it."
+                    ));
+                };
+                if issue
+                    .status
+                    .trim()
+                    .eq_ignore_ascii_case(target.status_name())
+                {
+                    return Err(format!("{key} is already {}.", target.status_name()));
+                }
+                Some(target)
+            } else {
+                None
+            };
+            if log_selected {
+                any_log = true;
+            }
+            items.push(JiraCompletionItem {
+                key,
+                transition,
+                log_work: log_selected,
+            });
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let (time_spent, comment) = if any_log {
+            let time =
+                jira::validate_time_spent(&draft.time_spent.text).map_err(|err| err.message())?;
+            let comment =
+                jira::validate_worklog_comment(&draft.comment.text).map_err(|err| err.message())?;
+            (time, comment)
+        } else {
+            (String::new(), String::new())
+        };
+        if self.jira_client().is_none() {
+            return Err(
+                "Jira is not configured or its token is unavailable. Check Settings.".into(),
+            );
+        }
+        Ok(Some(JiraCompletionPlan {
+            time_spent,
+            comment,
+            items,
+        }))
+    }
+
+    /// Start the explicit Jira follow-up worker after Azure DevOps accepted the PR action. The
+    /// report is stored immediately and updated by `Msg::JiraFollowupDone`; a Jira failure never
+    /// rolls back the successful PR action.
+    fn start_jira_followup(
+        &mut self,
+        pr_key: String,
+        pr_id: i64,
+        pr_title: String,
+        plan: JiraCompletionPlan,
+    ) {
+        self.jira_followup_seq = self.jira_followup_seq.wrapping_add(1).max(1);
+        let request = self.jira_followup_seq;
+        self.jira_followup_report = Some(JiraFollowupReport {
+            pr_key: pr_key.clone(),
+            pr_id,
+            pr_title,
+            request,
+            plan: plan.clone(),
+            results: None,
+            running: true,
+        });
+        let Some(client) = self.jira_client() else {
+            let results = jira::failed_followup_results(
+                &plan,
+                "Jira is not configured or its token is unavailable. Check Settings.",
+            );
+            self.apply_jira_followup_results(request, &pr_key, results);
+            return;
+        };
+        if !jira_network_enabled() {
+            // Automated tests never contact Jira; the report stays running so a test can inject
+            // the deterministic Msg::JiraFollowupDone result.
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let worker_key = pr_key.clone();
+        let worker_plan = plan;
+        let spawned = thread::Builder::new()
+            .name("devbridge-jira-followup".into())
+            .spawn(move || {
+                let results = jira::run_completion_followups(&client, &worker_plan);
+                shared.post(Msg::JiraFollowupDone {
+                    request,
+                    pr_key: worker_key,
+                    results,
+                });
+            });
+        if spawned.is_err() {
+            let failed = {
+                let Some(report) = self
+                    .jira_followup_report
+                    .as_ref()
+                    .filter(|report| report.request == request)
+                else {
+                    return;
+                };
+                jira::failed_followup_results(
+                    &report.plan,
+                    "Could not start the Jira follow-up worker.",
+                )
+            };
+            self.apply_jira_followup_results(request, &pr_key, failed);
+        }
+    }
+
+    /// Apply one follow-up worker result to the current report. Stale request/PR replies are
+    /// ignored; successful transitions update the cached issue status for the linked card.
+    fn apply_jira_followup_results(
+        &mut self,
+        request: u64,
+        pr_key: &str,
+        results: Vec<JiraFollowupResult>,
+    ) {
+        let (updates, message, error) = {
+            let Some(report) = self.jira_followup_report.as_mut().filter(|report| {
+                report.request == request && report.pr_key == pr_key && report.running
+            }) else {
+                return;
+            };
+            report.running = false;
+            report.results = Some(results);
+            let updates: Vec<(String, String)> = report
+                .plan
+                .items
+                .iter()
+                .filter_map(|item| {
+                    let target = item.transition?;
+                    let result = report
+                        .results
+                        .as_ref()?
+                        .iter()
+                        .find(|result| result.key == item.key)?;
+                    matches!(result.transition, Some(Ok(())))
+                        .then(|| (item.key.clone(), target.status_name().to_string()))
+                })
+                .collect();
+            let error = report.has_failures();
+            let message = if error {
+                report.failure_toast()
+            } else {
+                "Jira follow-up completed".to_string()
+            };
+            (updates, message, error)
+        };
+        for (key, status) in updates {
+            if let Some(issue) = self.jira_issues.get_mut(&key) {
+                issue.status = status;
+                issue.status_category_key = "done".into();
+                issue.status_category_name = "Done".into();
+            }
+        }
+        self.toast(message, error);
+    }
+
+    /// Retry only the actions that failed in the latest report. Successful actions are never
+    /// repeated, and a running report cannot be retried.
+    pub fn retry_jira_followup(&mut self) {
+        let Some(report) = self.jira_followup_report.as_ref() else {
+            return;
+        };
+        if report.running {
+            return;
+        }
+        let Some(plan) = report.retry_plan() else {
+            return;
+        };
+        let pr_key = report.pr_key.clone();
+        let pr_id = report.pr_id;
+        let pr_title = report.pr_title.clone();
+        self.start_jira_followup(pr_key, pr_id, pr_title, plan);
+    }
+
+    pub fn dismiss_jira_followup_report(&mut self) {
+        if self
+            .jira_followup_report
+            .as_ref()
+            .is_some_and(|report| report.running)
+        {
+            return;
+        }
+        self.jira_followup_report = None;
     }
 
     /// Jira keys for a PR. An explicit local link list is authoritative once it exists; until
@@ -23385,6 +23969,7 @@ impl State {
                     return true;
                 };
                 let kind = action.kind.clone();
+                let pending_jira = action.pending_jira_followup.clone();
                 match result {
                     Ok(mut pr) => {
                         self.pr_action = None;
@@ -23410,11 +23995,22 @@ impl State {
                         self.store_updated_pr(pr.clone());
                         self.toast(outcome.toast(), false);
                         self.refresh_project(&pr.org_url, &pr.project);
+                        let followup = if matches!(kind, PrActionKind::AutoComplete { .. })
+                            && outcome == PrActionOutcome::AutoCompleteSet
+                        {
+                            pending_jira
+                        } else {
+                            None
+                        };
+                        if let Some(plan) = followup.filter(|plan| !plan.is_empty()) {
+                            self.start_jira_followup(pr.key(), pr.id, pr.title.clone(), plan);
+                        }
                     }
                     Err(error) => {
                         if let Some(action) = self.pr_action.as_mut() {
                             action.busy = false;
                             action.error = Some(error);
+                            action.pending_jira_followup = None;
                         }
                     }
                 }
@@ -24010,33 +24606,41 @@ impl State {
             }
             Msg::PrCompleted {
                 key,
+                request,
                 org_url,
                 project,
                 result,
             } => {
+                let Some(form) = self
+                    .merge_form
+                    .as_ref()
+                    .filter(|form| form.pr.key() == key && form.request == request)
+                else {
+                    return true;
+                };
+                let pending_jira = form.pending_jira_followup.clone();
+                let pr_id = form.pr.id;
+                let pr_title = form.pr.title.clone();
                 match result {
                     Ok(()) => {
-                        if self
-                            .merge_form
-                            .as_ref()
-                            .is_some_and(|form| form.pr.key() == key)
-                        {
-                            self.merge_form = None;
-                        }
+                        self.merge_form = None;
                         if self.selected_pr.as_deref() == Some(key.as_str()) {
                             self.close_pr();
                         }
                         self.toast("Pull request completed", false);
                         self.refresh_project(&org_url, &project);
+                        if let Some(plan) = pending_jira.filter(|plan| !plan.is_empty()) {
+                            self.start_jira_followup(key, pr_id, pr_title, plan);
+                        }
                     }
                     Err(error) => {
-                        if let Some(form) = &mut self.merge_form
+                        if let Some(form) = self.merge_form.as_mut()
                             && form.pr.key() == key
+                            && form.request == request
                         {
                             form.busy = false;
                             form.error = Some(error);
-                        } else {
-                            self.toast(error, true);
+                            form.pending_jira_followup = None;
                         }
                     }
                 }
@@ -24072,6 +24676,7 @@ impl State {
                         }
                         self.load_jira_for_selected();
                         self.load_jira_for_visible_prs();
+                        self.load_jira_for_completion_followup();
                         self.load_release_jira_gap();
                     }
                     Ok(None) => {
@@ -24116,6 +24721,7 @@ impl State {
                         self.jira.status = Some((true, message));
                         self.load_jira_for_selected();
                         self.load_jira_for_visible_prs();
+                        self.load_jira_for_completion_followup();
                         self.load_release_jira_gap();
                     }
                     Err(error) => self.jira.status = Some((false, error)),
@@ -24588,6 +25194,14 @@ impl State {
                     Ok(None) => {}
                     Err(error) => self.jira_error = Some(error),
                 }
+                true
+            }
+            Msg::JiraFollowupDone {
+                request,
+                pr_key,
+                results,
+            } => {
+                self.apply_jira_followup_results(request, &pr_key, results);
                 true
             }
             Msg::Releases(result) => {
@@ -33379,6 +33993,9 @@ parameters:
             delete_source_branch: true,
             bypass_policy: false,
             bypass_reason: TextEdit::default(),
+            jira_followup: JiraFollowupDraft::default(),
+            pending_jira_followup: None,
+            request: 0,
             busy: false,
             error: None,
         });
@@ -36484,6 +37101,506 @@ parameters:
             state.db.pref("text_scale").unwrap().as_deref(),
             Some("system")
         );
+    }
+
+    fn jira_followup_state() -> (State, PullRequest) {
+        let mut state = State::init();
+        crate::fixtures::pr_detail(&mut state);
+        let pr = state.selected_pr_ref().cloned().expect("fixture PR");
+        state
+            .jira_links
+            .insert(pr.key(), vec!["PROJ-41851".into(), "PROJ-41053".into()]);
+        (state, pr)
+    }
+
+    fn followup_plan_results(
+        plan: &JiraCompletionPlan,
+        fails: &[(&str, bool, bool)],
+    ) -> Vec<JiraFollowupResult> {
+        plan.items
+            .iter()
+            .map(|item| {
+                let (_, transition_fail, worklog_fail) = fails
+                    .iter()
+                    .find(|(key, _, _)| *key == item.key)
+                    .copied()
+                    .unwrap_or(("", false, false));
+                JiraFollowupResult {
+                    key: item.key.clone(),
+                    transition: item.transition.map(|_| {
+                        if transition_fail {
+                            Err("Jira rejected the transition".into())
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                    worklog: item.log_work.then(|| {
+                        if worklog_fail {
+                            Err("Jira rejected the worklog".into())
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jira_followup_plan_is_explicit_opt_in_and_type_mapped() {
+        let (mut state, pr) = jira_followup_state();
+        assert!(state.jira_followup_visible(&pr));
+        let draft = JiraFollowupDraft::default();
+        assert!(
+            state
+                .prepare_jira_followup_plan(&pr, &draft)
+                .unwrap()
+                .is_none(),
+            "no Jira opt-in produces no plan and no request"
+        );
+
+        let mut transition_only = JiraFollowupDraft::default();
+        transition_only.transition.insert("PROJ-41851".into());
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &transition_only)
+            .unwrap()
+            .expect("transition plan");
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].key, "PROJ-41851");
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Done));
+        assert!(!plan.items[0].log_work);
+        assert!(plan.time_spent.is_empty());
+
+        let mut log_only = JiraFollowupDraft::default();
+        log_only.log_work.insert("PROJ-41053".into());
+        let error = state
+            .prepare_jira_followup_plan(&pr, &log_only)
+            .unwrap_err();
+        assert!(error.contains("time spent"), "{error}");
+        log_only.time_spent = TextEdit::new("soon");
+        let error = state
+            .prepare_jira_followup_plan(&pr, &log_only)
+            .unwrap_err();
+        assert!(
+            error.contains("Jira duration") || error.contains("unit"),
+            "{error}"
+        );
+        log_only.time_spent = TextEdit::new("1H 30M");
+        log_only.comment = TextEdit::new("  cache warmup  ");
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &log_only)
+            .unwrap()
+            .expect("worklog plan");
+        assert_eq!(plan.time_spent, "1h 30m");
+        assert_eq!(plan.comment, "cache warmup");
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].key, "PROJ-41053");
+        assert_eq!(plan.items[0].transition, None);
+        assert!(plan.items[0].log_work);
+
+        let mut both = JiraFollowupDraft::default();
+        both.transition.insert("PROJ-41851".into());
+        both.transition.insert("PROJ-41053".into());
+        both.log_work.insert("PROJ-41053".into());
+        both.time_spent = TextEdit::new("45m");
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &both)
+            .unwrap()
+            .expect("two issue plan");
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Done));
+        assert_eq!(plan.items[1].transition, Some(JiraFollowupTarget::Fixed));
+        assert!(plan.items[1].log_work);
+
+        // Type matching is case-insensitive.
+        state.jira_issues.get_mut("PROJ-41851").unwrap().issue_type = "sToRy".into();
+        state.jira_issues.get_mut("PROJ-41053").unwrap().issue_type = "bUg".into();
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &both)
+            .unwrap()
+            .expect("case-insensitive plan");
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Done));
+        assert_eq!(plan.items[1].transition, Some(JiraFollowupTarget::Fixed));
+
+        // Already-resolved issues cannot be queued for the same transition again.
+        let mut already = state.jira_issues.get("PROJ-41851").cloned().unwrap();
+        already.status = "done".into();
+        state.jira_issues.insert("PROJ-41851".into(), already);
+        let error = state
+            .prepare_jira_followup_plan(&pr, &transition_only)
+            .unwrap_err();
+        assert!(error.contains("already Done"), "{error}");
+
+        // Unsupported or unknown issue types withhold the transition instead of guessing.
+        state.jira_issues.get_mut("PROJ-41851").unwrap().issue_type = "Epic".into();
+        let error = state
+            .prepare_jira_followup_plan(&pr, &transition_only)
+            .unwrap_err();
+        assert!(error.contains("Task, Story or Bug"), "{error}");
+        state.jira_issues.remove("PROJ-41851");
+        let error = state
+            .prepare_jira_followup_plan(&pr, &transition_only)
+            .unwrap_err();
+        assert!(error.contains("not loaded"), "{error}");
+
+        // Not configured/disabled hides the section and rejects any stale selection.
+        let mut disabled = state;
+        disabled.jira.enabled = false;
+        assert!(!disabled.jira_followup_visible(&pr));
+        assert!(
+            disabled
+                .prepare_jira_followup_plan(&pr, &JiraFollowupDraft::default())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            disabled
+                .prepare_jira_followup_plan(&pr, &transition_only)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn jira_followup_on_auto_complete_runs_only_after_success_and_ignores_stale_replies() {
+        let (mut state, pr) = jira_followup_state();
+        let plan = JiraCompletionPlan {
+            time_spent: "30m".into(),
+            comment: "done".into(),
+            items: vec![JiraCompletionItem {
+                key: "PROJ-41851".into(),
+                transition: Some(JiraFollowupTarget::Done),
+                log_work: true,
+            }],
+        };
+        state.open_pr_auto_complete(&pr);
+        assert!(state.pr_action.is_some());
+        state.shared.drain();
+
+        // A stale reply cannot mutate the current action or start Jira.
+        if let Some(action) = state.pr_action.as_mut() {
+            action.request = 7;
+            action.busy = true;
+            action.pending_jira_followup = Some(plan.clone());
+        }
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 6,
+            outcome: PrActionOutcome::AutoCompleteSet,
+            result: Ok(pr.clone()),
+        }));
+        assert!(state.jira_followup_report.is_none());
+        assert!(
+            state
+                .pr_action
+                .as_ref()
+                .is_some_and(|action| action.busy && action.request == 7)
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // A failed Azure DevOps action keeps the modal open and never writes Jira.
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 7,
+            outcome: PrActionOutcome::AutoCompleteSet,
+            result: Err("Azure DevOps rejected auto-complete".into()),
+        }));
+        assert!(state.jira_followup_report.is_none());
+        let action = state.pr_action.as_ref().expect("action stays open");
+        assert!(!action.busy);
+        assert!(action.pending_jira_followup.is_none());
+        assert_eq!(
+            action.error.as_deref(),
+            Some("Azure DevOps rejected auto-complete")
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Success starts the Jira follow-up report; only the matching reply applies.
+        if let Some(action) = state.pr_action.as_mut() {
+            action.request = 8;
+            action.busy = true;
+            action.error = None;
+            action.pending_jira_followup = Some(plan.clone());
+        }
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 8,
+            outcome: PrActionOutcome::AutoCompleteSet,
+            result: Ok(pr.clone()),
+        }));
+        assert!(state.pr_action.is_none());
+        assert!(
+            state
+                .selected_pr_ref()
+                .and_then(|pr| pr.auto_complete.as_ref())
+                .is_some()
+        );
+        let report = state
+            .jira_followup_report
+            .as_ref()
+            .expect("follow-up report");
+        assert!(report.running);
+        assert!(report.results.is_none());
+        assert_eq!(report.plan, plan);
+        let request = report.request;
+        assert!(state.shared.drain().is_empty());
+
+        let results = followup_plan_results(&plan, &[]);
+        assert!(state.apply(Msg::JiraFollowupDone {
+            request: request + 1,
+            pr_key: pr.key(),
+            results: results.clone(),
+        }));
+        assert!(
+            state
+                .jira_followup_report
+                .as_ref()
+                .is_some_and(|report| report.running)
+        );
+        assert!(state.apply(Msg::JiraFollowupDone {
+            request,
+            pr_key: pr.key(),
+            results,
+        }));
+        let report = state.jira_followup_report.as_ref().expect("report");
+        assert!(!report.running);
+        assert!(!report.has_failures());
+        assert!(report.retry_plan().is_none());
+        assert_eq!(
+            state
+                .jira_issues
+                .get("PROJ-41851")
+                .map(|issue| issue.status.as_str()),
+            Some("Done")
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Jira follow-up completed" && !toast.error)
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn jira_followup_on_complete_reports_failures_and_retries_only_failed_actions() {
+        let (mut state, pr) = jira_followup_state();
+        let plan = JiraCompletionPlan {
+            time_spent: "45m".into(),
+            comment: String::new(),
+            items: vec![
+                JiraCompletionItem {
+                    key: "PROJ-41851".into(),
+                    transition: Some(JiraFollowupTarget::Done),
+                    log_work: true,
+                },
+                JiraCompletionItem {
+                    key: "PROJ-41053".into(),
+                    transition: Some(JiraFollowupTarget::Fixed),
+                    log_work: false,
+                },
+            ],
+        };
+        state.request_merge(&pr);
+        assert!(state.merge_form.is_some());
+        assert!(state.shared.drain().is_empty());
+
+        // Stale completion replies are ignored.
+        if let Some(form) = state.merge_form.as_mut() {
+            form.request = 3;
+            form.busy = true;
+            form.pending_jira_followup = Some(plan.clone());
+        }
+        assert!(state.apply(Msg::PrCompleted {
+            key: pr.key(),
+            request: 2,
+            org_url: pr.org_url.clone(),
+            project: pr.project.clone(),
+            result: Ok(()),
+        }));
+        assert!(state.jira_followup_report.is_none());
+        assert!(
+            state
+                .merge_form
+                .as_ref()
+                .is_some_and(|form| form.busy && form.request == 3)
+        );
+
+        // Failed completion keeps the modal open and starts no Jira work.
+        assert!(state.apply(Msg::PrCompleted {
+            key: pr.key(),
+            request: 3,
+            org_url: pr.org_url.clone(),
+            project: pr.project.clone(),
+            result: Err("merge policy blocked".into()),
+        }));
+        assert!(state.jira_followup_report.is_none());
+        let form = state.merge_form.as_ref().expect("form stays open");
+        assert!(!form.busy);
+        assert!(form.pending_jira_followup.is_none());
+        assert_eq!(form.error.as_deref(), Some("merge policy blocked"));
+        assert!(state.shared.drain().is_empty());
+
+        // Busy double-submit is a no-op and preserves the in-flight request id.
+        if let Some(form) = state.merge_form.as_mut() {
+            form.request = 4;
+            form.busy = true;
+            form.error = None;
+            form.pending_jira_followup = Some(plan.clone());
+        }
+        state.confirm_merge();
+        assert!(
+            state
+                .merge_form
+                .as_ref()
+                .is_some_and(|form| form.busy && form.request == 4 && form.error.is_none())
+        );
+
+        assert!(state.apply(Msg::PrCompleted {
+            key: pr.key(),
+            request: 4,
+            org_url: pr.org_url.clone(),
+            project: pr.project.clone(),
+            result: Ok(()),
+        }));
+        assert!(state.merge_form.is_none());
+        assert!(state.selected_pr.is_none());
+        let report = state.jira_followup_report.as_ref().expect("report");
+        assert!(report.running);
+        assert_eq!(report.plan, plan);
+        let first_request = report.request;
+
+        // Partial failure: PROJ-41851 transition succeeds, its worklog fails, PROJ-41053 moves
+        // to Fixed. The report stays visible and retry contains only the failed worklog.
+        let partial = followup_plan_results(&plan, &[("PROJ-41851", false, true)]);
+        assert!(state.apply(Msg::JiraFollowupDone {
+            request: first_request,
+            pr_key: pr.key(),
+            results: partial,
+        }));
+        let report = state.jira_followup_report.as_ref().expect("report");
+        assert!(!report.running);
+        assert_eq!(report.failure_count(), 1);
+        assert!(report.has_failures());
+        let retry = report.retry_plan().expect("failed worklog retry");
+        assert_eq!(retry.items.len(), 1);
+        assert_eq!(retry.items[0].key, "PROJ-41851");
+        assert!(retry.items[0].transition.is_none());
+        assert!(retry.items[0].log_work);
+        assert_eq!(retry.time_spent, "45m");
+        assert_eq!(
+            state
+                .jira_issues
+                .get("PROJ-41851")
+                .map(|issue| issue.status.as_str()),
+            Some("Done")
+        );
+        assert_eq!(
+            state
+                .jira_issues
+                .get("PROJ-41053")
+                .map(|issue| issue.status.as_str()),
+            Some("Fixed")
+        );
+        let toast = state.toast.as_ref().expect("failure toast");
+        assert!(toast.error);
+        assert!(
+            toast.text.contains("Jira follow-up failed"),
+            "{}",
+            toast.text
+        );
+        assert!(toast.text.contains("worklog failed"), "{}", toast.text);
+
+        // Retry re-runs only the failed action with a fresh request id; dismiss is blocked
+        // while the retry runs and then clears the finished report.
+        state.retry_jira_followup();
+        let (retry_request, retry_results) = {
+            let report = state.jira_followup_report.as_ref().expect("retry report");
+            assert!(report.running);
+            assert!(report.request > first_request);
+            assert_eq!(report.plan.items.len(), 1);
+            assert!(report.plan.items[0].log_work);
+            assert!(report.plan.items[0].transition.is_none());
+            (report.request, followup_plan_results(&report.plan, &[]))
+        };
+        state.dismiss_jira_followup_report();
+        assert!(state.jira_followup_report.is_some());
+        assert!(state.apply(Msg::JiraFollowupDone {
+            request: retry_request,
+            pr_key: pr.key(),
+            results: retry_results,
+        }));
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Jira follow-up completed" && !toast.error)
+        );
+        state.dismiss_jira_followup_report();
+        assert!(state.jira_followup_report.is_none());
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn jira_followup_validation_blocks_submit_and_busy_state_ignores_duplicates() {
+        let (mut state, pr) = jira_followup_state();
+        state.open_pr_auto_complete(&pr);
+        state.shared.drain();
+        if let Some(action) = state.pr_action.as_mut() {
+            action.jira_followup.log_work.insert("PROJ-41851".into());
+        }
+        state.submit_pr_action();
+        let action = state.pr_action.as_ref().expect("action stays open");
+        assert!(!action.busy);
+        assert!(action.error.is_none(), "the PR action did not start");
+        assert!(action.pending_jira_followup.is_none());
+        let error = action
+            .jira_followup
+            .error
+            .as_deref()
+            .expect("blank time spent error");
+        assert!(error.contains("time spent"), "{error}");
+        assert!(state.jira_followup_report.is_none());
+        assert!(state.shared.drain().is_empty());
+
+        if let Some(action) = state.pr_action.as_mut() {
+            action.jira_followup.time_spent = TextEdit::new("soon");
+        }
+        state.submit_pr_action();
+        assert!(
+            state
+                .pr_action
+                .as_ref()
+                .and_then(|action| action.jira_followup.error.as_deref())
+                .is_some()
+        );
+
+        if let Some(action) = state.pr_action.as_mut() {
+            action.jira_followup.time_spent = TextEdit::new("1h 30m");
+            action.request = 5;
+            action.busy = true;
+            action.error = None;
+            action.jira_followup.error = None;
+            action.jira_followup.time_spent = TextEdit::new("");
+        }
+        state.submit_pr_action();
+        let action = state.pr_action.as_ref().expect("busy action");
+        assert!(action.busy);
+        assert_eq!(action.request, 5);
+        assert!(
+            action.jira_followup.error.is_none(),
+            "a duplicate submit while busy does not revalidate or start a second request"
+        );
+        assert!(action.pending_jira_followup.is_none());
+        assert!(state.shared.drain().is_empty());
+
+        // Cancel closes a non-busy modal and never writes Jira.
+        if let Some(action) = state.pr_action.as_mut() {
+            action.busy = false;
+        }
+        state.cancel_pr_action();
+        assert!(state.pr_action.is_none());
+        assert!(state.jira_followup_report.is_none());
+        assert!(state.shared.drain().is_empty());
     }
 
     #[test]

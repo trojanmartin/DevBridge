@@ -11,10 +11,14 @@ use std::rc::Rc;
 use super::components::*;
 use super::shortcut_label;
 use crate::icons;
+use crate::jira::JiraFollowupTarget;
 use crate::model::{
     MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url, relative_time,
 };
-use crate::state::{PrActionKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase};
+use crate::state::{
+    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, Screen, SidebarMenu, State, TriggerForm,
+    UpdatePhase,
+};
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
         out.push(shortcuts_modal(k));
@@ -2478,13 +2482,8 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             false,
         ),
     };
-    let mut content =
-        col()
-            .w_full()
-            .gap(14.0)
-            .child(modal_header(k, title, subtitle, |s: &mut State| {
-                s.cancel_pr_action()
-            }));
+    let header = modal_header(k, title, subtitle, |s: &mut State| s.cancel_pr_action());
+    let mut content = col().w_full().gap(12.0);
     content = content.child(
         padded_card(k)
             .gap(4.0)
@@ -2699,44 +2698,60 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
                     ),
             ),
     };
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new(if busy { "Saving…" } else { confirm_label })
-                    .variant(if danger {
-                        ButtonVariant::Danger
-                    } else {
-                        ButtonVariant::Submit
-                    })
-                    .icon(if danger { &icons::ERROR } else { &icons::CHECK })
-                    .disabled(busy)
-                    .on_press(|s: &mut State| s.submit_pr_action())
-                    .build(k)
-                    .key("pr-action-confirm"),
-            )
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::GhostMuted)
-                    .disabled(busy)
-                    .on_press(|s: &mut State| s.cancel_pr_action())
-                    .build(k)
-                    .key("pr-action-cancel"),
-            )
-            .child(el().grow(1.0))
-            .child(
-                text("Writes to Azure DevOps")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-    );
+    if matches!(action.kind, PrActionKind::AutoComplete { .. }) && s.jira_followup_visible(pr) {
+        content = content.child(jira_followup_section(
+            s,
+            k,
+            pr,
+            &action.jira_followup,
+            JiraFollowupSurface::AutoComplete,
+            busy,
+        ));
+    }
+    let writes = if matches!(action.kind, PrActionKind::AutoComplete { .. })
+        && action.jira_followup.wants_jira()
+    {
+        "Writes to Azure DevOps and Jira"
+    } else {
+        "Writes to Azure DevOps"
+    };
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if busy { "Saving…" } else { confirm_label })
+                .variant(if danger {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .icon(if danger { &icons::ERROR } else { &icons::CHECK })
+                .disabled(busy)
+                .on_press(|s: &mut State| s.submit_pr_action())
+                .build(k)
+                .key("pr-action-confirm"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.cancel_pr_action())
+                .build(k)
+                .key("pr-action-cancel"),
+        )
+        .child(el().grow(1.0))
+        .child(text(writes).font(k.ty.small).color(k.c.text_faint));
     let body = content
-        .max_h(560.0)
+        .max_h(500.0)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0);
-    let content = col().w_full().gap(14.0).child(body);
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .child(header)
+        .child(body)
+        .child(actions);
     modal_frame(k, "pr-action-modal", 560.0, content, |s: &mut State| {
         s.cancel_pr_action()
     })
@@ -3658,6 +3673,302 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
     })
 }
 
+fn jira_followup_status(issue: &crate::jira::JiraIssue) -> String {
+    let status = issue.status.trim();
+    if !status.is_empty() {
+        status.to_string()
+    } else if !issue.status_category_name.trim().is_empty() {
+        issue.status_category_name.trim().to_string()
+    } else {
+        "Status unknown".into()
+    }
+}
+
+fn jira_followup_draft_mut(
+    state: &mut State,
+    surface: JiraFollowupSurface,
+) -> &mut JiraFollowupDraft {
+    match surface {
+        JiraFollowupSurface::AutoComplete => {
+            &mut state.pr_action.as_mut().expect("pr action").jira_followup
+        }
+        JiraFollowupSurface::Complete => {
+            &mut state.merge_form.as_mut().expect("merge form").jira_followup
+        }
+    }
+}
+
+/// Optional explicit Jira follow-up section shared by the auto-complete and complete/force-complete
+/// modals. Every linked issue is opt-in per action, nothing is preselected and no read or write
+/// starts from render. Unknown issue details withhold the typed transition option instead of
+/// guessing; worklog credentials are never read here.
+fn jira_followup_section(
+    s: &State,
+    k: &Kit,
+    pr: &crate::model::PullRequest,
+    draft: &JiraFollowupDraft,
+    surface: JiraFollowupSurface,
+    busy: bool,
+) -> El {
+    let keys = s.linked_jira_keys(pr);
+    let any_log = draft.has_log_work_for(&keys);
+    let mut block = padded_card(k)
+        .w_full()
+        .gap(8.0)
+        .key("jira-followup-section")
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text("Jira follow-up")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Optional. Moves or logs work in Jira only after Azure DevOps accepts this change; unchecked issues stay untouched.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    if let Some(error) = &draft.error {
+        block = block.child(
+            banner(k, Tone::Danger, "Check Jira follow-up", error, None).key("jira-followup-error"),
+        );
+    }
+    let mut list = col().w_full().gap(6.0);
+    let mut seen = std::collections::HashSet::new();
+    for key in &keys {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        let issue = s.jira_issues.get(key);
+        let mut card = col()
+            .w_full()
+            .gap(5.0)
+            .padding(10.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .key(format!("jira-followup-issue-{key}"));
+        let mut header =
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(badge(k, key.clone(), Tone::Info));
+        match issue {
+            Some(issue) => {
+                let summary = if issue.summary.trim().is_empty() {
+                    "No summary".to_string()
+                } else {
+                    issue.summary.clone()
+                };
+                let issue_type = if issue.issue_type.trim().is_empty() {
+                    "Unknown type"
+                } else {
+                    issue.issue_type.trim()
+                };
+                header = header
+                    .child(
+                        text(summary.clone())
+                            .font(k.ty.ui)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .help(summary),
+                    )
+                    .child(
+                        text(format!("{issue_type} · {}", jira_followup_status(issue)))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    );
+            }
+            None => {
+                let label = if s.jira_loading.contains(key) {
+                    "Loading issue details…"
+                } else {
+                    "Issue details unavailable"
+                };
+                header = header.child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .key(format!("jira-followup-status-{key}")),
+                );
+            }
+        }
+        card = card.child(header);
+        match issue {
+            Some(issue) => {
+                let transition_key = key.clone();
+                match JiraFollowupTarget::for_issue(issue) {
+                    Some(target)
+                        if issue
+                            .status
+                            .trim()
+                            .eq_ignore_ascii_case(target.status_name()) =>
+                    {
+                        card = card.child(
+                            text(format!("Already in {}.", target.status_name()))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .key(format!("jira-followup-already-{key}")),
+                        );
+                    }
+                    Some(target) => {
+                        card = card.child(
+                            Checkbox::new(draft.transition.contains(key))
+                                .label(format!("Move to {}", target.status_name()))
+                                .description(format!(
+                                    "Transitions {} from {} to {} after the pull request action succeeds.",
+                                    key,
+                                    jira_followup_status(issue),
+                                    target.status_name()
+                                ))
+                                .disabled(busy)
+                                .on_toggle(move |s: &mut State| {
+                                    s.toggle_jira_followup_transition(surface, &transition_key)
+                                })
+                                .build(k)
+                                .key(format!("jira-followup-transition-{key}")),
+                        );
+                    }
+                    None => {
+                        let issue_type = if issue.issue_type.trim().is_empty() {
+                            "this".to_string()
+                        } else {
+                            issue.issue_type.trim().to_string()
+                        };
+                        card = card.child(
+                            text(format!(
+                                "No automatic transition for {issue_type} issues; Task, Story and Bug move to Done or Fixed. You can still log work."
+                            ))
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .wrap()
+                            .key(format!("jira-followup-unsupported-{key}")),
+                        );
+                    }
+                }
+            }
+            None => {
+                if s.jira_loading.contains(key) {
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .key(format!("jira-followup-loading-{key}"))
+                            .child(Spinner::new().size(11.0).build(k))
+                            .child(
+                                text(
+                                    "Waiting for Jira issue details before offering a transition.",
+                                )
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .wrap(),
+                            ),
+                    );
+                } else {
+                    card = card.child(
+                        text("Transition options stay hidden until the issue type is known. You can still log work.")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .wrap()
+                            .key(format!("jira-followup-unavailable-{key}")),
+                    );
+                }
+            }
+        }
+        let log_key = key.clone();
+        card = card.child(
+            Checkbox::new(draft.log_work.contains(key))
+                .label("Log work")
+                .description(format!(
+                    "Posts a Jira worklog to {key} after the pull request action succeeds."
+                ))
+                .disabled(busy)
+                .on_toggle(move |s: &mut State| s.toggle_jira_followup_log_work(surface, &log_key))
+                .build(k)
+                .key(format!("jira-followup-log-{key}")),
+        );
+        list = list.child(card);
+    }
+    block = block.child(list);
+    if any_log {
+        block = block.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("Time spent")
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_faint),
+                        )
+                        .child(
+                            TextInput::new(&draft.time_spent)
+                                .label("Time spent")
+                                .placeholder("e.g. 1h 30m")
+                                .width(None)
+                                .disabled(busy)
+                                .on_edit(move |s: &mut State| {
+                                    &mut jira_followup_draft_mut(s, surface).time_spent
+                                })
+                                .build(k)
+                                .key("jira-followup-time-spent"),
+                        )
+                        .child(
+                            text("Jira duration such as 30m, 1h, 1h 30m or 1d. Applies to each issue marked Log work.")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("Worklog comment (optional)")
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_faint),
+                        )
+                        .child(
+                            TextInput::new(&draft.comment)
+                                .label("Worklog comment")
+                                .placeholder("What was done?")
+                                .width(None)
+                                .disabled(busy)
+                                .on_edit(move |s: &mut State| {
+                                    &mut jira_followup_draft_mut(s, surface).comment
+                                })
+                                .build(k)
+                                .key("jira-followup-comment"),
+                        ),
+                ),
+        );
+    } else {
+        block = block.child(
+            text("Choose Log work on an issue to add a Jira time entry.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("jira-followup-log-hint"),
+        );
+    }
+    block
+}
+
 fn complete_pr_modal(s: &State, k: &Kit) -> El {
     let Some(form) = &s.merge_form else {
         return el();
@@ -3841,51 +4152,65 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         );
     }
 
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new(if busy {
-                    "Completing…"
-                } else if force {
-                    "Force complete pull request"
-                } else {
-                    "Complete pull request"
-                })
-                .variant(if force {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Submit
-                })
-                .icon(&icons::CHECK)
-                .disabled(busy || pr.last_merge_source_commit.trim().is_empty())
-                .on_press(|s: &mut State| s.confirm_merge())
+    if s.jira_followup_visible(pr) {
+        content = content.child(jira_followup_section(
+            s,
+            k,
+            pr,
+            &form.jira_followup,
+            JiraFollowupSurface::Complete,
+            busy,
+        ));
+    }
+    let writes = if form.jira_followup.wants_jira() {
+        "Writes to Azure DevOps and Jira"
+    } else {
+        "Writes to Azure DevOps"
+    };
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if busy {
+                "Completing…"
+            } else if force {
+                "Force complete pull request"
+            } else {
+                "Complete pull request"
+            })
+            .variant(if force {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            })
+            .icon(&icons::CHECK)
+            .disabled(busy || pr.last_merge_source_commit.trim().is_empty())
+            .on_press(|s: &mut State| s.confirm_merge())
+            .build(k)
+            .key("merge-confirm"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.cancel_merge())
                 .build(k)
-                .key("merge-confirm"),
-            )
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::GhostMuted)
-                    .disabled(busy)
-                    .on_press(|s: &mut State| s.cancel_merge())
-                    .build(k)
-                    .key("merge-cancel"),
-            )
-            .child(el().grow(1.0))
-            .child(
-                text("Writes to Azure DevOps")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-    );
+                .key("merge-cancel"),
+        )
+        .child(el().grow(1.0))
+        .child(text(writes).font(k.ty.small).color(k.c.text_faint));
 
     let body = content
-        .max_h(560.0)
+        .max_h(480.0)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0);
-    let content = col().w_full().gap(14.0).child(header).child(body);
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .child(header)
+        .child(body)
+        .child(actions);
 
     modal_frame(k, "merge-pr-modal", 560.0, content, |s: &mut State| {
         s.cancel_merge()

@@ -1,11 +1,13 @@
 //! Optional Jira Server / Data Center integration.
 //!
 //! Talks to the Jira REST API 8.2.0 (`/rest/api/2`) over HTTPS using HTTP Basic auth
-//! (`email:api_token`). Reads are `GET` requests. The only write this module can make is
-//! [`JiraClient::create_issue`], which posts a new issue after an explicit user action; there are
-//! no update, delete, transition or comment methods, and nothing in a render, refresh or test
-//! path calls the create method. The caller owns caching (SQLite); [`JiraClient`] is stateless
-//! apart from its HTTP connection pool and the in-memory auth header.
+//! (`email:api_token`). Reads are `GET` requests. The only writes this module can make are
+//! explicit, user-initiated actions: creating an issue ([`JiraClient::create_issue`]), moving a
+//! linked issue to a resolved workflow status ([`JiraClient::transition_issue`], with the
+//! transition id resolved first from `GET /issue/{key}/transitions`), and logging work
+//! ([`JiraClient::log_work`]). Nothing in a refresh, render or test path calls a write method,
+//! and tests never contact a real Jira instance. The caller owns caching (SQLite);
+//! [`JiraClient`] is stateless apart from its HTTP connection pool and the in-memory auth header.
 //!
 //! Tokens live only in the platform credential store under [`CREDENTIAL_SERVICE`], keyed by the
 //! configured email. [`read_token`], [`write_token`] and [`delete_token`] block on that store and
@@ -315,6 +317,367 @@ pub fn create_issue_body_with_epic(
     json!({ "fields": fields })
 }
 
+/// The resolved workflow destination for a linked Jira issue when its pull request succeeds.
+/// Tasks and Stories move to Done; Bugs move to Fixed. Type matching is case-insensitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JiraFollowupTarget {
+    Done,
+    Fixed,
+}
+
+impl JiraFollowupTarget {
+    pub fn status_name(self) -> &'static str {
+        match self {
+            JiraFollowupTarget::Done => "Done",
+            JiraFollowupTarget::Fixed => "Fixed",
+        }
+    }
+
+    /// Map a Jira issue type name to its target status. Only Task, Story and Bug receive an
+    /// automatic transition; any other issue type is left untouched.
+    pub fn for_issue_type(issue_type: &str) -> Option<Self> {
+        match issue_type.trim().to_ascii_lowercase().as_str() {
+            "task" | "story" => Some(JiraFollowupTarget::Done),
+            "bug" => Some(JiraFollowupTarget::Fixed),
+            _ => None,
+        }
+    }
+
+    pub fn for_issue(issue: &JiraIssue) -> Option<Self> {
+        Self::for_issue_type(&issue.issue_type)
+    }
+}
+
+/// One workflow transition offered by `GET /rest/api/2/issue/{key}/transitions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JiraTransition {
+    pub id: String,
+    pub name: String,
+    /// Destination status name (`to.name`), the value used to resolve the target status.
+    pub to_status: String,
+    /// Destination status category key (`to.statusCategory.key`), kept for diagnostics.
+    pub to_status_category_key: String,
+}
+
+/// Build the `POST /rest/api/2/issue/{key}/transitions` body. Kept pure for request tests.
+pub fn transition_issue_body(transition_id: &str) -> Value {
+    json!({ "transition": { "id": transition_id.trim() } })
+}
+
+/// Resolve the target transition dynamically from Jira's transition list. The destination status
+/// name must match `target` case-insensitively; if a workflow labels the transition itself with
+/// the target name, that transition is the secondary match. Never guesses by a hard-coded id or a
+/// category alone.
+pub fn resolve_transition_id(
+    transitions: &[JiraTransition],
+    target: &str,
+) -> Result<String, JiraError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(JiraError::Config(
+            "Choose a target Jira status before transitioning an issue.".into(),
+        ));
+    }
+    let usable = |transition: &&JiraTransition| {
+        let id = transition.id.trim();
+        !id.is_empty() && id.chars().count() <= 64
+    };
+    if let Some(found) = transitions
+        .iter()
+        .filter(usable)
+        .find(|transition| transition.to_status.trim().eq_ignore_ascii_case(target))
+    {
+        return Ok(found.id.trim().to_string());
+    }
+    if let Some(found) = transitions
+        .iter()
+        .filter(usable)
+        .find(|transition| transition.name.trim().eq_ignore_ascii_case(target))
+    {
+        return Ok(found.id.trim().to_string());
+    }
+    let available: Vec<String> = transitions
+        .iter()
+        .map(|transition| {
+            if transition.to_status.trim().is_empty() {
+                transition.name.trim().to_string()
+            } else {
+                transition.to_status.trim().to_string()
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    let detail = if available.is_empty() {
+        format!("Jira did not offer a transition to {target} for this issue.")
+    } else {
+        format!(
+            "Jira did not offer a transition to {target} for this issue. Available statuses: {}.",
+            available.join(", ")
+        )
+    };
+    Err(JiraError::Config(detail))
+}
+
+/// Validate a Jira transition id resolved from the transitions endpoint. Ids are opaque strings in
+/// Jira, so only empty/oversized/whitespace ids are rejected.
+fn validate_transition_id(transition_id: &str) -> Result<String, JiraError> {
+    let id = transition_id.trim();
+    if id.is_empty()
+        || id.chars().count() > 64
+        || id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || !ch.is_ascii())
+    {
+        return Err(JiraError::Config(
+            "Jira returned an invalid workflow transition id.".into(),
+        ));
+    }
+    Ok(id.to_string())
+}
+
+/// Time spent and optional comment for one Jira worklog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JiraWorklogDraft {
+    pub time_spent: String,
+    pub comment: String,
+}
+
+impl JiraWorklogDraft {
+    pub fn validate(&self) -> Result<(), JiraError> {
+        validate_time_spent(&self.time_spent)?;
+        validate_worklog_comment(&self.comment)?;
+        Ok(())
+    }
+}
+
+/// Validate and normalize Jira's `timeSpent` field. Accepts one or more `<number><unit>` tokens
+/// with units `w` (weeks), `d` (days), `h` (hours) and `m` (minutes), separated by optional
+/// whitespace, for example `30m`, `1h 30m` or `1d 2h`. The result is at least one positive value,
+/// each unit appears at most once and the string is bounded to 32 characters.
+pub fn validate_time_spent(value: &str) -> Result<String, JiraError> {
+    let invalid = |detail: &str| JiraError::Config(detail.to_string());
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(invalid(
+            "Add a Jira time spent value, for example 1h 30m, before logging work.",
+        ));
+    }
+    if trimmed.chars().count() > 32 {
+        return Err(invalid(
+            "Keep the Jira time spent entry under 32 characters.",
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    let mut seen = HashSet::new();
+    let mut positive = false;
+    let mut normalized = String::new();
+    while index < bytes.len() {
+        if bytes[index] == b' ' || bytes[index] == b'\t' {
+            index += 1;
+            continue;
+        }
+        let digits_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == digits_start {
+            return Err(invalid(
+                "Use a Jira duration such as 30m, 1h or 1h 30m. Each number needs a unit.",
+            ));
+        }
+        let digits = &trimmed[digits_start..index];
+        let amount: u64 = digits.parse().map_err(|_| {
+            invalid("Use a Jira duration such as 30m, 1h or 1h 30m. Each number needs a unit.")
+        })?;
+        if index >= bytes.len() {
+            return Err(invalid(
+                "Add a Jira unit to the time entry: w (weeks), d (days), h (hours) or m (minutes).",
+            ));
+        }
+        let unit = bytes[index].to_ascii_lowercase();
+        if !matches!(unit, b'w' | b'd' | b'h' | b'm') {
+            return Err(invalid(
+                "Use Jira time units w (weeks), d (days), h (hours) or m (minutes), for example 1h 30m.",
+            ));
+        }
+        index += 1;
+        if !seen.insert(unit) {
+            return Err(invalid(
+                "Use each Jira time unit only once, for example 1h 30m.",
+            ));
+        }
+        if amount > 0 {
+            positive = true;
+        }
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(digits);
+        normalized.push(unit as char);
+    }
+    if !positive {
+        return Err(invalid("Jira time spent must be greater than zero."));
+    }
+    Ok(normalized)
+}
+
+/// Validate the optional Jira worklog comment. Empty is allowed; the text is capped at 500
+/// characters so a modal entry stays bounded.
+pub fn validate_worklog_comment(value: &str) -> Result<String, JiraError> {
+    let comment = value.trim();
+    if comment.chars().count() > 500 {
+        return Err(JiraError::Config(
+            "Keep the Jira worklog comment under 500 characters.".into(),
+        ));
+    }
+    Ok(comment.to_string())
+}
+
+/// Build the `POST /rest/api/2/issue/{key}/worklog` body. Kept pure for request tests.
+pub fn worklog_body(draft: &JiraWorklogDraft) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("timeSpent".into(), json!(draft.time_spent.trim()));
+    let comment = draft.comment.trim();
+    if !comment.is_empty() {
+        body.insert("comment".into(), json!(comment));
+    }
+    Value::Object(body)
+}
+
+/// One linked issue's selected follow-up actions, captured when the user confirms the modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JiraCompletionItem {
+    pub key: String,
+    pub transition: Option<JiraFollowupTarget>,
+    pub log_work: bool,
+}
+
+/// The explicit Jira follow-up plan for one successful Azure DevOps PR action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JiraCompletionPlan {
+    pub time_spent: String,
+    pub comment: String,
+    pub items: Vec<JiraCompletionItem>,
+}
+
+impl JiraCompletionPlan {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Per-issue results of a Jira follow-up run. `None` means that action was not requested;
+/// `Some(Err(_))` contains the user-facing Jira error message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JiraFollowupResult {
+    pub key: String,
+    pub transition: Option<Result<(), String>>,
+    pub worklog: Option<Result<(), String>>,
+}
+
+impl JiraFollowupResult {
+    pub fn failure_count(&self) -> usize {
+        let mut count = 0;
+        if matches!(self.transition, Some(Err(_))) {
+            count += 1;
+        }
+        if matches!(self.worklog, Some(Err(_))) {
+            count += 1;
+        }
+        count
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failure_count() > 0
+    }
+}
+
+/// Results when no request could run (missing configuration, worker spawn failure): every planned
+/// action is marked failed with the same message so the report and retry remain coherent.
+pub fn failed_followup_results(plan: &JiraCompletionPlan, error: &str) -> Vec<JiraFollowupResult> {
+    plan.items
+        .iter()
+        .map(|item| JiraFollowupResult {
+            key: item.key.clone(),
+            transition: item.transition.map(|_| Err(error.to_string())),
+            worklog: item.log_work.then(|| Err(error.to_string())),
+        })
+        .collect()
+}
+
+/// The subset of a failed plan to retry: only actions that failed (or have no result) are kept.
+/// Successful actions are never repeated, and an all-successful plan returns `None`.
+pub fn retry_failed_plan(
+    plan: &JiraCompletionPlan,
+    results: &[JiraFollowupResult],
+) -> Option<JiraCompletionPlan> {
+    let mut items = Vec::new();
+    for item in &plan.items {
+        let result = results.iter().find(|result| result.key == item.key);
+        let transition_failed = item.transition.is_some()
+            && !matches!(result.and_then(|r| r.transition.as_ref()), Some(Ok(())));
+        let worklog_failed =
+            item.log_work && !matches!(result.and_then(|r| r.worklog.as_ref()), Some(Ok(())));
+        if transition_failed || worklog_failed {
+            items.push(JiraCompletionItem {
+                key: item.key.clone(),
+                transition: transition_failed.then_some(item.transition).flatten(),
+                log_work: worklog_failed,
+            });
+        }
+    }
+    (!items.is_empty()).then(|| JiraCompletionPlan {
+        time_spent: plan.time_spent.clone(),
+        comment: plan.comment.clone(),
+        items,
+    })
+}
+
+/// The Jira operations used by [`run_completion_followups`]. Implemented by [`JiraClient`] and
+/// by deterministic fakes in tests so orchestration never needs a live Jira.
+pub trait JiraFollowupApi {
+    fn issue_transitions(&self, key: &str) -> Result<Vec<JiraTransition>, JiraError>;
+    fn transition_issue(&self, key: &str, transition_id: &str) -> Result<(), JiraError>;
+    fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError>;
+}
+
+/// Run the plan sequentially per issue: resolve and apply the requested transition first, then
+/// log work if requested. Transition and worklog are independent, so a failed transition still
+/// lets the requested worklog run; every issue is attempted and every outcome is reported. The
+/// caller runs this on a background worker after Azure DevOps accepted the PR action.
+pub fn run_completion_followups<A: JiraFollowupApi>(
+    api: &A,
+    plan: &JiraCompletionPlan,
+) -> Vec<JiraFollowupResult> {
+    let draft = JiraWorklogDraft {
+        time_spent: plan.time_spent.clone(),
+        comment: plan.comment.clone(),
+    };
+    let mut results = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        let transition = item.transition.map(|target| {
+            let outcome = (|| -> Result<(), JiraError> {
+                let transitions = api.issue_transitions(&item.key)?;
+                let transition_id = resolve_transition_id(&transitions, target.status_name())?;
+                api.transition_issue(&item.key, &transition_id)
+            })();
+            outcome.map_err(|err| err.message())
+        });
+        let worklog = if item.log_work {
+            Some(api.log_work(&item.key, &draft).map_err(|err| err.message()))
+        } else {
+            None
+        };
+        results.push(JiraFollowupResult {
+            key: item.key.clone(),
+            transition,
+            worklog,
+        });
+    }
+    results
+}
+
 fn selected_names(values: &[String]) -> Vec<Value> {
     let mut names: Vec<&str> = values
         .iter()
@@ -432,8 +795,9 @@ impl fmt::Display for JiraError {
 
 impl std::error::Error for JiraError {}
 
-/// A Jira client. Reads are `GET` requests; [`create_issue`](Self::create_issue) is the only
-/// write and must only run from an explicit user action. Cheap to clone; clones share the HTTP
+/// A Jira client. Reads are `GET` requests; [`create_issue`](Self::create_issue),
+/// [`transition_issue`](Self::transition_issue) and [`log_work`](Self::log_work) are the only
+/// writes and must only run from an explicit user action. Cheap to clone; clones share the HTTP
 /// connection pool.
 ///
 /// The token is only kept as a derived Basic auth header and is redacted from `Debug`.
@@ -741,6 +1105,39 @@ impl JiraClient {
         }
     }
 
+    /// `GET /rest/api/2/issue/{key}/transitions`: the workflow transitions available from the
+    /// issue's current status. Read-only; the id is resolved dynamically by the caller.
+    pub fn transitions(&self, key: &str) -> Result<Vec<JiraTransition>, JiraError> {
+        let key = normalize_issue_key(key)?;
+        let path = format!("issue/{}/transitions", encode_component(&key));
+        let value = self.get_json(&path, &[])?;
+        Ok(parse_transitions(&value))
+    }
+
+    /// `POST /rest/api/2/issue/{key}/transitions` for an explicit, user-initiated transition. The
+    /// caller must resolve `transition_id` from [`transitions`](Self::transitions) first.
+    pub fn transition_issue(&self, key: &str, transition_id: &str) -> Result<(), JiraError> {
+        let key = normalize_issue_key(key)?;
+        let transition_id = validate_transition_id(transition_id)?;
+        let path = format!("issue/{}/transitions", encode_component(&key));
+        self.post_json(&path, &transition_issue_body(&transition_id))
+            .map(|_| ())
+    }
+
+    /// `POST /rest/api/2/issue/{key}/worklog` for an explicit, user-initiated work log entry.
+    /// `timeSpent` is validated before any request is sent.
+    pub fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError> {
+        let key = normalize_issue_key(key)?;
+        let time_spent = validate_time_spent(&draft.time_spent)?;
+        let comment = validate_worklog_comment(&draft.comment)?;
+        let body = worklog_body(&JiraWorklogDraft {
+            time_spent,
+            comment,
+        });
+        let path = format!("issue/{}/worklog", encode_component(&key));
+        self.post_json(&path, &body).map(|_| ())
+    }
+
     fn post_json(&self, path: &str, body: &Value) -> Result<Value, JiraError> {
         let url = endpoint_url(&self.base_url, self.api_version, path, &[]);
         let response = self
@@ -782,6 +1179,20 @@ impl JiraClient {
             return Ok(Value::Null);
         }
         serde_json::from_str(&body).map_err(|err| JiraError::Parse(err.to_string()))
+    }
+}
+
+impl JiraFollowupApi for JiraClient {
+    fn issue_transitions(&self, key: &str) -> Result<Vec<JiraTransition>, JiraError> {
+        JiraClient::transitions(self, key)
+    }
+
+    fn transition_issue(&self, key: &str, transition_id: &str) -> Result<(), JiraError> {
+        JiraClient::transition_issue(self, key, transition_id)
+    }
+
+    fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError> {
+        JiraClient::log_work(self, key, draft)
     }
 }
 
@@ -1105,6 +1516,29 @@ fn normalize_issue_key(key: &str) -> Result<String, JiraError> {
 fn basic_auth_header(email: &str, api_token: &str) -> String {
     let encoded = STANDARD.encode(format!("{email}:{api_token}").as_bytes());
     format!("Basic {encoded}")
+}
+
+fn parse_transitions(value: &Value) -> Vec<JiraTransition> {
+    value
+        .get("transitions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let to = item.get("to").unwrap_or(&Value::Null);
+                    let category = to.get("statusCategory").unwrap_or(&Value::Null);
+                    JiraTransition {
+                        id: text(item, "id"),
+                        name: text(item, "name"),
+                        to_status: text(to, "name"),
+                        to_status_category_key: text(category, "key"),
+                    }
+                })
+                .filter(|transition| !transition.id.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_issue(value: &Value, base_url: &str) -> JiraIssue {
@@ -2021,6 +2455,343 @@ mod tests {
         headers.insert(RETRY_AFTER, "17".parse().expect("header value"));
         assert_eq!(parse_retry_after(&headers), Some(17));
         assert_eq!(parse_retry_after(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn followup_targets_map_issue_types_case_insensitively() {
+        for (issue_type, expected) in [
+            ("Task", Some(JiraFollowupTarget::Done)),
+            ("task", Some(JiraFollowupTarget::Done)),
+            (" Story ", Some(JiraFollowupTarget::Done)),
+            ("STORY", Some(JiraFollowupTarget::Done)),
+            ("Bug", Some(JiraFollowupTarget::Fixed)),
+            ("bUg", Some(JiraFollowupTarget::Fixed)),
+            ("Epic", None),
+            ("Sub-task", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                JiraFollowupTarget::for_issue_type(issue_type),
+                expected,
+                "issue type {issue_type:?}"
+            );
+        }
+        let mut issue = JiraIssue {
+            issue_type: "BUG".into(),
+            ..JiraIssue::default()
+        };
+        assert_eq!(
+            JiraFollowupTarget::for_issue(&issue),
+            Some(JiraFollowupTarget::Fixed)
+        );
+        issue.issue_type = "Story".into();
+        assert_eq!(
+            JiraFollowupTarget::for_issue(&issue),
+            Some(JiraFollowupTarget::Done)
+        );
+    }
+
+    #[test]
+    fn transitions_parse_and_resolve_dynamically_by_destination_status() {
+        let value = json!({
+            "expand": "transitions",
+            "transitions": [
+                {
+                    "id": "11",
+                    "name": "Start progress",
+                    "to": {
+                        "name": "In Progress",
+                        "statusCategory": { "key": "indeterminate" }
+                    }
+                },
+                {
+                    "id": "31",
+                    "name": "Resolve issue",
+                    "to": {
+                        "name": "Done",
+                        "statusCategory": { "key": "done" }
+                    }
+                },
+                {
+                    "id": "41",
+                    "name": "Mark fixed",
+                    "to": {
+                        "name": "fixed",
+                        "statusCategory": { "key": "done" }
+                    }
+                },
+                {
+                    "id": "  ",
+                    "name": "Broken row",
+                    "to": { "name": "Done" }
+                }
+            ]
+        });
+        let transitions = parse_transitions(&value);
+        assert_eq!(transitions.len(), 3);
+        assert_eq!(transitions[1].id, "31");
+        assert_eq!(transitions[1].name, "Resolve issue");
+        assert_eq!(transitions[1].to_status, "Done");
+        assert_eq!(transitions[1].to_status_category_key, "done");
+        assert_eq!(resolve_transition_id(&transitions, "done").unwrap(), "31");
+        assert_eq!(resolve_transition_id(&transitions, "FIXED").unwrap(), "41");
+        assert_eq!(resolve_transition_id(&transitions, "Fixed").unwrap(), "41");
+
+        let no_fixed = resolve_transition_id(&transitions[..2], "Fixed").unwrap_err();
+        assert!(no_fixed.message().contains("transition to Fixed"));
+        assert!(no_fixed.message().contains("Available statuses"));
+        assert!(no_fixed.message().contains("In Progress"));
+        assert!(no_fixed.message().contains("Done"));
+        assert_eq!(
+            transition_issue_body("31"),
+            json!({ "transition": { "id": "31" } })
+        );
+
+        // A transition whose own name matches the target still resolves when the destination
+        // status is labelled differently for that workflow.
+        let renamed = vec![JiraTransition {
+            id: "77".into(),
+            name: "Done".into(),
+            to_status: "Closed".into(),
+            to_status_category_key: "done".into(),
+        }];
+        assert_eq!(resolve_transition_id(&renamed, "Done").unwrap(), "77");
+        assert!(resolve_transition_id(&[], "Done").is_err());
+        assert!(resolve_transition_id(&transitions, "").is_err());
+
+        assert!(matches!(
+            validate_transition_id(""),
+            Err(JiraError::Config(_))
+        ));
+        assert!(validate_transition_id("31").is_ok());
+        assert!(validate_transition_id("a b").is_err());
+    }
+
+    #[test]
+    fn time_spent_and_worklog_comment_validate_and_bound_requests() {
+        for (input, expected) in [
+            ("30m", "30m"),
+            (" 1h 30m ", "1h 30m"),
+            ("1H 30M", "1h 30m"),
+            ("1d 2h 30m", "1d 2h 30m"),
+            ("2w", "2w"),
+            ("1h30m", "1h 30m"),
+        ] {
+            assert_eq!(
+                validate_time_spent(input).unwrap(),
+                expected,
+                "time spent {input:?}"
+            );
+        }
+        for invalid in [
+            "", "   ", "30", "0h", "0h 0m", "1.5h", "-1h", "1x", "1h 1h", "30 h",
+        ] {
+            let error = validate_time_spent(invalid).unwrap_err();
+            assert!(
+                !error.message().is_empty(),
+                "invalid time spent {invalid:?} needs a message"
+            );
+        }
+        let long = "1h".repeat(20);
+        assert!(validate_time_spent(&long).is_err());
+        assert_eq!(validate_worklog_comment("  tested  ").unwrap(), "tested");
+        assert_eq!(validate_worklog_comment("").unwrap(), "");
+        assert!(validate_worklog_comment(&"x".repeat(501)).is_err());
+        assert_eq!(
+            worklog_body(&JiraWorklogDraft {
+                time_spent: " 1h 30m ".into(),
+                comment: " ".into(),
+            }),
+            json!({ "timeSpent": "1h 30m" })
+        );
+        assert_eq!(
+            worklog_body(&JiraWorklogDraft {
+                time_spent: "30m".into(),
+                comment: " cache warmup ".into(),
+            }),
+            json!({ "timeSpent": "30m", "comment": "cache warmup" })
+        );
+        let draft = JiraWorklogDraft {
+            time_spent: "bad".into(),
+            comment: String::new(),
+        };
+        assert!(draft.validate().is_err());
+        assert_eq!(
+            validate_worklog_comment(&"y".repeat(500)).unwrap().len(),
+            500
+        );
+    }
+
+    struct FakeJiraApi {
+        calls: std::cell::RefCell<Vec<String>>,
+        transitions: std::collections::HashMap<String, Result<Vec<JiraTransition>, JiraError>>,
+        transition_results: std::collections::HashMap<String, Result<(), JiraError>>,
+        worklog_results: std::collections::HashMap<String, Result<(), JiraError>>,
+    }
+
+    impl FakeJiraApi {
+        fn new() -> Self {
+            Self {
+                calls: std::cell::RefCell::new(Vec::new()),
+                transitions: std::collections::HashMap::new(),
+                transition_results: std::collections::HashMap::new(),
+                worklog_results: std::collections::HashMap::new(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl JiraFollowupApi for FakeJiraApi {
+        fn issue_transitions(&self, key: &str) -> Result<Vec<JiraTransition>, JiraError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("GET transitions {key}"));
+            self.transitions
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| Err(JiraError::Http("missing script".into())))
+        }
+
+        fn transition_issue(&self, key: &str, transition_id: &str) -> Result<(), JiraError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("POST transition {key} {transition_id}"));
+            self.transition_results.get(key).cloned().unwrap_or(Ok(()))
+        }
+
+        fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError> {
+            self.calls.borrow_mut().push(format!(
+                "POST worklog {key} {}|{}",
+                draft.time_spent, draft.comment
+            ));
+            self.worklog_results.get(key).cloned().unwrap_or(Ok(()))
+        }
+    }
+
+    fn transition(id: &str, name: &str, to: &str) -> JiraTransition {
+        JiraTransition {
+            id: id.into(),
+            name: name.into(),
+            to_status: to.into(),
+            to_status_category_key: "done".into(),
+        }
+    }
+
+    #[test]
+    fn followup_worker_resolves_transitions_then_logs_work_per_issue() {
+        let mut api = FakeJiraApi::new();
+        api.transitions.insert(
+            "PROJ-1".into(),
+            Ok(vec![transition("31", "Resolve", "Done")]),
+        );
+        api.transitions
+            .insert("PROJ-2".into(), Ok(vec![transition("41", "Fix", "fixed")]));
+        let plan = JiraCompletionPlan {
+            time_spent: "1h 30m".into(),
+            comment: "cache warmup".into(),
+            items: vec![
+                JiraCompletionItem {
+                    key: "PROJ-1".into(),
+                    transition: Some(JiraFollowupTarget::Done),
+                    log_work: true,
+                },
+                JiraCompletionItem {
+                    key: "PROJ-2".into(),
+                    transition: Some(JiraFollowupTarget::Fixed),
+                    log_work: false,
+                },
+            ],
+        };
+        let results = run_completion_followups(&api, &plan);
+        assert_eq!(
+            api.calls(),
+            vec![
+                "GET transitions PROJ-1".to_string(),
+                "POST transition PROJ-1 31".to_string(),
+                "POST worklog PROJ-1 1h 30m|cache warmup".to_string(),
+                "GET transitions PROJ-2".to_string(),
+                "POST transition PROJ-2 41".to_string(),
+            ]
+        );
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].key, "PROJ-1");
+        assert_eq!(results[0].transition, Some(Ok(())));
+        assert_eq!(results[0].worklog, Some(Ok(())));
+        assert_eq!(results[1].transition, Some(Ok(())));
+        assert_eq!(results[1].worklog, None);
+        assert_eq!(
+            results
+                .iter()
+                .map(JiraFollowupResult::failure_count)
+                .sum::<usize>(),
+            0
+        );
+        assert!(retry_failed_plan(&plan, &results).is_none());
+    }
+
+    #[test]
+    fn followup_worker_reports_partial_failures_and_retries_only_failed_actions() {
+        let mut api = FakeJiraApi::new();
+        api.transitions.insert(
+            "PROJ-1".into(),
+            Err(JiraError::Http("Jira transitions unavailable".into())),
+        );
+        api.transitions
+            .insert("PROJ-2".into(), Ok(vec![transition("41", "Fix", "Fixed")]));
+        api.transition_results.insert(
+            "PROJ-2".into(),
+            Err(JiraError::Rejected("workflow blocked".into())),
+        );
+        let plan = JiraCompletionPlan {
+            time_spent: "30m".into(),
+            comment: String::new(),
+            items: vec![
+                JiraCompletionItem {
+                    key: "PROJ-1".into(),
+                    transition: Some(JiraFollowupTarget::Done),
+                    log_work: true,
+                },
+                JiraCompletionItem {
+                    key: "PROJ-2".into(),
+                    transition: Some(JiraFollowupTarget::Fixed),
+                    log_work: true,
+                },
+            ],
+        };
+        let results = run_completion_followups(&api, &plan);
+        assert_eq!(
+            api.calls(),
+            vec![
+                "GET transitions PROJ-1".to_string(),
+                "POST worklog PROJ-1 30m|".to_string(),
+                "GET transitions PROJ-2".to_string(),
+                "POST transition PROJ-2 41".to_string(),
+                "POST worklog PROJ-2 30m|".to_string(),
+            ]
+        );
+        assert!(matches!(results[0].transition, Some(Err(_))));
+        assert_eq!(results[0].worklog, Some(Ok(())));
+        assert!(matches!(results[1].transition, Some(Err(_))));
+        assert_eq!(results[1].worklog, Some(Ok(())));
+        let retry = retry_failed_plan(&plan, &results).expect("failed transitions retry");
+        assert_eq!(retry.time_spent, "30m");
+        assert_eq!(retry.items.len(), 2);
+        assert!(retry.items[0].transition.is_some());
+        assert!(!retry.items[0].log_work);
+        assert!(retry.items[1].transition.is_some());
+        assert!(!retry.items[1].log_work);
+
+        let failed = failed_followup_results(&plan, "worker unavailable");
+        assert_eq!(failed.len(), 2);
+        assert!(failed.iter().all(JiraFollowupResult::failed));
+        let transition_error = match failed[0].transition.as_ref() {
+            Some(Err(error)) => error,
+            other => panic!("unexpected transition result: {other:?}"),
+        };
+        assert!(transition_error.contains("worker unavailable"));
     }
 
     #[test]
