@@ -2509,141 +2509,6 @@ fn merge_strategy_picker(
         .child(grid)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pr_action_summary(
-    s: &State,
-    k: &Kit,
-    pr: &crate::model::PullRequest,
-    strategy: MergeStrategy,
-    delete_source_branch: bool,
-    source_protected: bool,
-    jira_draft: Option<&JiraFollowupDraft>,
-    key: &str,
-) -> El {
-    let branch_line = format!("{} → {}", pr.source, pr.target);
-    let source_action = if source_protected {
-        "keeps protected source"
-    } else if delete_source_branch {
-        "deletes source branch"
-    } else {
-        "keeps source branch"
-    };
-    let result_line = format!("{} · {}", compact_strategy_label(strategy), source_action);
-    let mut card = padded_card(k)
-        .key(key)
-        .padding(10.0)
-        .gap(5.0)
-        .child(
-            row()
-                .w_full()
-                .gap(7.0)
-                .center_y()
-                .child(
-                    text(format!("#{}", pr.id))
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint),
-                )
-                .child(
-                    text(pr.title.clone())
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .help(pr.title.clone()),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::BRANCH, 11.0).color(k.c.icon_faint))
-                .child(
-                    text(branch_line.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .help(branch_line),
-                )
-                .child(
-                    text(format!("{} · {}", pr.repo, pr.project))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .truncate(),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    text("Result")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .w(40.0),
-                )
-                .child(
-                    text(result_line)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        );
-    if let Some(draft) = jira_draft {
-        let keys = s.linked_jira_keys(pr);
-        let mut seen = std::collections::HashSet::new();
-        let mut parts = Vec::new();
-        for issue_key in keys {
-            if !seen.insert(issue_key.clone()) {
-                continue;
-            }
-            let mut actions = Vec::new();
-            if draft.transition.contains(&issue_key)
-                && let Some(issue) = s.jira_issues.get(&issue_key)
-                && let Some(target) = crate::jira::JiraFollowupTarget::for_issue(issue)
-            {
-                actions.push(format!("→ {}", target.status_name()));
-            }
-            if draft.log_work.contains(&issue_key) {
-                let time = draft.time_spent.text.trim();
-                if time.is_empty() {
-                    actions.push("worklog · time needed".into());
-                } else {
-                    actions.push(format!("worklog {time}"));
-                }
-            }
-            if !actions.is_empty() {
-                parts.push(format!("{issue_key} {}", actions.join(" · ")));
-            }
-        }
-        let jira_line = if parts.is_empty() {
-            "unchanged".to_string()
-        } else {
-            parts.join("; ")
-        };
-        card = card.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_start()
-                .child(text("Jira").font(k.ty.small).color(k.c.text_faint).w(40.0))
-                .child(
-                    text(jira_line)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                ),
-        );
-    }
-    card
-}
-
 fn pr_action_writes(k: &Kit, jira: bool) -> El {
     text(if jira {
         "Writes: Azure DevOps + Jira"
@@ -2713,27 +2578,7 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
     let header = modal_header(k, title, subtitle, |s: &mut State| s.cancel_pr_action());
     let mut content = col().w_full().gap(10.0);
     let auto_protected = s.source_branch_must_keep(pr);
-    if let PrActionKind::AutoComplete {
-        strategy,
-        delete_source_branch,
-    } = &action.kind
-    {
-        let selected = if auto_protected {
-            MergeStrategy::NoFastForward
-        } else {
-            *strategy
-        };
-        content = content.child(pr_action_summary(
-            s,
-            k,
-            pr,
-            selected,
-            !auto_protected && *delete_source_branch,
-            auto_protected,
-            s.jira_followup_visible(pr).then_some(&action.jira_followup),
-            "pr-action-summary",
-        ));
-    } else {
+    if !matches!(action.kind, PrActionKind::AutoComplete { .. }) {
         content = content.child(
             padded_card(k)
                 .gap(4.0)
@@ -4212,16 +4057,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         |s: &mut State| s.cancel_merge(),
     );
     let jira_visible = s.jira_followup_visible(pr);
-    let mut content = col().w_full().gap(10.0).child(pr_action_summary(
-        s,
-        k,
-        pr,
-        selected_strategy,
-        !source_protected && form.delete_source_branch,
-        source_protected,
-        jira_visible.then_some(&form.jira_followup),
-        "merge-pr-summary",
-    ));
+    let mut content = col().w_full().gap(10.0);
 
     if force {
         content = content.child(compact_modal_note(
