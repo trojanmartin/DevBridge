@@ -3778,11 +3778,11 @@ fn jira_followup_section(
     } else {
         "Optional · after PR succeeds".to_string()
     };
-    let mut block = padded_card(k)
+    let mut block = col()
         .w_full()
-        .padding(10.0)
         .gap(6.0)
         .key("jira-followup-section")
+        .child(divider(k))
         .child(
             row()
                 .w_full()
