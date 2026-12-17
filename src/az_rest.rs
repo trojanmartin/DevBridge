@@ -3197,6 +3197,9 @@ fn parse_pull_request(item: &Value, org_url: &str, project: &str) -> Option<Pull
             .filter(|value| !value.is_null())
             .and_then(|set_by| {
                 let id = opt_s(set_by, "id").unwrap_or_default();
+                if id.trim().eq_ignore_ascii_case(EMPTY_IDENTITY_ID) {
+                    return None;
+                }
                 let name = opt_s(set_by, "displayName")
                     .filter(|name| !name.trim().is_empty())
                     .or_else(|| opt_s(set_by, "uniqueName"))
@@ -3631,8 +3634,11 @@ fn auto_complete_body(
     }))
 }
 
+/// Identity GUID Azure DevOps treats as "unset" when clearing `autoCompleteSetBy`.
+const EMPTY_IDENTITY_ID: &str = "00000000-0000-0000-0000-000000000000";
+
 fn cancel_auto_complete_body() -> Value {
-    json!({ "autoCompleteSetBy": null })
+    json!({ "autoCompleteSetBy": { "id": EMPTY_IDENTITY_ID } })
 }
 
 fn draft_body(draft: bool) -> Value {
@@ -4850,6 +4856,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_guid_auto_complete_identity_parses_as_cancelled() {
+        let value = json!({
+            "pullRequestId": 7,
+            "title": "Cleared auto-complete",
+            "status": "active",
+            "autoCompleteSetBy": { "id": EMPTY_IDENTITY_ID },
+            "completionOptions": { "mergeStrategy": "squash", "deleteSourceBranch": true }
+        });
+        let pr =
+            parse_pull_request(&value, "https://dev.azure.com/contoso", "Platform").expect("PR");
+        assert!(
+            pr.auto_complete.is_none(),
+            "the empty identity marks a cleared auto-complete request"
+        );
+    }
+
+    #[test]
     fn parses_a_single_pull_request_for_the_link_opener() {
         let value = json!({
             "pullRequestId": 31999,
@@ -5428,7 +5451,7 @@ mod tests {
         );
         assert_eq!(
             cancel_auto_complete_body(),
-            json!({ "autoCompleteSetBy": null })
+            json!({ "autoCompleteSetBy": { "id": EMPTY_IDENTITY_ID } })
         );
         assert_eq!(draft_body(true), json!({ "isDraft": true }));
         assert_eq!(draft_body(false), json!({ "isDraft": false }));
