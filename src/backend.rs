@@ -612,9 +612,10 @@ impl Backend {
             .map_err(|err| CommentError::Request(err.message()))
     }
 
-    /// Approve (+10) or reject (-10) a pull request as the signed-in user.
+    /// Approve (+10), reapprove or reject (-10) a pull request as the signed-in user.
     /// Explicit user action only. The caller prevents concurrent votes and never calls this
-    /// during refresh or verification.
+    /// during refresh or verification. `is_reapprove` refreshes an existing approval vote.
+    #[allow(clippy::too_many_arguments)]
     pub fn vote_pull_request(
         &self,
         org_url: &str,
@@ -622,8 +623,12 @@ impl Backend {
         repository: &str,
         pull_request_id: i64,
         vote: i32,
+        is_reapprove: bool,
     ) -> Result<(), VoteError> {
         if !matches!(vote, 10 | 5 | -5 | -10 | 0) {
+            return Err(VoteError::InvalidVote(vote));
+        }
+        if is_reapprove && !matches!(vote, 10 | 5) {
             return Err(VoteError::InvalidVote(vote));
         }
         let reviewer_id = self
@@ -638,6 +643,7 @@ impl Backend {
                 pull_request_id,
                 &reviewer_id,
                 vote,
+                is_reapprove,
             )
             .map_err(|err| VoteError::Request(err.message()))
     }
@@ -650,6 +656,16 @@ impl Backend {
     /// Reactivate an abandoned pull request after explicit confirmation.
     pub fn reactivate_pull_request(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
         self.rest.reactivate_pull_request(pr)
+    }
+
+    /// Retarget an active pull request after explicit confirmation in the Change target branch
+    /// dialog.
+    pub fn change_pull_request_target(
+        &self,
+        pr: &PullRequest,
+        target: &str,
+    ) -> Result<PullRequest, AzRestError> {
+        self.rest.change_pull_request_target(pr, target)
     }
 
     /// Edit the signed-in author's own thread comment after an explicit Save.

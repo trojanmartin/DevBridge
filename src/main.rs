@@ -223,6 +223,10 @@ fn main() {
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
             ("pr-actions-menu", fixtures::pr_actions_menu),
+            ("pr-change-target", fixtures::pr_change_target),
+            ("pr-change-target-light", fixtures::pr_change_target_light),
+            ("pr-reapprove", fixtures::pr_reapprove),
+            ("pr-reapprove-light", fixtures::pr_reapprove_light),
             ("pr-detail-light", fixtures::pr_detail_light),
             (
                 "pr-detail-queue-collapsed",
@@ -2280,6 +2284,10 @@ mod tests {
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
             ("pr-actions-menu", fixtures::pr_actions_menu),
+            ("pr-change-target", fixtures::pr_change_target),
+            ("pr-change-target-light", fixtures::pr_change_target_light),
+            ("pr-reapprove", fixtures::pr_reapprove),
+            ("pr-reapprove-light", fixtures::pr_reapprove_light),
             ("pr-detail-light", fixtures::pr_detail_light),
             (
                 "pr-detail-queue-collapsed",
@@ -16026,14 +16034,16 @@ mod tests {
 
             click(&mut runtime, "pr-cancel-auto-complete");
             assert!(
-                matches!(
-                    runtime.state.pr_action.as_ref().map(|action| &action.kind),
-                    Some(crate::state::PrActionKind::CancelAutoComplete)
+                runtime.state.pr_action.is_none(),
+                "{size:?}: cancel auto-complete sends directly without a confirmation dialog"
+            );
+            assert!(runtime.find("pr-action-modal").is_none(), "{size:?}");
+            assert!(
+                runtime.state.toast.as_ref().is_some_and(
+                    |toast| toast.error && toast.text.contains("No Azure DevOps provider")
                 ),
                 "{size:?}"
             );
-            assert!(runtime.find("pr-cancel-auto-warning").is_some(), "{size:?}");
-            click(&mut runtime, "pr-action-cancel");
         }
     }
 
@@ -24550,12 +24560,14 @@ mod tests {
                 "pr-menu-edit",
                 "pr-menu-reviewers",
                 "pr-menu-draft",
+                "pr-menu-change-target",
                 "pr-menu-abandon",
             ] {
                 assert!(runtime.find(key).is_some(), "{key} at {size:?}");
             }
             for key in [
                 "pr-vote-approve",
+                "pr-vote-reapprove",
                 "pr-vote-reject",
                 "pr-menu-complete",
                 "pr-menu-cancel-auto-complete",
@@ -24807,6 +24819,7 @@ mod tests {
                 "pr-menu-edit",
                 "pr-menu-reviewers",
                 "pr-menu-draft",
+                "pr-menu-change-target",
                 "pr-menu-abandon",
             ] {
                 assert!(runtime.find(key).is_some(), "{key} at {size:?}");
@@ -24820,6 +24833,7 @@ mod tests {
                 "pr-menu-edit",
                 "pr-menu-reviewers",
                 "pr-menu-draft",
+                "pr-menu-change-target",
                 "pr-menu-abandon",
             ] {
                 assert!(runtime.find(key).is_some(), "{key} at {size:?} conflicts");
@@ -24848,6 +24862,7 @@ mod tests {
                 "pr-menu-edit",
                 "pr-menu-reviewers",
                 "pr-menu-draft",
+                "pr-menu-change-target",
                 "pr-menu-abandon",
             ] {
                 assert!(
@@ -24863,10 +24878,11 @@ mod tests {
                 "pr-vote-reset",
                 "pr-menu-auto-complete",
                 "pr-menu-force-complete",
+                "pr-menu-change-target",
             ] {
                 assert!(
                     runtime.find(key).is_none(),
-                    "{key} at {size:?}: completed PRs cannot vote or complete"
+                    "{key} at {size:?}: completed PRs cannot vote, retarget or complete"
                 );
             }
             for key in [
@@ -25061,11 +25077,15 @@ mod tests {
         assert!(runtime.state.confirm_reject.is_none());
 
         click(&mut runtime, "pr-cancel-auto-complete");
-        assert!(runtime.find("pr-cancel-auto-warning").is_some());
-        click(&mut runtime, "pr-action-confirm");
-        assert!(runtime.find("pr-action-error").is_some());
-        click(&mut runtime, "pr-action-cancel");
         assert!(runtime.state.pr_action.is_none());
+        assert!(runtime.find("pr-action-modal").is_none());
+        assert!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("No Azure DevOps provider"))
+        );
 
         runtime.update(|s, _| {
             for snapshot in s.snapshots.values_mut() {
@@ -25090,6 +25110,650 @@ mod tests {
             Some(crate::state::PrActionKind::SetDraft { draft: false })
         ));
         click(&mut runtime, "pr-action-cancel");
+    }
+
+    #[test]
+    fn cancel_auto_complete_is_direct_busy_safe_and_never_opens_a_dialog() {
+        let auto = crate::model::PrAutoComplete {
+            set_by: "Alex Morgan".into(),
+            merge_strategy: "squash".into(),
+            delete_source_branch: true,
+        };
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (scene, label) in [
+                (fixtures::pr_detail as fn(&mut State), "dark"),
+                (fixtures::pr_detail_light, "light"),
+            ] {
+                let mut runtime = render_sized(scene, size);
+                runtime.state.backend = None;
+                runtime
+                    .update(|s, _| edit_pr(s, 31915, |pr| pr.auto_complete = Some(auto.clone())));
+                settle(&mut runtime);
+                assert!(runtime.find("pr-cancel-auto-complete").is_some());
+                assert!(runtime.find("pr-action-modal").is_none());
+
+                click(&mut runtime, "pr-cancel-auto-complete");
+                assert!(
+                    runtime.state.pr_action.is_none(),
+                    "{label} {size:?}: cancel sends without a confirmation dialog"
+                );
+                assert!(
+                    runtime.find("pr-action-modal").is_none(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.state.toast.as_ref().is_some_and(|toast| {
+                        toast.error && toast.text.contains("No Azure DevOps provider")
+                    }),
+                    "{label} {size:?}: failure is reported clearly"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+
+                // One request in flight disables the control and double clicks are guarded.
+                runtime.update(|s, _| {
+                    let key = s.selected_pr_ref().expect("selected PR").key();
+                    s.toast = None;
+                    s.pr_cancel_auto_complete =
+                        Some(state::CancelAutoCompleteState { key, request: 41 });
+                });
+                settle(&mut runtime);
+                assert!(
+                    disabled(&runtime, "pr-cancel-auto-complete"),
+                    "{label} {size:?}"
+                );
+                assert!(has_text(&runtime, "Cancelling…"), "{label} {size:?}");
+                click(&mut runtime, "pr-cancel-auto-complete");
+                assert!(
+                    runtime
+                        .state
+                        .pr_cancel_auto_complete
+                        .as_ref()
+                        .is_some_and(|pending| pending.request == 41),
+                    "{label} {size:?}: busy control does not start a second request"
+                );
+
+                runtime.update(|s, _| {
+                    let mut pr = s.selected_pr_ref().expect("selected PR").clone();
+                    let key = pr.key();
+                    pr.auto_complete = None;
+                    assert!(s.apply(Msg::AutoCompleteCancelDone {
+                        key,
+                        request: 41,
+                        result: Ok(pr),
+                    }));
+                });
+                settle(&mut runtime);
+                assert!(
+                    runtime.state.pr_cancel_auto_complete.is_none(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime
+                        .state
+                        .selected_pr_ref()
+                        .is_some_and(|pr| pr.auto_complete.is_none()),
+                    "{label} {size:?}: success clears cached auto-complete"
+                );
+                assert!(runtime.find("pr-cancel-auto-complete").is_none());
+                assert!(runtime.state.toast.as_ref().is_some_and(|toast| {
+                    !toast.error && toast.text == "Auto-complete cancelled"
+                }));
+                let header = keyed_rect(&runtime, "pr-shell-header");
+                assert!(header[2] > 0.0, "{label} {size:?}");
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+
+            // The inbox row's cancel action is direct too and disables while busy.
+            let mut inbox = render_sized(fixtures::pull_requests_inbox, size);
+            inbox.state.backend = None;
+            inbox.update(|s, _| edit_pr(s, 31931, |pr| pr.auto_complete = Some(auto.clone())));
+            settle(&mut inbox);
+            let cancel_key = "pr-row-cancel-auto-complete-31931";
+            assert!(inbox.find(cancel_key).is_some(), "{size:?}");
+            click(&mut inbox, cancel_key);
+            assert!(inbox.state.pr_action.is_none(), "{size:?}");
+            assert!(inbox.find("pr-action-modal").is_none(), "{size:?}");
+            assert!(
+                inbox.state.toast.as_ref().is_some_and(
+                    |toast| toast.error && toast.text.contains("No Azure DevOps provider")
+                ),
+                "{size:?}"
+            );
+            inbox.update(|s, _| {
+                let key = s
+                    .all_open_prs()
+                    .into_iter()
+                    .find(|pr| pr.id == 31931)
+                    .expect("fixture row")
+                    .key();
+                s.toast = None;
+                s.pr_cancel_auto_complete =
+                    Some(state::CancelAutoCompleteState { key, request: 42 });
+            });
+            settle(&mut inbox);
+            assert!(inbox.find(cancel_key).is_some(), "{size:?}");
+            assert!(disabled(&inbox, cancel_key), "{size:?}");
+            assert!(inbox.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn reapprove_matches_azure_states_on_header_row_menu_and_reviewers() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (scene, label) in [
+                (fixtures::pr_reapprove as fn(&mut State), "dark"),
+                (fixtures::pr_reapprove_light, "light"),
+            ] {
+                let mut runtime = render_sized(scene, size);
+                runtime.state.backend = None;
+                assert!(
+                    runtime.find("pr-approve").is_some(),
+                    "{label} {size:?}: an existing approval that needs refreshing shows the approve slot"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Reapprove", "pr-approve"),
+                    "{label} {size:?}: the primary vote action says Reapprove"
+                );
+                assert!(
+                    !text_in_keyed_row(&runtime, "Approve", "pr-approve"),
+                    "{label} {size:?}: the stale Approve label is replaced"
+                );
+                assert!(runtime.find("pr-reject").is_some(), "{label} {size:?}");
+                assert!(
+                    text_in_keyed_row(&runtime, "Reapprove", "pr-vote-state"),
+                    "{label} {size:?}: the header vote badge shows reapproval is needed"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Reapprove", "pr-reviewer-vote-0"),
+                    "{label} {size:?}: the reviewer row shows Reapprove for the flagged approval"
+                );
+                let header = keyed_rect(&runtime, "pr-shell-header");
+                let approve = keyed_rect(&runtime, "pr-approve");
+                assert!(
+                    approve[0] + approve[2] <= header[0] + header[2] + 0.5
+                        && approve[1] + approve[3] <= header[1] + header[3] + 0.5,
+                    "{label} {size:?}: Reapprove stays inside the header"
+                );
+
+                click(&mut runtime, "pr-action-menu");
+                assert!(
+                    runtime.find("pr-vote-reapprove").is_some(),
+                    "{label} {size:?}: the vote menu offers Reapprove"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Reapprove", "pr-action-menu-state"),
+                    "{label} {size:?}"
+                );
+                assert!(runtime.find("pr-vote-approve-suggestions").is_some());
+                click(&mut runtime, "pr-vote-reapprove");
+                assert!(runtime.state.pr_action_menu.is_none());
+                assert!(
+                    runtime.state.toast.as_ref().is_some_and(|toast| {
+                        toast.error && toast.text.contains("No Azure DevOps provider")
+                    }),
+                    "{label} {size:?}: reapprove is not blocked by the duplicate-vote guard"
+                );
+                assert!(
+                    !runtime
+                        .state
+                        .toast
+                        .as_ref()
+                        .is_some_and(|toast| toast.text.contains("already set"))
+                );
+                assert!(runtime.state.pr_vote_busy.is_none());
+
+                // A successful reapprove clears the local flag and returns to Approved.
+                runtime.update(|s, _| {
+                    let key = s.selected_pr_ref().expect("selected PR").key();
+                    s.toast = None;
+                    s.pr_vote_busy = Some(key.clone());
+                    assert!(s.apply(Msg::Voted {
+                        key,
+                        vote: 10,
+                        reapprove: true,
+                        result: Ok(()),
+                    }));
+                });
+                settle(&mut runtime);
+                assert!(
+                    runtime.find("pr-approve").is_none(),
+                    "{label} {size:?}: a fresh approval hides the Approve slot"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Approved", "pr-vote-state"),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "Approved", "pr-reviewer-vote-0"),
+                    "{label} {size:?}: the reviewer row returns to Approved"
+                );
+                assert!(!has_text(&runtime, "Reapprove"), "{label} {size:?}");
+                click(&mut runtime, "pr-action-menu");
+                assert!(
+                    runtime.find("pr-vote-reapprove").is_none(),
+                    "{label} {size:?}: the vote menu drops Reapprove after success"
+                );
+                assert!(text_in_keyed_row(
+                    &runtime,
+                    "Approved",
+                    "pr-action-menu-state"
+                ));
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+
+            // The inbox row replaces Approve with Reapprove for the flagged reviewer.
+            let mut inbox = render_sized(fixtures::pull_requests_inbox, size);
+            inbox.state.backend = None;
+            inbox.update(|s, _| {
+                edit_pr(s, 31915, |pr| {
+                    for reviewer in &mut pr.reviewers {
+                        if reviewer
+                            .unique_name
+                            .eq_ignore_ascii_case("alex@contoso.com")
+                        {
+                            reviewer.vote = 10;
+                            reviewer.is_reapprove = true;
+                        }
+                    }
+                });
+            });
+            settle(&mut inbox);
+            let approve_key = "pr-row-approve-31915";
+            assert!(inbox.find(approve_key).is_some(), "{size:?}");
+            if size.0 >= 1180.0 {
+                assert!(
+                    text_in_keyed_row(&inbox, "Reapprove", approve_key),
+                    "{size:?}: wide row label says Reapprove"
+                );
+            } else {
+                assert!(
+                    element_label(&inbox, approve_key)
+                        .is_some_and(|label| label.contains("Reapprove")),
+                    "{size:?}: compact row help says Reapprove"
+                );
+            }
+            let row_key = pr_row_key(&inbox.state, "Platform", 31915);
+            hover(&mut inbox, &row_key);
+            click(&mut inbox, approve_key);
+            assert!(
+                inbox.state.toast.as_ref().is_some_and(
+                    |toast| toast.error && toast.text.contains("No Azure DevOps provider")
+                ),
+                "{size:?}: row Reapprove sends instead of refusing as a duplicate"
+            );
+            assert!(inbox.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn change_target_branch_menu_dialog_picker_and_state_updates() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (scene, label) in [
+                (fixtures::pr_change_target as fn(&mut State), "dark"),
+                (fixtures::pr_change_target_light, "light"),
+            ] {
+                let mut runtime = render_sized(scene, size);
+                runtime.state.backend = None;
+                assert!(
+                    runtime.find("pr-action-modal").is_some(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.find("pr-change-target-dialog").is_some(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.find("pr-change-target-current").is_some(),
+                    "{label} {size:?}"
+                );
+                assert_eq!(
+                    element_text(&runtime, "pr-change-target-current").as_deref(),
+                    Some("Current target: main"),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.find("pr-change-target-value-trigger").is_some(),
+                    "{label} {size:?}: cached branches render as a searchable picker"
+                );
+                assert!(
+                    runtime.find("pr-change-target-manual").is_none(),
+                    "{label} {size:?}: no free-text fallback while cached branches exist"
+                );
+                let action = runtime.state.pr_action.as_ref().expect("change target");
+                assert!(matches!(
+                    &action.kind,
+                    state::PrActionKind::ChangeTarget { branch, .. } if branch.text == "main"
+                ));
+                assert!(runtime.state.shared.drain().is_empty());
+
+                click(&mut runtime, "pr-change-target-value-trigger");
+                assert!(has_text(&runtime, "default branch · protected"));
+                assert!(
+                    runtime
+                        .elements()
+                        .iter()
+                        .any(|element| element.text.as_deref() == Some("protected")),
+                    "{label} {size:?}: branch details keep default/protected badges"
+                );
+                type_text(&mut runtime, "release");
+                assert!(
+                    runtime
+                        .find("pr-change-target-option-release/7.2")
+                        .is_some(),
+                    "{label} {size:?}: typing filters cached branches"
+                );
+                assert!(
+                    runtime.find("pr-change-target-option-main").is_none(),
+                    "{label} {size:?}"
+                );
+                press(&mut runtime, plain_key(rune::Key::Down));
+                press(&mut runtime, plain_key(rune::Key::Enter));
+                let action = runtime.state.pr_action.as_ref().expect("change target");
+                assert!(
+                    matches!(
+                        &action.kind,
+                        state::PrActionKind::ChangeTarget { branch, .. }
+                            if branch.text == "release/7.2"
+                    ),
+                    "{label} {size:?}: choosing an option updates the branch"
+                );
+
+                // Missing provider keeps the dialog open with a clear inline error.
+                click(&mut runtime, "pr-action-confirm");
+                settle(&mut runtime);
+                assert!(
+                    runtime.find("pr-action-modal").is_some(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.find("pr-action-error").is_some(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.state.pr_action.as_ref().is_some_and(|action| action
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("No Azure DevOps provider"))),
+                    "{label} {size:?}"
+                );
+                assert_eq!(
+                    runtime.state.selected_pr_ref().map(|pr| pr.target.as_str()),
+                    Some("main"),
+                    "{label} {size:?}"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+
+                let key = runtime.state.selected_pr_ref().expect("selected PR").key();
+                runtime.update(|s, _| {
+                    if let Some(action) = s.pr_action.as_mut() {
+                        action.busy = true;
+                        action.request = 50;
+                        action.error = None;
+                    }
+                });
+                settle(&mut runtime);
+                assert!(disabled(&runtime, "pr-action-confirm"), "{label} {size:?}");
+                assert!(disabled(&runtime, "pr-action-cancel"), "{label} {size:?}");
+                assert!(has_text(&runtime, "Saving…"), "{label} {size:?}");
+
+                let mut stale = runtime.state.selected_pr_ref().expect("PR").clone();
+                stale.target = "stale".into();
+                runtime.update(|s, _| {
+                    assert!(s.apply(Msg::PrActionDone {
+                        key: key.clone(),
+                        request: 49,
+                        outcome: state::PrActionOutcome::TargetChanged,
+                        result: Ok(stale),
+                    }));
+                });
+                runtime.frame(1.0 / 60.0);
+                assert!(runtime.state.pr_action.is_some(), "{label} {size:?}");
+                assert_eq!(
+                    runtime.state.selected_pr_ref().map(|pr| pr.target.as_str()),
+                    Some("main"),
+                    "{label} {size:?}: stale replies do not apply"
+                );
+                assert!(
+                    runtime
+                        .state
+                        .pr_action
+                        .as_ref()
+                        .is_some_and(|action| action.busy && action.request == 50)
+                );
+
+                runtime.update(|s, _| {
+                    assert!(s.apply(Msg::PrActionDone {
+                        key: key.clone(),
+                        request: 50,
+                        outcome: state::PrActionOutcome::TargetChanged,
+                        result: Err("Azure DevOps rejected the target branch.".into()),
+                    }));
+                });
+                settle(&mut runtime);
+                assert!(
+                    runtime.find("pr-action-modal").is_some(),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime.find("pr-action-error").is_some(),
+                    "{label} {size:?}"
+                );
+                assert_eq!(
+                    runtime.state.selected_pr_ref().map(|pr| pr.target.as_str()),
+                    Some("main"),
+                    "{label} {size:?}"
+                );
+
+                runtime.update(|s, _| {
+                    let mut pr = s.selected_pr_ref().expect("selected PR").clone();
+                    pr.target = "release/7.2".into();
+                    if let Some(action) = s.pr_action.as_mut() {
+                        action.busy = true;
+                        action.request = 51;
+                        action.error = None;
+                    }
+                    assert!(s.apply(Msg::PrActionDone {
+                        key: pr.key(),
+                        request: 51,
+                        outcome: state::PrActionOutcome::TargetChanged,
+                        result: Ok(pr),
+                    }));
+                });
+                settle(&mut runtime);
+                assert!(
+                    runtime.find("pr-action-modal").is_none(),
+                    "{label} {size:?}"
+                );
+                assert_eq!(
+                    runtime.state.selected_pr_ref().map(|pr| pr.target.as_str()),
+                    Some("release/7.2"),
+                    "{label} {size:?}: success stores the server target"
+                );
+                assert_eq!(
+                    element_text(&runtime, "pr-shell-branches").as_deref(),
+                    Some("feat/PROJ-41851-catalog-pagination → release/7.2"),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    runtime
+                        .state
+                        .toast
+                        .as_ref()
+                        .is_some_and(|toast| !toast.error && toast.text == "Target branch changed"),
+                    "{label} {size:?}"
+                );
+                assert!(runtime.state.shared.drain().is_empty(), "{label} {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn change_target_branch_loading_and_manual_fallback_are_explicit() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_actions_menu, size);
+            runtime.state.backend = None;
+            click(&mut runtime, "pr-menu-change-target");
+            // The fixture menu is modal; clicking the item opens the dialog and closes the menu.
+            if runtime.find("pr-change-target-dialog").is_none() {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                runtime.find("pr-change-target-dialog").is_some(),
+                "{size:?}"
+            );
+            let pr = runtime
+                .state
+                .selected_pr_ref()
+                .expect("selected PR")
+                .clone();
+            let branch_key = state::branch_key(&pr.org_url, &pr.project, &pr.repo);
+
+            runtime.update(|s, _| {
+                s.repo_branches.insert(
+                    branch_key.clone(),
+                    state::BranchState {
+                        loading: true,
+                        ..state::BranchState::default()
+                    },
+                );
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime.find("pr-change-target-loading").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-change-target-value-trigger").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-change-target-manual").is_none(),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-change-target-status").as_deref(),
+                Some("Loading cached branches…"),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+
+            // Branch names arriving from the existing poll path switch to the picker.
+            runtime.update(|s, _| {
+                assert!(s.apply(Msg::RepoBranches {
+                    key: branch_key.clone(),
+                    result: Ok(state::BranchLoad {
+                        branches: vec!["main".into(), "release/7.2".into()],
+                        protected: vec!["release/7.2".into()],
+                        protection_loaded: true,
+                    }),
+                }));
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime.find("pr-change-target-loading").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-change-target-value-trigger").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-change-target-manual").is_none(),
+                "{size:?}"
+            );
+
+            // An unavailable cache is the only free-text fallback.
+            runtime.update(|s, _| {
+                s.repo_branches.insert(
+                    branch_key.clone(),
+                    state::BranchState {
+                        error: Some("network down".into()),
+                        ..state::BranchState::default()
+                    },
+                );
+                s.set_change_target_branch("");
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime.find("pr-change-target-manual").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-change-target-fallback").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-change-target-value-trigger").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                element_text(&runtime, "pr-change-target-status")
+                    .is_some_and(|text| text.contains("unavailable (network down)")),
+                "{size:?}"
+            );
+            click(&mut runtime, "pr-change-target-manual");
+            type_text(&mut runtime, "release/7.2");
+            let action = runtime.state.pr_action.as_ref().expect("change target");
+            assert!(
+                matches!(
+                    &action.kind,
+                    state::PrActionKind::ChangeTarget { branch, .. }
+                        if branch.text == "release/7.2"
+                ),
+                "{size:?}: typed fallback branch is kept"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn change_target_branch_menu_visibility_follows_pr_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_actions_menu, size);
+            runtime.state.backend = None;
+            assert!(runtime.find("pr-menu-change-target").is_some(), "{size:?}");
+
+            runtime.update(|s, _| {
+                edit_pr(s, 31915, |pr| pr.draft = true);
+                if let Some(pr) = s.selected_pr_ref().cloned() {
+                    s.pr_action_menu = Some(pr);
+                }
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime.find("pr-menu-change-target").is_some(),
+                "{size:?}: drafts are active and can be retargeted"
+            );
+
+            runtime.update(|s, _| {
+                edit_pr(s, 31915, |pr| {
+                    pr.draft = false;
+                    pr.status = "completed".into();
+                });
+                if let Some(pr) = s.selected_pr_ref().cloned() {
+                    s.pr_action_menu = Some(pr);
+                }
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime.find("pr-menu-change-target").is_none(),
+                "{size:?}: completed PRs are immutable"
+            );
+
+            runtime.update(|s, _| {
+                edit_pr(s, 31915, |pr| pr.status = "abandoned".into());
+                if let Some(pr) = s.selected_pr_ref().cloned() {
+                    s.pr_action_menu = Some(pr);
+                }
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime.find("pr-menu-change-target").is_none(),
+                "{size:?}: abandoned PRs cannot change target"
+            );
+            assert!(runtime.find("pr-menu-reactivate").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
     }
 
     #[test]

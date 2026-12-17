@@ -1912,7 +1912,6 @@ pub enum PrActionKind {
         strategy: MergeStrategy,
         delete_source_branch: bool,
     },
-    CancelAutoComplete,
     SetDraft {
         draft: bool,
     },
@@ -1920,6 +1919,18 @@ pub enum PrActionKind {
         title: Box<TextEdit>,
         description: Box<TextEdit>,
     },
+    ChangeTarget {
+        branch: Box<TextEdit>,
+        picker: Box<ComboboxState>,
+    },
+}
+
+/// A direct cancel-auto-complete request in flight. Unlike the management modal actions there is
+/// no confirmation dialog, so the state carries its own request id for stale-reply protection.
+#[derive(Clone, Debug)]
+pub struct CancelAutoCompleteState {
+    pub key: String,
+    pub request: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1943,10 +1954,10 @@ pub enum PrActionOutcome {
     Abandoned,
     Reactivated,
     AutoCompleteSet,
-    AutoCompleteCancelled,
     DraftSet,
     Published,
     Edited,
+    TargetChanged,
 }
 
 impl PrActionOutcome {
@@ -1955,10 +1966,10 @@ impl PrActionOutcome {
             PrActionOutcome::Abandoned => "Pull request abandoned",
             PrActionOutcome::Reactivated => "Pull request reactivated",
             PrActionOutcome::AutoCompleteSet => "Auto-complete set",
-            PrActionOutcome::AutoCompleteCancelled => "Auto-complete cancelled",
             PrActionOutcome::DraftSet => "Pull request converted to draft",
             PrActionOutcome::Published => "Pull request published as ready",
             PrActionOutcome::Edited => "Pull request title and description updated",
+            PrActionOutcome::TargetChanged => "Target branch changed",
         }
     }
 }
@@ -2064,6 +2075,27 @@ fn validate_pr_create(
     }
     if description.chars().count() > 100_000 {
         return Err("The pull-request description is limited to 100,000 characters.".into());
+    }
+    Ok(())
+}
+
+/// Validate a target-branch change before a request is allowed to leave the process. The REST
+/// body repeats the non-empty and length checks so a malformed form can never become a write.
+fn validate_pr_target_change(pr: &PullRequest, target: &str) -> Result<(), String> {
+    let target = strip_ref(target.trim()).trim().to_string();
+    if target.is_empty() {
+        return Err("Choose a target branch.".into());
+    }
+    if target.chars().count() > 1_024 {
+        return Err("A branch name is limited to 1,024 characters.".into());
+    }
+    let current = strip_ref(pr.target.trim()).trim().to_string();
+    if target.eq_ignore_ascii_case(&current) {
+        return Err("The target branch is already set to this branch.".into());
+    }
+    let source = strip_ref(pr.source.trim()).trim().to_string();
+    if target.eq_ignore_ascii_case(&source) {
+        return Err("The target branch must be different from the source branch.".into());
     }
     Ok(())
 }
@@ -2242,13 +2274,15 @@ enum PrActionRequest {
         strategy: MergeStrategy,
         delete_source_branch: bool,
     },
-    CancelAutoComplete,
     SetDraft {
         draft: bool,
     },
     Edit {
         title: String,
         description: String,
+    },
+    ChangeTarget {
+        target: String,
     },
 }
 
@@ -4549,6 +4583,12 @@ pub enum Msg {
         outcome: PrActionOutcome,
         result: Result<PullRequest, String>,
     },
+    /// Answer to a direct Cancel auto-complete request (no confirmation dialog).
+    AutoCompleteCancelDone {
+        key: String,
+        request: u64,
+        result: Result<PullRequest, String>,
+    },
     PrCreated {
         request: u64,
         result: Result<PullRequest, String>,
@@ -4644,6 +4684,7 @@ pub enum Msg {
     Voted {
         key: String,
         vote: i32,
+        reapprove: bool,
         result: Result<(), String>,
     },
     JiraToken(Result<Option<String>, String>),
@@ -5219,6 +5260,8 @@ pub struct State {
     pr_threads_seq: u64,
     /// A vote is a network write; one PR may have at most one in flight.
     pub pr_vote_busy: Option<String>,
+    /// A direct Cancel auto-complete request in flight (no confirmation modal).
+    pub pr_cancel_auto_complete: Option<CancelAutoCompleteState>,
     /// Failed policy evaluations with a requeue request in flight, keyed by evaluation id.
     pub policy_rerun_busy: HashSet<String>,
     /// The last requeue failure per evaluation, so only the failing row shows it.
@@ -5976,6 +6019,7 @@ impl State {
             pr_threads_in_flight: HashMap::new(),
             pr_threads_seq: 0,
             pr_vote_busy: None,
+            pr_cancel_auto_complete: None,
             policy_rerun_busy: HashSet::new(),
             policy_rerun_errors: HashMap::new(),
             policy_rerun_refresh_pending: false,
@@ -16097,24 +16141,47 @@ impl State {
         let _ = self.db.set_pref(&key, &payload);
     }
 
-    /// The signed-in user's current vote on this PR, when their reviewer row is known.
-    pub fn current_user_vote(&self, pr: &PullRequest) -> Option<i32> {
+    /// The signed-in user's reviewer row on this PR, when it is known.
+    pub fn current_user_reviewer<'a>(
+        &self,
+        pr: &'a PullRequest,
+    ) -> Option<&'a crate::model::Reviewer> {
         let me = self.env.user.as_ref()?;
-        pr.reviewers.iter().find_map(|reviewer| {
+        pr.reviewers.iter().find(|reviewer| {
             let same_unique = !me.unique_name.is_empty()
                 && reviewer.unique_name.eq_ignore_ascii_case(&me.unique_name);
             let same_name =
                 !me.display_name.is_empty() && reviewer.name.eq_ignore_ascii_case(&me.display_name);
-            (same_unique || same_name).then_some(reviewer.vote)
+            same_unique || same_name
         })
+    }
+
+    /// The signed-in user's current vote on this PR, when their reviewer row is known.
+    pub fn current_user_vote(&self, pr: &PullRequest) -> Option<i32> {
+        self.current_user_reviewer(pr).map(|reviewer| reviewer.vote)
+    }
+
+    /// Whether Azure DevOps marks the signed-in user's approval as needing reapproval after
+    /// newer changes (the reviewer's `isReapprove` flag on an approval vote).
+    pub fn current_user_reapprove(&self, pr: &PullRequest) -> bool {
+        self.current_user_reviewer(pr)
+            .is_some_and(crate::model::Reviewer::requires_reapproval)
     }
 
     pub fn vote_busy(&self, pr: &PullRequest) -> bool {
         self.pr_vote_busy.as_deref() == Some(pr.key().as_str())
     }
 
+    /// Whether a direct Cancel auto-complete request is in flight for this PR.
+    pub fn cancel_auto_complete_busy(&self, pr: &PullRequest) -> bool {
+        self.pr_cancel_auto_complete
+            .as_ref()
+            .is_some_and(|state| state.key == pr.key())
+    }
+
     /// Cast one of Azure DevOps' explicit review votes (+10, +5, -5, -10 or a 0 reset). The
-    /// request runs on a worker thread and concurrent votes are refused.
+    /// request runs on a worker thread and concurrent votes are refused. A fresh approval marked
+    /// `isReapprove` is sent even though the vote value itself did not change.
     pub fn vote_pr(&mut self, pr: &PullRequest, vote: i32) {
         if !matches!(vote, 10 | 5 | -5 | -10 | 0) {
             self.toast("That is not an Azure DevOps pull-request vote.", true);
@@ -16128,7 +16195,8 @@ impl State {
             self.toast("A vote is already being sent.", true);
             return;
         }
-        if self.current_user_vote(pr) == Some(vote) {
+        let reapprove = self.current_user_reapprove(pr) && matches!(vote, 10 | 5);
+        if self.current_user_vote(pr) == Some(vote) && !reapprove {
             self.toast("That vote is already set on this pull request.", false);
             return;
         }
@@ -16147,13 +16215,61 @@ impl State {
             .name("devbridge-pr-vote".into())
             .spawn(move || {
                 let result = backend
-                    .vote_pull_request(&pr.org_url, &pr.project, &pr.repo, pr.id, vote)
+                    .vote_pull_request(&pr.org_url, &pr.project, &pr.repo, pr.id, vote, reapprove)
                     .map_err(|err| err.message());
-                shared.post(Msg::Voted { key, vote, result });
+                shared.post(Msg::Voted {
+                    key,
+                    vote,
+                    reapprove,
+                    result,
+                });
             });
         if spawned.is_err() {
             self.pr_vote_busy = None;
             self.toast("Could not start the vote worker.", true);
+        }
+    }
+
+    /// Cancel the pending auto-complete directly from the header or row action, without a
+    /// confirmation dialog. Guards double clicks and reports success/failure with a toast.
+    pub fn cancel_auto_complete(&mut self, pr: &PullRequest) {
+        if !pr.is_active() {
+            self.toast("Only active pull requests can be changed.", true);
+            return;
+        }
+        if self.pr_cancel_auto_complete.is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.toast("No Azure DevOps provider is available.", true);
+            return;
+        };
+        self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
+        self.pr_action_seq = self.pr_action_seq.wrapping_add(1).max(1);
+        let request = self.pr_action_seq;
+        let key = pr.key();
+        self.pr_cancel_auto_complete = Some(CancelAutoCompleteState {
+            key: key.clone(),
+            request,
+        });
+        let pr = pr.clone();
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-cancel-auto-complete".into())
+            .spawn(move || {
+                let result = backend
+                    .cancel_auto_complete(&pr)
+                    .map_err(|err| err.message());
+                shared.post(Msg::AutoCompleteCancelDone {
+                    key,
+                    request,
+                    result,
+                });
+            });
+        if spawned.is_err() {
+            self.pr_cancel_auto_complete = None;
+            self.toast("Could not start the pull-request action worker.", true);
         }
     }
 
@@ -16386,6 +16502,43 @@ impl State {
                     .iter()
                     .any(|policy| policy.blocking && !policy.passed())
             })
+    }
+
+    /// Open the explicit Change target branch dialog prefilled with the PR's current target.
+    /// Cached branches start loading through the existing read-only path; nothing is written
+    /// until the user confirms.
+    pub fn open_pr_change_target(&mut self, pr: &PullRequest) {
+        if !pr.is_active() {
+            self.toast("Only active pull requests can be changed.", true);
+            return;
+        }
+        self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
+        self.open_pr_action(
+            pr,
+            PrActionKind::ChangeTarget {
+                branch: Box::new(TextEdit::new(pr.target.clone())),
+                picker: Box::default(),
+            },
+        );
+    }
+
+    /// Set the target branch from the cached-branch combobox in the Change target branch dialog.
+    pub fn set_change_target_branch(&mut self, branch: &str) {
+        let Some(action) = self.pr_action.as_mut() else {
+            return;
+        };
+        if action.busy {
+            return;
+        }
+        if let PrActionKind::ChangeTarget {
+            branch: value,
+            picker,
+        } = &mut action.kind
+        {
+            **value = TextEdit::new(branch);
+            picker.close();
+            action.error = None;
+        }
     }
 
     /// Open auto-complete with the current settings (or smart defaults): unprotected source
@@ -16810,6 +16963,10 @@ impl State {
             self.toast("Publish the draft before setting auto-complete.", true);
             return;
         }
+        if matches!(kind, PrActionKind::ChangeTarget { .. }) && !pr.is_active() {
+            self.toast("Only active pull requests can be changed.", true);
+            return;
+        }
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = Some(PrActionState {
@@ -16925,10 +17082,6 @@ impl State {
                     PrActionOutcome::AutoCompleteSet,
                 )
             }
-            PrActionKind::CancelAutoComplete => (
-                PrActionRequest::CancelAutoComplete,
-                PrActionOutcome::AutoCompleteCancelled,
-            ),
             PrActionKind::SetDraft { draft } => (
                 PrActionRequest::SetDraft { draft: *draft },
                 if *draft {
@@ -16951,6 +17104,19 @@ impl State {
                         description: description.text.clone(),
                     },
                     PrActionOutcome::Edited,
+                )
+            }
+            PrActionKind::ChangeTarget { branch, .. } => {
+                let target = branch.text.trim().to_string();
+                if let Err(reason) = validate_pr_target_change(&pr, &target) {
+                    if let Some(action) = self.pr_action.as_mut() {
+                        action.error = Some(reason);
+                    }
+                    return;
+                }
+                (
+                    PrActionRequest::ChangeTarget { target },
+                    PrActionOutcome::TargetChanged,
                 )
             }
         };
@@ -16981,12 +17147,14 @@ impl State {
                         strategy,
                         delete_source_branch,
                     } => backend.set_auto_complete(&pr, strategy, delete_source_branch),
-                    PrActionRequest::CancelAutoComplete => backend.cancel_auto_complete(&pr),
                     PrActionRequest::SetDraft { draft } => {
                         backend.set_pull_request_draft(&pr, draft)
                     }
                     PrActionRequest::Edit { title, description } => {
                         backend.edit_pull_request(&pr, &title, &description)
+                    }
+                    PrActionRequest::ChangeTarget { target } => {
+                        backend.change_pull_request_target(&pr, &target)
                     }
                 }
                 .map_err(|err| err.message());
@@ -17176,6 +17344,7 @@ impl State {
             unique_name: remove.unique_name.clone(),
             vote: 0,
             required: false,
+            is_reapprove: false,
         };
         let Some(backend) = self.backend.clone() else {
             form.action_error = Some("No Azure DevOps provider is available.".into());
@@ -17456,6 +17625,7 @@ impl State {
                     })
                 {
                     reviewer.vote = vote;
+                    reviewer.is_reapprove = false;
                 } else if let Some(me) = &me {
                     pr.reviewers.push(crate::model::Reviewer {
                         id: String::new(),
@@ -17463,6 +17633,7 @@ impl State {
                         unique_name: me.unique_name.clone(),
                         vote,
                         required: false,
+                        is_reapprove: false,
                     });
                 }
                 pr.reviewers
@@ -17481,6 +17652,7 @@ impl State {
                 same_unique || same_name
             }) {
                 reviewer.vote = vote;
+                reviewer.is_reapprove = false;
             } else {
                 view.pr.reviewers.push(crate::model::Reviewer {
                     id: String::new(),
@@ -17488,6 +17660,7 @@ impl State {
                     unique_name: me.unique_name.clone(),
                     vote,
                     required: false,
+                    is_reapprove: false,
                 });
             }
         }
@@ -23987,14 +24160,31 @@ impl State {
                                     delete_source_branch: *delete_source_branch,
                                 });
                             }
-                            (_, PrActionOutcome::AutoCompleteCancelled) => {
-                                pr.auto_complete = None;
-                            }
                             _ => {}
                         }
+                        let pr_key = pr.key();
                         self.store_updated_pr(pr.clone());
                         self.toast(outcome.toast(), false);
                         self.refresh_project(&pr.org_url, &pr.project);
+                        if outcome == PrActionOutcome::TargetChanged {
+                            // The diff base and policies depend on the target branch; drop the
+                            // prefetched diff and quietly reload them for the selected PR.
+                            self.diff_prefetch_cache.remove(&pr_key);
+                            if self
+                                .diff_view
+                                .as_ref()
+                                .is_some_and(|view| view.key == pr_key)
+                            {
+                                self.diff_view = None;
+                                if self.pr_tab == PrTab::Diff {
+                                    self.pr_tab = PrTab::Overview;
+                                }
+                            }
+                            if self.selected_pr.as_deref() == Some(pr_key.as_str()) {
+                                self.load_policies(&pr, true);
+                                self.prefetch_diff(&pr);
+                            }
+                        }
                         let followup = if matches!(kind, PrActionKind::AutoComplete { .. })
                             && outcome == PrActionOutcome::AutoCompleteSet
                         {
@@ -24013,6 +24203,34 @@ impl State {
                             action.pending_jira_followup = None;
                         }
                     }
+                }
+                true
+            }
+            Msg::AutoCompleteCancelDone {
+                key,
+                request,
+                result,
+            } => {
+                let Some(pending) = self
+                    .pr_cancel_auto_complete
+                    .as_ref()
+                    .filter(|pending| pending.key == key && pending.request == request)
+                else {
+                    return true;
+                };
+                let _ = pending;
+                self.pr_cancel_auto_complete = None;
+                match result {
+                    Ok(mut pr) => {
+                        pr.auto_complete = None;
+                        let (org_url, project) = (pr.org_url.clone(), pr.project.clone());
+                        self.store_updated_pr(pr);
+                        self.toast("Auto-complete cancelled", false);
+                        if !org_url.is_empty() {
+                            self.refresh_project(&org_url, &project);
+                        }
+                    }
+                    Err(error) => self.toast(error, true),
                 }
                 true
             }
@@ -24071,6 +24289,7 @@ impl State {
                                         unique_name: identity.unique_name,
                                         vote: 0,
                                         required: false,
+                                        is_reapprove: false,
                                     });
                                 }
                                 "Reviewer added"
@@ -24575,7 +24794,12 @@ impl State {
                 }
                 true
             }
-            Msg::Voted { key, vote, result } => {
+            Msg::Voted {
+                key,
+                vote,
+                reapprove,
+                result,
+            } => {
                 if self.pr_vote_busy.as_deref() == Some(key.as_str()) {
                     self.pr_vote_busy = None;
                 }
@@ -24586,12 +24810,14 @@ impl State {
                     Ok(()) => {
                         self.record_my_vote(&key, vote);
                         self.toast(
-                            match vote {
-                                10 => "Pull request approved",
-                                5 => "Approval with suggestions recorded",
-                                -5 => "Waiting for author recorded",
-                                -10 => "Pull request rejected",
-                                0 => "Pull request vote reset",
+                            match (vote, reapprove) {
+                                (10, true) => "Pull request reapproved",
+                                (5, true) => "Reapproval with suggestions recorded",
+                                (10, false) => "Pull request approved",
+                                (5, false) => "Approval with suggestions recorded",
+                                (-5, _) => "Waiting for author recorded",
+                                (-10, _) => "Pull request rejected",
+                                (0, _) => "Pull request vote reset",
                                 _ => "Pull request vote recorded",
                             },
                             false,
@@ -27616,6 +27842,7 @@ mod tests {
                 unique_name: "alex@contoso.com".into(),
                 vote: 10,
                 required: true,
+                is_reapprove: false,
             }],
             ..pr.clone()
         };
@@ -33819,12 +34046,15 @@ parameters:
                 strategy: MergeStrategy::NoFastForward,
                 delete_source_branch: false,
             },
-            PrActionKind::CancelAutoComplete,
             PrActionKind::SetDraft { draft: true },
             PrActionKind::SetDraft { draft: false },
             PrActionKind::Edit {
                 title: Box::new(TextEdit::new("Updated title")),
                 description: Box::new(TextEdit::new("Updated description")),
+            },
+            PrActionKind::ChangeTarget {
+                branch: Box::new(TextEdit::new("release/7.2")),
+                picker: Box::default(),
             },
         ];
         for kind in kinds {
@@ -34120,21 +34350,35 @@ parameters:
         assert!(auto.delete_source_branch);
 
         let mut cancelled = pr.clone();
-        state.open_pr_action(&pr, PrActionKind::CancelAutoComplete);
-        if let Some(action) = state.pr_action.as_mut() {
-            action.request = 9;
-            action.busy = true;
-        }
-        assert!(state.apply(Msg::PrActionDone {
+        cancelled.auto_complete = None;
+        state.pr_cancel_auto_complete = Some(CancelAutoCompleteState {
             key: pr.key(),
-            request: 9,
-            outcome: PrActionOutcome::AutoCompleteCancelled,
+            request: 13,
+        });
+        assert!(state.cancel_auto_complete_busy(&pr));
+        // A stale reply is ignored and keeps the in-flight request.
+        assert!(state.apply(Msg::AutoCompleteCancelDone {
+            key: pr.key(),
+            request: 14,
+            result: Ok(pr.clone()),
+        }));
+        assert!(state.cancel_auto_complete_busy(&pr));
+        assert!(state.apply(Msg::AutoCompleteCancelDone {
+            key: pr.key(),
+            request: 13,
             result: Ok(cancelled.clone()),
         }));
+        assert!(!state.cancel_auto_complete_busy(&pr));
         assert!(
             state
                 .selected_pr_ref()
                 .is_some_and(|pr| pr.auto_complete.is_none())
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Auto-complete cancelled")
         );
 
         cancelled.draft = true;
@@ -34192,6 +34436,344 @@ parameters:
             state.selected_pr_ref().map(|pr| pr.description.as_str()),
             Some("Edited description")
         );
+    }
+
+    #[test]
+    fn cancel_auto_complete_is_direct_guarded_and_ignores_stale_replies() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = None;
+        let key = state.selected_pr.clone().expect("selected PR");
+        let auto = crate::model::PrAutoComplete {
+            set_by: "Alex Morgan".into(),
+            merge_strategy: "squash".into(),
+            delete_source_branch: true,
+        };
+        for snapshot in state.snapshots.values_mut() {
+            for row in snapshot.prs_open.iter_mut().filter(|row| row.key() == key) {
+                row.auto_complete = Some(auto.clone());
+            }
+        }
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|row| row.key() == key)
+            .cloned()
+            .expect("fixture PR");
+
+        // No provider: report clearly, never open a confirmation modal, never leave a busy flag.
+        state.toast = None;
+        state.cancel_auto_complete(&pr);
+        assert!(state.pr_action.is_none());
+        assert!(state.pr_cancel_auto_complete.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("No Azure DevOps provider"))
+        );
+
+        // An in-flight request guards a second click.
+        state.toast = None;
+        state.pr_cancel_auto_complete = Some(CancelAutoCompleteState {
+            key: key.clone(),
+            request: 21,
+        });
+        assert!(state.cancel_auto_complete_busy(&pr));
+        state.cancel_auto_complete(&pr);
+        assert!(
+            state
+                .pr_cancel_auto_complete
+                .as_ref()
+                .is_some_and(|pending| pending.request == 21),
+            "double clicks do not start a second request"
+        );
+        assert!(state.toast.is_none());
+        assert!(state.shared.drain().is_empty());
+
+        // A stale reply is ignored and leaves the newer request in flight.
+        assert!(state.apply(Msg::AutoCompleteCancelDone {
+            key: key.clone(),
+            request: 20,
+            result: Ok(pr.clone()),
+        }));
+        assert!(state.cancel_auto_complete_busy(&pr));
+        assert!(
+            state
+                .selected_pr_ref()
+                .is_some_and(|row| row.auto_complete.is_some())
+        );
+
+        // A matching success clears auto-complete, stores the response and toasts.
+        let mut cancelled = pr.clone();
+        cancelled.auto_complete = None;
+        assert!(state.apply(Msg::AutoCompleteCancelDone {
+            key: key.clone(),
+            request: 21,
+            result: Ok(cancelled.clone()),
+        }));
+        assert!(!state.cancel_auto_complete_busy(&pr));
+        assert!(state.pr_action.is_none());
+        assert!(
+            state
+                .selected_pr_ref()
+                .is_some_and(|row| row.auto_complete.is_none())
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| !toast.error && toast.text == "Auto-complete cancelled")
+        );
+
+        // A matching failure clears the busy flag, reports the error and keeps cached auto state.
+        for snapshot in state.snapshots.values_mut() {
+            for row in snapshot.prs_open.iter_mut().filter(|row| row.key() == key) {
+                row.auto_complete = Some(auto.clone());
+            }
+        }
+        state.pr_cancel_auto_complete = Some(CancelAutoCompleteState {
+            key: key.clone(),
+            request: 22,
+        });
+        assert!(state.apply(Msg::AutoCompleteCancelDone {
+            key,
+            request: 22,
+            result: Err("Azure DevOps rejected the cancellation.".into()),
+        }));
+        assert!(state.pr_cancel_auto_complete.is_none());
+        assert!(
+            state
+                .selected_pr_ref()
+                .is_some_and(|row| row.auto_complete.is_some())
+        );
+        assert!(state.toast.as_ref().is_some_and(
+            |toast| toast.error && toast.text == "Azure DevOps rejected the cancellation."
+        ));
+    }
+
+    #[test]
+    fn reapprove_vote_passes_the_duplicate_guard_and_clears_the_flag() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = None;
+        let key = state.selected_pr.clone().expect("selected PR");
+        for snapshot in state.snapshots.values_mut() {
+            for row in snapshot.prs_open.iter_mut().filter(|row| row.key() == key) {
+                for reviewer in &mut row.reviewers {
+                    if reviewer
+                        .unique_name
+                        .eq_ignore_ascii_case("alex@contoso.com")
+                    {
+                        reviewer.vote = 10;
+                        reviewer.is_reapprove = true;
+                    }
+                }
+            }
+        }
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|row| row.key() == key)
+            .cloned()
+            .expect("fixture PR");
+        assert_eq!(state.current_user_vote(&pr), Some(10));
+        assert!(state.current_user_reapprove(&pr));
+
+        // Same vote = 10 is accepted because reapproval is required; it reaches the provider
+        // guard instead of the "already set" duplicate guard.
+        state.toast = None;
+        state.vote_pr(&pr, 10);
+        assert!(state.pr_vote_busy.is_none());
+        let toast = state.toast.as_ref().expect("provider toast");
+        assert!(toast.error);
+        assert!(
+            toast.text.contains("No Azure DevOps provider"),
+            "{}",
+            toast.text
+        );
+        assert!(!toast.text.contains("already set"));
+
+        // Success locally clears is_reapprove and records the approval.
+        state.pr_vote_busy = Some(key.clone());
+        state.toast = None;
+        assert!(state.apply(Msg::Voted {
+            key: key.clone(),
+            vote: 10,
+            reapprove: true,
+            result: Ok(()),
+        }));
+        assert!(state.pr_vote_busy.is_none());
+        let updated = state
+            .selected_pr_ref()
+            .cloned()
+            .expect("selected PR cached");
+        assert_eq!(state.current_user_vote(&updated), Some(10));
+        assert!(!state.current_user_reapprove(&updated));
+        assert_eq!(
+            updated
+                .reviewers
+                .iter()
+                .find(|reviewer| reviewer
+                    .unique_name
+                    .eq_ignore_ascii_case("alex@contoso.com"))
+                .map(|reviewer| reviewer.is_reapprove),
+            Some(false)
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| !toast.error && toast.text == "Pull request reapproved")
+        );
+
+        // The flag only applies to approval votes; a non-approval vote is not "Reapprove".
+        let mut waiting = pr.clone();
+        for reviewer in &mut waiting.reviewers {
+            if reviewer
+                .unique_name
+                .eq_ignore_ascii_case("alex@contoso.com")
+            {
+                reviewer.vote = 0;
+                reviewer.is_reapprove = true;
+            }
+        }
+        assert!(!state.current_user_reapprove(&waiting));
+    }
+
+    #[test]
+    fn change_target_branch_validates_and_applies_matching_responses_only() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = None;
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|row| row.id == 31915)
+            .cloned()
+            .expect("fixture PR");
+        assert_eq!(pr.target, "main");
+
+        state.open_pr_change_target(&pr);
+        let action = state.pr_action.as_ref().expect("change target dialog");
+        assert_eq!(action.pr.key(), pr.key());
+        match &action.kind {
+            PrActionKind::ChangeTarget { branch, .. } => assert_eq!(branch.text, "main"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        state.shared.drain();
+
+        let expect_error = |state: &mut State, branch: &str, expected: &str| {
+            state.set_change_target_branch(branch);
+            state.submit_pr_action();
+            let action = state.pr_action.as_ref().expect("dialog stays open");
+            assert!(!action.busy, "{branch:?} must not start a request");
+            assert_eq!(action.error.as_deref(), Some(expected), "{branch:?}");
+            assert!(state.shared.drain().is_empty());
+        };
+        expect_error(&mut state, "  ", "Choose a target branch.");
+        expect_error(
+            &mut state,
+            "refs/heads/MAIN",
+            "The target branch is already set to this branch.",
+        );
+        expect_error(
+            &mut state,
+            &pr.source.to_ascii_uppercase(),
+            "The target branch must be different from the source branch.",
+        );
+        let long = "a".repeat(1_025);
+        expect_error(
+            &mut state,
+            &long,
+            "A branch name is limited to 1,024 characters.",
+        );
+
+        // A valid branch reaches the provider guard instead of a validation error.
+        state.set_change_target_branch("release/7.2");
+        state.submit_pr_action();
+        let action = state.pr_action.as_ref().expect("dialog stays open");
+        assert!(!action.busy);
+        assert!(
+            action
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "{:?}",
+            action.error
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Busy actions ignore a second submit and cannot be cancelled.
+        if let Some(action) = state.pr_action.as_mut() {
+            action.busy = true;
+            action.request = 30;
+            action.error = None;
+        }
+        state.submit_pr_action();
+        assert!(
+            state.pr_action.as_ref().is_some_and(|action| action.busy
+                && action.request == 30
+                && action.error.is_none())
+        );
+        state.cancel_pr_action();
+        assert!(state.pr_action.is_some());
+        assert!(state.shared.drain().is_empty());
+
+        // Stale replies are ignored; failures keep the dialog open and cached state unchanged.
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 29,
+            outcome: PrActionOutcome::TargetChanged,
+            result: Ok(pr.clone()),
+        }));
+        assert!(state.pr_action.is_some());
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 30,
+            outcome: PrActionOutcome::TargetChanged,
+            result: Err("Azure DevOps rejected the target branch.".into()),
+        }));
+        let action = state.pr_action.as_ref().expect("dialog stays open");
+        assert!(!action.busy);
+        assert_eq!(
+            action.error.as_deref(),
+            Some("Azure DevOps rejected the target branch.")
+        );
+        assert_eq!(
+            state.selected_pr_ref().map(|row| row.target.as_str()),
+            Some("main")
+        );
+
+        let mut retargeted = pr.clone();
+        retargeted.target = "release/7.2".into();
+        if let Some(action) = state.pr_action.as_mut() {
+            action.busy = true;
+            action.request = 31;
+            action.error = None;
+        }
+        assert!(state.apply(Msg::PrActionDone {
+            key: pr.key(),
+            request: 31,
+            outcome: PrActionOutcome::TargetChanged,
+            result: Ok(retargeted),
+        }));
+        assert!(state.pr_action.is_none());
+        let updated = state.selected_pr_ref().cloned().expect("selected PR");
+        assert_eq!(updated.target, "release/7.2");
+        assert_eq!(updated.source, pr.source);
+        assert_eq!(updated.title, pr.title);
+        assert_eq!(updated.reviewers.len(), pr.reviewers.len());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| !toast.error && toast.text == "Target branch changed")
+        );
+        state.shared.drain();
     }
 
     #[test]

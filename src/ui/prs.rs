@@ -158,7 +158,11 @@ pub(crate) fn approve_focused_pr(s: &mut State, focused: Option<&str>) -> bool {
     let Some(pr) = focused_pr(s, focused) else {
         return false;
     };
-    if !pr.is_active() || pr.draft || s.current_user_vote(&pr).is_some_and(|vote| vote >= 5) {
+    if !pr.is_active()
+        || pr.draft
+        || (s.current_user_vote(&pr).is_some_and(|vote| vote >= 5)
+            && !s.current_user_reapprove(&pr))
+    {
         return false;
     }
     s.vote_pr(&pr, 10);
@@ -1708,6 +1712,12 @@ fn review_progress(pr: &PullRequest) -> ReviewProgress {
     } else {
         Tone::Muted
     };
+    let reapprove: Vec<&str> = pr
+        .reviewers
+        .iter()
+        .filter(|reviewer| reviewer.requires_reapproval())
+        .map(|reviewer| reviewer.name.as_str())
+        .collect();
     let label = if total == 0 {
         "No reviewers".to_string()
     } else {
@@ -1726,6 +1736,12 @@ fn review_progress(pr: &PullRequest) -> ReviewProgress {
     }
     if !rejected.is_empty() {
         help.push_str(&format!(" · rejected by {}", human_names(&rejected)));
+    }
+    if !reapprove.is_empty() {
+        help.push_str(&format!(
+            " · reapprove requested from {}",
+            human_names(&reapprove)
+        ));
     }
     ReviewProgress { label, tone, help }
 }
@@ -1963,7 +1979,10 @@ pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
 }
 
 fn reviewer_chip(k: &Kit, pr: &PullRequest, reviewer: &Reviewer, index: usize, size: f32) -> El {
-    let tone = if reviewer.approved() {
+    let reapprove = reviewer.requires_reapproval();
+    let tone = if reapprove {
+        Tone::Warning
+    } else if reviewer.approved() {
         Tone::Success
     } else if reviewer.rejected() {
         Tone::Danger
@@ -1972,7 +1991,9 @@ fn reviewer_chip(k: &Kit, pr: &PullRequest, reviewer: &Reviewer, index: usize, s
     } else {
         Tone::Muted
     };
-    let (marker, state) = if reviewer.approved() {
+    let (marker, state) = if reapprove {
+        (&icons::REFRESH, "reapprove")
+    } else if reviewer.approved() {
         (&icons::CHECK, "approved")
     } else if reviewer.rejected() {
         (&icons::CLOSE, "rejected")
@@ -1984,9 +2005,14 @@ fn reviewer_chip(k: &Kit, pr: &PullRequest, reviewer: &Reviewer, index: usize, s
         (&icons::CLOCK, "pending")
     };
     let help = format!(
-        "{} · {}{}",
+        "{} · {}{}{}",
         reviewer.name,
-        reviewer.vote_label(),
+        reviewer.state_label(),
+        if reapprove {
+            " (approved, reapproval required)"
+        } else {
+            ""
+        },
         if reviewer.required {
             " · Required reviewer"
         } else {
@@ -2093,8 +2119,9 @@ pub(crate) fn row_actions(s: &State, pr: &PullRequest) -> RowActions {
         };
     }
     let vote = s.current_user_vote(pr);
+    let reapprove = s.current_user_reapprove(pr);
     let mut actions = RowActions {
-        approve: !matches!(vote, Some(10 | 5)),
+        approve: !matches!(vote, Some(10 | 5)) || reapprove,
         reject: vote != Some(-10),
         rerun_checks,
         copy_link: true,
@@ -2363,6 +2390,12 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         Some(absorb_if_disabled(button, busy))
     } else if actions.approve {
         let key = format!("pr-row-approve-{}", pr.id);
+        let reapprove = s.current_user_reapprove(pr);
+        let approve_help = if reapprove {
+            "Reapprove the latest changes in Azure DevOps (+10, isReapprove)"
+        } else {
+            "Approve this pull request (+10)"
+        };
         if s.vote_busy(pr) {
             Some(
                 k.interactive(
@@ -2373,7 +2406,11 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 )
                 .preserve_focus_on_press(true)
                 .key(key)
-                .help("Approving pull request…")
+                .help(if reapprove {
+                    "Reapproving pull request…"
+                } else {
+                    "Approving pull request…"
+                })
                 .on_press(|_: &mut State| {}),
             )
         } else if icon_only {
@@ -2382,7 +2419,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 IconButton::new(&icons::CHECK)
                     .variant(IconButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .help("Approve this pull request (+10)")
+                    .help(approve_help)
                     .on_press(move |s: &mut State| s.vote_pr(&pr_for_vote, 10))
                     .build(k)
                     .focusable(false)
@@ -2392,11 +2429,11 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         } else {
             let pr_for_vote = pr.clone();
             Some(
-                Button::new("Approve")
+                Button::new(if reapprove { "Reapprove" } else { "Approve" })
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::CHECK)
                     .control_size(ControlSize::Small)
-                    .help("Approve this pull request (+10)")
+                    .help(approve_help)
                     .on_press(move |s: &mut State| s.vote_pr(&pr_for_vote, 10))
                     .build(k)
                     .focusable(false)
@@ -2424,19 +2461,23 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     } else if actions.cancel_auto_complete {
         let key = format!("pr-row-cancel-auto-complete-{}", pr.id);
         let target = pr.clone();
+        let cancelling = s.cancel_auto_complete_busy(pr);
+        let disabled = busy || cancelling;
         let button = IconButton::new(&icons::CLOSE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .help("Cancel the pending Azure DevOps auto-complete")
-            .disabled(busy)
-            .on_press(move |s: &mut State| {
-                s.open_pr_action(&target, PrActionKind::CancelAutoComplete)
+            .help(if cancelling {
+                "Cancelling Azure DevOps auto-complete…"
+            } else {
+                "Cancel the pending Azure DevOps auto-complete"
             })
+            .disabled(disabled)
+            .on_press(move |s: &mut State| s.cancel_auto_complete(&target))
             .build(k)
             .focusable(false)
             .preserve_focus_on_press(true)
             .key(key);
-        Some(absorb_if_disabled(button, busy))
+        Some(absorb_if_disabled(button, disabled))
     } else {
         None
     };
@@ -2850,13 +2891,18 @@ fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El 
         summary = summary.child(auto_complete_state(k, pr, copyable));
     }
     if let Some(vote) = s.current_user_vote(pr).filter(|vote| *vote != 0) {
-        let (label, tone) = vote_summary(vote);
+        let (label, tone) = vote_state_summary(vote, s.current_user_reapprove(pr));
         let vote = if copyable {
             selectable_badge(k, label, tone)
         } else {
             badge(k, label, tone)
         };
-        summary = summary.child(vote.key("pr-vote-state"));
+        let vote = vote.key("pr-vote-state");
+        summary = summary.child(if s.current_user_reapprove(pr) {
+            vote.help("Azure DevOps requires you to reapprove the latest changes")
+        } else {
+            vote
+        });
     }
     summary
 }
@@ -2885,8 +2931,9 @@ fn pr_header_review_actions(s: &State, k: &Kit, pr: &PullRequest, compact: bool)
         return actions.child(publish_review_action(s, k, pr));
     }
     let vote = s.current_user_vote(pr);
-    if !matches!(vote, Some(10 | 5)) {
-        actions = actions.child(approve_review_action(s, k, pr));
+    let reapprove = s.current_user_reapprove(pr);
+    if !matches!(vote, Some(10 | 5)) || reapprove {
+        actions = actions.child(approve_review_action(s, k, pr, reapprove));
     }
     if vote != Some(-10) {
         actions = actions.child(reject_review_action(s, k, pr));
@@ -2915,20 +2962,30 @@ fn auto_complete_can_be_set(pr: &PullRequest) -> bool {
     pr.is_active() && !pr.draft && !pr.has_conflicts()
 }
 
-fn approve_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
+fn approve_review_action(s: &State, k: &Kit, pr: &PullRequest, reapprove: bool) -> El {
     let busy = s.vote_busy(pr);
-    Button::new(if busy { "Voting…" } else { "Approve" })
-        .variant(ButtonVariant::Outline)
-        .icon(&icons::CHECK)
-        .control_size(ControlSize::Small)
-        .help("Casts an Approve vote in Azure DevOps (+10)")
-        .disabled(busy)
-        .on_press({
-            let pr = pr.clone();
-            move |s: &mut State| s.vote_pr(&pr, 10)
-        })
-        .build(k)
-        .key("pr-approve")
+    Button::new(if busy {
+        "Voting…"
+    } else if reapprove {
+        "Reapprove"
+    } else {
+        "Approve"
+    })
+    .variant(ButtonVariant::Outline)
+    .icon(&icons::CHECK)
+    .control_size(ControlSize::Small)
+    .help(if reapprove {
+        "Reapprove the latest changes in Azure DevOps (+10, isReapprove)"
+    } else {
+        "Casts an Approve vote in Azure DevOps (+10)"
+    })
+    .disabled(busy)
+    .on_press({
+        let pr = pr.clone();
+        move |s: &mut State| s.vote_pr(&pr, 10)
+    })
+    .build(k)
+    .key("pr-approve")
 }
 
 fn publish_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
@@ -2987,19 +3044,23 @@ fn set_auto_complete_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
 }
 
 fn cancel_auto_complete_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
-    let busy = s.vote_busy(pr);
-    Button::new("Cancel auto-complete")
-        .variant(ButtonVariant::Outline)
-        .icon(&icons::CLOSE)
-        .control_size(ControlSize::Small)
-        .help("Auto-complete is set. Cancel the pending Azure DevOps auto-complete after confirmation.")
-        .disabled(busy)
-        .on_press({
-            let pr = pr.clone();
-            move |s: &mut State| s.open_pr_action(&pr, PrActionKind::CancelAutoComplete)
-        })
-        .build(k)
-        .key("pr-cancel-auto-complete")
+    let busy = s.vote_busy(pr) || s.cancel_auto_complete_busy(pr);
+    Button::new(if s.cancel_auto_complete_busy(pr) {
+        "Cancelling…"
+    } else {
+        "Cancel auto-complete"
+    })
+    .variant(ButtonVariant::Outline)
+    .icon(&icons::CLOSE)
+    .control_size(ControlSize::Small)
+    .help("Auto-complete is set. Cancel the pending Azure DevOps auto-complete immediately.")
+    .disabled(busy)
+    .on_press({
+        let pr = pr.clone();
+        move |s: &mut State| s.cancel_auto_complete(&pr)
+    })
+    .build(k)
+    .key("pr-cancel-auto-complete")
 }
 
 fn reject_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
@@ -5401,6 +5462,16 @@ pub(crate) fn vote_summary(vote: i32) -> (&'static str, Tone) {
     }
 }
 
+/// The signed-in user's review state including Azure DevOps' `isReapprove` flag: an approval
+/// that must be refreshed is shown as Reapprove instead of the stale approved label.
+pub(crate) fn vote_state_summary(vote: i32, reapprove: bool) -> (&'static str, Tone) {
+    if reapprove && vote >= 5 {
+        ("Reapprove", Tone::Warning)
+    } else {
+        vote_summary(vote)
+    }
+}
+
 fn plain_description(value: &str) -> String {
     value
         .replace("\r\n", "\n")
@@ -6459,7 +6530,10 @@ pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El
 }
 
 fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
-    let tone = if reviewer.approved() {
+    let reapprove = reviewer.requires_reapproval();
+    let tone = if reapprove {
+        Tone::Warning
+    } else if reviewer.approved() {
         Tone::Success
     } else if reviewer.rejected() {
         Tone::Danger
@@ -6513,8 +6587,16 @@ fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
                 )),
         )
         .child(
-            selectable_badge(k, reviewer.vote_label(), tone)
-                .key(format!("pr-reviewer-vote-{index}")),
+            selectable_badge(k, reviewer.state_label(), tone)
+                .key(format!("pr-reviewer-vote-{index}"))
+                .help(if reapprove {
+                    format!(
+                        "{} · approved, reapproval required after newer changes",
+                        reviewer.name
+                    )
+                } else {
+                    format!("{} · {}", reviewer.name, reviewer.vote_label())
+                }),
         )
 }
 

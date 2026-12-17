@@ -1565,9 +1565,11 @@ impl AzRest {
 
     /// Cast a pull-request review vote for the signed-in user.
     ///
-    /// Mutating. Only reachable from the explicit Approve/Reject buttons; the caller validates
-    /// the value and this method refuses anything other than +10 or -10 as a second line of
-    /// defence.
+    /// Mutating. Only reachable from the explicit Approve/Reapprove/Reject buttons; the caller
+    /// validates the value and this method refuses unsupported values as a second line of defence.
+    /// `is_reapprove` sends Azure DevOps' `isReapprove` flag so an existing approval vote is
+    /// still handled when newer changes require the reviewer to approve again.
+    #[allow(clippy::too_many_arguments)]
     pub fn vote_pull_request(
         &self,
         org_url: &str,
@@ -1576,8 +1578,9 @@ impl AzRest {
         pull_request_id: i64,
         reviewer_id: &str,
         vote: i32,
+        is_reapprove: bool,
     ) -> Result<(), AzRestError> {
-        let body = vote_body(vote)?;
+        let body = vote_body(vote, is_reapprove)?;
         if reviewer_id.trim().is_empty() {
             return Err(AzRestError::Command(
                 "The signed-in user id is unavailable, so the vote was not sent.".into(),
@@ -1684,6 +1687,24 @@ impl AzRest {
     /// Clear an existing auto-complete request.
     pub fn cancel_auto_complete(&self, pr: &PullRequest) -> Result<PullRequest, AzRestError> {
         self.patch_pull_request(pr, cancel_auto_complete_body())
+    }
+
+    /// Change the target branch of an active pull request. Mutating; only reached from the
+    /// explicit Change target branch dialog after validation. The PATCH sends only `targetRefName`
+    /// so unrelated fields are never clobbered.
+    pub fn change_pull_request_target(
+        &self,
+        pr: &PullRequest,
+        target: &str,
+    ) -> Result<PullRequest, AzRestError> {
+        let (method, url, body) = change_pull_request_target_request(pr, target)?;
+        let value = self.request(method, &url, Some(&body))?;
+        parse_pull_request(&value, &pr.org_url, &pr.project).ok_or_else(|| {
+            AzRestError::Malformed(
+                "Azure DevOps accepted the target-branch update but returned no pull request."
+                    .into(),
+            )
+        })
     }
 
     /// Convert a pull request to draft or publish it as ready for review.
@@ -3153,6 +3174,10 @@ fn parse_pull_request(item: &Value, org_url: &str, project: &str) -> Option<Pull
                         .get("isRequired")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    is_reapprove: reviewer
+                        .get("isReapprove")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
                 .collect()
         })
@@ -3433,13 +3458,21 @@ fn parse_file_content(value: &Value, path: &str) -> FileContent {
     }
 }
 
-fn vote_body(vote: i32) -> Result<Value, AzRestError> {
-    if matches!(vote, 10 | 5 | -5 | -10 | 0) {
-        Ok(json!({ "vote": vote }))
-    } else {
-        Err(AzRestError::Command(format!(
+fn vote_body(vote: i32, is_reapprove: bool) -> Result<Value, AzRestError> {
+    if !matches!(vote, 10 | 5 | -5 | -10 | 0) {
+        return Err(AzRestError::Command(format!(
             "A pull-request vote must be 10, 5, -5, -10 or 0, not {vote}."
-        )))
+        )));
+    }
+    if is_reapprove && !matches!(vote, 10 | 5) {
+        return Err(AzRestError::Command(
+            "Reapproval only applies to an approval vote.".into(),
+        ));
+    }
+    if is_reapprove {
+        Ok(json!({ "vote": vote, "isReapprove": true }))
+    } else {
+        Ok(json!({ "vote": vote }))
     }
 }
 
@@ -3643,6 +3676,49 @@ fn cancel_auto_complete_body() -> Value {
 
 fn draft_body(draft: bool) -> Value {
     json!({ "isDraft": draft })
+}
+
+fn change_pull_request_target_request(
+    pr: &PullRequest,
+    target: &str,
+) -> Result<(Method, String, Value), AzRestError> {
+    let body = change_target_body(target)?;
+    let name = strip_ref(target.trim());
+    let name = name.trim();
+    let current = strip_ref(pr.target.trim());
+    let current = current.trim();
+    if name.eq_ignore_ascii_case(current) {
+        return Err(AzRestError::Command(
+            "The target branch is already set to this branch.".into(),
+        ));
+    }
+    let source = strip_ref(pr.source.trim());
+    let source = source.trim();
+    if name.eq_ignore_ascii_case(source) {
+        return Err(AzRestError::Command(
+            "The target branch must be different from the source branch.".into(),
+        ));
+    }
+    Ok((Method::PATCH, pull_request_url(pr), body))
+}
+
+/// `targetRefName` is the only pull-request property Azure DevOps accepts for retargeting
+/// (when the PR retargeting feature is enabled). Send nothing else so the PATCH cannot clobber
+/// unrelated fields such as title, description or completion options.
+fn change_target_body(target: &str) -> Result<Value, AzRestError> {
+    let name = strip_ref(target.trim());
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AzRestError::Command(
+            "Choose a target branch for the pull request.".into(),
+        ));
+    }
+    if name.chars().count() > 1_024 {
+        return Err(AzRestError::Command(
+            "A branch name is limited to 1,024 characters.".into(),
+        ));
+    }
+    Ok(json!({ "targetRefName": format!("refs/heads/{name}") }))
 }
 
 fn edit_pull_request_body(title: &str, description: &str) -> Result<Value, AzRestError> {
@@ -4822,7 +4898,8 @@ mod tests {
                         "displayName": "Rae",
                         "uniqueName": "rae@contoso.com",
                         "vote": 10,
-                        "isRequired": true
+                        "isRequired": true,
+                        "isReapprove": true
                     }
                 ]
             }]
@@ -4847,8 +4924,13 @@ mod tests {
         assert!(auto.delete_source_branch);
         assert_eq!(pr.reviewers[0].name, "Rae");
         assert!(pr.reviewers[0].required);
+        assert!(pr.reviewers[0].is_reapprove);
+        assert!(pr.reviewers[0].requires_reapproval());
+        assert_eq!(pr.reviewers[0].state_label(), "Reapprove");
         assert_eq!(pr.reviewers[1].name, "Sam");
         assert_eq!(pr.reviewers[1].id, "sam-id");
+        assert!(!pr.reviewers[1].is_reapprove);
+        assert!(!pr.reviewers[1].requires_reapproval());
         assert_eq!(
             pr.web_url,
             "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/42"
@@ -5404,13 +5486,23 @@ mod tests {
     fn vote_payload_allows_the_azure_devops_vote_set_and_reset() {
         for vote in [10, 5, -5, -10, 0] {
             assert_eq!(
-                vote_body(vote).expect("supported vote"),
+                vote_body(vote, false).expect("supported vote"),
                 json!({ "vote": vote })
             );
         }
-        assert!(vote_body(1).is_err());
-        assert!(vote_body(-1).is_err());
-        assert!(vote_body(11).is_err());
+        assert_eq!(
+            vote_body(10, true).expect("reapprove"),
+            json!({ "vote": 10, "isReapprove": true })
+        );
+        assert_eq!(
+            vote_body(5, true).expect("reapprove with suggestions"),
+            json!({ "vote": 5, "isReapprove": true })
+        );
+        assert!(vote_body(-10, true).is_err());
+        assert!(vote_body(0, true).is_err());
+        assert!(vote_body(1, false).is_err());
+        assert!(vote_body(-1, false).is_err());
+        assert!(vote_body(11, false).is_err());
     }
 
     #[test]
@@ -5453,6 +5545,43 @@ mod tests {
             cancel_auto_complete_body(),
             json!({ "autoCompleteSetBy": { "id": EMPTY_IDENTITY_ID } })
         );
+        assert_eq!(
+            change_target_body("  release/7.2  ").expect("target body"),
+            json!({ "targetRefName": "refs/heads/release/7.2" })
+        );
+        assert_eq!(
+            change_target_body("refs/heads/main").expect("target body"),
+            json!({ "targetRefName": "refs/heads/main" })
+        );
+        let body = change_target_body("release/7.2").expect("target body");
+        assert_eq!(
+            body.as_object().map(|object| object.len()),
+            Some(1),
+            "the PATCH carries targetRefName only"
+        );
+        assert!(change_target_body("  ").is_err());
+        assert!(change_target_body(&"a".repeat(1_025)).is_err());
+        let mut target_pr = pr.clone();
+        target_pr.source = "feature/cache".into();
+        target_pr.target = "main".into();
+        let (method, url, body) =
+            change_pull_request_target_request(&target_pr, "release/7.2").expect("target request");
+        assert_eq!(method, Method::PATCH);
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pullRequests/42?api-version=7.1"
+        );
+        assert_eq!(body, json!({ "targetRefName": "refs/heads/release/7.2" }));
+        assert!(change_pull_request_target_request(&target_pr, "main").is_err());
+        assert!(change_pull_request_target_request(&target_pr, "feature/cache").is_err());
+        assert!(change_pull_request_target_request(&target_pr, "  ").is_err());
+        let rest = AzRest::new();
+        assert!(rest.change_pull_request_target(&target_pr, "main").is_err());
+        assert!(
+            rest.change_pull_request_target(&target_pr, "feature/cache")
+                .is_err()
+        );
+        assert!(rest.change_pull_request_target(&target_pr, "").is_err());
         assert_eq!(draft_body(true), json!({ "isDraft": true }));
         assert_eq!(draft_body(false), json!({ "isDraft": false }));
         assert_eq!(

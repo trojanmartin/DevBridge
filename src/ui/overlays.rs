@@ -53,7 +53,7 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
         out.push(complete_pr_modal(s, k));
     }
     if s.pr_action.is_some() {
-        out.push(pr_action_modal(s, k));
+        out.push(pr_action_modal(s, k, popover_layers));
     }
     if s.pr_create.is_some() {
         out.push(pr_create_modal(s, k, popover_layers));
@@ -1336,6 +1336,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
     };
     let busy = s.vote_busy(pr);
     let my_vote = s.current_user_vote(pr);
+    let reapprove = s.current_user_reapprove(pr);
     let active = pr.is_active();
     let merge_busy = s.merge_busy(pr);
     let force_allowed = s.pr_can_force_complete(pr);
@@ -1358,7 +1359,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
     if busy {
         header = header.child(Spinner::new().size(12.0).build(k));
     } else if let Some(vote) = my_vote {
-        let (label, tone) = super::prs::vote_summary(vote);
+        let (label, tone) = super::prs::vote_state_summary(vote, reapprove);
         header = header.child(badge(k, label, tone).key("pr-action-menu-state"));
     }
 
@@ -1367,6 +1368,23 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
     let auto_allowed = active && !pr.draft && !pr.has_conflicts();
     let mut rows = col().w_full().gap(1.0);
     if votes_available {
+        if reapprove {
+            rows = rows.child(action_menu_item(
+                k,
+                &icons::CHECK,
+                "Reapprove",
+                "+10",
+                false,
+                busy,
+                false,
+                "pr-vote-reapprove",
+                "Reapprove the latest changes in Azure DevOps (+10, isReapprove)",
+                {
+                    let pr = pr_for.clone();
+                    move |s: &mut State| s.vote_from_action_menu(&pr, 10)
+                },
+            ));
+        }
         rows = rows
             .child(action_menu_item(
                 k,
@@ -1518,6 +1536,23 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 }
             },
         ));
+    if active {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::BRANCH,
+            "Change target branch",
+            "",
+            false,
+            busy,
+            false,
+            "pr-menu-change-target",
+            "Retarget this pull request to another branch after confirmation",
+            {
+                let pr = pr_for.clone();
+                move |s: &mut State| s.open_pr_change_target(&pr)
+            },
+        ));
+    }
     if pr.is_abandoned() {
         rows = rows.child(action_menu_item(
             k,
@@ -2519,7 +2554,7 @@ fn pr_action_writes(k: &Kit, jira: bool) -> El {
     .color(k.c.text_faint)
 }
 
-fn pr_action_modal(s: &State, k: &Kit) -> El {
+fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     let Some(action) = &s.pr_action else {
         return el();
     };
@@ -2544,12 +2579,6 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             "Set auto-complete",
             false,
         ),
-        PrActionKind::CancelAutoComplete => (
-            "Cancel auto-complete",
-            "Stop Azure DevOps from completing this pull request automatically.",
-            "Cancel auto-complete",
-            false,
-        ),
         PrActionKind::SetDraft { draft } => (
             if *draft {
                 "Convert to draft"
@@ -2572,6 +2601,12 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             "Edit pull request",
             "Change the pull-request title and description.",
             "Save changes",
+            false,
+        ),
+        PrActionKind::ChangeTarget { .. } => (
+            "Change target branch",
+            "Retarget this pull request to another branch.",
+            "Change target branch",
             false,
         ),
     };
@@ -2665,32 +2700,182 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             }
             content
         }
-        PrActionKind::CancelAutoComplete => {
-            let detail = pr
-                .auto_complete
-                .as_ref()
-                .map(|auto| {
-                    format!(
-                        "Set by {}{}.",
-                        auto.set_by,
-                        if auto.merge_strategy.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · merge strategy {}", auto.merge_strategy)
-                        }
-                    )
+        PrActionKind::ChangeTarget { branch, picker } => {
+            let branch_state = s.branch_state(&pr.org_url, &pr.project, &pr.repo);
+            let loading = branch_state.is_some_and(|state| state.loading);
+            let error = branch_state.and_then(|state| state.error.as_deref());
+            let branches = branch_state
+                .map(|state| state.branches.as_slice())
+                .unwrap_or(&[]);
+            let default_branch = s
+                .snapshot(&pr.org_url, &pr.project)
+                .and_then(|snapshot| {
+                    snapshot
+                        .repos
+                        .iter()
+                        .find(|repo| repo.name.eq_ignore_ascii_case(&pr.repo))
                 })
-                .unwrap_or_else(|| "No auto-complete details are cached.".into());
-            content.child(
-                banner(
-                    k,
-                    Tone::Info,
-                    "Auto-complete is currently set",
-                    &detail,
-                    None,
+                .map(|repo| repo.default_branch.as_str());
+            let mut block = col()
+                .w_full()
+                .gap(6.0)
+                .key("pr-change-target-dialog")
+                .child(
+                    text(format!("Current target: {}", pr.target))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere()
+                        .key("pr-change-target-current"),
+                );
+            if branches.is_empty() {
+                if loading {
+                    block = block.child(
+                        Field::new()
+                            .label("New target branch")
+                            .control(
+                                row()
+                                    .w_full()
+                                    .h(30.0)
+                                    .px(9.0)
+                                    .gap(7.0)
+                                    .center_y()
+                                    .radius(k.radius.md)
+                                    .border(1.0, k.c.border_base)
+                                    .fill(k.c.layer_01)
+                                    .key("pr-change-target-loading")
+                                    .child(Spinner::new().size(12.0).build(k))
+                                    .child(
+                                        text("Loading cached branches…")
+                                            .font(k.ty.small)
+                                            .color(k.c.text_muted)
+                                            .key("pr-change-target-status"),
+                                    ),
+                            )
+                            .build(k),
+                    );
+                } else {
+                    // A failed or empty branch cache is the only case where free text is allowed.
+                    block = block
+                        .child(
+                            Field::new()
+                                .label("New target branch")
+                                .control(
+                                    TextInput::new(branch)
+                                        .label("New target branch")
+                                        .placeholder("main")
+                                        .width(None)
+                                        .disabled(busy)
+                                        .on_edit(|s: &mut State| {
+                                            match &mut s.pr_action.as_mut().expect("action").kind {
+                                                PrActionKind::ChangeTarget { branch, .. } => {
+                                                    branch.as_mut()
+                                                }
+                                                _ => unreachable!("change target action"),
+                                            }
+                                        })
+                                        .build(k)
+                                        .key("pr-change-target-manual"),
+                                )
+                                .build(k),
+                        )
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(2.0)
+                                .key("pr-change-target-fallback")
+                                .child(
+                                    text(if let Some(error) = error {
+                                        format!(
+                                            "Cached branches are unavailable ({error}). Type the branch name."
+                                        )
+                                    } else {
+                                        "No cached branches. Type the branch name.".to_string()
+                                    })
+                                    .font(k.ty.small)
+                                    .color(if error.is_some() {
+                                        k.c.warning.fg
+                                    } else {
+                                        k.c.text_faint
+                                    })
+                                    .wrap()
+                                    .key("pr-change-target-status"),
+                                ),
+                        );
+                }
+            } else {
+                let options: Vec<ComboboxOption> = branches
+                    .iter()
+                    .map(|branch| {
+                        let mut option = ComboboxOption::new(branch.clone(), branch.clone());
+                        let is_default =
+                            default_branch.is_some_and(|default| branch == default);
+                        let is_protected = s.branch_is_protected(
+                            &pr.org_url,
+                            &pr.project,
+                            &pr.repo,
+                            branch,
+                        );
+                        option.detail = branch_status_detail(is_default, is_protected);
+                        option
+                    })
+                    .collect();
+                let current = branches
+                    .iter()
+                    .any(|candidate| candidate == branch.text.trim())
+                    .then_some(branch.text.trim());
+                let combo = Combobox::new(
+                    "pr-change-target",
+                    picker,
+                    &options,
+                    |s: &mut State| match &mut s.pr_action.as_mut().expect("action").kind {
+                        PrActionKind::ChangeTarget { picker, .. } => picker.as_mut(),
+                        _ => unreachable!("change target action"),
+                    },
                 )
-                .key("pr-cancel-auto-warning"),
-            )
+                .label("New target branch")
+                .current(current)
+                .placeholder("Select a branch")
+                .search_placeholder("Search cached branches…")
+                .empty_message("No cached branch matches")
+                .width(300.0)
+                .max_height(220.0)
+                .disabled(busy)
+                .on_choose(|s: &mut State, branch: &str, _| {
+                    s.set_change_target_branch(branch);
+                })
+                .build(k, popover_layers);
+                block = block.child(
+                    Field::new()
+                        .label("New target branch")
+                        .control(combo)
+                        .build(k),
+                );
+                if let Some(error) = error {
+                    block = block.child(
+                        text(format!("Cached branches may be stale: {error}"))
+                            .font(k.ty.small)
+                            .color(k.c.warning.fg)
+                            .wrap()
+                            .key("pr-change-target-status"),
+                    );
+                } else if loading {
+                    block = block.child(
+                        row()
+                            .w_full()
+                            .gap(5.0)
+                            .center_y()
+                            .key("pr-change-target-refreshing")
+                            .child(Spinner::new().size(10.0).build(k))
+                            .child(
+                                text("Refreshing cached branches…")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .key("pr-change-target-status"),
+                            ),
+                    );
+                }
+            }
+            content.child(block)
         }
         PrActionKind::SetDraft { draft } => content.child(
             banner(

@@ -66,6 +66,11 @@ pub struct Reviewer {
     pub unique_name: String,
     pub vote: i32,
     pub required: bool,
+    /// Azure DevOps' `isReapprove` flag on `IdentityRefWithVote`: an approval vote that must be
+    /// refreshed after newer source changes (for example when branch policies reset approvals).
+    /// Newer responses and snapshots carry it; older cached reviewers default to false.
+    #[serde(default)]
+    pub is_reapprove: bool,
 }
 
 impl Reviewer {
@@ -88,6 +93,22 @@ impl Reviewer {
 
     pub fn rejected(&self) -> bool {
         self.vote <= -10
+    }
+
+    /// Azure DevOps marks an existing approval with `isReapprove` when new changes or a reset
+    /// policy require the reviewer to approve again. The flag only applies to an approval vote.
+    pub fn requires_reapproval(&self) -> bool {
+        self.is_reapprove && self.approved()
+    }
+
+    /// The reviewer's state as Azure DevOps surfaces it: an approval that must be refreshed is
+    /// shown as `Reapprove`, while every other vote keeps its normal label.
+    pub fn state_label(&self) -> &'static str {
+        if self.requires_reapproval() {
+            "Reapprove"
+        } else {
+            self.vote_label()
+        }
     }
 }
 
@@ -477,7 +498,8 @@ impl PullRequest {
         let mine = me.unique_name.to_ascii_lowercase();
         self.reviewers.iter().any(|r| {
             let them = r.unique_name.to_ascii_lowercase();
-            (them == mine || r.name.eq_ignore_ascii_case(&me.display_name)) && r.vote <= 0
+            (them == mine || r.name.eq_ignore_ascii_case(&me.display_name))
+                && (r.vote <= 0 || r.requires_reapproval())
         })
     }
 
@@ -1237,6 +1259,7 @@ mod tests {
                     unique_name: "marta@contoso.com".into(),
                     vote: 10,
                     required: false,
+                    is_reapprove: false,
                 },
                 Reviewer {
                     id: "id-alex".into(),
@@ -1244,6 +1267,7 @@ mod tests {
                     unique_name: "alex@contoso.com".into(),
                     vote: 0,
                     required: true,
+                    is_reapprove: false,
                 },
             ],
             web_url: "https://example.test/pr/31931".into(),

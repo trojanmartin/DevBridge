@@ -195,6 +195,7 @@ fn reviewer(name: &str, unique: &str, vote: i32, required: bool) -> Reviewer {
         unique_name: unique.into(),
         vote,
         required,
+        is_reapprove: false,
     }
 }
 
@@ -4481,6 +4482,41 @@ pub fn pr_actions_menu(s: &mut State) {
     if let Some(pr) = catalog_pr() {
         s.pr_action_menu = Some(pr);
     }
+}
+
+/// PR detail with the explicit Change target branch dialog open over the cached branches.
+pub fn pr_change_target(s: &mut State) {
+    pr_detail(s);
+    if let Some(pr) = catalog_pr() {
+        s.open_pr_change_target(&pr);
+    }
+}
+
+pub fn pr_change_target_light(s: &mut State) {
+    pr_change_target(s);
+    s.theme = ThemeChoice::Light;
+}
+
+/// PR detail where Azure DevOps marks the signed-in user's approval as needing reapproval.
+pub fn pr_reapprove(s: &mut State) {
+    pr_detail(s);
+    if let Some(me) = s.env.user.clone() {
+        for snapshot in s.snapshots.values_mut() {
+            for pr in snapshot.prs_open.iter_mut() {
+                for reviewer in &mut pr.reviewers {
+                    if reviewer.unique_name.eq_ignore_ascii_case(&me.unique_name) {
+                        reviewer.vote = 10;
+                        reviewer.is_reapprove = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn pr_reapprove_light(s: &mut State) {
+    pr_reapprove(s);
+    s.theme = ThemeChoice::Light;
 }
 
 pub fn pr_detail(s: &mut State) {
