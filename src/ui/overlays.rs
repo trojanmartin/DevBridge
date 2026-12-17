@@ -2433,24 +2433,21 @@ fn compact_modal_note(k: &Kit, tone: Tone, message: impl Into<String>, key: &str
         Tone::Info => &icons::INFO,
         _ => &icons::ERROR,
     };
+    let (icon_color, text_color) = if tone == Tone::Info {
+        (k.c.text_faint, k.c.text_muted)
+    } else {
+        (fg, fg)
+    };
     row()
         .w_full()
-        .px(9.0)
-        .py(6.0)
+        .py(2.0)
         .gap(6.0)
         .center_y()
-        .radius(k.radius.md)
-        .fill(fg.alpha(0.09))
-        .border(1.0, fg.alpha(0.22))
-        .child(icon(glyph, 12.0).color(fg))
+        .child(icon(glyph, 12.0).color(icon_color))
         .child(
             text(message.into())
                 .font(k.ty.small)
-                .color(if tone == Tone::Info {
-                    k.c.text_base
-                } else {
-                    fg
-                })
+                .color(text_color)
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
@@ -2524,69 +2521,28 @@ fn pr_action_summary(
     key: &str,
 ) -> El {
     let branch_line = format!("{} → {}", pr.source, pr.target);
-    let mut plan = row().w_full().gap(5.0).center_y().flex_wrap();
-    plan = plan
-        .child(badge(k, compact_strategy_label(strategy), Tone::Info).help(strategy.description()));
-    if source_protected {
-        plan = plan.child(
-            badge(k, "Keep source · protected", Tone::Muted)
-                .help("Protected source branches always keep the source branch"),
-        );
+    let source_action = if source_protected {
+        "keeps protected source"
     } else if delete_source_branch {
-        plan = plan.child(
-            badge(k, "Delete source", Tone::Danger)
-                .help(format!("Deletes {} after success", pr.source)),
-        );
+        "deletes source branch"
     } else {
-        plan = plan.child(
-            badge(k, "Keep source", Tone::Muted).help(format!("Keeps {} after success", pr.source)),
-        );
-    }
-    if let Some(draft) = jira_draft {
-        let keys = s.linked_jira_keys(pr);
-        let mut seen = std::collections::HashSet::new();
-        let mut any_jira = false;
-        for issue_key in keys {
-            if !seen.insert(issue_key.clone()) {
-                continue;
-            }
-            let mut actions = Vec::new();
-            if draft.transition.contains(&issue_key)
-                && let Some(issue) = s.jira_issues.get(&issue_key)
-                && let Some(target) = crate::jira::JiraFollowupTarget::for_issue(issue)
-            {
-                actions.push(format!("→ {}", target.status_name()));
-            }
-            if draft.log_work.contains(&issue_key) {
-                let time = draft.time_spent.text.trim();
-                if time.is_empty() {
-                    actions.push("worklog · time needed".into());
-                } else {
-                    actions.push(format!("worklog {time}"));
-                }
-            }
-            if !actions.is_empty() {
-                any_jira = true;
-                let detail = actions.join(" · ");
-                plan = plan.child(
-                    badge(k, format!("{issue_key} {detail}"), Tone::Info)
-                        .help(format!("Jira follow-up for {issue_key}: {detail}")),
-                );
-            }
-        }
-        if !any_jira {
-            plan = plan.child(badge(k, "Jira unchanged", Tone::Muted));
-        }
-    }
-    padded_card(k)
+        "keeps source branch"
+    };
+    let result_line = format!("{} · {}", compact_strategy_label(strategy), source_action);
+    let mut card = padded_card(k)
         .key(key)
+        .padding(10.0)
         .gap(5.0)
         .child(
             row()
                 .w_full()
                 .gap(7.0)
                 .center_y()
-                .child(badge(k, format!("#{}", pr.id), Tone::Info))
+                .child(
+                    text(format!("#{}", pr.id))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint),
+                )
                 .child(
                     text(pr.title.clone())
                         .font(k.ty.ui_medium)
@@ -2619,19 +2575,83 @@ fn pr_action_summary(
                         .truncate(),
                 ),
         )
-        .child(plan)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text("Result")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .w(40.0),
+                )
+                .child(
+                    text(result_line)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    if let Some(draft) = jira_draft {
+        let keys = s.linked_jira_keys(pr);
+        let mut seen = std::collections::HashSet::new();
+        let mut parts = Vec::new();
+        for issue_key in keys {
+            if !seen.insert(issue_key.clone()) {
+                continue;
+            }
+            let mut actions = Vec::new();
+            if draft.transition.contains(&issue_key)
+                && let Some(issue) = s.jira_issues.get(&issue_key)
+                && let Some(target) = crate::jira::JiraFollowupTarget::for_issue(issue)
+            {
+                actions.push(format!("→ {}", target.status_name()));
+            }
+            if draft.log_work.contains(&issue_key) {
+                let time = draft.time_spent.text.trim();
+                if time.is_empty() {
+                    actions.push("worklog · time needed".into());
+                } else {
+                    actions.push(format!("worklog {time}"));
+                }
+            }
+            if !actions.is_empty() {
+                parts.push(format!("{issue_key} {}", actions.join(" · ")));
+            }
+        }
+        let jira_line = if parts.is_empty() {
+            "unchanged".to_string()
+        } else {
+            parts.join("; ")
+        };
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(text("Jira").font(k.ty.small).color(k.c.text_faint).w(40.0))
+                .child(
+                    text(jira_line)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    card
 }
 
 fn pr_action_writes(k: &Kit, jira: bool) -> El {
-    let mut writes = row()
-        .gap(4.0)
-        .center_y()
-        .child(text("Writes").font(k.ty.small).color(k.c.text_faint))
-        .child(badge(k, "Azure DevOps", Tone::Muted));
-    if jira {
-        writes = writes.child(badge(k, "Jira", Tone::Info));
-    }
-    writes
+    text(if jira {
+        "Writes: Azure DevOps + Jira"
+    } else {
+        "Writes: Azure DevOps"
+    })
+    .font(k.ty.small)
+    .color(k.c.text_faint)
 }
 
 fn pr_action_modal(s: &State, k: &Kit) -> El {
@@ -3908,31 +3928,28 @@ fn jira_followup_section(
     let keys = s.linked_jira_keys(pr);
     let any_log = draft.has_log_work_for(&keys);
     let selected_count = draft.transition.len() + draft.log_work.len();
+    let header_note = if selected_count > 0 {
+        format!("{selected_count} selected · after PR succeeds")
+    } else {
+        "Optional · after PR succeeds".to_string()
+    };
     let mut block = padded_card(k)
         .w_full()
+        .padding(10.0)
         .gap(6.0)
         .key("jira-followup-section")
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .gap(8.0)
                 .center_y()
                 .child(
                     text("Jira follow-up")
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
                 )
-                .child(if selected_count > 0 {
-                    badge(k, format!("{selected_count} selected"), Tone::Info)
-                } else {
-                    badge(k, "Optional", Tone::Muted)
-                })
                 .child(el().grow(1.0))
-                .child(
-                    text("After PR succeeds")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                ),
+                .child(text(header_note).font(k.ty.small).color(k.c.text_faint)),
         );
     if let Some(error) = &draft.error {
         block = block.child(compact_modal_note(
@@ -3942,7 +3959,7 @@ fn jira_followup_section(
             "jira-followup-error",
         ));
     }
-    let mut list = col().w_full().gap(4.0);
+    let mut list = col().w_full().gap(8.0);
     let mut seen = std::collections::HashSet::new();
     for key in &keys {
         if !seen.insert(key.as_str()) {
@@ -3952,17 +3969,12 @@ fn jira_followup_section(
         let mut card = col()
             .w_full()
             .gap(4.0)
-            .padding(8.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
             .key(format!("jira-followup-issue-{key}"));
-        let mut header =
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(badge(k, key.clone(), Tone::Info));
+        let mut header = row().w_full().gap(7.0).center_y().child(
+            text(key.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
         match issue {
             Some(issue) => {
                 let summary = if issue.summary.trim().is_empty() {
@@ -3988,7 +4000,7 @@ fn jira_followup_section(
                     .child(
                         text(format!("{issue_type} · {}", jira_followup_status(issue)))
                             .font(k.ty.small)
-                            .color(k.c.text_muted)
+                            .color(k.c.text_faint)
                             .truncate(),
                     );
             }
@@ -4010,7 +4022,7 @@ fn jira_followup_section(
             }
         }
         card = card.child(header);
-        let mut controls = row().w_full().gap(10.0).center_y().flex_wrap();
+        let mut controls = row().w_full().gap(14.0).center_y().flex_wrap();
         match issue {
             Some(issue) => {
                 let transition_key = key.clone();
