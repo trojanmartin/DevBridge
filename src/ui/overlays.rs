@@ -2426,6 +2426,214 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
     )
 }
 
+fn compact_modal_note(k: &Kit, tone: Tone, message: impl Into<String>, key: &str) -> El {
+    let fg = tone_fg(k, tone);
+    let glyph = match tone {
+        Tone::Warning => &icons::WARNING,
+        Tone::Info => &icons::INFO,
+        _ => &icons::ERROR,
+    };
+    row()
+        .w_full()
+        .px(9.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(fg.alpha(0.09))
+        .border(1.0, fg.alpha(0.22))
+        .child(icon(glyph, 12.0).color(fg))
+        .child(
+            text(message.into())
+                .font(k.ty.small)
+                .color(if tone == Tone::Info {
+                    k.c.text_base
+                } else {
+                    fg
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .key(key)
+}
+
+fn compact_strategy_label(strategy: MergeStrategy) -> &'static str {
+    match strategy {
+        MergeStrategy::NoFastForward => "Merge commit",
+        MergeStrategy::Squash => "Squash merge",
+        MergeStrategy::Rebase => "Rebase",
+        MergeStrategy::RebaseMerge => "Rebase + merge",
+    }
+}
+
+/// Two-row compact merge-strategy chooser shared by the auto-complete and complete modals. The
+/// longer explanation stays in the item tooltip instead of taking a line per option.
+fn merge_strategy_picker(
+    k: &Kit,
+    prefix: &str,
+    selected: MergeStrategy,
+    source_protected: bool,
+    busy: bool,
+    on_select: fn(&mut State, MergeStrategy),
+) -> El {
+    let mut grid = col()
+        .w_full()
+        .gap(4.0)
+        .role("radiogroup")
+        .label("Merge strategy");
+    for pair in MergeStrategy::ALL.chunks(2) {
+        let mut line = row().w_full().gap(4.0);
+        for option in pair {
+            let option = *option;
+            let locked = source_protected && option != MergeStrategy::NoFastForward;
+            line = line.child(
+                RadioItem::new(compact_strategy_label(option), selected == option)
+                    .surface(RadioSurface::Layer1)
+                    .disabled(busy || locked)
+                    .on_select(move |s: &mut State| on_select(s, option))
+                    .build(k)
+                    .key(format!("{prefix}-{}", option.slug()))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .help(format!("{} — {}", option.label(), option.description())),
+            );
+        }
+        grid = grid.child(line);
+    }
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            text("Merge strategy")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        )
+        .child(grid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pr_action_summary(
+    s: &State,
+    k: &Kit,
+    pr: &crate::model::PullRequest,
+    strategy: MergeStrategy,
+    delete_source_branch: bool,
+    source_protected: bool,
+    jira_draft: Option<&JiraFollowupDraft>,
+    key: &str,
+) -> El {
+    let branch_line = format!("{} → {}", pr.source, pr.target);
+    let mut plan = row().w_full().gap(5.0).center_y().flex_wrap();
+    plan = plan
+        .child(badge(k, compact_strategy_label(strategy), Tone::Info).help(strategy.description()));
+    if source_protected {
+        plan = plan.child(
+            badge(k, "Keep source · protected", Tone::Muted)
+                .help("Protected source branches always keep the source branch"),
+        );
+    } else if delete_source_branch {
+        plan = plan.child(
+            badge(k, "Delete source", Tone::Danger)
+                .help(format!("Deletes {} after success", pr.source)),
+        );
+    } else {
+        plan = plan.child(
+            badge(k, "Keep source", Tone::Muted).help(format!("Keeps {} after success", pr.source)),
+        );
+    }
+    if let Some(draft) = jira_draft {
+        let keys = s.linked_jira_keys(pr);
+        let mut seen = std::collections::HashSet::new();
+        let mut any_jira = false;
+        for issue_key in keys {
+            if !seen.insert(issue_key.clone()) {
+                continue;
+            }
+            let mut actions = Vec::new();
+            if draft.transition.contains(&issue_key)
+                && let Some(issue) = s.jira_issues.get(&issue_key)
+                && let Some(target) = crate::jira::JiraFollowupTarget::for_issue(issue)
+            {
+                actions.push(format!("→ {}", target.status_name()));
+            }
+            if draft.log_work.contains(&issue_key) {
+                let time = draft.time_spent.text.trim();
+                if time.is_empty() {
+                    actions.push("worklog · time needed".into());
+                } else {
+                    actions.push(format!("worklog {time}"));
+                }
+            }
+            if !actions.is_empty() {
+                any_jira = true;
+                let detail = actions.join(" · ");
+                plan = plan.child(
+                    badge(k, format!("{issue_key} {detail}"), Tone::Info)
+                        .help(format!("Jira follow-up for {issue_key}: {detail}")),
+                );
+            }
+        }
+        if !any_jira {
+            plan = plan.child(badge(k, "Jira unchanged", Tone::Muted));
+        }
+    }
+    padded_card(k)
+        .key(key)
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .center_y()
+                .child(badge(k, format!("#{}", pr.id), Tone::Info))
+                .child(
+                    text(pr.title.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help(pr.title.clone()),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::BRANCH, 11.0).color(k.c.icon_faint))
+                .child(
+                    text(branch_line.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help(branch_line),
+                )
+                .child(
+                    text(format!("{} · {}", pr.repo, pr.project))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .truncate(),
+                ),
+        )
+        .child(plan)
+}
+
+fn pr_action_writes(k: &Kit, jira: bool) -> El {
+    let mut writes = row()
+        .gap(4.0)
+        .center_y()
+        .child(text("Writes").font(k.ty.small).color(k.c.text_faint))
+        .child(badge(k, "Azure DevOps", Tone::Muted));
+    if jira {
+        writes = writes.child(badge(k, "Jira", Tone::Info));
+    }
+    writes
+}
+
 fn pr_action_modal(s: &State, k: &Kit) -> El {
     let Some(action) = &s.pr_action else {
         return el();
@@ -2447,7 +2655,7 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
         ),
         PrActionKind::AutoComplete { .. } => (
             "Set auto-complete",
-            "Azure DevOps completes this pull request when its policies pass.",
+            "Runs when policies pass",
             "Set auto-complete",
             false,
         ),
@@ -2483,37 +2691,56 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
         ),
     };
     let header = modal_header(k, title, subtitle, |s: &mut State| s.cancel_pr_action());
-    let mut content = col().w_full().gap(12.0);
-    content = content.child(
-        padded_card(k)
-            .gap(4.0)
-            .child(
-                text(format!("#{} · {}", pr.id, pr.title))
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .wrap_anywhere(),
-            )
-            .child(
-                text(format!(
-                    "{} → {} · {} / {}",
-                    pr.source, pr.target, pr.project, pr.repo
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-            ),
-    );
-    if let Some(error) = &action.error {
+    let mut content = col().w_full().gap(10.0);
+    let auto_protected = s.source_branch_must_keep(pr);
+    if let PrActionKind::AutoComplete {
+        strategy,
+        delete_source_branch,
+    } = &action.kind
+    {
+        let selected = if auto_protected {
+            MergeStrategy::NoFastForward
+        } else {
+            *strategy
+        };
+        content = content.child(pr_action_summary(
+            s,
+            k,
+            pr,
+            selected,
+            !auto_protected && *delete_source_branch,
+            auto_protected,
+            s.jira_followup_visible(pr).then_some(&action.jira_followup),
+            "pr-action-summary",
+        ));
+    } else {
         content = content.child(
-            banner(
-                k,
-                Tone::Danger,
-                "Could not update pull request",
-                error,
-                None,
-            )
-            .key("pr-action-error"),
+            padded_card(k)
+                .gap(4.0)
+                .child(
+                    text(format!("#{} · {}", pr.id, pr.title))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    text(format!(
+                        "{} → {} · {} / {}",
+                        pr.source, pr.target, pr.project, pr.repo
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                ),
         );
+    }
+    if let Some(error) = &action.error {
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Danger,
+            format!("Could not update pull request · {error}"),
+            "pr-action-error",
+        ));
     }
     content = match &action.kind {
         PrActionKind::Abandon => content.child(
@@ -2540,64 +2767,37 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             strategy,
             delete_source_branch,
         } => {
-            let source_protected = s.source_branch_must_keep(pr);
+            let source_protected = auto_protected;
             let selected = if source_protected {
                 MergeStrategy::NoFastForward
             } else {
                 *strategy
             };
-            let mut strategies = col()
-                .w_full()
-                .gap(2.0)
-                .role("radiogroup")
-                .label("Merge strategy");
-            for option in MergeStrategy::ALL {
-                let locked = source_protected && option != MergeStrategy::NoFastForward;
-                strategies = strategies.child(
-                    RadioItem::new(option.label(), selected == option)
-                        .description(option.description())
-                        .surface(RadioSurface::Layer1)
-                        .disabled(busy || locked)
-                        .on_select(move |s: &mut State| s.set_auto_complete_strategy(option))
-                        .build(k)
-                        .key(format!("pr-auto-strategy-{}", option.slug())),
-                );
-            }
-            let mut block = col().w_full().gap(7.0);
-            if source_protected {
-                block = block.child(
-                    banner(
-                        k,
-                        Tone::Info,
-                        "Protected source branch",
-                        "Protected source branches always use a merge commit and keep the source branch.",
-                        None,
-                    )
-                    .key("pr-auto-protected-note"),
-                );
-            }
             content = content
-                .child(block)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(7.0)
-                        .child(
-                            text("Merge strategy")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint),
-                        )
-                        .child(strategies),
-                )
+                .child(merge_strategy_picker(
+                    k,
+                    "pr-auto-strategy",
+                    selected,
+                    source_protected,
+                    busy,
+                    |s, strategy| s.set_auto_complete_strategy(strategy),
+                ))
                 .child(
                     Checkbox::new(!source_protected && *delete_source_branch)
-                        .label("Delete source branch after completing")
-                        .description("Applied when auto-complete succeeds.")
+                        .label("Delete source branch")
                         .disabled(busy || source_protected)
                         .on_toggle(|s: &mut State| s.toggle_auto_complete_delete_branch())
                         .build(k)
                         .key("pr-auto-delete-branch"),
                 );
+            if source_protected {
+                content = content.child(compact_modal_note(
+                    k,
+                    Tone::Info,
+                    "Protected source · merge commit, keep source",
+                    "pr-auto-protected-note",
+                ));
+            }
             content
         }
         PrActionKind::CancelAutoComplete => {
@@ -2708,13 +2908,8 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
             busy,
         ));
     }
-    let writes = if matches!(action.kind, PrActionKind::AutoComplete { .. })
-        && action.jira_followup.wants_jira()
-    {
-        "Writes to Azure DevOps and Jira"
-    } else {
-        "Writes to Azure DevOps"
-    };
+    let wants_jira = matches!(action.kind, PrActionKind::AutoComplete { .. })
+        && action.jira_followup.wants_jira();
     let actions = row()
         .w_full()
         .gap(8.0)
@@ -2741,7 +2936,7 @@ fn pr_action_modal(s: &State, k: &Kit) -> El {
                 .key("pr-action-cancel"),
         )
         .child(el().grow(1.0))
-        .child(text(writes).font(k.ty.small).color(k.c.text_faint));
+        .child(pr_action_writes(k, wants_jira));
     let body = content
         .max_h(500.0)
         .scroll(ScrollSpec::default())
@@ -3712,32 +3907,42 @@ fn jira_followup_section(
 ) -> El {
     let keys = s.linked_jira_keys(pr);
     let any_log = draft.has_log_work_for(&keys);
+    let selected_count = draft.transition.len() + draft.log_work.len();
     let mut block = padded_card(k)
         .w_full()
-        .gap(8.0)
+        .gap(6.0)
         .key("jira-followup-section")
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(2.0)
+                .gap(6.0)
+                .center_y()
                 .child(
                     text("Jira follow-up")
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
                 )
+                .child(if selected_count > 0 {
+                    badge(k, format!("{selected_count} selected"), Tone::Info)
+                } else {
+                    badge(k, "Optional", Tone::Muted)
+                })
+                .child(el().grow(1.0))
                 .child(
-                    text("Optional. Moves or logs work in Jira only after Azure DevOps accepts this change; unchecked issues stay untouched.")
+                    text("After PR succeeds")
                         .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap(),
+                        .color(k.c.text_faint),
                 ),
         );
     if let Some(error) = &draft.error {
-        block = block.child(
-            banner(k, Tone::Danger, "Check Jira follow-up", error, None).key("jira-followup-error"),
-        );
+        block = block.child(compact_modal_note(
+            k,
+            Tone::Danger,
+            error.clone(),
+            "jira-followup-error",
+        ));
     }
-    let mut list = col().w_full().gap(6.0);
+    let mut list = col().w_full().gap(4.0);
     let mut seen = std::collections::HashSet::new();
     for key in &keys {
         if !seen.insert(key.as_str()) {
@@ -3746,8 +3951,8 @@ fn jira_followup_section(
         let issue = s.jira_issues.get(key);
         let mut card = col()
             .w_full()
-            .gap(5.0)
-            .padding(10.0)
+            .gap(4.0)
+            .padding(8.0)
             .radius(k.radius.md)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted)
@@ -3789,7 +3994,7 @@ fn jira_followup_section(
             }
             None => {
                 let label = if s.jira_loading.contains(key) {
-                    "Loading issue details…"
+                    "Loading issue…"
                 } else {
                     "Issue details unavailable"
                 };
@@ -3805,6 +4010,7 @@ fn jira_followup_section(
             }
         }
         card = card.child(header);
+        let mut controls = row().w_full().gap(10.0).center_y().flex_wrap();
         match issue {
             Some(issue) => {
                 let transition_key = key.clone();
@@ -3815,132 +4021,128 @@ fn jira_followup_section(
                             .trim()
                             .eq_ignore_ascii_case(target.status_name()) =>
                     {
-                        card = card.child(
-                            text(format!("Already in {}.", target.status_name()))
+                        controls = controls.child(
+                            text(format!("Already in {}", target.status_name()))
                                 .font(k.ty.small)
                                 .color(k.c.text_faint)
                                 .key(format!("jira-followup-already-{key}")),
                         );
                     }
                     Some(target) => {
-                        card = card.child(
+                        controls = controls.child(
                             Checkbox::new(draft.transition.contains(key))
                                 .label(format!("Move to {}", target.status_name()))
-                                .description(format!(
-                                    "Transitions {} from {} to {} after the pull request action succeeds.",
-                                    key,
-                                    jira_followup_status(issue),
-                                    target.status_name()
-                                ))
                                 .disabled(busy)
                                 .on_toggle(move |s: &mut State| {
                                     s.toggle_jira_followup_transition(surface, &transition_key)
                                 })
                                 .build(k)
-                                .key(format!("jira-followup-transition-{key}")),
+                                .key(format!("jira-followup-transition-{key}"))
+                                .help(format!(
+                                    "{} → {} after the pull request action succeeds",
+                                    jira_followup_status(issue),
+                                    target.status_name()
+                                )),
                         );
                     }
                     None => {
                         let issue_type = if issue.issue_type.trim().is_empty() {
-                            "this".to_string()
+                            "this type".to_string()
                         } else {
                             issue.issue_type.trim().to_string()
                         };
-                        card = card.child(
-                            text(format!(
-                                "No automatic transition for {issue_type} issues; Task, Story and Bug move to Done or Fixed. You can still log work."
-                            ))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .wrap()
-                            .key(format!("jira-followup-unsupported-{key}")),
+                        controls = controls.child(
+                            text(format!("No transition for {issue_type}"))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .key(format!("jira-followup-unsupported-{key}")),
                         );
                     }
                 }
             }
             None => {
                 if s.jira_loading.contains(key) {
-                    card = card.child(
+                    controls = controls.child(
                         row()
-                            .w_full()
-                            .gap(6.0)
+                            .gap(4.0)
                             .center_y()
                             .key(format!("jira-followup-loading-{key}"))
-                            .child(Spinner::new().size(11.0).build(k))
+                            .child(Spinner::new().size(10.0).build(k))
                             .child(
-                                text(
-                                    "Waiting for Jira issue details before offering a transition.",
-                                )
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .wrap(),
+                                text("Loading issue…")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint),
                             ),
                     );
                 } else {
-                    card = card.child(
-                        text("Transition options stay hidden until the issue type is known. You can still log work.")
+                    controls = controls.child(
+                        text("Issue details unavailable")
                             .font(k.ty.small)
                             .color(k.c.text_faint)
-                            .wrap()
                             .key(format!("jira-followup-unavailable-{key}")),
                     );
                 }
             }
         }
         let log_key = key.clone();
-        card = card.child(
+        controls = controls.child(
             Checkbox::new(draft.log_work.contains(key))
                 .label("Log work")
-                .description(format!(
-                    "Posts a Jira worklog to {key} after the pull request action succeeds."
-                ))
                 .disabled(busy)
                 .on_toggle(move |s: &mut State| s.toggle_jira_followup_log_work(surface, &log_key))
                 .build(k)
-                .key(format!("jira-followup-log-{key}")),
+                .key(format!("jira-followup-log-{key}"))
+                .help(format!("Log work to {key} after the action succeeds")),
         );
+        card = card.child(controls);
         list = list.child(card);
     }
     block = block.child(list);
     if any_log {
+        let log_count = seen
+            .iter()
+            .filter(|key| draft.log_work.contains(**key))
+            .count();
+        let time_label = if log_count > 1 {
+            "Time spent · shared"
+        } else {
+            "Time spent"
+        };
         block = block.child(
-            col()
+            row()
                 .w_full()
                 .gap(8.0)
+                .items_start()
                 .child(
                     col()
-                        .w_full()
-                        .gap(4.0)
+                        .w(180.0)
+                        .gap(3.0)
                         .child(
-                            text("Time spent")
+                            text(time_label)
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_faint),
                         )
                         .child(
                             TextInput::new(&draft.time_spent)
                                 .label("Time spent")
-                                .placeholder("e.g. 1h 30m")
+                                .placeholder("1h 30m")
                                 .width(None)
+                                .height(30.0)
                                 .disabled(busy)
                                 .on_edit(move |s: &mut State| {
                                     &mut jira_followup_draft_mut(s, surface).time_spent
                                 })
                                 .build(k)
                                 .key("jira-followup-time-spent"),
-                        )
-                        .child(
-                            text("Jira duration such as 30m, 1h, 1h 30m or 1d. Applies to each issue marked Log work.")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .wrap(),
                         ),
                 )
                 .child(
                     col()
-                        .w_full()
-                        .gap(4.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
                         .child(
-                            text("Worklog comment (optional)")
+                            text("Comment (optional)")
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_faint),
                         )
@@ -3949,6 +4151,7 @@ fn jira_followup_section(
                                 .label("Worklog comment")
                                 .placeholder("What was done?")
                                 .width(None)
+                                .height(30.0)
                                 .disabled(busy)
                                 .on_edit(move |s: &mut State| {
                                     &mut jira_followup_draft_mut(s, surface).comment
@@ -3960,7 +4163,7 @@ fn jira_followup_section(
         );
     } else {
         block = block.child(
-            text("Choose Log work on an issue to add a Jira time entry.")
+            text("Select Log work to add a worklog.")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .key("jira-followup-log-hint"),
@@ -3977,6 +4180,11 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
     let force = form.bypass_policy;
     let pr = &form.pr;
     let source_protected = s.source_branch_must_keep(pr);
+    let selected_strategy = if source_protected {
+        MergeStrategy::NoFastForward
+    } else {
+        form.strategy
+    };
     let header = modal_header(
         k,
         if force {
@@ -3985,141 +4193,87 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
             "Complete pull request"
         },
         if force {
-            "Bypass blocking policies and merge in Azure DevOps. Requires bypass permission."
+            "Merges now, bypassing policies"
         } else {
-            "Merge the source branch into the target branch in Azure DevOps."
+            "Merges now · cannot be undone"
         },
         |s: &mut State| s.cancel_merge(),
     );
-    let mut content = col().w_full().gap(14.0);
-
-    content = content.child(
-        padded_card(k)
-            .key("merge-pr-summary")
-            .gap(4.0)
-            .child(
-                text(format!("#{} · {}", pr.id, pr.title))
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .wrap_anywhere(),
-            )
-            .child(
-                text(format!(
-                    "{} → {} · {} / {}",
-                    pr.source, pr.target, pr.project, pr.repo
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-            ),
-    );
+    let jira_visible = s.jira_followup_visible(pr);
+    let mut content = col().w_full().gap(10.0).child(pr_action_summary(
+        s,
+        k,
+        pr,
+        selected_strategy,
+        !source_protected && form.delete_source_branch,
+        source_protected,
+        jira_visible.then_some(&form.jira_followup),
+        "merge-pr-summary",
+    ));
 
     if force {
-        content = content.child(
-            banner(
-                k,
-                Tone::Danger,
-                "Force complete bypasses blocking policies",
-                "Azure DevOps records the bypass and requires bypass permission. Without that permission the completion is rejected and the pull request stays open. This cannot be undone.",
-                None,
-            )
-            .key("merge-force-warning"),
-        );
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Danger,
+            "Bypasses blocking policies",
+            "merge-force-warning",
+        ));
     }
     if pr.last_merge_source_commit.trim().is_empty() {
-        content = content.child(
-            banner(
-                k,
-                Tone::Warning,
-                "Refresh required",
-                "This pull request has no source commit in the local snapshot. Refresh it before completing.",
-                None,
-            )
-            .key("merge-no-commit"),
-        );
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Warning,
+            "No cached source commit · refresh first",
+            "merge-no-commit",
+        ));
     }
     if let Some(error) = &form.error {
-        content = content.child(
-            banner(
-                k,
-                Tone::Danger,
-                "Could not complete pull request",
-                error,
-                None,
-            )
-            .key("merge-error"),
-        );
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Danger,
+            format!("Could not complete pull request · {error}"),
+            "merge-error",
+        ));
     }
-
     if source_protected {
-        content = content.child(
-            banner(
-                k,
-                Tone::Info,
-                "Protected source branch",
-                "Protected source branches always use a merge commit and keep the source branch.",
-                None,
-            )
-            .key("merge-protected-note"),
-        );
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Info,
+            "Protected source · merge commit, keep source",
+            "merge-protected-note",
+        ));
     }
 
-    let mut strategies = col()
-        .w_full()
-        .gap(2.0)
-        .role("radiogroup")
-        .label("Merge strategy");
-    for strategy in MergeStrategy::ALL {
-        let selected = if source_protected {
-            strategy == MergeStrategy::NoFastForward
-        } else {
-            form.strategy == strategy
-        };
-        let locked = source_protected && strategy != MergeStrategy::NoFastForward;
-        strategies = strategies.child(
-            RadioItem::new(strategy.label(), selected)
-                .description(strategy.description())
-                .surface(RadioSurface::Layer1)
-                .disabled(busy || locked)
-                .on_select(move |s: &mut State| s.set_merge_strategy(strategy))
+    content = content
+        .child(merge_strategy_picker(
+            k,
+            "merge-strategy",
+            selected_strategy,
+            source_protected,
+            busy,
+            |s, strategy| s.set_merge_strategy(strategy),
+        ))
+        .child(
+            Checkbox::new(!source_protected && form.delete_source_branch)
+                .label("Delete source branch")
+                .disabled(busy || source_protected)
+                .on_toggle(|s: &mut State| s.toggle_merge_delete_branch())
                 .build(k)
-                .key(format!("merge-strategy-{}", strategy.slug())),
+                .key("merge-delete-branch"),
         );
-    }
-    content = content.child(
-        col()
-            .w_full()
-            .gap(7.0)
-            .child(
-                text("Merge strategy")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            )
-            .child(strategies),
-    );
-
-    content = content.child(
-        Checkbox::new(!source_protected && form.delete_source_branch)
-            .label("Delete source branch after completing")
-            .description("Only applies when Azure DevOps accepts the completion.")
-            .disabled(busy || source_protected)
-            .on_toggle(|s: &mut State| s.toggle_merge_delete_branch())
-            .build(k)
-            .key("merge-delete-branch"),
-    );
 
     if force {
         content = content.child(
             col()
                 .w_full()
-                .gap(4.0)
+                .gap(3.0)
                 .child(text("Bypass reason").font(k.ty.small).color(k.c.text_faint))
                 .child(
                     TextInput::new(&form.bypass_reason)
                         .label("Bypass reason")
                         .placeholder("Why is this completion bypassing policy?")
                         .width(None)
-                        .height(32.0)
+                        .height(30.0)
                         .disabled(busy)
                         .on_edit(|s: &mut State| {
                             &mut s
@@ -4130,29 +4284,18 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
                         })
                         .build(k)
                         .key("merge-bypass-reason"),
-                )
-                .child(
-                    text("Stored with the Azure DevOps completion when provided.")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
                 ),
         );
+    } else {
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Warning,
+            "Completes now · cannot be undone",
+            "merge-warning",
+        ));
     }
 
-    if !force {
-        content = content.child(
-            banner(
-                k,
-                Tone::Warning,
-                "This completes the pull request",
-                "Azure DevOps applies the selected merge strategy and closes the pull request. This cannot be undone.",
-                None,
-            )
-            .key("merge-warning"),
-        );
-    }
-
-    if s.jira_followup_visible(pr) {
+    if jira_visible {
         content = content.child(jira_followup_section(
             s,
             k,
@@ -4162,11 +4305,6 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
             busy,
         ));
     }
-    let writes = if form.jira_followup.wants_jira() {
-        "Writes to Azure DevOps and Jira"
-    } else {
-        "Writes to Azure DevOps"
-    };
     let actions = row()
         .w_full()
         .gap(8.0)
@@ -4199,10 +4337,10 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
                 .key("merge-cancel"),
         )
         .child(el().grow(1.0))
-        .child(text(writes).font(k.ty.small).color(k.c.text_faint));
+        .child(pr_action_writes(k, form.jira_followup.wants_jira()));
 
     let body = content
-        .max_h(480.0)
+        .max_h(500.0)
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0);
     let content = col()
