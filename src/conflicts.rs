@@ -85,6 +85,34 @@ impl ConflictType {
         })
     }
 
+    /// Parse Azure DevOps' string enum names (`editEdit`, `addAdd`, …). Recent REST responses
+    /// serialize conflict types as strings while older fixtures/caches may still use numbers.
+    pub fn from_api_name(name: &str) -> Option<ConflictType> {
+        let key: String = name
+            .trim()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        Some(match key.as_str() {
+            "addadd" => ConflictType::AddAdd,
+            "addrename" => ConflictType::AddRename,
+            "deleteedit" => ConflictType::DeleteEdit,
+            "deleterename" => ConflictType::DeleteRename,
+            "directoryfile" => ConflictType::DirectoryFile,
+            "directorychild" => ConflictType::DirectoryChild,
+            "editdelete" => ConflictType::EditDelete,
+            "editedit" => ConflictType::EditEdit,
+            "filedirectory" => ConflictType::FileDirectory,
+            "rename1to2" => ConflictType::Rename1to2,
+            "rename2to1" => ConflictType::Rename2to1,
+            "renameadd" => ConflictType::RenameAdd,
+            "renamedelete" => ConflictType::RenameDelete,
+            "renamerename" => ConflictType::RenameRename,
+            _ => return None,
+        })
+    }
+
     #[allow(dead_code)]
     pub fn api_value(self) -> i64 {
         match self {
@@ -151,6 +179,20 @@ impl ResolutionStatus {
         match value {
             1 => ResolutionStatus::PartiallyResolved,
             2 => ResolutionStatus::Resolved,
+            _ => ResolutionStatus::Unresolved,
+        }
+    }
+
+    pub fn from_api_name(name: &str) -> ResolutionStatus {
+        let key: String = name
+            .trim()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "partiallyresolved" => ResolutionStatus::PartiallyResolved,
+            "resolved" => ResolutionStatus::Resolved,
             _ => ResolutionStatus::Unresolved,
         }
     }
@@ -337,6 +379,87 @@ fn value_i64(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+fn parse_conflict_type(value: Option<&Value>) -> Option<ConflictType> {
+    match value? {
+        Value::Number(number) => number.as_i64().and_then(ConflictType::from_api),
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(ConflictType::from_api)
+            .or_else(|| ConflictType::from_api_name(text)),
+        _ => None,
+    }
+}
+
+fn parse_resolution_status(value: Option<&Value>) -> ResolutionStatus {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(ResolutionStatus::from_api)
+            .unwrap_or_default(),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(ResolutionStatus::from_api)
+            .unwrap_or_else(|| ResolutionStatus::from_api_name(text)),
+        _ => ResolutionStatus::Unresolved,
+    }
+}
+
+fn parse_merge_type(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => {
+            if let Ok(number) = text.trim().parse::<i64>() {
+                return Some(number);
+            }
+            let key: String = text
+                .trim()
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            match key.as_str() {
+                "undecided" => Some(0),
+                "takesourcecontent" => Some(1),
+                "taketargetcontent" => Some(2),
+                "automerged" => Some(3),
+                "usermerged" => Some(4),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_resolution_action(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => {
+            if let Ok(number) = text.trim().parse::<i64>() {
+                return Some(number);
+            }
+            let key: String = text
+                .trim()
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            match key.as_str() {
+                "undecided" => Some(0),
+                "picksourceaction" | "keepsourcerenametarget" => Some(1),
+                "picktargetaction" | "keepsourcedeletetarget" => Some(2),
+                "keeptargetrenamesource" => Some(3),
+                "keeptargetdeletesource" => Some(4),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn parse_blob(value: Option<&Value>) -> Option<BlobRef> {
     let value = value?;
     let object_id = value_s(value.get("objectId"))?;
@@ -360,8 +483,8 @@ fn parse_resolution(value: Option<&Value>) -> Option<ConflictResolution> {
                 .collect::<Vec<u8>>()
         });
     Some(ConflictResolution {
-        merge_type: value_i64(value.get("mergeType")),
-        action: value_i64(value.get("action")),
+        merge_type: parse_merge_type(value.get("mergeType")),
+        action: parse_resolution_action(value.get("action")),
         user_merged_content: bytes,
         user_merged_blob: value_s(value.get("userMergedBlob")),
         rename_path: value_s(value.get("renamePath")),
@@ -384,8 +507,11 @@ pub fn parse_conflict(value: &Value) -> Option<PrConflict> {
     }
     let id = value_i64(value.get("conflictId"))?;
     let path = normalize_path(&value_s(value.get("conflictPath")).unwrap_or_default());
-    let raw_type = value_i64(value.get("conflictType")).unwrap_or(0);
-    let status = ResolutionStatus::from_api(value_i64(value.get("resolutionStatus")).unwrap_or(0));
+    let conflict_type = parse_conflict_type(value.get("conflictType"));
+    let raw_type = conflict_type
+        .map(ConflictType::api_value)
+        .unwrap_or_else(|| value_i64(value.get("conflictType")).unwrap_or(0));
+    let status = parse_resolution_status(value.get("resolutionStatus"));
     let resolution = parse_resolution(value.get("resolution"));
     let commit = |key: &str| {
         value
@@ -401,7 +527,7 @@ pub fn parse_conflict(value: &Value) -> Option<PrConflict> {
         raw: value.clone(),
         id,
         path,
-        conflict_type: ConflictType::from_api(raw_type),
+        conflict_type,
         raw_type,
         status,
         resolution,
@@ -895,6 +1021,47 @@ pub fn resolution_body(
         return Err("Could not identify the signed-in Azure DevOps user.".into());
     }
     let kind = conflict.kind();
+    let string_enums = conflict
+        .raw
+        .get("conflictType")
+        .is_some_and(Value::is_string)
+        || conflict
+            .raw
+            .get("resolutionStatus")
+            .is_some_and(Value::is_string)
+        || conflict
+            .raw
+            .get("resolution")
+            .and_then(|resolution| resolution.get("mergeType"))
+            .is_some_and(Value::is_string)
+        || conflict
+            .raw
+            .get("resolution")
+            .and_then(|resolution| resolution.get("action"))
+            .is_some_and(Value::is_string);
+    let merge_type = |code: i64| -> Value {
+        match (string_enums, code) {
+            (true, 0) => json!("undecided"),
+            (true, 1) => json!("takeSourceContent"),
+            (true, 2) => json!("takeTargetContent"),
+            (true, 3) => json!("autoMerged"),
+            (true, 4) => json!("userMerged"),
+            _ => json!(code),
+        }
+    };
+    let action = |code: i64| -> Value {
+        match (string_enums, code) {
+            (true, 0) => json!("undecided"),
+            (true, 1) => json!("pickSourceAction"),
+            (true, 2) => json!("pickTargetAction"),
+            _ => json!(code),
+        }
+    };
+    let resolution_status = if string_enums {
+        json!("resolved")
+    } else {
+        json!(2)
+    };
     let resolution = match kind {
         ConflictKind::Unsupported => {
             return Err(format!(
@@ -904,11 +1071,11 @@ pub fn resolution_body(
         }
         ConflictKind::PickOne => match input {
             ConflictResolutionInput::TakeTarget => json!({
-                "action": 2,
+                "action": action(2),
                 "author": { "id": user_id }
             }),
             ConflictResolutionInput::TakeSource => json!({
-                "action": 1,
+                "action": action(1),
                 "author": { "id": user_id }
             }),
             ConflictResolutionInput::UserMerged(_) => {
@@ -919,11 +1086,11 @@ pub fn resolution_body(
         },
         ConflictKind::TextMerge => {
             let (merge_type, content) = match input {
-                ConflictResolutionInput::TakeTarget => (2, Value::Null),
-                ConflictResolutionInput::TakeSource => (1, Value::Null),
+                ConflictResolutionInput::TakeTarget => (merge_type(2), Value::Null),
+                ConflictResolutionInput::TakeSource => (merge_type(1), Value::Null),
                 ConflictResolutionInput::UserMerged(text) => {
                     let bytes: Vec<Value> = text.bytes().map(Value::from).collect();
-                    (4, Value::Array(bytes))
+                    (merge_type(4), Value::Array(bytes))
                 }
             };
             json!({
@@ -938,7 +1105,7 @@ pub fn resolution_body(
         Value::Object(map) => map.clone(),
         _ => Map::new(),
     };
-    raw.insert("resolutionStatus".into(), json!(2));
+    raw.insert("resolutionStatus".into(), resolution_status);
     raw.insert("resolution".into(), resolution);
     Ok(Value::Object(raw))
 }
@@ -1074,6 +1241,63 @@ mod tests {
         assert!(parse_conflicts(&json!(null)).is_empty());
         assert!(parse_conflicts(&json!({ "unexpected": true })).is_empty());
         assert!(parse_conflict(&json!({ "conflictPath": "x" })).is_none());
+    }
+
+    #[test]
+    fn parses_live_string_enum_conflicts_and_builds_string_enum_resolutions() {
+        let raw = json!({
+            "conflictId": 51,
+            "conflictPath": "src/Catalog/Program.cs",
+            "conflictType": "editEdit",
+            "resolutionStatus": "unresolved",
+            "baseBlob": { "objectId": "base", "size": 10 },
+            "targetBlob": { "objectId": "target", "size": 11 },
+            "sourceBlob": { "objectId": "source", "size": 12 }
+        });
+        let conflict = parse_conflict(&raw).expect("live conflict");
+        assert_eq!(conflict.conflict_type, Some(ConflictType::EditEdit));
+        assert_eq!(conflict.kind(), ConflictKind::TextMerge);
+        assert_eq!(conflict.status, ResolutionStatus::Unresolved);
+        assert!(conflict.base_blob.is_some());
+        assert!(conflict.target_blob.is_some());
+        assert!(conflict.source_blob.is_some());
+        let body = resolution_body(&conflict, &ConflictResolutionInput::TakeTarget, "user-1")
+            .expect("string enum patch");
+        assert_eq!(body["resolutionStatus"], json!("resolved"));
+        assert_eq!(body["resolution"]["mergeType"], json!("takeTargetContent"));
+
+        let pick = parse_conflict(&json!({
+            "conflictId": 52,
+            "conflictPath": "src/Old.cs",
+            "conflictType": "editDelete",
+            "resolutionStatus": "partiallyResolved"
+        }))
+        .expect("pick conflict");
+        assert_eq!(pick.kind(), ConflictKind::PickOne);
+        assert_eq!(pick.status, ResolutionStatus::PartiallyResolved);
+        let pick_body = resolution_body(&pick, &ConflictResolutionInput::TakeSource, "user-1")
+            .expect("pick patch");
+        assert_eq!(pick_body["resolution"]["action"], json!("pickSourceAction"));
+
+        let resolved = parse_conflict(&json!({
+            "conflictId": 53,
+            "conflictPath": "src/File.cs",
+            "conflictType": "addAdd",
+            "resolutionStatus": "resolved",
+            "resolution": { "mergeType": "userMerged" }
+        }))
+        .expect("resolved");
+        assert_eq!(resolved.status, ResolutionStatus::Resolved);
+        assert_eq!(
+            resolved.resolution.as_ref().and_then(|r| r.merge_type),
+            Some(4)
+        );
+        assert!(
+            resolved
+                .resolution_summary()
+                .unwrap_or_default()
+                .contains("User-merged content")
+        );
     }
 
     #[test]

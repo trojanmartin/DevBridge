@@ -33295,8 +33295,14 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "user-alex",
         )
         .expect("user merged body");
-        assert_eq!(user_merged["resolutionStatus"], serde_json::json!(2));
-        assert_eq!(user_merged["resolution"]["mergeType"], serde_json::json!(4));
+        assert_eq!(
+            user_merged["resolutionStatus"],
+            serde_json::json!("resolved")
+        );
+        assert_eq!(
+            user_merged["resolution"]["mergeType"],
+            serde_json::json!("userMerged")
+        );
         assert_eq!(
             user_merged["resolution"]["userMergedContent"],
             serde_json::json!(
@@ -33314,14 +33320,20 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "user-alex",
         )
         .unwrap();
-        assert_eq!(target["resolution"]["mergeType"], serde_json::json!(2));
+        assert_eq!(
+            target["resolution"]["mergeType"],
+            serde_json::json!("takeTargetContent")
+        );
         let source = crate::conflicts::resolution_body(
             &text_conflict,
             &crate::conflicts::ConflictResolutionInput::TakeSource,
             "user-alex",
         )
         .unwrap();
-        assert_eq!(source["resolution"]["mergeType"], serde_json::json!(1));
+        assert_eq!(
+            source["resolution"]["mergeType"],
+            serde_json::json!("takeSourceContent")
+        );
 
         let pick_target = crate::conflicts::resolution_body(
             &pick_conflict,
@@ -33329,7 +33341,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "user-alex",
         )
         .unwrap();
-        assert_eq!(pick_target["resolution"]["action"], serde_json::json!(2));
+        assert_eq!(
+            pick_target["resolution"]["action"],
+            serde_json::json!("pickTargetAction")
+        );
         assert_eq!(pick_target["resolution"]["author"]["id"], "user-alex");
         let pick_source = crate::conflicts::resolution_body(
             &pick_conflict,
@@ -33337,7 +33352,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "user-alex",
         )
         .unwrap();
-        assert_eq!(pick_source["resolution"]["action"], serde_json::json!(1));
+        assert_eq!(
+            pick_source["resolution"]["action"],
+            serde_json::json!("pickSourceAction")
+        );
         assert!(
             crate::conflicts::resolution_body(
                 &pick_conflict,

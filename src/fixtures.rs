@@ -4208,8 +4208,8 @@ pub fn pr_conflicts(s: &mut State) {
         {
             "conflictId": 101,
             "conflictPath": "src/Catalog.Api/Program.cs",
-            "conflictType": 8,
-            "resolutionStatus": 0,
+            "conflictType": "editEdit",
+            "resolutionStatus": "unresolved",
             "mergeBaseCommit": { "commitId": "a5ced4cb02e5c63410b27c3dbd92750820d951a6" },
             "mergeTargetCommit": { "commitId": "66f708c2fa07dc97e48b770bd3e1c0fa870c3263" },
             "mergeSourceCommit": { "commitId": "213612f86b2919e08b3ea598b83ee16e321b6263" },
@@ -4221,18 +4221,18 @@ pub fn pr_conflicts(s: &mut State) {
         {
             "conflictId": 102,
             "conflictPath": "/src/Catalog.Api/LegacyEndpoint.cs",
-            "conflictType": 7,
-            "resolutionStatus": 0,
+            "conflictType": "editDelete",
+            "resolutionStatus": "unresolved",
             "baseBlob": { "objectId": "dddddddddddddddddddddddddddddddddddddddd", "size": legacy.len() },
             "targetBlob": { "objectId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "size": legacy.len() }
         },
         {
             "conflictId": 103,
             "conflictPath": "assets/catalog-logo.png",
-            "conflictType": 14,
-            "resolutionStatus": 2,
+            "conflictType": "renameRename",
+            "resolutionStatus": "resolved",
             "resolution": {
-                "mergeType": 2,
+                "mergeType": "takeTargetContent",
                 "userMergedBlob": null,
                 "userMergedContent": null,
                 "author": { "id": "user-alex" }
