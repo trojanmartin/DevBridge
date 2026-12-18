@@ -364,6 +364,64 @@ pub fn transition_issue_body(transition_id: &str) -> Value {
     json!({ "transition": { "id": transition_id.trim() } })
 }
 
+fn usable_transition(transition: &&JiraTransition) -> bool {
+    let id = transition.id.trim();
+    !id.is_empty() && id.chars().count() <= 64
+}
+
+fn transition_destination(transition: &JiraTransition) -> &str {
+    if transition.to_status.trim().is_empty() {
+        transition.name.trim()
+    } else {
+        transition.to_status.trim()
+    }
+}
+
+fn direct_target_transition<'a>(
+    transitions: &'a [JiraTransition],
+    target: &str,
+) -> Option<&'a JiraTransition> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    transitions
+        .iter()
+        .filter(usable_transition)
+        .find(|transition| transition.to_status.trim().eq_ignore_ascii_case(target))
+        .or_else(|| {
+            transitions
+                .iter()
+                .filter(usable_transition)
+                .find(|transition| transition.name.trim().eq_ignore_ascii_case(target))
+        })
+}
+
+fn available_statuses(transitions: &[JiraTransition]) -> Vec<String> {
+    transitions
+        .iter()
+        .map(|transition| transition_destination(transition).to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn unreachable_target_error(target: &str, visited: &[String], available: &[String]) -> JiraError {
+    let available = if available.is_empty() {
+        String::new()
+    } else {
+        format!(" Available statuses: {}.", available.join(", "))
+    };
+    let detail = if visited.is_empty() {
+        format!("Jira did not offer a transition to {target} for this issue.{available}")
+    } else {
+        format!(
+            "Jira could not reach {target} after moving through {}.{available}",
+            visited.join(" → ")
+        )
+    };
+    JiraError::Config(detail)
+}
+
 /// Resolve the target transition dynamically from Jira's transition list. The destination status
 /// name must match `target` case-insensitively; if a workflow labels the transition itself with
 /// the target name, that transition is the secondary match. Never guesses by a hard-coded id or a
@@ -378,44 +436,131 @@ pub fn resolve_transition_id(
             "Choose a target Jira status before transitioning an issue.".into(),
         ));
     }
-    let usable = |transition: &&JiraTransition| {
-        let id = transition.id.trim();
-        !id.is_empty() && id.chars().count() <= 64
-    };
-    if let Some(found) = transitions
-        .iter()
-        .filter(usable)
-        .find(|transition| transition.to_status.trim().eq_ignore_ascii_case(target))
-    {
+    if let Some(found) = direct_target_transition(transitions, target) {
         return Ok(found.id.trim().to_string());
     }
-    if let Some(found) = transitions
-        .iter()
-        .filter(usable)
-        .find(|transition| transition.name.trim().eq_ignore_ascii_case(target))
+    Err(unreachable_target_error(
+        target,
+        &[],
+        &available_statuses(transitions),
+    ))
+}
+
+/// Maximum intermediate transitions followed when reaching a target workflow state. Bounded so a
+/// misconfigured workflow can never loop indefinitely.
+pub const MAX_FOLLOWUP_TRANSITION_STEPS: usize = 8;
+
+fn negative_forward_status(label: &str) -> bool {
+    [
+        "won't",
+        "wont",
+        "cancel",
+        "reject",
+        "decline",
+        "duplicate",
+        "invalid",
+        "not a bug",
+        "notabug",
+        "abandon",
+        "obsolete",
+        "closed",
+        "done",
+    ]
+    .iter()
+    .any(|needle| label.contains(needle))
+}
+
+fn progress_rank(label: &str, category: &str) -> u8 {
+    if label.contains("progress")
+        || label.contains("develop")
+        || label.contains("working")
+        || label.contains("implement")
     {
-        return Ok(found.id.trim().to_string());
-    }
-    let available: Vec<String> = transitions
-        .iter()
-        .map(|transition| {
-            if transition.to_status.trim().is_empty() {
-                transition.name.trim().to_string()
-            } else {
-                transition.to_status.trim().to_string()
-            }
-        })
-        .filter(|name| !name.is_empty())
-        .collect();
-    let detail = if available.is_empty() {
-        format!("Jira did not offer a transition to {target} for this issue.")
+        0
+    } else if label.contains("review")
+        || label.contains("qa")
+        || label.contains("test")
+        || label.contains("verify")
+    {
+        1
+    } else if category == "indeterminate" {
+        2
+    } else if label.contains("resolved")
+        || label.contains("ready")
+        || label.contains("open")
+        || label.contains("to do")
+        || label.contains("todo")
+        || category == "new"
+    {
+        3
     } else {
-        format!(
-            "Jira did not offer a transition to {target} for this issue. Available statuses: {}.",
-            available.join(", ")
-        )
-    };
-    Err(JiraError::Config(detail))
+        4
+    }
+}
+
+/// Pick the next forward workflow transition when the target is not directly available. Skips
+/// already-visited destinations, non-target done-category statuses and clearly negative branches,
+/// then ranks forward-looking states ahead of ambiguous ones while preserving server order on ties.
+fn progress_transition<'a>(
+    transitions: &'a [JiraTransition],
+    target: &str,
+    visited: &[String],
+) -> Option<&'a JiraTransition> {
+    let mut best: Option<(u8, &'a JiraTransition)> = None;
+    for transition in transitions.iter().filter(usable_transition) {
+        let label = transition_destination(transition);
+        if label.is_empty() || label.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        if visited.iter().any(|seen| seen.eq_ignore_ascii_case(label)) {
+            continue;
+        }
+        let lower = label.to_ascii_lowercase();
+        let category = transition
+            .to_status_category_key
+            .trim()
+            .to_ascii_lowercase();
+        if category == "done" || negative_forward_status(&lower) {
+            continue;
+        }
+        let rank = progress_rank(&lower, &category);
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, transition));
+        }
+    }
+    best.map(|(_, transition)| transition)
+}
+
+/// Follow available Jira workflow transitions until `target` is reached, applying intermediate
+/// forward transitions when the workflow requires multiple steps. Bounded and loop-safe.
+fn transition_issue_to_target<A: JiraFollowupApi>(
+    api: &A,
+    key: &str,
+    target: &str,
+) -> Result<(), JiraError> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(JiraError::Config(
+            "Choose a target Jira status before transitioning an issue.".into(),
+        ));
+    }
+    let mut visited: Vec<String> = Vec::new();
+    let mut available: Vec<String> = Vec::new();
+    for _ in 0..MAX_FOLLOWUP_TRANSITION_STEPS {
+        let transitions = api.issue_transitions(key)?;
+        if let Some(found) = direct_target_transition(&transitions, target) {
+            return api.transition_issue(key, found.id.trim());
+        }
+        available = available_statuses(&transitions);
+        let Some(next) = progress_transition(&transitions, target, &visited) else {
+            return Err(unreachable_target_error(target, &visited, &available));
+        };
+        let id = validate_transition_id(&next.id)?;
+        let label = transition_destination(next).to_string();
+        api.transition_issue(key, &id)?;
+        visited.push(label);
+    }
+    Err(unreachable_target_error(target, &visited, &available))
 }
 
 /// Validate a Jira transition id resolved from the transitions endpoint. Ids are opaque strings in
@@ -657,11 +802,7 @@ pub fn run_completion_followups<A: JiraFollowupApi>(
     let mut results = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
         let transition = item.transition.map(|target| {
-            let outcome = (|| -> Result<(), JiraError> {
-                let transitions = api.issue_transitions(&item.key)?;
-                let transition_id = resolve_transition_id(&transitions, target.status_name())?;
-                api.transition_issue(&item.key, &transition_id)
-            })();
+            let outcome = transition_issue_to_target(api, &item.key, target.status_name());
             outcome.map_err(|err| err.message())
         });
         let worklog = if item.log_work {
@@ -2678,6 +2819,148 @@ mod tests {
             to_status: to.into(),
             to_status_category_key: "done".into(),
         }
+    }
+
+    fn transition_status(id: &str, name: &str, to: &str, category: &str) -> JiraTransition {
+        JiraTransition {
+            id: id.into(),
+            name: name.into(),
+            to_status: to.into(),
+            to_status_category_key: category.into(),
+        }
+    }
+
+    struct SteppingJiraApi {
+        calls: std::cell::RefCell<Vec<String>>,
+        steps: std::cell::RefCell<std::collections::VecDeque<Vec<JiraTransition>>>,
+    }
+
+    impl SteppingJiraApi {
+        fn new(steps: Vec<Vec<JiraTransition>>) -> Self {
+            Self {
+                calls: std::cell::RefCell::new(Vec::new()),
+                steps: std::cell::RefCell::new(steps.into()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl JiraFollowupApi for SteppingJiraApi {
+        fn issue_transitions(&self, key: &str) -> Result<Vec<JiraTransition>, JiraError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("GET transitions {key}"));
+            self.steps
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| JiraError::Http("no more workflow steps".into()))
+        }
+
+        fn transition_issue(&self, key: &str, transition_id: &str) -> Result<(), JiraError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("POST transition {key} {transition_id}"));
+            Ok(())
+        }
+
+        fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError> {
+            self.calls.borrow_mut().push(format!(
+                "POST worklog {key} {}|{}",
+                draft.time_spent, draft.comment
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn followup_worker_walks_multiple_workflow_steps_to_the_target_status() {
+        let api = SteppingJiraApi::new(vec![
+            vec![
+                transition_status("11", "Start progress", "In Progress", "indeterminate"),
+                transition_status("12", "Start review", "In Review", "indeterminate"),
+                transition_status("13", "Won't fix", "Won't Do", "done"),
+            ],
+            vec![
+                transition_status("21", "Mark fixed", "Fixed", "done"),
+                transition_status("22", "Reject", "Rejected", "done"),
+            ],
+        ]);
+        let plan = JiraCompletionPlan {
+            time_spent: String::new(),
+            comment: String::new(),
+            items: vec![JiraCompletionItem {
+                key: "PROJ-42599".into(),
+                transition: Some(JiraFollowupTarget::Fixed),
+                log_work: false,
+            }],
+        };
+        let results = run_completion_followups(&api, &plan);
+        assert_eq!(results[0].transition, Some(Ok(())));
+        assert_eq!(
+            api.calls(),
+            vec![
+                "GET transitions PROJ-42599".to_string(),
+                "POST transition PROJ-42599 11".to_string(),
+                "GET transitions PROJ-42599".to_string(),
+                "POST transition PROJ-42599 21".to_string(),
+            ],
+            "the worker moves through an intermediate forward status before Fixed"
+        );
+
+        // A loop that can only revisit a visited status fails cleanly without writing twice.
+        let looping = SteppingJiraApi::new(vec![
+            vec![transition_status(
+                "11",
+                "Start progress",
+                "In Progress",
+                "indeterminate",
+            )],
+            vec![transition_status(
+                "11",
+                "Start progress",
+                "In Progress",
+                "indeterminate",
+            )],
+        ]);
+        let results = run_completion_followups(&looping, &plan);
+        let error = results[0]
+            .transition
+            .clone()
+            .expect("transition result")
+            .unwrap_err();
+        assert!(error.contains("could not reach Fixed"), "{error}");
+        assert!(error.contains("In Progress"), "{error}");
+        assert_eq!(
+            looping.calls(),
+            vec![
+                "GET transitions PROJ-42599".to_string(),
+                "POST transition PROJ-42599 11".to_string(),
+                "GET transitions PROJ-42599".to_string(),
+            ]
+        );
+
+        // Only negative/terminal non-target transitions available: no write is attempted.
+        let blocked = SteppingJiraApi::new(vec![vec![
+            transition_status("13", "Won't fix", "Won't Do", "done"),
+            transition_status("14", "Reject", "Rejected", "done"),
+        ]]);
+        let results = run_completion_followups(&blocked, &plan);
+        let error = results[0]
+            .transition
+            .clone()
+            .expect("transition result")
+            .unwrap_err();
+        assert!(
+            error.contains("did not offer a transition to Fixed"),
+            "{error}"
+        );
+        assert_eq!(
+            blocked.calls(),
+            vec!["GET transitions PROJ-42599".to_string()]
+        );
     }
 
     #[test]
