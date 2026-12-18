@@ -3588,7 +3588,7 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: Rep
     let activity = (status != RepoPrStatus::Abandoned)
         .then(|| s.pr_activity_kind(pr))
         .flatten();
-    let icon = match status {
+    let status_icon = match status {
         RepoPrStatus::Merged => icon(&icons::CHECK, 12.0).color(k.c.success.fg),
         RepoPrStatus::Abandoned => icon(&icons::CLOSE, 11.0).color(k.c.text_faint),
         RepoPrStatus::Open => icon(&icons::PULL_REQUEST, 12.0).color(tone_fg(k, pr_tone(pr))),
@@ -3606,7 +3606,7 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: Rep
         ),
         RepoPrStatus::Open => format!("{} · opened {}", pr.author, relative_time(&pr.created)),
     };
-    let mut title = row().w_full().gap(6.0).center_y().child(icon).child(
+    let mut title = row().w_full().gap(6.0).center_y().child(status_icon).child(
         text(pr.title.clone())
             .font(k.ty.ui)
             .color(k.c.text_base)
@@ -3641,6 +3641,22 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: Rep
         })
         .child(title)
         .child(text(meta).font(k.ty.small).color(k.c.text_muted).truncate());
+    let branch_line = format!("{} → {}", pr.source, pr.target);
+    content = content.child(
+        row()
+            .w_full()
+            .key(format!("repo-pr-branches-{}-{}", status.slug(), pr.id))
+            .gap(5.0)
+            .center_y()
+            .child(icon(&icons::BRANCH, 11.0).color(k.c.icon_faint))
+            .child(
+                text(branch_line.clone())
+                    .font(k.ty.mono)
+                    .color(k.c.text_faint)
+                    .help_when_truncated(branch_line)
+                    .truncate(),
+            ),
+    );
     if let Some(jira) = super::prs::jira_pr_details(s, k, pr) {
         content = content.child(jira);
     }

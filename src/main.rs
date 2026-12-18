@@ -5894,6 +5894,34 @@ mod tests {
             ] {
                 assert!(runtime.find(key).is_some(), "missing {key} at {size:?}");
             }
+            let repo = runtime
+                .state
+                .selected_repo_ref()
+                .cloned()
+                .expect("selected repo");
+            for status in [
+                state::RepoPrStatus::Open,
+                state::RepoPrStatus::Merged,
+                state::RepoPrStatus::Abandoned,
+            ] {
+                let rows = runtime.state.repo_pr_rows_for_view(&repo, status);
+                assert!(!rows.is_empty(), "fixture rows for {}", status.slug());
+                for pr in rows {
+                    let branches = format!("{} → {}", pr.source, pr.target);
+                    let row_key = format!("repo-pr-branches-{}-{}", status.slug(), pr.id);
+                    assert!(
+                        text_in_keyed_row(&runtime, &branches, &row_key),
+                        "missing branch line {branches:?} in {row_key} at {size:?}"
+                    );
+                    let rect = keyed_rect(&runtime, &row_key);
+                    assert!(
+                        rect[0] >= -0.5
+                            && rect[0] + rect[2] <= size.0 + 0.5
+                            && rect[1] + rect[3] <= size.1 + 0.5,
+                        "{row_key} overflows {size:?}: {rect:?}"
+                    );
+                }
+            }
             assert!(
                 runtime.find("repo-pr-approve-31842").is_none(),
                 "abandoned rows are read-only in the queue at {size:?}"
