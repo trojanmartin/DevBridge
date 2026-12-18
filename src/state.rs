@@ -51,9 +51,9 @@ use crate::jira::{
 use crate::model::{
     Environment, Favorite, IdentityRef, Me, MergeStrategy, NewPullRequest, Org, Pipeline,
     PipelineRun, Policy, PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme,
-    RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord, age_secs, favorite_key,
-    normalize_pipeline_folder, now_iso, protected_branches, relative_time, sort_tags_newest_first,
-    strip_ref,
+    RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord, age_secs, branch_matches_search,
+    favorite_key, normalize_pipeline_folder, now_iso, protected_branches, relative_time,
+    sort_tags_newest_first, strip_ref,
 };
 use crate::release_tracker::{
     DEFAULT_BASE_URL, DEFAULT_PLATFORM_COMPONENTS, ReleaseDetail, ReleaseJiraItem,
@@ -8541,11 +8541,12 @@ impl State {
                         pr.repo.as_str(),
                         pr.project.as_str(),
                         pr.author.as_str(),
-                        pr.source.as_str(),
                         pr.description.as_str(),
                     ]
                     .iter()
                     .any(|value| crate::model::contains_ignore_ascii_case(value, term))
+                        || branch_matches_search(&pr.source, term)
+                        || branch_matches_search(&pr.target, term)
                 })
             })
             .collect();
@@ -28654,6 +28655,110 @@ mod tests {
     }
 
     #[test]
+    fn inbox_page_filter_matches_branch_fields_and_keeps_number_lookup() {
+        let mut state = State::init();
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        {
+            let snapshot = state
+                .snapshots
+                .values_mut()
+                .next()
+                .expect("seeded snapshot");
+            snapshot.prs_open[0].status = "active".into();
+            let template = snapshot.prs_open[0].clone();
+            snapshot.prs_open[0].title = "Neutral workspace title".into();
+            snapshot.prs_open[0].author = "Marta Kovač".into();
+            snapshot.prs_open[0].author_unique = "marta@contoso.com".into();
+            snapshot.prs_open[0].source = "feature/Checkout-Cache".into();
+            snapshot.prs_open[0].target = "release/2026-Q4".into();
+
+            let mut other = template.clone();
+            other.id = 9;
+            other.title = "Other 123 title".into();
+            other.author = "Sam Lee".into();
+            other.author_unique = "sam@contoso.com".into();
+            other.source = "feature/ui-123".into();
+            other.target = "main".into();
+            snapshot.prs_open.push(other);
+
+            let mut numbered = template.clone();
+            numbered.id = 123;
+            numbered.title = "Cleanup ticket".into();
+            numbered.author = "Sam Lee".into();
+            numbered.author_unique = "sam@contoso.com".into();
+            numbered.source = "feature/123-hotfix".into();
+            numbered.target = "release/123".into();
+            snapshot.prs_open.push(numbered);
+
+            snapshot.prs_merged[0].title = "Earlier merged work".into();
+            snapshot.prs_merged[0].source = "hotfix/old-src".into();
+            snapshot.prs_merged[0].target = "release/legacy-target".into();
+            let merged_row = snapshot.prs_merged[0].clone();
+
+            let mut lazy_open = template;
+            lazy_open.id = 100;
+            lazy_open.status = "active".into();
+            lazy_open.title = "Lazy active row".into();
+            lazy_open.source = "feature/lazy-open-source".into();
+            lazy_open.target = "release/lazy-open-target".into();
+            state.pr_inbox_open.rows.push(lazy_open);
+
+            let mut lazy_history = merged_row;
+            lazy_history.id = 99;
+            lazy_history.title = "Lazy merged row".into();
+            lazy_history.source = "feature/lazy-source".into();
+            lazy_history.target = "release/lazy-target".into();
+            lazy_history.status = "completed".into();
+            state.pr_inbox_history.rows.push(lazy_history);
+        }
+
+        let ids_for = |state: &mut State, query: &str| {
+            state.search = TextEdit::new(query);
+            let mut ids: Vec<i64> = state.visible_prs().iter().map(|pr| pr.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        assert_eq!(ids_for(&mut state, "checkout-cache"), vec![7]);
+        assert_eq!(ids_for(&mut state, "  RELEASE/2026-Q4  "), vec![7]);
+        assert_eq!(
+            ids_for(&mut state, "refs/heads/feature/Checkout-Cache"),
+            vec![7]
+        );
+        assert_eq!(ids_for(&mut state, "feature/ui-123"), vec![9]);
+        assert_eq!(ids_for(&mut state, "ticket"), vec![123]);
+        assert_eq!(ids_for(&mut state, "release/lazy-open-target"), vec![100]);
+        assert_eq!(ids_for(&mut state, "LAZY-OPEN-SOURCE"), vec![100]);
+
+        // Existing dimension filters still combine with branch text using AND.
+        state.pr_authors = vec!["sam@contoso.com".into()];
+        assert_eq!(ids_for(&mut state, "Checkout-Cache"), Vec::<i64>::new());
+        assert_eq!(ids_for(&mut state, "feature/ui-123"), vec![9]);
+        state.pr_authors.clear();
+
+        // Digits-only queries remain exact PR-number lookups and do not match "123" inside a
+        // branch or title.
+        assert_eq!(ids_for(&mut state, "123"), vec![123]);
+        assert_eq!(ids_for(&mut state, "#123"), vec![123]);
+        assert_eq!(ids_for(&mut state, "1234"), Vec::<i64>::new());
+        assert_eq!(ids_for(&mut state, "feature/ui-123"), vec![9]);
+        assert_eq!(ids_for(&mut state, "123-hotfix"), vec![123]);
+
+        // Cached and lazily loaded merged rows use the same page filter.
+        state.pr_view = PrView::Merged;
+        assert_eq!(ids_for(&mut state, "release/legacy-target"), vec![8]);
+        assert_eq!(ids_for(&mut state, "LAZY-SOURCE"), vec![99]);
+        assert_eq!(
+            ids_for(&mut state, "refs/heads/release/lazy-target"),
+            vec![99]
+        );
+        assert_eq!(ids_for(&mut state, "old-src"), vec![8]);
+        assert_eq!(ids_for(&mut state, "release/2026-Q4"), Vec::<i64>::new());
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
     fn navigation_history_walks_back_and_forward_and_clears_on_new_navigation() {
         let mut state = State::init();
         seed(&mut state);
@@ -30449,8 +30554,12 @@ mod tests {
     #[test]
     fn repository_history_abandoned_rows_are_isolated_and_searchable() {
         let (mut state, repo) = history_state();
-        let first = history_pr(101, "abandoned", "archived checkout", 3_000);
-        let second = history_pr(102, "abandoned", "Beta pricing spike", 7_000);
+        let mut first = history_pr(101, "abandoned", "archived checkout", 3_000);
+        first.source = "feature/archived-checkout".into();
+        first.target = "release/legacy".into();
+        let mut second = history_pr(102, "abandoned", "Beta pricing spike", 7_000);
+        second.source = "feature/pricing".into();
+        second.target = "main".into();
         state.set_repo_pr_filter(RepoPrFilter::Abandoned);
         assert!(state.apply(Msg::RepoPrHistoryPage {
             scope: repo.key(),
@@ -30476,7 +30585,26 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 101);
 
+        state.repo_pr_search = TextEdit::new("RELEASE/LEGACY");
+        let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 101, "target branch matches the queue filter");
+
+        state.repo_pr_search = TextEdit::new("refs/heads/feature/pricing");
+        let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 102, "source branch accepts a full ref");
+
         state.repo_pr_search = TextEdit::default();
+        state.search = TextEdit::new("legacy");
+        let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].id, 101,
+            "topbar filter matches target branch here too"
+        );
+        state.search = TextEdit::default();
+
         state.set_repo_pr_sort(RepoPrSort::Title);
         let rows = state.repo_pr_rows_for_view(&repo, RepoPrStatus::Abandoned);
         assert_eq!(

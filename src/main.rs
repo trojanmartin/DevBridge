@@ -5327,18 +5327,35 @@ mod tests {
                 .first()
                 .map(|pr| (*pr).clone())
                 .expect("fixture merged PR");
+            let other = runtime
+                .state
+                .all_merged_prs()
+                .into_iter()
+                .find(|pr| pr.id != 31_931 && pr.id != target.id)
+                .cloned()
+                .expect("fixture merged PR other than 31931 and the target");
             runtime.update(|s, _| {
                 edit_pr(s, target.id, |pr| {
-                    pr.source = "feature/local-source-scan".into();
-                    pr.target = "release/local-target-scan".into();
-                })
+                    pr.source = "feature/Checkout-Cache".into();
+                    pr.target = "release/2026-Q4".into();
+                });
+                edit_pr(s, other.id, |pr| {
+                    pr.source = format!("feature/{}-other", target.id);
+                    pr.target = format!("release/{}", target.id);
+                });
             });
+            let other_branch = format!("feature/{}-other", target.id);
             for (query, expect_target) in [
                 (target.author.clone(), true),
                 (target.repo.clone(), true),
                 (target.project.clone(), true),
-                ("local-source-scan".into(), true),
-                ("local-target-scan".into(), true),
+                ("Checkout-Cache".into(), true),
+                ("FEATURE/checkout-cache".into(), true),
+                ("refs/heads/feature/checkout-cache".into(), true),
+                ("2026-q4".into(), true),
+                ("RELEASE/2026-Q4".into(), true),
+                ("refs/heads/release/2026-Q4".into(), true),
+                (other_branch.clone(), false),
             ] {
                 runtime.update(|s, _| s.search = rune::TextEdit::new(query.clone()));
                 runtime.frame(1.0 / 60.0);
@@ -5352,11 +5369,30 @@ mod tests {
                         visible.iter().any(|pr| pr.key() == target.key()),
                         "{size:?} {query:?} matches the edited row"
                     );
+                } else {
+                    assert!(
+                        visible.iter().any(|pr| pr.id == other.id),
+                        "{size:?} {query:?} matches the other branch row"
+                    );
                 }
                 assert!(
                     runtime.state.shared.drain().is_empty(),
                     "{size:?} local filtering starts no worker work"
                 );
+                assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+            }
+            // Branch text never overrides the digits-only exact PR number lookup.
+            for lookup in [target.id.to_string(), format!("#{}", target.id)] {
+                runtime.update(|s, _| s.search = rune::TextEdit::new(lookup.clone()));
+                runtime.frame(1.0 / 60.0);
+                let visible = ui::prs::visible_prs(&runtime.state);
+                assert_eq!(
+                    visible.len(),
+                    1,
+                    "{size:?} {lookup:?} number lookup wins over branches"
+                );
+                assert_eq!(visible[0].id, target.id, "{size:?} {lookup:?}");
+                assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
                 assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
             }
         }

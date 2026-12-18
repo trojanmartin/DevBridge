@@ -519,11 +519,11 @@ impl PullRequest {
             self.repo.as_str(),
             self.project.as_str(),
             self.author.as_str(),
-            self.source.as_str(),
-            self.target.as_str(),
         ]
         .iter()
         .any(|field| contains_ignore_ascii_case(field, query))
+            || branch_matches_search(&self.source, query)
+            || branch_matches_search(&self.target, query)
     }
 
     /// The date used for "recently merged" and activity ordering.
@@ -973,6 +973,28 @@ pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .as_bytes()
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Branch text without a leading `refs/heads/` prefix (matched ASCII case-insensitively). Cached
+/// pull requests store plain branch names such as `feature/foo` and `main`; stripping the prefix
+/// from both sides keeps a pasted full ref and a plain branch name equivalent without allocating.
+fn without_heads_ref(value: &str) -> &str {
+    const PREFIX: &str = "refs/heads/";
+    value
+        .get(..PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+        .map_or(value, |_| &value[PREFIX.len()..])
+}
+
+/// Whether a branch field contains a page-filter term, ignoring ASCII case. The query may be the
+/// full branch name, part of it, or a full `refs/heads/...` ref.
+pub fn branch_matches_search(branch: &str, query: &str) -> bool {
+    let branch = without_heads_ref(branch);
+    if contains_ignore_ascii_case(branch, query) {
+        return true;
+    }
+    let query = without_heads_ref(query);
+    !query.is_empty() && contains_ignore_ascii_case(branch, query)
 }
 
 pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
@@ -1500,6 +1522,45 @@ mod tests {
         assert!(!contains_ignore_ascii_case("Café", "cafe"));
         assert!(contains_ignore_ascii_case("prefix-Foo-suffix", "foo"));
         assert!(!contains_ignore_ascii_case("short", "longer"));
+    }
+
+    #[test]
+    fn page_filter_matches_source_and_target_branches() {
+        let mut pr = sample_pr();
+        pr.title = "Neutral title".into();
+        pr.source = "feature/Checkout-Cache".into();
+        pr.target = "release/2026-Q4".into();
+
+        for query in [
+            "feature/Checkout-Cache",
+            "CHECKOUT-CACHE",
+            "checkout",
+            "release/2026-Q4",
+            "2026-q4",
+            "  RELEASE/2026-Q4  ",
+            "refs/heads/feature/checkout-cache",
+            "REFS/HEADS/Release/2026-Q4",
+            "refs/heads/checkout",
+        ] {
+            assert!(pr.matches_search(query), "{query:?} matches a branch");
+        }
+        assert!(pr.matches_search("gateway"));
+        assert!(pr.matches_search("alex"));
+        assert!(pr.matches_search("GatewayApi"));
+        assert!(pr.matches_search("Platform"));
+        assert!(
+            pr.matches_search("   "),
+            "blank query leaves every row visible"
+        );
+        assert!(!pr.matches_search("feature/missing"));
+        assert!(!pr.matches_search("hotfix"));
+        assert!(
+            !pr.matches_search("refs/heads/"),
+            "a ref prefix alone does not turn an empty branch query into a wildcard"
+        );
+        assert!(!branch_matches_search("feature/foo", "refs/heads/"));
+        assert!(branch_matches_search("refs/heads/feature/foo", "FOO"));
+        assert!(branch_matches_search("feature/foo", "refs/heads/foo"));
     }
 
     #[test]
