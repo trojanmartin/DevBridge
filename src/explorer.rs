@@ -1067,6 +1067,10 @@ pub struct RepoExplorerState {
     pub expanded: HashSet<String>,
     /// The selected row, which may be a folder or a file.
     pub selected: Option<String>,
+    /// Whether [`Self::selected`] is a folder. Kept explicitly so the selected path survives a
+    /// ref switch before the new branch's directory pages have loaded and can still show the
+    /// folder/loading context instead of guessing from a missing tree entry.
+    pub selected_is_folder: bool,
     /// File content keyed by normalized path. `Arc` keeps selection changes cheap.
     pub files: HashMap<String, Arc<FileContent>>,
     /// Insertion order for the bounded file cache; oldest files are evicted first.
@@ -1115,6 +1119,29 @@ impl RepoExplorerState {
         self.dirs.clear();
         self.expanded.clear();
         self.selected = None;
+        self.selected_is_folder = false;
+        self.files.clear();
+        self.file_order.clear();
+        self.file_bytes = 0;
+        self.loading_files.clear();
+        self.file_errors.clear();
+        self.tree_entries = 0;
+        self.picker_open = false;
+        self.picker_filter = TextEdit::default();
+        self.search = TextEdit::default();
+        self.search_plan = RepoSearchPlan::default();
+        self.clear_image();
+        self.find.reset();
+    }
+
+    /// Switch to a branch or tag while keeping the selected path, its folder/file kind and the
+    /// expanded folders as browse context. Every cached tree/file/image result from the old ref
+    /// is dropped and the generation is bumped so late replies cannot paint under the new ref;
+    /// the caller reloads the root, expanded folders and the selected file at the new reference.
+    pub fn switch_reference(&mut self, reference: Option<RepoRef>) {
+        self.reference = reference;
+        self.generation = self.generation.wrapping_add(1);
+        self.dirs.clear();
         self.files.clear();
         self.file_order.clear();
         self.file_bytes = 0;
@@ -1135,6 +1162,7 @@ impl RepoExplorerState {
         self.dirs.clear();
         self.expanded.clear();
         self.selected = None;
+        self.selected_is_folder = false;
         self.files.clear();
         self.file_order.clear();
         self.file_bytes = 0;
@@ -1156,7 +1184,7 @@ impl RepoExplorerState {
         let Some(path) = self.selected.as_deref() else {
             return FindHits::default();
         };
-        if self.entry(path).is_some_and(|entry| entry.is_folder) {
+        if self.selected_is_folder || self.entry(path).is_some_and(|entry| entry.is_folder) {
             return FindHits::default();
         }
         let Some(text) = self
@@ -2008,6 +2036,59 @@ mod tests {
         assert!(explorer.selected.is_none());
         assert!(explorer.expanded.is_empty());
         assert!(explorer.files.is_empty());
+    }
+
+    #[test]
+    fn switch_reference_keeps_selection_and_expansion_but_drops_stale_caches() {
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.apply_tree_page(
+            "/",
+            RepoTreePage {
+                entries: vec![entry("/src", true), entry("/README.md", false)],
+                truncated: false,
+            },
+        );
+        explorer.apply_tree_page(
+            "/src",
+            RepoTreePage {
+                entries: vec![entry("/src/main.rs", false)],
+                truncated: false,
+            },
+        );
+        explorer.expanded.insert("/src".into());
+        explorer.selected = Some("/src/main.rs".into());
+        explorer.selected_is_folder = false;
+        explorer.apply_file_result("/src/main.rs", Ok(FileContent::text("fn main() {}")));
+        explorer.find.open = true;
+        explorer.find.query = TextEdit::new("main");
+        explorer.search = TextEdit::new("main");
+        explorer.begin_search("main", search_target());
+        let generation = explorer.generation;
+        let image_request = explorer.image_request;
+
+        explorer.switch_reference(Some(RepoRef::new(RepoRefKind::Tag, "v2.0.0")));
+        assert_eq!(explorer.generation, generation.wrapping_add(1));
+        assert_eq!(
+            explorer.reference,
+            Some(RepoRef::new(RepoRefKind::Tag, "v2.0.0"))
+        );
+        assert_eq!(explorer.selected.as_deref(), Some("/src/main.rs"));
+        assert!(!explorer.selected_is_folder);
+        assert!(explorer.expanded.contains("/src"));
+        assert!(explorer.dirs.is_empty());
+        assert!(explorer.files.is_empty());
+        assert!(explorer.file_order.is_empty());
+        assert!(explorer.file_errors.is_empty());
+        assert!(explorer.search.text.is_empty());
+        assert!(!explorer.search_is_current());
+        assert!(!explorer.find.open);
+        assert!(explorer.image_request > image_request);
+
+        explorer.selected = Some("/src".into());
+        explorer.selected_is_folder = true;
+        explorer.switch_reference(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        assert_eq!(explorer.selected.as_deref(), Some("/src"));
+        assert!(explorer.selected_is_folder);
     }
 
     #[test]

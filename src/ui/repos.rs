@@ -647,16 +647,16 @@ fn repo_ref_picker(
                 .padding(6.0),
         );
     } else if let Some(branches) = branches {
-        let mut matches = branches
-            .branches
+        // Protected branches lead the picker; protection from a later reply reorders the rows.
+        let ordered = branches.ordered_branches(&repo.default_branch);
+        let mut matches = ordered
             .iter()
             .filter(|branch| query.is_empty() || branch.to_ascii_lowercase().contains(&query));
         let mut rows = Vec::new();
         for branch in matches.by_ref().take(REF_ROW_CAP) {
             rows.push(branch.clone());
         }
-        let remaining = branches
-            .branches
+        let remaining = ordered
             .iter()
             .filter(|branch| query.is_empty() || branch.to_ascii_lowercase().contains(&query))
             .count()
@@ -1706,7 +1706,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
     };
 
     let entry = explorer.entry(selected);
-    let is_folder = entry.is_some_and(|entry| entry.is_folder);
+    let is_folder = explorer.selected_is_folder || entry.is_some_and(|entry| entry.is_folder);
     let is_image = !is_folder && diff::is_image_path(selected);
     let find_hits = explorer.find_hits();
     let mut header = row()
@@ -1820,9 +1820,22 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         if explorer.image_loading {
             loading_state(k, "Loading image…").key("repo-explorer-image-loading")
         } else if let Some(error) = &explorer.image_error {
-            banner(k, Tone::Danger, "Could not load this image", error, None)
-                .padding(14.0)
-                .key("repo-explorer-image-error")
+            let missing = error.contains("not available at the selected ref");
+            explorer_preview_error(
+                k,
+                repo,
+                selected,
+                if missing {
+                    "Image not found on this branch"
+                } else {
+                    "Could not load this image"
+                },
+                error,
+                if missing { Tone::Warning } else { Tone::Danger },
+                "repo-explorer-image-error",
+                "repo-explorer-image-retry",
+                None,
+            )
         } else if let Some(image) = explorer.image(selected) {
             explorer_image_body(k, selected, image, &s.repo_image_viewer)
         } else {
@@ -1836,11 +1849,36 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
     } else if explorer.is_loading_file(selected) {
         loading_state(k, "Loading file…").key("repo-explorer-file-loading")
     } else if let Some(error) = explorer.file_error(selected) {
-        banner(k, Tone::Danger, "Could not load this file", error, None)
-            .padding(14.0)
-            .key("repo-explorer-file-error")
+        explorer_preview_error(
+            k,
+            repo,
+            selected,
+            "Could not load this file",
+            error,
+            Tone::Danger,
+            "repo-explorer-file-error",
+            "repo-explorer-file-retry",
+            None,
+        )
     } else if let Some(content) = content {
-        explorer_file_body(k, selected, content, &find_hits, &explorer.find)
+        if content.missing {
+            explorer_preview_error(
+                k,
+                repo,
+                selected,
+                "File not found on this branch",
+                content
+                    .note
+                    .as_deref()
+                    .unwrap_or("This file does not exist at the selected branch or tag."),
+                Tone::Warning,
+                "repo-explorer-file-error",
+                "repo-explorer-file-retry",
+                Some("repo-explorer-file-missing"),
+            )
+        } else {
+            explorer_file_body(k, selected, content, &find_hits, &explorer.find)
+        }
     } else {
         compact_notice(
             k,
@@ -1865,6 +1903,61 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
         .child(header)
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+}
+
+/// A file-level missing/error preview for the currently selected path. The header keeps the
+/// path and ref context, and the actions either retry the bounded read at the current ref or
+/// leave the selection for the README landing instead of silently showing another file.
+#[allow(clippy::too_many_arguments)]
+fn explorer_preview_error(
+    k: &Kit,
+    repo: &Repo,
+    path: &str,
+    title: &str,
+    detail: &str,
+    tone: Tone,
+    key: &str,
+    retry_key: &str,
+    banner_key: Option<&str>,
+) -> El {
+    let retry_repo = repo.clone();
+    let retry_path = path.to_string();
+    let mut detail_el = banner(k, tone, title, detail, None);
+    if let Some(banner_key) = banner_key {
+        detail_el = detail_el.key(banner_key);
+    }
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Retry")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    s.reload_repo_explorer_file(&retry_repo, &retry_path);
+                })
+                .build(k)
+                .key(retry_key),
+        )
+        .child(
+            text_action(k, "Show README", k.c.text_accent, |s: &mut State| {
+                s.show_repo_readme_preview();
+            })
+            .key("repo-explorer-error-readme")
+            .help("Leave the file selection and show the repository README")
+            .focusable(true)
+            .press_on_return()
+            .focus_fill(k.c.hover)
+            .no_focus_ring(),
+        );
+    col()
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .key(key)
+        .child(detail_el)
+        .child(actions)
 }
 
 /// The capped initial fit for a raster preview. A tiny logo fits at up to four times its

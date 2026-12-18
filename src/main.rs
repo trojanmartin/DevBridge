@@ -1354,10 +1354,29 @@ mod tests {
                 "v1.10.2"
             ))
         );
-        assert!(explorer.selected.is_none());
-        assert!(explorer.files.is_empty());
-        assert!(explorer.expanded.is_empty());
+        let path = "/src/Catalog.Api/Startup.cs";
+        assert_eq!(
+            explorer.selected.as_deref(),
+            Some(path),
+            "the open file stays selected when the branch/tag changes"
+        );
+        assert!(explorer.files.is_empty(), "old ref content is dropped");
+        assert!(
+            explorer.expanded.contains("/src") && explorer.expanded.contains("/src/Catalog.Api"),
+            "expanded folders survive the ref switch"
+        );
+        assert!(
+            explorer.file_error(path).is_some(),
+            "the selected file is reloaded at the new ref"
+        );
         assert!(runtime.find("repo-explorer-error").is_some());
+        assert!(runtime.find("repo-explorer-file-error").is_some());
+        assert!(runtime.find("repo-explorer-file-retry").is_some());
+        assert!(runtime.find("repo-explorer-error-readme").is_some());
+        assert!(
+            runtime.find("repo-readme").is_none(),
+            "a ref switch with an open file never falls back to README"
+        );
 
         let (x, y) = runtime
             .find("repo-explorer-ref-toggle")
@@ -1379,7 +1398,255 @@ mod tests {
                 "main"
             ))
         );
-        assert!(explorer.selected.is_none());
+        assert_eq!(explorer.selected.as_deref(), Some(path));
+        assert!(runtime.find("repo-readme").is_none());
+    }
+
+    #[test]
+    fn repository_file_explorer_branch_switch_loads_new_content_and_shows_missing_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let path = "/src/Catalog.Api/Startup.cs";
+            click(&mut runtime, "repo-explorer-ref-toggle");
+            click(&mut runtime, "repo-explorer-branch-release/7.2");
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(
+                explorer.reference,
+                Some(crate::explorer::RepoRef::new(
+                    crate::explorer::RepoRefKind::Branch,
+                    "release/7.2"
+                )),
+                "{size:?}"
+            );
+            assert_eq!(explorer.selected.as_deref(), Some(path), "{size:?}");
+            let generation = explorer.generation;
+
+            // While the file is loading, the path/header and loading state own the preview.
+            runtime.update(|state, _| {
+                let explorer = state.repo_explorer.get_mut(&repo.key()).expect("explorer");
+                explorer.file_errors.remove(path);
+                explorer.loading_files.insert(path.into());
+            });
+            runtime.frame(0.0);
+            assert!(
+                runtime.find("repo-explorer-file-loading").is_some(),
+                "loading state keeps the path preview at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-readme").is_none(),
+                "loading never jumps to README at {size:?}"
+            );
+            assert!(has_text(&runtime, path), "path stays visible at {size:?}");
+
+            // A successful reply from the new branch replaces the old content in place.
+            runtime.update(|state, _| {
+                let explorer = state.repo_explorer.get_mut(&repo.key()).expect("explorer");
+                explorer.loading_files.remove(path);
+                assert!(state.apply(crate::state::Msg::RepoExplorerFile {
+                    repo_key: repo.key(),
+                    generation,
+                    path: path.into(),
+                    result: Ok(crate::diff::FileContent::text(
+                        "public sealed class ReleaseStartup {}\n",
+                    )),
+                }));
+            });
+            runtime.frame(0.0);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(
+                explorer
+                    .content(path)
+                    .and_then(|content| content.text.as_deref()),
+                Some("public sealed class ReleaseStartup {}\n"),
+                "{size:?}"
+            );
+            assert_eq!(explorer.selected.as_deref(), Some(path));
+            assert!(
+                runtime.find("repo-explorer-file-error").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-preview-text").is_some(),
+                "{size:?}"
+            );
+            assert!(text_in_keyed_row(
+                &runtime,
+                "release/7.2",
+                "repo-explorer-ref-toggle"
+            ));
+
+            // A file missing on the target branch stays on that path and offers recovery, never
+            // silently landing on README or another file.
+            runtime.update(|state, _| {
+                assert!(state.apply(crate::state::Msg::RepoExplorerFile {
+                    repo_key: repo.key(),
+                    generation,
+                    path: path.into(),
+                    result: Ok(crate::diff::FileContent::missing()),
+                }));
+            });
+            runtime.frame(0.0);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(explorer.selected.as_deref(), Some(path));
+            assert!(runtime.find("repo-explorer-file-error").is_some());
+            assert!(runtime.find("repo-explorer-file-missing").is_some());
+            assert!(runtime.find("repo-explorer-file-retry").is_some());
+            assert!(runtime.find("repo-explorer-error-readme").is_some());
+            assert!(runtime.find("repo-readme").is_none());
+            assert!(runtime.find("repo-explorer-preview-text").is_none());
+            assert!(has_text(&runtime, "File not found on this branch"));
+            assert!(has_text(&runtime, path));
+
+            click(&mut runtime, "repo-explorer-error-readme");
+            assert!(
+                runtime
+                    .state
+                    .repo_explorer(&repo)
+                    .expect("explorer")
+                    .selected
+                    .is_none(),
+                "Show README clears the file selection at {size:?}"
+            );
+            assert!(runtime.find("repo-readme").is_some(), "{size:?}");
+            assert!(runtime.find("repo-readme-body").is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_file_explorer_branch_switch_keeps_folder_and_readme_landing() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            click(&mut runtime, "repo-explorer-folder-/docs");
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_explorer(&repo)
+                    .expect("explorer")
+                    .selected
+                    .as_deref(),
+                Some("/docs")
+            );
+            runtime.update(|state, _| {
+                state.browse_repo_branch(&repo, "release/7.2");
+            });
+            runtime.frame(0.0);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(
+                explorer.reference,
+                Some(crate::explorer::RepoRef::new(
+                    crate::explorer::RepoRefKind::Branch,
+                    "release/7.2"
+                ))
+            );
+            assert_eq!(explorer.selected.as_deref(), Some("/docs"));
+            assert!(explorer.selected_is_folder);
+            assert!(explorer.is_expanded("/docs"));
+            assert!(explorer.file_error("/docs").is_none());
+            assert!(runtime.find("repo-explorer-preview").is_some());
+            assert!(runtime.find("repo-readme").is_none());
+            assert!(runtime.find("repo-explorer-file-error").is_none());
+            assert!(has_text(&runtime, "Folder selected"));
+
+            // A direct tag browse keeps an open file too and lands in Browse.
+            runtime.update(|state, _| {
+                state.select_repo_explorer_file(&repo, "/README.md");
+                state.browse_repo_tag(&repo, "v1.10.2");
+            });
+            runtime.frame(0.0);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(
+                explorer.reference,
+                Some(crate::explorer::RepoRef::new(
+                    crate::explorer::RepoRefKind::Tag,
+                    "v1.10.2"
+                ))
+            );
+            assert_eq!(explorer.selected.as_deref(), Some("/README.md"));
+            assert!(
+                runtime.find("repo-readme").is_none(),
+                "open file stays open"
+            );
+
+            // With no open file, switching refs keeps the root README landing.
+            let mut landing = render_sized(fixtures::repositories, size);
+            let repo = landing.state.selected_repo_ref().expect("repo").clone();
+            click(&mut landing, "repo-explorer-ref-toggle");
+            click(&mut landing, "repo-explorer-branch-release/7.2");
+            let explorer = landing.state.repo_explorer(&repo).expect("explorer");
+            assert_eq!(
+                explorer.reference,
+                Some(crate::explorer::RepoRef::new(
+                    crate::explorer::RepoRefKind::Branch,
+                    "release/7.2"
+                ))
+            );
+            assert!(explorer.selected.is_none());
+            assert!(landing.find("repo-readme").is_some(), "{size:?}");
+            assert!(landing.find("repo-readme-body").is_some(), "{size:?}");
+            assert!(landing.find("repo-explorer-file-loading").is_none());
+            assert!(landing.find("repo-explorer-file-error").is_none());
+        }
+    }
+
+    #[test]
+    fn repository_file_explorer_image_branch_switch_shows_missing_state() {
+        let mut runtime = render_sized(fixtures::repository_image, (1360.0, 860.0));
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let path = "/assets/catalog-logo.png";
+        click(&mut runtime, "repo-explorer-ref-toggle");
+        click(&mut runtime, "repo-explorer-branch-release/7.2");
+        let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(explorer.selected.as_deref(), Some(path));
+        assert!(explorer.image.is_none(), "old branch image is cleared");
+        assert!(explorer.image_error.is_some());
+        assert!(runtime.find("repo-readme").is_none());
+        assert!(runtime.find("repo-explorer-image-error").is_some());
+        let generation = explorer.generation;
+        runtime.update(|state, _| {
+            assert!(state.apply(crate::state::Msg::RepoExplorerImage {
+                repo_key: repo.key(),
+                generation,
+                request: state.repo_explorer(&repo).expect("explorer").image_request,
+                path: path.into(),
+                result: Ok(crate::diff::ImageFetch::Missing),
+            }));
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("repo-explorer-image-error").is_some());
+        assert!(runtime.find("repo-explorer-image-retry").is_some());
+        assert!(runtime.find("repo-explorer-error-readme").is_some());
+        assert!(runtime.find("repo-explorer-image-preview").is_none());
+        assert!(runtime.find("repo-readme").is_none());
+        assert!(has_text(&runtime, "Image not found on this branch"));
+        assert!(has_text(&runtime, path));
+    }
+
+    #[test]
+    fn repository_file_explorer_ref_switch_branch_does_no_render_work() {
+        let mut state = State::init();
+        fixtures::repository_files(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let path = "/src/Catalog.Api/Startup.cs";
+        {
+            let explorer = state.repo_explorer.get_mut(&repo.key()).expect("explorer");
+            explorer.switch_reference(Some(crate::explorer::RepoRef::new(
+                crate::explorer::RepoRefKind::Branch,
+                "release/7.2",
+            )));
+        }
+        state.shared.drain();
+        let runtime = render_state(state, (1360.0, 860.0));
+        let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(explorer.selected.as_deref(), Some(path));
+        assert!(explorer.dirs.is_empty(), "render starts no tree request");
+        assert!(
+            explorer.loading_files.is_empty(),
+            "render starts no file request"
+        );
+        assert!(!explorer.image_loading);
+        assert!(runtime.state.shared.drain().is_empty());
     }
 
     #[test]
@@ -24604,6 +24871,210 @@ mod tests {
             "protected",
             "repo-branch-feature/catalog-cache"
         ));
+    }
+
+    fn scramble_catalog_branches(runtime: &mut Runtime<State>) -> String {
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let key = state::branch_key(&repo.org_url, &repo.project, &repo.name);
+        runtime.update(|state, _| {
+            let branch = state.repo_branches.get_mut(&key).expect("branch cache");
+            branch.branches = vec![
+                "feature/login-redirect".into(),
+                "feature/proj-41851-catalog".into(),
+                "release/7.2".into(),
+                "main".into(),
+            ];
+            branch.protected = ["main", "release/7.2"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            branch.protection_loaded = true;
+            branch.loading = false;
+        });
+        runtime.frame(0.0);
+        key
+    }
+
+    #[test]
+    fn branch_pickers_order_protected_branches_first() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Repository Browse ref picker.
+            let mut browse = render_sized(fixtures::repository_files, size);
+            scramble_catalog_branches(&mut browse);
+            click(&mut browse, "repo-explorer-ref-toggle");
+            let main = keyed_rect(&browse, "repo-explorer-branch-main")[1];
+            let release = keyed_rect(&browse, "repo-explorer-branch-release/7.2")[1];
+            let login = keyed_rect(&browse, "repo-explorer-branch-feature/login-redirect")[1];
+            let proj = keyed_rect(&browse, "repo-explorer-branch-feature/proj-41851-catalog")[1];
+            assert!(
+                main < release && release < login && login < proj,
+                "repo picker protected rows lead at {size:?}: {main}/{release}/{login}/{proj}"
+            );
+            assert!(text_in_keyed_row(
+                &browse,
+                "protected",
+                "repo-explorer-branch-release/7.2"
+            ));
+            assert!(!text_in_keyed_row(
+                &browse,
+                "protected",
+                "repo-explorer-branch-feature/login-redirect"
+            ));
+            click(&mut browse, "repo-explorer-ref-filter");
+            type_text(&mut browse, "feature");
+            assert!(browse.find("repo-explorer-branch-main").is_none());
+            assert!(browse.find("repo-explorer-branch-release/7.2").is_none());
+            let login = keyed_rect(&browse, "repo-explorer-branch-feature/login-redirect")[1];
+            let proj = keyed_rect(&browse, "repo-explorer-branch-feature/proj-41851-catalog")[1];
+            assert!(login < proj, "filtering keeps the ordered rows at {size:?}");
+
+            // History uses the same shared ref picker.
+            let mut history = render_sized(fixtures::repository_commits, size);
+            scramble_catalog_branches(&mut history);
+            click(&mut history, "repo-commits-ref-toggle");
+            let main = keyed_rect(&history, "repo-explorer-branch-main")[1];
+            let release = keyed_rect(&history, "repo-explorer-branch-release/7.2")[1];
+            let login = keyed_rect(&history, "repo-explorer-branch-feature/login-redirect")[1];
+            assert!(
+                main < release && release < login,
+                "history picker protected rows lead at {size:?}"
+            );
+
+            // New PR source and target comboboxes.
+            let mut create = render_sized(fixtures::repository_files, size);
+            scramble_catalog_branches(&mut create);
+            click(&mut create, "repo-new-pr");
+            settle(&mut create);
+            click(&mut create, "pr-create-source-value-trigger");
+            assert!(
+                has_text(&create, "default branch · protected"),
+                "source picker keeps the default/protected detail at {size:?}"
+            );
+            let main = keyed_rect(&create, "pr-create-source-option-main")[1];
+            let release = keyed_rect(&create, "pr-create-source-option-release/7.2")[1];
+            let login = keyed_rect(&create, "pr-create-source-option-feature/login-redirect")[1];
+            let proj = keyed_rect(
+                &create,
+                "pr-create-source-option-feature/proj-41851-catalog",
+            )[1];
+            assert!(
+                main < release && release < login && login < proj,
+                "new-PR source picker orders protected rows first at {size:?}"
+            );
+            press(&mut create, plain_key(rune::Key::Escape));
+            click(&mut create, "pr-create-target-value-trigger");
+            assert!(has_text(&create, "default branch · protected"));
+            let main = keyed_rect(&create, "pr-create-target-option-main")[1];
+            let release = keyed_rect(&create, "pr-create-target-option-release/7.2")[1];
+            let login = keyed_rect(&create, "pr-create-target-option-feature/login-redirect")[1];
+            let proj = keyed_rect(
+                &create,
+                "pr-create-target-option-feature/proj-41851-catalog",
+            )[1];
+            assert!(
+                main < release && release < login && login < proj,
+                "new-PR target picker orders protected rows first at {size:?}"
+            );
+
+            // Change target branch combobox.
+            let mut change = render_sized(fixtures::pr_change_target, size);
+            scramble_catalog_branches(&mut change);
+            click(&mut change, "pr-change-target-value-trigger");
+            assert!(has_text(&change, "default branch · protected"));
+            let main = keyed_rect(&change, "pr-change-target-option-main")[1];
+            let release = keyed_rect(&change, "pr-change-target-option-release/7.2")[1];
+            let login = keyed_rect(&change, "pr-change-target-option-feature/login-redirect")[1];
+            let proj = keyed_rect(
+                &change,
+                "pr-change-target-option-feature/proj-41851-catalog",
+            )[1];
+            assert!(
+                main < release && release < login && login < proj,
+                "change-target picker orders protected rows first at {size:?}"
+            );
+            type_text(&mut change, "release");
+            assert!(change.find("pr-change-target-option-release/7.2").is_some());
+            assert!(change.find("pr-change-target-option-main").is_none());
+
+            // Pipeline trigger branch suggestions.
+            let mut trigger = render_sized(fixtures::trigger, size);
+            let trigger_org = trigger
+                .state
+                .trigger
+                .as_ref()
+                .expect("trigger form")
+                .org_url
+                .clone();
+            trigger.update(|state, _| {
+                let key = state::branch_key(&trigger_org, "Platform", "GatewayApi");
+                let branch = state.repo_branches.get_mut(&key).expect("branch cache");
+                branch.branches = vec![
+                    "feature/login-redirect".into(),
+                    "feature/proj-41851-catalog".into(),
+                    "release/7.2".into(),
+                    "main".into(),
+                ];
+                branch.protected = ["main", "release/7.2"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                branch.protection_loaded = true;
+            });
+            settle(&mut trigger);
+            let main = keyed_rect(&trigger, "trigger-branch-main")[1];
+            let release = keyed_rect(&trigger, "trigger-branch-release/7.2")[1];
+            let login = keyed_rect(&trigger, "trigger-branch-feature/login-redirect")[1];
+            let proj = keyed_rect(&trigger, "trigger-branch-feature/proj-41851-catalog")[1];
+            assert!(
+                main < release && release < login && login < proj,
+                "pipeline trigger suggestions put protected rows first at {size:?}: {main}/{release}/{login}/{proj}"
+            );
+            assert!(text_in_keyed_row(
+                &trigger,
+                "protected",
+                "trigger-branch-main"
+            ));
+
+            // Protection that has not loaded keeps the cached order; the reply reorders
+            // reactively when policy scopes arrive.
+            let trigger_org_for_update = trigger_org.clone();
+            trigger.update(move |state, _| {
+                let key = state::branch_key(&trigger_org_for_update, "Platform", "GatewayApi");
+                let branch = state.repo_branches.get_mut(&key).expect("branch cache");
+                branch.protection_loaded = false;
+                branch.protected.clear();
+            });
+            settle(&mut trigger);
+            let login = keyed_rect(&trigger, "trigger-branch-feature/login-redirect")[1];
+            let main = keyed_rect(&trigger, "trigger-branch-main")[1];
+            assert!(
+                login < main,
+                "unknown protection keeps the existing cached order at {size:?}"
+            );
+            let trigger_org_for_reply = trigger_org.clone();
+            trigger.update(move |state, _| {
+                assert!(state.apply(crate::state::Msg::RepoBranches {
+                    key: state::branch_key(&trigger_org_for_reply, "Platform", "GatewayApi",),
+                    result: Ok(state::BranchLoad {
+                        branches: vec![
+                            "feature/login-redirect".into(),
+                            "feature/proj-41851-catalog".into(),
+                            "release/7.2".into(),
+                            "main".into(),
+                        ],
+                        protected: vec!["main".into(), "release/7.2".into()],
+                        protection_loaded: true,
+                    }),
+                }));
+            });
+            settle(&mut trigger);
+            let main = keyed_rect(&trigger, "trigger-branch-main")[1];
+            let release = keyed_rect(&trigger, "trigger-branch-release/7.2")[1];
+            assert!(
+                main < release,
+                "protection arriving reorders suggestions at {size:?}"
+            );
+        }
     }
 
     #[test]

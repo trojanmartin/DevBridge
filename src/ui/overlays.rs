@@ -2704,9 +2704,6 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             let branch_state = s.branch_state(&pr.org_url, &pr.project, &pr.repo);
             let loading = branch_state.is_some_and(|state| state.loading);
             let error = branch_state.and_then(|state| state.error.as_deref());
-            let branches = branch_state
-                .map(|state| state.branches.as_slice())
-                .unwrap_or(&[]);
             let default_branch = s
                 .snapshot(&pr.org_url, &pr.project)
                 .and_then(|snapshot| {
@@ -2715,7 +2712,10 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                         .iter()
                         .find(|repo| repo.name.eq_ignore_ascii_case(&pr.repo))
                 })
-                .map(|repo| repo.default_branch.as_str());
+                .map(|repo| repo.default_branch.clone());
+            let branches = branch_state
+                .map(|state| state.ordered_branches(default_branch.as_deref().unwrap_or("")))
+                .unwrap_or_default();
             let mut block = col()
                 .w_full()
                 .gap(6.0)
@@ -2807,8 +2807,9 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .iter()
                     .map(|branch| {
                         let mut option = ComboboxOption::new(branch.clone(), branch.clone());
-                        let is_default =
-                            default_branch.is_some_and(|default| branch == default);
+                        let is_default = default_branch
+                            .as_deref()
+                            .is_some_and(|default| branch == default);
                         let is_protected = s.branch_is_protected(
                             &pr.org_url,
                             &pr.project,
@@ -3043,8 +3044,8 @@ fn pr_create_branch_field(
     let loading = branch_state.is_some_and(|state| state.loading);
     let error = branch_state.and_then(|state| state.error.as_deref());
     let branches = branch_state
-        .map(|state| state.branches.as_slice())
-        .unwrap_or(&[]);
+        .map(|state| state.ordered_branches(&form.repo.default_branch))
+        .unwrap_or_default();
     let manual = if source {
         form.source_manual
     } else {

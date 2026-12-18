@@ -163,7 +163,7 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 - Code search needs the organization's Azure DevOps Search service; when it is unavailable the Files mode explains that and keeps the file-name tree working.
 - Image previews are bounded to one selected image (or the two PR sides). Repository images and PR comparisons support fit, 100% and manual zoom/pan; the PR comparison is two-up or split-wipe, not a pixel diff.
 - Jira detection expects uppercase keys such as `PROJ-1234`; search returns at most five issues.
-- Repository Browse opens with the README at the default branch; selecting a file or folder replaces it and the preview's README action returns to it.
+- Repository Browse opens with the README at the default branch; selecting a file or folder replaces it and the preview's README action returns to it. Changing branch or tag keeps the open file path or folder and expanded folders, reloads the file in place at the new ref, and shows a retry/README error for the same path when it is missing there. Branch pickers list policy-protected branches first (default branch leading the protected group).
 - Updates install on Apple Silicon macOS and 64-bit Windows; both release assets are published.
 
 ## Rune pin

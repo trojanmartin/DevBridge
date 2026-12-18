@@ -2387,6 +2387,48 @@ pub struct BranchState {
     pub error: Option<String>,
 }
 
+impl BranchState {
+    /// Whether the branch is protected by enabled policies in a loaded policy cache. Unknown
+    /// protection is deliberately reported as false here; safety-critical paths stay conservative
+    /// through [`State::source_branch_must_keep`].
+    pub fn is_protected(&self, branch: &str) -> bool {
+        self.protection_loaded && self.protected.contains(branch.trim())
+    }
+
+    /// Branch names in branch-picker order: policy-protected branches first, then the remaining
+    /// branches. Each group is ordered case-insensitively alphabetically (keeping the cached
+    /// tie order), and the default branch leads the protected group when it is protected. When
+    /// the policy-scope read has not succeeded, protection is unknown and the existing order is
+    /// kept untouched.
+    pub fn ordered_branches(&self, default_branch: &str) -> Vec<String> {
+        if !self.protection_loaded {
+            return self.branches.clone();
+        }
+        let default_branch = default_branch.trim();
+        let mut protected = Vec::new();
+        let mut rest = Vec::new();
+        for branch in &self.branches {
+            if self.protected.contains(branch.trim()) {
+                protected.push(branch.clone());
+            } else {
+                rest.push(branch.clone());
+            }
+        }
+        protected.sort_by_key(|branch| branch.to_ascii_lowercase());
+        rest.sort_by_key(|branch| branch.to_ascii_lowercase());
+        if !default_branch.is_empty()
+            && let Some(index) = protected
+                .iter()
+                .position(|branch| branch.trim() == default_branch)
+        {
+            let default = protected.remove(index);
+            protected.insert(0, default);
+        }
+        protected.extend(rest);
+        protected
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BranchCache {
     fetched_at: String,
@@ -19801,6 +19843,7 @@ impl State {
         };
         if let Some(state) = self.repo_explorer.get_mut(&repo.key()) {
             state.selected = None;
+            state.selected_is_folder = false;
             state.find.reset();
             state.clear_image();
         }
@@ -20370,21 +20413,57 @@ impl State {
         true
     }
 
-    /// Switch the explorer to a branch or tag. The old tree, expanded folders and selected file
-    /// are cleared before the new root is requested.
+    /// Switch the explorer to a branch or tag. The selected path and expanded folders are kept
+    /// as browse context: old tree/file/image results are dropped and generation-guarded, the new
+    /// root, expanded folders and selected path's parent are requested, and a selected file or
+    /// image is reloaded in place at the new ref. With no selection Browse still lands on README.
     pub fn select_repo_explorer_ref(
         &mut self,
         repo: &crate::model::Repo,
         kind: RepoRefKind,
         name: &str,
     ) {
+        const MAX_EXPANDED_RELOAD: usize = 256;
         let name = name.trim();
         if name.is_empty() {
             return;
         }
-        self.ensure_repo_explorer(repo)
-            .set_reference(Some(RepoRef::new(kind, name)));
-        self.load_repo_explorer_dir(repo, "/");
+        let (selected, selected_is_folder, expanded) = {
+            let state = self.ensure_repo_explorer(repo);
+            if let Some(path) = state.selected.clone()
+                && let Some(entry) = state.entry(&path)
+            {
+                state.selected_is_folder = entry.is_folder;
+            }
+            let selected = state.selected.clone();
+            let selected_is_folder = selected.is_some() && state.selected_is_folder;
+            state.switch_reference(Some(RepoRef::new(kind, name)));
+            let mut expanded: Vec<String> = state.expanded.iter().cloned().collect();
+            expanded.sort();
+            expanded.truncate(MAX_EXPANDED_RELOAD);
+            (selected, selected_is_folder, expanded)
+        };
+        let mut dirs: Vec<String> = vec!["/".into()];
+        for dir in expanded {
+            let dir = normalize_item_path(&dir);
+            if dir != "/" {
+                dirs.push(dir);
+            }
+        }
+        if let Some(path) = &selected {
+            let parent = crate::explorer::parent_path(path);
+            if parent != "/" {
+                dirs.push(parent);
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        for dir in dirs {
+            self.load_repo_explorer_dir(repo, &dir);
+        }
+        if let Some(path) = selected.filter(|_| !selected_is_folder) {
+            self.select_repo_explorer_file(repo, &path);
+        }
         self.sync_repo_code_search_ref(repo);
     }
 
@@ -20397,6 +20476,7 @@ impl State {
                 state.find.reset();
             }
             state.selected = Some(path.clone());
+            state.selected_is_folder = true;
             state.toggle_expanded(&path)
         };
         if expanded {
@@ -20421,6 +20501,7 @@ impl State {
                 state.image_requested_path = None;
             }
             state.selected = Some(path.clone());
+            state.selected_is_folder = false;
             state.file_errors.remove(&path);
             if image {
                 image_request = state.begin_image(&path);
@@ -20622,7 +20703,9 @@ impl State {
 
     fn focus_repo_explorer_row(&mut self, repo: &crate::model::Repo, path: &str, is_folder: bool) {
         if is_folder {
-            self.ensure_repo_explorer(repo).selected = Some(path.to_string());
+            let state = self.ensure_repo_explorer(repo);
+            state.selected = Some(path.to_string());
+            state.selected_is_folder = true;
         } else {
             self.select_repo_explorer_file(repo, path);
         }
@@ -22602,8 +22685,10 @@ impl State {
         self.branch_suggestions_for(org_url, project, repository, query, current)
     }
 
-    /// Cached branch suggestions for any branch field. The branch being typed is listed first
-    /// when it matches, then the repository's cached branches filtered by `query`.
+    /// Cached branch suggestions for any branch field. Protected branches come first (default
+    /// branch leading them), then the branch being typed when it matches and is not already
+    /// listed, then the remaining cached branches filtered by `query`. When protection is not
+    /// loaded the previous current-first order is kept.
     pub fn branch_suggestions_for(
         &self,
         org_url: &str,
@@ -22621,20 +22706,39 @@ impl State {
         };
         let query = query.trim().to_ascii_lowercase();
         let current = current.trim();
+        let default_branch = self.snapshot_repo_default_branch(org_url, project, repository);
+        let ordered = state.ordered_branches(&default_branch);
+        let protected_count = if state.protection_loaded {
+            ordered
+                .iter()
+                .take_while(|branch| state.is_protected(branch))
+                .count()
+        } else {
+            0
+        };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        let consider = |branch: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if out.len() >= LIMIT {
+                return;
+            }
+            let lower = branch.to_ascii_lowercase();
+            if !lower.contains(&query) || !seen.insert(lower) {
+                return;
+            }
+            out.push(branch.to_string());
+        };
+        for branch in ordered.iter().take(protected_count) {
+            consider(branch, &mut out, &mut seen);
+        }
         for branch in std::iter::once(current)
             .filter(|branch| !branch.is_empty())
-            .chain(state.branches.iter().map(String::as_str))
+            .chain(ordered.iter().skip(protected_count).map(String::as_str))
         {
             if out.len() >= LIMIT {
                 break;
             }
-            let lower = branch.to_ascii_lowercase();
-            if !lower.contains(&query) || !seen.insert(lower) {
-                continue;
-            }
-            out.push(branch.to_string());
+            consider(branch, &mut out, &mut seen);
         }
         out
     }
@@ -27025,7 +27129,7 @@ mod tests {
     }
 
     #[test]
-    fn repository_explorer_ref_switch_clears_selection_and_ignores_stale_replies() {
+    fn repository_explorer_ref_switch_keeps_selection_and_ignores_stale_replies() {
         let mut state = State::init();
         state.backend = None;
         let repo = explorer_repo();
@@ -27034,15 +27138,28 @@ mod tests {
         explorer.apply_tree_page(
             "/",
             RepoTreePage {
-                entries: vec![explorer_entry("/README.md", false)],
+                entries: vec![
+                    explorer_entry("/README.md", false),
+                    explorer_entry("/src", true),
+                ],
                 truncated: false,
             },
         );
-        explorer.selected = Some("/README.md".into());
-        explorer.apply_file_result("/README.md", Ok(FileContent::text("# Catalog")));
-        explorer.search = TextEdit::new("readme");
-        explorer.begin_search("readme", repo_search_target(&repo));
+        explorer.apply_tree_page(
+            "/src",
+            RepoTreePage {
+                entries: vec![explorer_entry("/src/Startup.cs", false)],
+                truncated: false,
+            },
+        );
+        explorer.expanded.insert("/src".into());
+        explorer.selected = Some("/src/Startup.cs".into());
+        explorer.selected_is_folder = false;
+        explorer.apply_file_result("/src/Startup.cs", Ok(FileContent::text("old branch")));
+        explorer.search = TextEdit::new("startup");
+        explorer.begin_search("startup", repo_search_target(&repo));
         let old_generation = explorer.generation;
+        let old_image_request = explorer.image_request;
         state.repo_explorer.insert(key.clone(), explorer);
 
         state.select_repo_explorer_ref(&repo, RepoRefKind::Tag, "v1.0.0");
@@ -27052,30 +27169,209 @@ mod tests {
             Some(RepoRef::new(RepoRefKind::Tag, "v1.0.0"))
         );
         assert_eq!(explorer.generation, old_generation.wrapping_add(1));
-        assert!(explorer.selected.is_none());
-        assert!(explorer.files.is_empty());
-        assert!(explorer.expanded.is_empty());
+        assert_eq!(
+            explorer.selected.as_deref(),
+            Some("/src/Startup.cs"),
+            "the open file stays selected across the ref switch"
+        );
+        assert!(!explorer.selected_is_folder);
+        assert!(
+            explorer.expanded.contains("/src"),
+            "expanded context survives"
+        );
+        assert!(
+            explorer.files.is_empty(),
+            "old branch content is dropped so it cannot show under the new ref"
+        );
+        assert!(
+            explorer.file_error("/src/Startup.cs").is_some(),
+            "a selected file is reloaded at the new ref"
+        );
+        assert!(
+            explorer.dir("/src").is_some(),
+            "expanded dirs reload at the new ref"
+        );
+        assert!(explorer.root().is_some(), "the new root is requested");
+        assert!(
+            explorer.image_request > old_image_request,
+            "the image preview is invalidated"
+        );
         assert!(
             !explorer.search_is_current(),
             "a ref switch cancels the query walk"
         );
 
-        let stale = Msg::RepoExplorerTree {
-            repo_key: key,
+        assert!(!state.apply(Msg::RepoExplorerTree {
+            repo_key: key.clone(),
             generation: old_generation,
             dir: "/".into(),
             result: Ok(RepoTreePage {
                 entries: vec![explorer_entry("/stale.rs", false)],
                 truncated: false,
             }),
-        };
-        assert!(!state.apply(stale));
+        }));
+        assert!(!state.apply(Msg::RepoExplorerFile {
+            repo_key: key.clone(),
+            generation: old_generation,
+            path: "/src/Startup.cs".into(),
+            result: Ok(FileContent::text("stale branch")),
+        }));
+        assert!(!state.apply(Msg::RepoExplorerImage {
+            repo_key: key.clone(),
+            generation: old_generation,
+            request: old_image_request,
+            path: "/assets/logo.png".into(),
+            result: Ok(crate::diff::ImageFetch::Missing),
+        }));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert!(explorer.content("/src/Startup.cs").is_none());
+        assert!(explorer.image.is_none());
+
+        let generation = explorer.generation;
+        assert!(state.apply(Msg::RepoExplorerTree {
+            repo_key: key.clone(),
+            generation,
+            dir: "/".into(),
+            result: Ok(RepoTreePage {
+                entries: vec![
+                    explorer_entry("/README.md", false),
+                    explorer_entry("/src", true)
+                ],
+                truncated: false,
+            }),
+        }));
+        assert!(state.apply(Msg::RepoExplorerTree {
+            repo_key: key.clone(),
+            generation,
+            dir: "/src".into(),
+            result: Ok(RepoTreePage {
+                entries: vec![explorer_entry("/src/Startup.cs", false)],
+                truncated: false,
+            }),
+        }));
+        assert!(state.apply(Msg::RepoExplorerFile {
+            repo_key: key.clone(),
+            generation,
+            path: "/src/Startup.cs".into(),
+            result: Ok(FileContent::text("new branch")),
+        }));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(
+            explorer
+                .content("/src/Startup.cs")
+                .and_then(|content| content.text.as_deref()),
+            Some("new branch")
+        );
+        assert!(explorer.file_error("/src/Startup.cs").is_none());
+        assert_eq!(
+            explorer
+                .dir("/src")
+                .and_then(|dir| dir.entries.first())
+                .map(|entry| entry.path.as_str()),
+            Some("/src/Startup.cs")
+        );
+
+        // A late reply from the previous branch never overwrites the new branch content.
+        assert!(!state.apply(Msg::RepoExplorerFile {
+            repo_key: key,
+            generation: old_generation,
+            path: "/src/Startup.cs".into(),
+            result: Ok(FileContent::text("stale after switch")),
+        }));
+        assert_eq!(
+            state
+                .repo_explorer(&repo)
+                .and_then(|explorer| explorer.content("/src/Startup.cs"))
+                .and_then(|content| content.text.as_deref()),
+            Some("new branch")
+        );
+    }
+
+    #[test]
+    fn repository_explorer_ref_switch_keeps_folder_and_readme_landing_context() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.apply_tree_page(
+            "/",
+            RepoTreePage {
+                entries: vec![explorer_entry("/docs", true)],
+                truncated: false,
+            },
+        );
+        explorer.expanded.insert("/docs".into());
+        explorer.selected = Some("/docs".into());
+        explorer.selected_is_folder = true;
+        state.repo_explorer.insert(repo.key(), explorer);
+
+        state.select_repo_explorer_ref(&repo, RepoRefKind::Branch, "release/2.4");
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(explorer.selected.as_deref(), Some("/docs"));
+        assert!(explorer.selected_is_folder);
+        assert!(explorer.is_expanded("/docs"));
+        assert!(
+            explorer.file_error("/docs").is_none() && explorer.loading_files.is_empty(),
+            "a folder is kept as tree context instead of being loaded as a file"
+        );
+        assert!(explorer.dir("/docs").is_some());
+
+        let mut landing = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        landing.apply_tree_page(
+            "/",
+            RepoTreePage {
+                entries: vec![explorer_entry("/docs", true)],
+                truncated: false,
+            },
+        );
+        state.repo_explorer.insert(repo.key(), landing);
+        state.select_repo_explorer_ref(&repo, RepoRefKind::Branch, "release/2.4");
         let explorer = state.repo_explorer(&repo).expect("explorer");
         assert!(
-            explorer
-                .dirs
-                .get("/")
-                .is_none_or(|dir| dir.entries.is_empty())
+            explorer.selected.is_none(),
+            "no open file keeps the README landing"
+        );
+        assert!(!explorer.selected_is_folder);
+        assert!(explorer.root().is_some());
+    }
+
+    #[test]
+    fn repository_explorer_ref_switch_drops_cached_image_and_stale_image_reply() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.selected = Some("/assets/logo.png".into());
+        explorer.expanded.insert("/assets".into());
+        let old_generation = explorer.generation;
+        let old_request = explorer.image_request;
+        state.repo_explorer.insert(repo.key(), explorer);
+
+        state.select_repo_explorer_ref(&repo, RepoRefKind::Branch, "release/2.4");
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(explorer.selected.as_deref(), Some("/assets/logo.png"));
+        assert!(explorer.image.is_none());
+        assert!(
+            explorer.image_error.is_some(),
+            "the image is re-read at the new ref instead of reusing old bytes"
+        );
+        assert!(explorer.image_request > old_request);
+        assert!(explorer.dir("/assets").is_some());
+        assert!(
+            !state.apply(Msg::RepoExplorerImage {
+                repo_key: repo.key(),
+                generation: old_generation,
+                request: explorer.image_request,
+                path: "/assets/logo.png".into(),
+                result: Ok(crate::diff::ImageFetch::Missing),
+            }),
+            "the old branch generation is rejected"
+        );
+        assert_eq!(
+            state
+                .repo_explorer(&repo)
+                .and_then(|explorer| explorer.selected.as_deref()),
+            Some("/assets/logo.png")
         );
     }
 
@@ -29792,6 +30088,155 @@ mod tests {
         let capped = state.branch_suggestions(&org_url, "Platform", "GatewayApi", "");
         assert_eq!(capped.len(), 12);
         assert_eq!(capped.first().map(String::as_str), Some("main"));
+    }
+
+    #[test]
+    fn branch_order_puts_protected_first_and_keeps_order_when_unknown() {
+        let branches: Vec<String> = ["alpha", "release/1.0", "main", "zeta", "feature/x"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let protected: HashSet<String> = ["main", "release/1.0"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let unknown = BranchState {
+            branches: branches.clone(),
+            protected: protected.clone(),
+            protection_loaded: false,
+            ..BranchState::default()
+        };
+        assert_eq!(
+            unknown.ordered_branches("main"),
+            branches,
+            "unknown protection keeps the existing order"
+        );
+        assert!(!unknown.is_protected("main"));
+
+        let loaded = BranchState {
+            branches,
+            protected,
+            protection_loaded: true,
+            ..BranchState::default()
+        };
+        assert_eq!(
+            loaded.ordered_branches("main"),
+            ["main", "release/1.0", "alpha", "feature/x", "zeta"],
+            "protected branches lead, default first, each group alphabetical"
+        );
+        assert!(loaded.is_protected("main"));
+        assert!(loaded.is_protected(" release/1.0 "));
+        assert!(!loaded.is_protected("alpha"));
+    }
+
+    #[test]
+    fn branch_suggestions_put_protected_first_then_current_and_keep_filtering() {
+        let mut state = State::init();
+        let org_url = org().url;
+        let snapshot_key = Snapshot::key(&org_url, "Platform");
+        state.snapshots.insert(snapshot_key.clone(), snapshot());
+        state
+            .snapshots
+            .get_mut(&snapshot_key)
+            .expect("snapshot")
+            .repos[0]
+            .default_branch = "main".into();
+        let key = branch_key(&org_url, "Platform", "GatewayApi");
+        state.repo_branches.insert(
+            key.clone(),
+            BranchState {
+                branches: vec![
+                    "alpha".into(),
+                    "feature/login".into(),
+                    "main".into(),
+                    "release/1.0".into(),
+                    "zeta".into(),
+                ],
+                protected: ["main", "release/1.0", "zeta"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                protection_loaded: true,
+                ..BranchState::default()
+            },
+        );
+        state.trigger = Some(TriggerForm {
+            branch: TextEdit::new("feature/login"),
+            ..TriggerForm::default()
+        });
+
+        let all =
+            state.branch_suggestions_for(&org_url, "Platform", "GatewayApi", "", "feature/login");
+        assert_eq!(
+            all,
+            ["main", "release/1.0", "zeta", "feature/login", "alpha"],
+            "protected branches lead; the typed unprotected branch still appears next"
+        );
+        let filtered = state.branch_suggestions_for(
+            &org_url,
+            "Platform",
+            "GatewayApi",
+            "release",
+            "feature/login",
+        );
+        assert_eq!(filtered, ["release/1.0"]);
+        let feature = state.branch_suggestions_for(
+            &org_url,
+            "Platform",
+            "GatewayApi",
+            "feature",
+            "feature/login",
+        );
+        assert_eq!(feature, ["feature/login"]);
+        let protected_current =
+            state.branch_suggestions_for(&org_url, "Platform", "GatewayApi", "", "main");
+        assert!(
+            protected_current.starts_with(&[
+                "main".to_string(),
+                "release/1.0".to_string(),
+                "zeta".to_string()
+            ]),
+            "a typed protected branch still leads without duplicating"
+        );
+        assert_eq!(
+            protected_current
+                .iter()
+                .filter(|branch| branch.as_str() == "main")
+                .count(),
+            1
+        );
+
+        // Protection that was not loaded yet keeps the existing order, then reorders when the
+        // policy-scope reply arrives.
+        state.repo_branches.insert(
+            key.clone(),
+            BranchState {
+                branches: vec!["alpha".into(), "main".into(), "release/1.0".into()],
+                protected: ["main", "release/1.0"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                protection_loaded: false,
+                ..BranchState::default()
+            },
+        );
+        state.trigger.as_mut().expect("trigger").branch = TextEdit::default();
+        assert_eq!(
+            state.branch_suggestions_for(&org_url, "Platform", "GatewayApi", "", ""),
+            ["alpha", "main", "release/1.0"]
+        );
+        assert!(state.apply(Msg::RepoBranches {
+            key,
+            result: Ok(BranchLoad {
+                branches: vec!["alpha".into(), "main".into(), "release/1.0".into()],
+                protected: vec!["main".into(), "release/1.0".into()],
+                protection_loaded: true,
+            }),
+        }));
+        assert_eq!(
+            state.branch_suggestions_for(&org_url, "Platform", "GatewayApi", "", ""),
+            ["main", "release/1.0", "alpha"]
+        );
     }
 
     #[test]
