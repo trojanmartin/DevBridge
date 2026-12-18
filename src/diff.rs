@@ -59,6 +59,12 @@ impl FileSide {
 }
 
 /// One pull-request iteration, reduced to what the diff viewer needs.
+///
+/// Azure DevOps reports three commits per iteration: the source branch tip (`sourceRefCommit`),
+/// the target branch tip at that push (`targetRefCommit`) and the merge base between the two
+/// branches (`commonRefCommit`). A cumulative PR diff compares the source against the merge base,
+/// not the target tip, so commits merged into the target after the PR branched off stay out of
+/// the PR diff. The target tip is kept for metadata/labels only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrIteration {
     pub id: i32,
@@ -205,10 +211,23 @@ impl PrChange {
 }
 
 impl PrIteration {
+    /// The left/base commit of the diff scope. Azure DevOps' cumulative change entries use the
+    /// iteration's merge base (`commonRefCommit`), so `targetRefCommit` must not be used: it can
+    /// include unrelated target-branch commits made after the PR branched. Older data or
+    /// minimal fixtures may omit the common commit; fall back to the target commit then.
+    /// Partial update scopes set `common_commit` to the previous push's source commit.
+    pub fn base_commit(&self) -> &str {
+        if self.common_commit.trim().is_empty() {
+            &self.target_commit
+        } else {
+            &self.common_commit
+        }
+    }
+
     pub fn commit_for(&self, side: FileSide) -> &str {
         match side {
             FileSide::Source => &self.source_commit,
-            FileSide::Base => &self.target_commit,
+            FileSide::Base => self.base_commit(),
         }
     }
 }
@@ -2276,7 +2295,8 @@ mod tests {
         );
         assert_eq!(
             file_content_request(&renamed, &iteration, FileSide::Base),
-            Some(("/src/old.rs", "target456"))
+            Some(("/src/old.rs", "target456")),
+            "without a common commit the target commit is the legacy fallback"
         );
 
         let added = change("/src/new.rs", "add", None);
@@ -2292,6 +2312,70 @@ mod tests {
         assert_eq!(
             file_content_request(&deleted, &iteration, FileSide::Base),
             Some(("/src/gone.rs", "target456"))
+        );
+    }
+
+    #[test]
+    fn cumulative_file_request_prefers_merge_base_over_target_tip() {
+        let iteration = PrIteration {
+            id: 3,
+            source_commit: "source".into(),
+            target_commit: "target-tip".into(),
+            common_commit: "merge-base".into(),
+            ..PrIteration::default()
+        };
+        let edited = change("/src/DeploymentJob.cs", "edit", None);
+        assert_eq!(
+            file_content_request(&edited, &iteration, FileSide::Source),
+            Some(("/src/DeploymentJob.cs", "source"))
+        );
+        assert_eq!(
+            file_content_request(&edited, &iteration, FileSide::Base),
+            Some(("/src/DeploymentJob.cs", "merge-base")),
+            "Azure's cumulative diff compares against the merge base, not the target tip"
+        );
+
+        let partial_scope = PrIteration {
+            common_commit: "previous-source".into(),
+            ..iteration
+        };
+        assert_eq!(
+            file_content_request(&edited, &partial_scope, FileSide::Base),
+            Some(("/src/DeploymentJob.cs", "previous-source")),
+            "a partial update scope compares against the previous push's source"
+        );
+    }
+
+    #[test]
+    fn merge_base_diff_excludes_target_branch_only_changes() {
+        let iteration = PrIteration {
+            id: 3,
+            source_commit: "source".into(),
+            target_commit: "target-tip".into(),
+            common_commit: "merge-base".into(),
+            created: String::new(),
+        };
+        let merge_base = "line 1\nline 2\nline 3\n.AddStep<Old>(1310);\n}\n";
+        let target_tip = "line 1\ntarget branch edit\nline 3\n.AddStep<Old>(1310);\n}\n";
+        let source = "line 1\nline 2\nline 3\n.AddStep<Old>(1310)\n.AddStep<New>(1320);\n}\n";
+        let edited = change("/src/DeploymentJob.cs", "edit", None);
+
+        let (base_path, base_commit) =
+            file_content_request(&edited, &iteration, FileSide::Base).expect("base request");
+        let old = match base_commit {
+            "merge-base" => FileContent::text(merge_base),
+            "target-tip" => FileContent::text(target_tip),
+            other => panic!("unexpected base commit {other}"),
+        };
+        assert_eq!(base_path, "/src/DeploymentJob.cs");
+        let diff = build_file_diff(&edited, old, FileContent::text(source));
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 1);
+        assert!(
+            diff.lines
+                .iter()
+                .all(|line| !line.text.contains("target branch edit")),
+            "target-branch-only edits must not leak into the PR diff"
         );
     }
 }

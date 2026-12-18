@@ -1144,20 +1144,18 @@ impl AzRest {
         iteration_id: i32,
         compare_to: Option<i32>,
     ) -> Result<Vec<PrChange>, AzRestError> {
-        let compare = compare_to
-            .map(|id| format!("&$compareTo={id}"))
-            .unwrap_or_default();
         let mut files: Vec<PrChange> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut skip = 0usize;
         loop {
-            let url = project_api(
+            let url = pr_changes_url(
                 org_url,
                 project,
-                &format!(
-                    "git/repositories/{}/pullRequests/{pull_request_id}/iterations/{iteration_id}/changes?$top={DIFF_CHANGES_PAGE}&$skip={skip}{compare}&api-version=7.1-preview.1",
-                    encode_component(repository)
-                ),
+                repository,
+                pull_request_id,
+                iteration_id,
+                compare_to,
+                skip,
             );
             let value = self.request(Method::GET, &url, None)?;
             let entries = value
@@ -1406,7 +1404,8 @@ impl AzRest {
         }
     }
 
-    /// Build one file's unified diff from the source and target commits.
+    /// Build one file's unified diff from the source commit and the scope's base commit (the
+    /// iteration merge base, or the previous push's source for a partial update).
     pub fn pr_file_diff(
         &self,
         org_url: &str,
@@ -1435,7 +1434,7 @@ impl AzRest {
                 project,
                 repository,
                 old_path,
-                &iteration.target_commit,
+                iteration.commit_for(FileSide::Base),
             )?
         };
         Ok(diff::build_file_diff(change, old, new))
@@ -2631,6 +2630,30 @@ fn readme_path(entries: &[RepoTreeEntry]) -> Option<String> {
         }
     }
     best.map(|(_, path)| path.to_string())
+}
+
+/// One page of changed entries for an iteration. Omitting `compareTo` returns the cumulative PR
+/// diff against the iteration merge base; a partial update passes the previous iteration id.
+fn pr_changes_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    pull_request_id: i64,
+    iteration_id: i32,
+    compare_to: Option<i32>,
+    skip: usize,
+) -> String {
+    let compare = compare_to
+        .map(|id| format!("&$compareTo={id}"))
+        .unwrap_or_default();
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullRequests/{pull_request_id}/iterations/{iteration_id}/changes?$top={DIFF_CHANGES_PAGE}&$skip={skip}{compare}&api-version=7.1-preview.1",
+            encode_component(repository)
+        ),
+    )
 }
 
 /// One Git item with its content at a branch, tag or commit.
@@ -4740,6 +4763,33 @@ mod tests {
     }
 
     #[test]
+    fn pr_changes_url_marks_only_partial_update_compares() {
+        let full = pr_changes_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            32413,
+            3,
+            None,
+            0,
+        );
+        assert!(full.contains("/pullRequests/32413/iterations/3/changes?$top="));
+        assert!(!full.contains("$compareTo"));
+        assert!(full.ends_with("&api-version=7.1-preview.1"));
+
+        let partial = pr_changes_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            32413,
+            3,
+            Some(2),
+            200,
+        );
+        assert!(partial.contains("&$skip=200&$compareTo=2&api-version=7.1-preview.1"));
+    }
+
+    #[test]
     fn repo_file_url_uses_the_selected_version_descriptor() {
         let url = repo_file_url(
             "https://dev.azure.com/contoso",
@@ -5396,8 +5446,11 @@ mod tests {
         assert_eq!(iterations[0].id, 1);
         assert_eq!(iterations[0].source_commit, "source-1");
         assert_eq!(iterations[0].target_commit, "target-1");
+        assert_eq!(iterations[0].base_commit(), "target-1");
         assert_eq!(iterations[1].id, 2);
         assert_eq!(iterations[1].common_commit, "common-2");
+        assert_eq!(iterations[1].target_commit, "target-2");
+        assert_eq!(iterations[1].base_commit(), "common-2");
 
         let commits = parse_commits(&json!({
             "value": [

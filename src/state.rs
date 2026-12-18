@@ -13414,7 +13414,7 @@ impl State {
 
     /// Switch the diff workspace between the full PR diff and one update/push. A partial update
     /// compares the selected iteration's source commit with the previous iteration's source
-    /// commit; the latest/full view keeps the PR target commit as its base.
+    /// commit; the full PR view keeps the iteration's merge base (`commonRefCommit`) as its base.
     pub fn select_diff_update(&mut self, update: Option<i32>) {
         let Some(view) = &self.diff_view else {
             return;
@@ -13437,7 +13437,7 @@ impl State {
                 .cloned();
             let mut selected = iterations[index].clone();
             if let Some(previous) = &previous {
-                selected.target_commit = previous.source_commit.clone();
+                selected.common_commit = previous.source_commit.clone();
             }
             (Some(selected), previous.map(|previous| previous.id), false)
         } else {
@@ -23571,11 +23571,15 @@ impl State {
                             .into_iter()
                             .map(|change| change.path.clone())
                             .collect();
-                        // A refresh for the same iteration keeps already converted diffs so the
-                        // open viewer never blanks while the list round-trips.
+                        // A refresh for the same diff scope keeps already converted diffs so
+                        // the open viewer never blanks while the list round-trips. Compare the
+                        // commits too: a recalculated merge base or rewritten source must not
+                        // reuse diffs built from the old pair.
                         let mut diffs = HashMap::new();
                         if let Some(old) = self.diff_prefetch_cache.get(&key)
                             && old.files.iteration.id == files.iteration.id
+                            && old.files.iteration.source_commit == files.iteration.source_commit
+                            && old.files.iteration.base_commit() == files.iteration.base_commit()
                         {
                             diffs = old.diffs.clone();
                         }
@@ -23592,10 +23596,14 @@ impl State {
                             view.all_iteration = Some(cached.files.iteration.clone());
                             view.all_files = cached.files.files.clone();
                             if view.selected_update.is_none() {
-                                let iteration_changed = view
-                                    .iteration
-                                    .as_ref()
-                                    .is_some_and(|old| old.id != cached.files.iteration.id);
+                                let iteration_changed =
+                                    view.iteration.as_ref().is_some_and(|old| {
+                                        old.id != cached.files.iteration.id
+                                            || old.source_commit
+                                                != cached.files.iteration.source_commit
+                                            || old.base_commit()
+                                                != cached.files.iteration.base_commit()
+                                    });
                                 view.loading_files = false;
                                 view.error = None;
                                 view.iteration = Some(cached.files.iteration.clone());
@@ -33509,9 +33517,14 @@ parameters:
             Some("source-8")
         );
         assert_eq!(
-            view.iteration.as_ref().map(|it| it.target_commit.as_str()),
+            view.iteration.as_ref().map(|it| it.base_commit()),
             Some("source-7"),
             "a partial diff compares the previous push's source commit"
+        );
+        assert_eq!(
+            view.iteration.as_ref().map(|it| it.target_commit.as_str()),
+            Some("target"),
+            "the target tip stays available as metadata, not as the diff base"
         );
         assert!(view.files.is_empty());
         assert!(
@@ -33524,6 +33537,11 @@ parameters:
         let view = state.diff_view.as_ref().expect("diff view");
         assert_eq!(view.selected_update, None);
         assert_eq!(view.iteration.as_ref().map(|it| it.id), Some(9));
+        assert_eq!(
+            view.iteration.as_ref().map(|it| it.base_commit()),
+            Some("common"),
+            "the full PR diff compares against the merge base, not the target tip"
+        );
         assert_eq!(view.files.len(), 2);
         assert!(view.update_error.is_none());
     }
@@ -33535,8 +33553,8 @@ parameters:
         let iteration = PrIteration {
             id: 8,
             source_commit: "source-8".into(),
-            target_commit: "source-7".into(),
-            common_commit: "common".into(),
+            target_commit: "target".into(),
+            common_commit: "source-7".into(),
             created: now_iso(),
         };
         state.diff_view = Some(DiffView {
@@ -34544,7 +34562,7 @@ parameters:
             pr.title,
             view.files.len(),
             iteration.id,
-            iteration.target_commit.chars().take(8).collect::<String>(),
+            iteration.base_commit().chars().take(8).collect::<String>(),
             iteration.source_commit.chars().take(8).collect::<String>()
         );
 

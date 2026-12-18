@@ -3645,7 +3645,7 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     .color(k.c.text_muted),
             )
             .child(
-                text(format!("base {}", short_hash(&iteration.target_commit)))
+                text(format!("base {}", short_hash(iteration.base_commit())))
                     .font(k.ty.mono)
                     .color(k.c.text_faint),
             );
