@@ -138,7 +138,7 @@ Append `?devbridge=web` to send a link to the browser, or `?devbridge=app` to fo
 
 CI runs on macOS 15 Apple silicon and Windows 2022, builds the release profile on both, and covers the same targets as the release workflow. Releases are built by `.github/workflows/release.yml` from a `v{VERSION}` tag and publish the macOS arm64 zip, the Windows x64 installer, the Windows x64 portable zip and `SHA256SUMS.txt`.
 
-DevBridge checks the latest GitHub release at most once an hour and from **Settings → About**. Downloads are verified and installed only after an explicit action. `DEBRIDGE_DISABLE_UPDATE_CHECK=1` disables automatic checks.
+DevBridge checks the latest GitHub release at most once an hour and from **Settings → About**. Downloads are verified and installed only after an explicit action. Release notes are generated in the release workflow by OpenCode's free DeepSeek V4.1 Flash model, shown before downloading and once after restarting into a newly installed version. `DEBRIDGE_DISABLE_UPDATE_CHECK=1` disables automatic checks.
 
 macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows builds are unsigned, so SmartScreen may warn on first launch.
 

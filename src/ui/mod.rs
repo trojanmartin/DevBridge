@@ -1472,6 +1472,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // The one-time post-update release notes own the keyboard until dismissed. Escape and Enter
+    // close them locally; nothing underneath runs and no work starts.
+    if s.whats_new.open {
+        if ev.key == rune::Key::Escape || ev.key == rune::Key::Enter {
+            s.dismiss_whats_new();
+        }
+        return true;
+    }
+
     // The one-time welcome owns the keyboard until it is saved or skipped. Escape is the same
     // explicit skip action as the button and the backdrop, so it never writes or fetches.
     if s.setup_welcome.open {

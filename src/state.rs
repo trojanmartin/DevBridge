@@ -206,6 +206,12 @@ const DIFF_DEFAULTS_HINT_PREF: &str = "diff_defaults_hint_seen";
 const UPDATE_AUTO_CHECK_PREF: &str = "update_auto_check";
 const UPDATE_LAST_CHECK_PREF: &str = "update_last_check";
 const UPDATE_SKIPPED_VERSION_PREF: &str = "update_skipped_version";
+/// The last package version that completed startup, used to show one-time release notes after
+/// an in-app or manual update.
+const UPDATE_LAST_VERSION_PREF: &str = "update_last_version";
+/// The verified release whose notes should be shown on the first launch after it is installed.
+/// Only public release metadata is stored here; no token is ever persisted.
+const UPDATE_PENDING_RELEASE_PREF: &str = "update_pending_release";
 /// Wait briefly after launch before touching the network, then check at most once an hour.
 const UPDATE_STARTUP_DELAY_SECS: f64 = 5.0;
 const UPDATE_CHECK_INTERVAL_SECS: f64 = 60.0 * 60.0;
@@ -4833,6 +4839,7 @@ pub enum Msg {
         result: Result<Release, String>,
     },
     UpdateDownloaded(Result<StagedUpdate, String>),
+    WhatsNewFetched(Result<Release, String>),
 }
 
 #[derive(Default)]
@@ -4959,6 +4966,17 @@ impl Default for UpdateState {
             next_auto_check: None,
         }
     }
+}
+
+/// The one-time "What's new" modal shown after DevBridge starts on a version that differs from
+/// the last one recorded. In-app updates restore the notes saved before restarting; a manual
+/// update fetches the matching public tag release from `poll` through a worker thread.
+#[derive(Default)]
+pub struct WhatsNewState {
+    pub release: Option<Release>,
+    pub open: bool,
+    pub fetch_due: bool,
+    pub fetching: bool,
 }
 
 pub struct State {
@@ -5223,6 +5241,8 @@ pub struct State {
     pub diff_defaults_hint_seen: bool,
     /// Public GitHub Releases update check, download and install state.
     pub update: UpdateState,
+    /// The one-time release notes shown after the app starts on a new version.
+    pub whats_new: WhatsNewState,
     /// When the Azure CLI environment was last probed, for the Connections status line.
     pub env_checked_at: Option<String>,
     /// Aggregate cache-table stats, refreshed by the poll loop while the Settings storage card
@@ -5537,6 +5557,53 @@ fn load_update_state(db: &Store) -> UpdateState {
     }
 }
 
+/// Save a bounded copy of the offered release before an update installs so the first launch on
+/// the new version can show its notes even when the network is unavailable. Public release data
+/// only; no credentials are involved.
+fn remember_pending_release(db: &mut Store, release: &Release) {
+    let mut snapshot = release.clone();
+    snapshot.body = Some(release.notes());
+    if let Ok(payload) = serde_json::to_string(&snapshot) {
+        let _ = db.set_pref(UPDATE_PENDING_RELEASE_PREF, &payload);
+    }
+}
+
+fn load_pending_release(db: &Store, current: &str) -> Option<Release> {
+    let payload = db
+        .pref(UPDATE_PENDING_RELEASE_PREF)
+        .ok()
+        .flatten()
+        .filter(|value| !value.trim().is_empty())?;
+    let release = Release::from_json(&payload).ok()?;
+    let matches_tag = release.tag_name.trim_start_matches(['v', 'V']) == current;
+    let matches_version = release
+        .version()
+        .ok()
+        .is_some_and(|version| version.to_string() == current);
+    (matches_tag && matches_version).then_some(release)
+}
+
+/// Decide whether this launch shows one-time release notes. A clean install only records the
+/// current version. A changed version in an existing installation restores saved in-app update
+/// notes first, then asks `poll` to fetch the matching public tag release when allowed.
+fn prepare_whats_new(db: &mut Store, screen: Screen, allow_fetch: bool) -> WhatsNewState {
+    let current = env!("CARGO_PKG_VERSION");
+    let previous = db.pref(UPDATE_LAST_VERSION_PREF).ok().flatten();
+    let _ = db.set_pref(UPDATE_LAST_VERSION_PREF, current);
+    let mut state = WhatsNewState::default();
+    if screen == Screen::Setup || previous.as_deref() == Some(current) {
+        return state;
+    }
+    if let Some(release) = load_pending_release(db, current) {
+        let _ = db.set_pref(UPDATE_PENDING_RELEASE_PREF, "");
+        state.release = Some(release);
+        state.open = true;
+    } else if allow_fetch {
+        state.fetch_due = true;
+    }
+    state
+}
+
 /// Reads one page for every selected project, dropping rows from repositories that are no longer
 /// synced and deduplicating by pull-request key across projects. `has_more` stays true while any
 /// project returned a full page, so a short project never ends another project's track early.
@@ -5613,7 +5680,7 @@ impl State {
         } else {
             Store::open_default()
         };
-        let db = match opened {
+        let mut db = match opened {
             Ok(store) => store,
             Err(err) => {
                 db_error = Some(err);
@@ -5819,6 +5886,7 @@ impl State {
         } else {
             Screen::Setup
         };
+        let whats_new = prepare_whats_new(&mut db, screen, update_network_enabled());
         let expanded_orgs = HashSet::new();
 
         let jira_links = db
@@ -5998,6 +6066,7 @@ impl State {
             diff_defaults,
             diff_defaults_hint_seen,
             update,
+            whats_new,
             env_checked_at: None,
             cache_stats: CacheStats::default(),
             cache_stats_at: None,
@@ -10675,7 +10744,8 @@ impl State {
     /// it can stack over Settings after an explicit manual check and is checked earlier in the
     /// UI key path.
     pub(crate) fn modal_overlay_open(&self) -> bool {
-        self.setup_welcome.open
+        self.whats_new.open
+            || self.setup_welcome.open
             || self.show_setup_tips
             || self.palette_open
             || self.settings_open
@@ -10833,6 +10903,12 @@ impl State {
         self.update.modal_open = false;
     }
 
+    /// Close the one-time release notes shown after installing a new version. It is local-only
+    /// and never starts network or process work.
+    pub fn dismiss_whats_new(&mut self) {
+        self.whats_new = WhatsNewState::default();
+    }
+
     /// Remember the offered version so an automatic check does not prompt for it again. A manual
     /// check still opens the prompt, matching an explicit request for the latest release.
     pub fn skip_update(&mut self) {
@@ -10886,6 +10962,33 @@ impl State {
         let _ = self
             .db
             .set_pref(UPDATE_AUTO_CHECK_PREF, if enabled { "1" } else { "0" });
+    }
+
+    /// Start the one-time release-notes lookup for a manual or external update from `poll`,
+    /// never from render. Tests and headless runs clear the request without touching GitHub.
+    fn poll_whats_new(&mut self) -> bool {
+        if !self.whats_new.fetch_due || self.whats_new.fetching {
+            return false;
+        }
+        self.whats_new.fetch_due = false;
+        if !update_network_enabled() {
+            return true;
+        }
+        let Some(version) = updater::Version::parse(env!("CARGO_PKG_VERSION")) else {
+            return true;
+        };
+        self.whats_new.fetching = true;
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("devbridge-whats-new".into())
+            .spawn(move || {
+                let result = updater::fetch_release(&version);
+                shared.post(Msg::WhatsNewFetched(result));
+            });
+        if spawned.is_err() {
+            self.whats_new.fetching = false;
+        }
+        true
     }
 
     /// Arm the automatic check from `poll`, never from render. It waits for the startup delay and
@@ -25761,6 +25864,9 @@ impl State {
                 }
                 match result {
                     Ok(staged) => {
+                        if let Some(release) = self.update.release.as_ref() {
+                            remember_pending_release(&mut self.db, release);
+                        }
                         self.update.phase = UpdatePhase::Ready;
                         self.update.staged = Some(staged);
                         self.update.error = None;
@@ -25772,6 +25878,22 @@ impl State {
                         self.update.error = Some(error);
                         self.update.modal_open = true;
                     }
+                }
+                true
+            }
+            Msg::WhatsNewFetched(result) => {
+                self.whats_new.fetching = false;
+                let current = updater::Version::parse(env!("CARGO_PKG_VERSION"));
+                if let Ok(release) = result
+                    && release
+                        .version()
+                        .ok()
+                        .is_some_and(|version| Some(version) == current)
+                    && self.screen != Screen::Setup
+                    && !self.modal_overlay_open()
+                {
+                    self.whats_new.release = Some(release);
+                    self.whats_new.open = true;
                 }
                 true
             }
@@ -26079,6 +26201,7 @@ impl State {
             }
         }
 
+        changed |= self.poll_whats_new();
         changed |= self.update_check_due(now, tx);
 
         if let Some(due) = self.jira_link_search_due {
@@ -37350,6 +37473,134 @@ parameters:
             state.db.pref(UPDATE_AUTO_CHECK_PREF).unwrap().as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn staged_update_persists_release_notes_for_the_next_launch() {
+        let current = env!("CARGO_PKG_VERSION");
+        let mut state = State::init();
+        state.update.phase = UpdatePhase::Downloading;
+        state.update.release = Some(update_release(&format!("v{current}")));
+        assert!(state.apply(Msg::UpdateDownloaded(Ok(StagedUpdate {
+            version: updater::Version::parse(current).expect("version"),
+            target: updater::Target::MacOsArm64,
+            staged_path: std::path::PathBuf::from("/tmp/DevBridge.app"),
+            temp_dir: std::path::PathBuf::from("/tmp/devbridge-update-test"),
+        }))));
+        let payload = state
+            .db
+            .pref(UPDATE_PENDING_RELEASE_PREF)
+            .unwrap()
+            .expect("pending release notes were saved");
+        let saved = Release::from_json(&payload).expect("saved release JSON");
+        assert_eq!(saved.tag_name, format!("v{current}"));
+        assert!(saved.notes().contains("Release notes"));
+    }
+
+    #[test]
+    fn whats_new_shows_saved_notes_once_after_a_version_change() {
+        let current = env!("CARGO_PKG_VERSION");
+        let release = update_release(&format!("v{current}"));
+        let mut db = Store::open_in_memory().expect("in-memory store");
+        db.set_pref(UPDATE_LAST_VERSION_PREF, "0.0.1").unwrap();
+        db.set_pref(
+            UPDATE_PENDING_RELEASE_PREF,
+            &serde_json::to_string(&release).expect("serialize release"),
+        )
+        .unwrap();
+
+        let state = prepare_whats_new(&mut db, Screen::Dashboard, true);
+        assert!(state.open);
+        assert!(!state.fetch_due);
+        assert_eq!(
+            state.release.as_ref().map(Release::notes).as_deref(),
+            Some("Release notes")
+        );
+        assert_eq!(
+            db.pref(UPDATE_LAST_VERSION_PREF).unwrap().as_deref(),
+            Some(current)
+        );
+        assert_eq!(
+            db.pref(UPDATE_PENDING_RELEASE_PREF).unwrap().as_deref(),
+            Some("")
+        );
+
+        let again = prepare_whats_new(&mut db, Screen::Dashboard, true);
+        assert!(!again.open);
+        assert!(!again.fetch_due);
+        assert!(again.release.is_none());
+    }
+
+    #[test]
+    fn whats_new_records_clean_installs_and_fetches_only_for_a_changed_version() {
+        let current = env!("CARGO_PKG_VERSION");
+        let mut db = Store::open_in_memory().expect("in-memory store");
+        let setup = prepare_whats_new(&mut db, Screen::Setup, true);
+        assert!(!setup.open);
+        assert!(!setup.fetch_due);
+        assert_eq!(
+            db.pref(UPDATE_LAST_VERSION_PREF).unwrap().as_deref(),
+            Some(current)
+        );
+
+        let same = prepare_whats_new(&mut db, Screen::Dashboard, true);
+        assert!(!same.open);
+        assert!(!same.fetch_due);
+
+        db.set_pref(UPDATE_LAST_VERSION_PREF, "0.0.1").unwrap();
+        let updated = prepare_whats_new(&mut db, Screen::Dashboard, true);
+        assert!(!updated.open);
+        assert!(updated.fetch_due);
+
+        db.set_pref(UPDATE_LAST_VERSION_PREF, "0.0.1").unwrap();
+        let offline = prepare_whats_new(&mut db, Screen::Dashboard, false);
+        assert!(!offline.open);
+        assert!(!offline.fetch_due);
+
+        // A saved release for another version is ignored.
+        db.set_pref(UPDATE_LAST_VERSION_PREF, "0.0.1").unwrap();
+        db.set_pref(
+            UPDATE_PENDING_RELEASE_PREF,
+            &serde_json::to_string(&update_release("v0.0.2")).unwrap(),
+        )
+        .unwrap();
+        let mismatched = prepare_whats_new(&mut db, Screen::Dashboard, true);
+        assert!(!mismatched.open);
+        assert!(mismatched.fetch_due);
+    }
+
+    #[test]
+    fn whats_new_fetch_results_open_once_for_the_running_version_without_network_in_tests() {
+        let current = env!("CARGO_PKG_VERSION");
+        let mut state = State::init();
+        state.screen = Screen::Dashboard;
+        assert!(state.apply(Msg::WhatsNewFetched(Ok(update_release(&format!(
+            "v{current}"
+        ))))));
+        assert!(state.whats_new.open);
+        assert!(state.whats_new.release.is_some());
+        state.dismiss_whats_new();
+        assert!(!state.whats_new.open);
+        assert!(state.whats_new.release.is_none());
+
+        let mut mismatched = State::init();
+        mismatched.screen = Screen::Dashboard;
+        assert!(mismatched.apply(Msg::WhatsNewFetched(Ok(update_release("v0.0.2")))));
+        assert!(!mismatched.whats_new.open);
+
+        let mut setup = State::init();
+        assert!(setup.apply(Msg::WhatsNewFetched(Ok(update_release(&format!(
+            "v{current}"
+        ))))));
+        assert!(!setup.whats_new.open);
+
+        let mut queued = State::init();
+        queued.whats_new.fetch_due = true;
+        let mut tx = Tx::default();
+        queued.poll(0.0, &mut tx);
+        assert!(!queued.whats_new.fetch_due);
+        assert!(!queued.whats_new.fetching);
+        assert!(queued.shared.drain().is_empty());
     }
 
     #[test]

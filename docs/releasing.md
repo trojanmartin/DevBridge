@@ -59,7 +59,7 @@ gh workflow run release.yml -f version=0.2.0
 ## What gets published
 
 - GitHub Release title: `DevBridge {VERSION}`
-- Body: short macOS and Windows install notes followed by GitHub-generated release notes
+- Body: brief AI-generated highlights followed by concise macOS and Windows install notes
 - `DevBridge-{VERSION}-macos-arm64.zip`
 - `DevBridge-{VERSION}-windows-x64-setup.exe`
 - `DevBridge-{VERSION}-windows-x64.zip`
@@ -69,7 +69,26 @@ Versions containing `-` (for example `0.2.0-beta.1`) are marked as
 pre-releases and are not marked latest. Stable versions are marked latest.
 
 Re-running the workflow for an existing release uploads the assets again with
-`--clobber`, so a failed asset upload can be retried safely.
+`--clobber` and refreshes the release notes, so a failed asset upload can be
+retried safely.
+
+## Release notes
+
+The release job checks out the full history, installs the OpenCode CLI and runs
+`scripts/generate-release-notes.sh TAG VERSION dist/release-notes.md`. The
+script summarizes the non-merge commits since the previous `v*` tag with
+OpenCode's free `opencode/deepseek-v4.1-flash-free` model (DeepSeek V4.1 Flash),
+producing a short bullet list. It uses a clean temporary HOME with no API key or
+secret, and falls back to a bounded commit-subject summary if OpenCode fails or
+returns no bullet list. The notes file is then passed to `gh release create
+--notes-file` or `gh release edit --notes-file`, without GitHub's generated
+commit list.
+
+DevBridge shows the release notes in the update prompt before installation and
+once after restarting into a newly installed version (`whats-new-modal`). The
+first launch on a new version restores the release body saved when an in-app
+update is staged, or fetches the matching public `v{VERSION}` release from
+GitHub through the normal background/poll path for a manual update.
 
 ## Local packaging
 

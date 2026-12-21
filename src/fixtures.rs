@@ -3305,6 +3305,29 @@ pub fn update_prompt(s: &mut State) {
     s.update.modal_open = true;
 }
 
+/// The one-time release notes shown on the first launch after installing a new version.
+pub fn whats_new(s: &mut State) {
+    dashboard(s);
+    let version = env!("CARGO_PKG_VERSION");
+    let mut release = update_release();
+    release.tag_name = format!("v{version}");
+    release.html_url = format!("https://github.com/trojanmartin/DevBridge/releases/tag/v{version}");
+    release.body = Some(
+        "- Faster pull-request refresh and diff prefetch\n\
+         - Release notes now open once after installing a new version\n\
+         - More reliable merge-conflict resolution against Azure DevOps"
+            .into(),
+    );
+    s.whats_new.release = Some(release);
+    s.whats_new.open = true;
+}
+
+/// The post-update release notes in the light theme.
+pub fn whats_new_light(s: &mut State) {
+    whats_new(s);
+    s.theme = ThemeChoice::Light;
+}
+
 /// The same prompt after the download was verified and staged.
 pub fn update_ready(s: &mut State) {
     update_prompt(s);

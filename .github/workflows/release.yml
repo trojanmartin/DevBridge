@@ -201,6 +201,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
       - name: Download packaged artifacts
         uses: actions/download-artifact@v4
         with:
@@ -227,6 +233,22 @@ jobs:
           sha256sum "$mac" "$win" "$win_setup" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Install OpenCode
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/install | bash
+          export PATH="$HOME/.opencode/bin:$PATH"
+          opencode --version
+
+      - name: Generate release notes with OpenCode
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/generate-release-notes.sh "$TAG" "$VERSION" dist/release-notes.md
+
       - name: Create or update release
         shell: bash
         working-directory: dist
@@ -243,39 +265,11 @@ jobs:
           mac="DevBridge-${VERSION}-macos-arm64.zip"
           win="DevBridge-${VERSION}-windows-x64.zip"
           win_setup="DevBridge-${VERSION}-windows-x64-setup.exe"
-
-          notes="$(cat <<'EOF'
-          DevBridge __VERSION__ for Apple silicon and 64-bit Windows.
-
-          ## macOS
-
-          1. Download `DevBridge-__VERSION__-macos-arm64.zip` and unzip it.
-          2. Move `DevBridge.app` to Applications.
-          3. This build is unsigned and not notarized. On first launch, right-click the app and choose Open, or run `xattr -dr com.apple.quarantine /Applications/DevBridge.app`.
-          4. Requires macOS 13 or newer.
-
-          ## Windows
-
-          **Installer:** download `DevBridge-__VERSION__-windows-x64-setup.exe` and run it. It installs per user, creates Start Menu and optional desktop shortcuts, and registers the `devbridge://` link scheme.
-
-          **Portable:** download `DevBridge-__VERSION__-windows-x64.zip` and unzip it to a permanent folder, then run `DevBridge.exe`.
-
-          The Windows build is unsigned. If SmartScreen warns, choose **More info** → **Run anyway** only after verifying the checksum. Requires 64-bit Windows 10 or newer.
-
-          ## Sign in
-
-          Use the Azure CLI (`az login`) or save a personal access token in **Settings → Connections**.
-
-          Verify the downloads against `SHA256SUMS.txt`:
-
-          ```sh
-          shasum -a 256 -c SHA256SUMS.txt
-          ```
-
-          DevBridge reads Azure DevOps through its REST API. OAuth tokens stay in memory; a saved personal access token stays in the OS credential store.
-          EOF
-          )"
-          notes="${notes//__VERSION__/$VERSION}"
+          notes_file="release-notes.md"
+          if [[ ! -s "$notes_file" ]]; then
+            echo "::error::Release notes were not generated before publishing."
+            exit 1
+          fi
 
           if [[ "$PRERELEASE" == "true" ]]; then
             release_flags=(--prerelease=true --latest=false)
@@ -289,13 +283,13 @@ jobs:
             gh release edit "$TAG" \
               --draft=false \
               --title "DevBridge $VERSION" \
+              --notes-file "$notes_file" \
               "${release_flags[@]}"
           else
             create_args=(
               release create "$TAG" "$mac" "$win" "$win_setup" SHA256SUMS.txt
               --title "DevBridge $VERSION"
-              --notes "$notes"
-              --generate-notes
+              --notes-file "$notes_file"
               "${release_flags[@]}"
             )
             if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then

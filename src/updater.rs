@@ -15,11 +15,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, USER_AGENT};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The public releases page used when an update cannot be installed automatically.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/trojanmartin/DevBridge/releases";
+/// The unauthenticated releases endpoint for the public repository.
+const RELEASES_API_URL: &str = "https://api.github.com/repos/trojanmartin/DevBridge/releases";
 /// The unauthenticated latest-release endpoint for the public repository.
 pub const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/trojanmartin/DevBridge/releases/latest";
@@ -168,7 +170,7 @@ fn compare_prerelease(left: &str, right: &str) -> Ordering {
 }
 
 /// A GitHub release asset from the latest-release response.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
     pub browser_download_url: String,
@@ -177,7 +179,7 @@ pub struct ReleaseAsset {
 }
 
 /// The small part of `GET /releases/latest` the updater needs.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Release {
     #[serde(default)]
     pub tag_name: String,
@@ -274,11 +276,15 @@ pub fn select_asset(release: &Release, target: Target) -> Result<&ReleaseAsset, 
         })
 }
 
-/// Fetch the latest public release. This is only called from a worker thread.
-pub fn fetch_latest() -> Result<Release, String> {
+/// The public GitHub API URL for one tagged release. Tags are always `v` plus the version.
+fn release_tag_url(version: &Version) -> String {
+    format!("{RELEASES_API_URL}/tags/v{version}")
+}
+
+fn fetch_release_at(url: &str) -> Result<Release, String> {
     let client = http_client()?;
     let response = client
-        .get(LATEST_RELEASE_URL)
+        .get(url)
         .header(ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
@@ -302,6 +308,17 @@ pub fn fetch_latest() -> Result<Release, String> {
         .text()
         .map_err(|error| format!("Could not read the GitHub release response: {error}"))?;
     Release::from_json(&body)
+}
+
+/// Fetch the latest public release. This is only called from a worker thread.
+pub fn fetch_latest() -> Result<Release, String> {
+    fetch_release_at(LATEST_RELEASE_URL)
+}
+
+/// Fetch the public release for one version, used once after a manual or external update to
+/// show its release notes. This is only called from a worker thread.
+pub fn fetch_release(version: &Version) -> Result<Release, String> {
+    fetch_release_at(&release_tag_url(version))
 }
 
 /// A fully verified update unpacked in a private temporary directory.
@@ -959,6 +976,21 @@ mod tests {
             ..release
         };
         assert!(invalid.version().is_err());
+    }
+
+    #[test]
+    fn release_round_trips_for_pending_update_notes_and_builds_tag_url() {
+        let release = Release::from_json(release_json()).expect("release JSON");
+        let encoded = serde_json::to_string(&release).expect("serialize release");
+        let decoded = Release::from_json(&encoded).expect("deserialize release");
+        assert_eq!(decoded.tag_name, release.tag_name);
+        assert_eq!(decoded.notes(), release.notes());
+        assert_eq!(decoded.html_url, release.html_url);
+        assert_eq!(decoded.assets.len(), release.assets.len());
+        assert_eq!(
+            release_tag_url(&Version::parse("1.4.0").expect("version")),
+            "https://api.github.com/repos/trojanmartin/DevBridge/releases/tags/v1.4.0"
+        );
     }
 
     #[test]

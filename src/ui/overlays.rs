@@ -100,6 +100,9 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.update.modal_open {
         out.push(update_modal(s, k));
     }
+    if s.whats_new.open {
+        out.push(whats_new_modal(s, k));
+    }
     if s.setup_welcome.open {
         out.push(super::welcome::modal(s, k));
     }
@@ -4716,6 +4719,96 @@ fn update_modal(s: &State, k: &Kit) -> El {
 
     modal_frame(k, "update-modal", 620.0, content, |s: &mut State| {
         s.dismiss_update()
+    })
+}
+
+fn whats_new_modal(s: &State, k: &Kit) -> El {
+    let Some(release) = s.whats_new.release.as_ref() else {
+        return el();
+    };
+    let version = release
+        .version()
+        .ok()
+        .map(|version| version.to_string())
+        .or_else(|| {
+            let tag = release.tag_name.trim().trim_start_matches(['v', 'V']);
+            (!tag.is_empty()).then(|| tag.to_string())
+        })
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let notes = release.notes();
+    let notes = if notes.trim().is_empty() {
+        "No release notes were provided for this version.".to_string()
+    } else {
+        notes
+    };
+    let html_url = release.html_url.trim();
+    let url = if html_url.is_empty() {
+        crate::updater::RELEASES_PAGE_URL.to_string()
+    } else {
+        html_url.to_string()
+    };
+
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .child(modal_header(
+            k,
+            "What's new in DevBridge",
+            &format!("DevBridge was updated to v{version}."),
+            |s: &mut State| s.dismiss_whats_new(),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(badge(k, format!("v{version}"), Tone::Accent))
+                .child(el().grow(1.0))
+                .child(text("Release notes").font(k.ty.small).color(k.c.text_faint)),
+        )
+        .child(divider(k))
+        .child(
+            el().key("whats-new-notes")
+                .w_full()
+                .max_h(320.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(10.0)
+                .child(selectable_text(
+                    k,
+                    text(notes)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Button::new("Open release page")
+                        .variant(ButtonVariant::GhostMuted)
+                        .icon(&icons::EXTERNAL)
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
+                        .build(k)
+                        .key("whats-new-release-page"),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("Got it")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::CHECK)
+                        .on_press(|s: &mut State| s.dismiss_whats_new())
+                        .build(k)
+                        .key("whats-new-close"),
+                ),
+        );
+
+    modal_frame(k, "whats-new-modal", 620.0, content, |s: &mut State| {
+        s.dismiss_whats_new()
     })
 }
 

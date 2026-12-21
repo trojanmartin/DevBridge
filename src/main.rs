@@ -199,6 +199,8 @@ fn main() {
             ("settings-about", fixtures::settings_about),
             ("update-prompt", fixtures::update_prompt),
             ("update-ready", fixtures::update_ready),
+            ("whats-new", fixtures::whats_new),
+            ("whats-new-light", fixtures::whats_new_light),
             ("settings-search", fixtures::settings_search),
             ("settings-search-empty", fixtures::settings_search_empty),
             ("settings-links", fixtures::settings_links),
@@ -480,7 +482,7 @@ mod tests {
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
-    const A11Y_SCENES: [(&str, Scene); 12] = [
+    const A11Y_SCENES: [(&str, Scene); 13] = [
         ("dashboard", fixtures::dashboard),
         ("pull-requests-inbox", fixtures::pull_requests_inbox),
         ("pull-requests", fixtures::pull_requests),
@@ -493,6 +495,7 @@ mod tests {
         ("settings", fixtures::settings),
         ("shortcuts-modal", fixtures::shortcuts),
         ("update-modal", fixtures::update_prompt),
+        ("whats-new-modal", fixtures::whats_new),
     ];
 
     fn render_sized_theme(
@@ -2527,6 +2530,8 @@ mod tests {
             ("settings-about", fixtures::settings_about),
             ("update-prompt", fixtures::update_prompt),
             ("update-ready", fixtures::update_ready),
+            ("whats-new", fixtures::whats_new),
+            ("whats-new-light", fixtures::whats_new_light),
             ("settings-search", fixtures::settings_search),
             ("settings-search-empty", fixtures::settings_search_empty),
             ("settings-links", fixtures::settings_links),
@@ -24007,6 +24012,63 @@ mod tests {
             );
             assert!(one_click.state.update.installer.is_none());
             assert!(one_click.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn whats_new_modal_renders_fits_and_dismisses_without_network() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::whats_new, size);
+            for key in [
+                "whats-new-modal",
+                "whats-new-notes",
+                "whats-new-close",
+                "whats-new-release-page",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "missing what's new control {key} at {size:?}"
+                );
+            }
+            assert!(has_text(&runtime, "What's new in DevBridge"));
+            assert!(
+                runtime.elements().iter().any(|element| element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text
+                        .contains("Release notes now open once after installing a new version")))
+            );
+            let [x, y, w, h] = keyed_rect(&runtime, "whats-new-modal");
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= size.0 + 0.5 && y + h <= size.1 + 0.5,
+                "what's new modal must fit {size:?}: {x},{y} {w}x{h}"
+            );
+            for key in ["whats-new-close", "whats-new-release-page"] {
+                let [_, cy, _, ch] = keyed_rect(&runtime, key);
+                assert!(
+                    cy >= y && cy + ch <= y + h,
+                    "{key} must stay inside the what's new modal at {size:?}"
+                );
+            }
+
+            click(&mut runtime, "whats-new-close");
+            assert!(!runtime.state.whats_new.open);
+            assert!(runtime.state.whats_new.release.is_none());
+            assert!(runtime.find("whats-new-modal").is_none());
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "dismissing release notes never starts background work"
+            );
+
+            let mut escape = render_sized(fixtures::whats_new, size);
+            press(&mut escape, plain_key(rune::Key::Escape));
+            assert!(!escape.state.whats_new.open);
+            assert!(escape.state.shared.drain().is_empty());
+
+            let mut enter = render_sized(fixtures::whats_new, size);
+            press(&mut enter, plain_key(rune::Key::Enter));
+            assert!(!enter.state.whats_new.open);
+            assert!(enter.state.shared.drain().is_empty());
         }
     }
 
