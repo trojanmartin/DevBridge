@@ -17344,6 +17344,84 @@ mod tests {
     }
 
     #[test]
+    fn command_refresh_reloads_pr_page_from_every_pr_tab() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (name, fixture) in [
+                ("overview", fixtures::pr_detail as fn(&mut State)),
+                ("diff", fixtures::repository_diff),
+                ("conflicts", fixtures::pr_conflicts),
+                ("commits", fixtures::pr_commits_tab),
+                ("updates", fixtures::pr_updates_tab),
+            ] {
+                let mut runtime = render_sized(fixture, size);
+                assert!(
+                    runtime.state.selected_pr.is_some(),
+                    "{name} at {size:?} opens a PR"
+                );
+                assert!(
+                    runtime
+                        .state
+                        .pr_detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.error.is_none()),
+                    "{name} at {size:?} starts with loaded detail"
+                );
+
+                press(&mut runtime, mod_r_key());
+
+                let detail = runtime.state.pr_detail.as_ref().expect("detail state");
+                assert!(
+                    detail
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("No Azure DevOps provider")),
+                    "{name} at {size:?}: ⌘R must reload the PR page metadata/description"
+                );
+                match name {
+                    "diff" => {
+                        assert!(runtime.state.diff_view.is_some(), "{size:?}");
+                    }
+                    "conflicts" => {
+                        let conflicts = runtime.state.pr_conflicts.as_ref().expect("conflicts");
+                        assert!(
+                            conflicts
+                                .error
+                                .as_deref()
+                                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+                            "{name} at {size:?} reloads conflict data"
+                        );
+                    }
+                    "commits" => {
+                        let commits = runtime.state.pr_commits.as_ref().expect("commits");
+                        assert!(
+                            commits
+                                .error
+                                .as_deref()
+                                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+                            "{name} at {size:?} reloads commits"
+                        );
+                    }
+                    "updates" => {
+                        let updates = runtime.state.pr_updates.as_ref().expect("updates");
+                        assert!(
+                            updates
+                                .error
+                                .as_deref()
+                                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+                            "{name} at {size:?} reloads updates"
+                        );
+                    }
+                    _ => {}
+                }
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{name} at {size:?}: tests never start backend workers"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pr_shell_header_drops_navigation_and_keeps_review_actions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::pr_detail, size);
