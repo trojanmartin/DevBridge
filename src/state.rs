@@ -2335,6 +2335,24 @@ struct JiraCacheEntry {
     issue: JiraIssue,
 }
 
+/// Read one cached Jira issue without touching the network. The boolean reports whether the
+/// cache entry is still inside the Jira TTL window.
+fn cached_jira_issue(db: &Store, cache_key: &str) -> Option<(JiraIssue, bool)> {
+    db.cache_get(cache_key).ok().flatten().and_then(|payload| {
+        serde_json::from_str::<JiraCacheEntry>(&payload)
+            .ok()
+            .map(|entry| {
+                let fresh = age_secs(&entry.fetched_at).is_some_and(|age| age < 1_800);
+                (entry.issue, fresh)
+            })
+            .or_else(|| {
+                serde_json::from_str::<JiraIssue>(&payload)
+                    .ok()
+                    .map(|issue| (issue, false))
+            })
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct JiraSettings {
     pub enabled: bool,
@@ -5548,6 +5566,14 @@ pub struct State {
     pr_conflicts_seq: u64,
     pr_conflict_blob_seq: u64,
     pr_conflict_apply_seq: u64,
+    /// One PR-detail background warm per open PR. The value is the PR key whose missing
+    /// tab/overview reads were started; closing or switching PRs clears it.
+    pr_open_warm: Option<String>,
+    /// Policy evaluation requests currently running for a PR key, so an open warm and an
+    /// explicit reload do not issue the same read twice.
+    pr_policies_in_flight: HashSet<String>,
+    /// Branch caches hydrated from SQLite on PR open that still need a poll-started refresh.
+    repo_branch_warm: HashSet<String>,
     /// Short-lived, in-memory comment-thread cache keyed by the PR diff key.
     pub pr_threads_cache: HashMap<String, CachedThreads>,
     /// Changed files and first readable diffs fetched when a PR detail opens, keyed by PR key.
@@ -6364,6 +6390,9 @@ impl State {
             pr_conflicts_seq: 0,
             pr_conflict_blob_seq: 0,
             pr_conflict_apply_seq: 0,
+            pr_open_warm: None,
+            pr_policies_in_flight: HashSet::new(),
+            repo_branch_warm: HashSet::new(),
             pr_threads_cache: HashMap::new(),
             diff_prefetch_cache: HashMap::new(),
             diff_prefetch_in_flight: HashMap::new(),
@@ -6591,6 +6620,7 @@ impl State {
         self.screen = Screen::Dashboard;
         self.selected_repo = None;
         self.selected_pipeline = None;
+        self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
         self.selected_release = None;
@@ -6921,6 +6951,10 @@ impl State {
         self.reset_jira_interaction();
         if previous_pr_key != selected_pr {
             self.pr_conflicts = None;
+            if let Some(previous) = self.selected_pr.clone() {
+                self.cancel_pr_background(&previous);
+            }
+            self.pr_open_warm = None;
         }
         self.selected_pr = selected_pr;
         if let Some(key) = self.selected_pr.clone() {
@@ -6946,19 +6980,8 @@ impl State {
             self.enter_diff_view(&pr);
         } else if self.selected_pr.is_some() {
             self.pr_tab = pr_tab;
-            if self.pr_tab == PrTab::Commits
-                && let Some(pr) = self.selected_pr_ref().cloned()
-            {
-                self.load_pr_commits(&pr, false);
-            } else if self.pr_tab == PrTab::Updates
-                && let Some(pr) = self.selected_pr_ref().cloned()
-            {
-                self.load_pr_updates(&pr, false);
-            } else if self.pr_tab == PrTab::Conflicts
-                && let Some(pr) = self.selected_pr_ref().cloned()
-            {
-                self.load_pr_conflicts(&pr, false);
-            }
+            // Restored tabs reuse any per-PR snapshot already in memory; missing tab data is
+            // started by the open-PR background poll rather than from history replay.
         }
         self.selected_release = location.selected_release.clone();
         self.release_detail = None;
@@ -10915,6 +10938,7 @@ impl State {
     pub fn select_org(&mut self, org: Option<String>) {
         self.begin_navigation(false);
         self.clear_diff_context();
+        self.reset_open_pr_background();
         self.scope_org = org;
         self.scope_project = None;
         self.reset_pr_filters();
@@ -10940,6 +10964,7 @@ impl State {
     pub fn select_project(&mut self, org_url: String, project: String) {
         self.begin_navigation(false);
         self.clear_diff_context();
+        self.reset_open_pr_background();
         self.scope_org = Some(org_url);
         self.scope_project = Some(project);
         self.reset_pr_filters();
@@ -11608,10 +11633,34 @@ impl State {
             self.apply_prefetch_to_view(&key, cached, viewed);
             self.remember_diff_progress();
         }
-        self.load_diff_threads(pr, false);
-        // A stale cache still paints immediately; this refreshes it without blanking the viewer.
-        self.prefetch_diff(pr);
+        // The viewer paints cached threads and changed files immediately; the open-PR poll warm
+        // starts any missing thread or prefetch read in the background. If that warm already ran
+        // (and perhaps failed) an explicit open retries through the same guarded prefetch.
+        self.hydrate_diff_view_threads(pr);
+        if self.pr_open_warm.as_deref() == Some(key.as_str()) {
+            self.prefetch_diff(pr);
+        }
         self.request_focus(FocusTarget::DiffView);
+    }
+
+    fn hydrate_diff_view_threads(&mut self, pr: &PullRequest) {
+        let key = pr.key();
+        let cached = self.pr_threads_cache.get(&key).cloned();
+        if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key) {
+            match cached {
+                Some(cached) => {
+                    let fresh = cached.fetched_at.elapsed() < THREADS_CACHE_TTL;
+                    view.threads = ThreadIndex::from_threads(cached.threads);
+                    view.threads_loading = !fresh;
+                    view.threads_error = None;
+                }
+                None => {
+                    view.threads_loading = true;
+                    view.threads_error = None;
+                }
+            }
+        }
+        self.refresh_diff_prose();
     }
 
     /// Leave the diff workspace. The diff entry was a navigation, so the normal path walks back
@@ -11855,6 +11904,39 @@ impl State {
         // Auto-selection happens on the action path, so Whole-file mode must start its bounded
         // read here rather than waiting for a click.
         self.load_auto_selected_diff_content();
+    }
+
+    /// Display cached review threads synchronously when a PR opens. A fresh thread cache is
+    /// already settled; stale or missing threads show a loading placeholder until `poll` starts
+    /// the shared background thread read.
+    fn hydrate_pr_comments_from_cache(&mut self, pr: &PullRequest) {
+        let key = pr.key();
+        let me_unique = self.signed_in_unique_name().map(str::to_string);
+        if self
+            .pr_comments
+            .as_ref()
+            .is_some_and(|comments| comments.key == key)
+        {
+            if let Some(comments) = self.pr_comments.as_mut() {
+                comments.me_unique = me_unique;
+            }
+            return;
+        }
+        self.pr_thread_filter = PrThreadFilter::All;
+        let cached = self.pr_threads_cache.get(&key).cloned();
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|cached| cached.fetched_at.elapsed() < THREADS_CACHE_TTL);
+        self.pr_comments = Some(PrComments {
+            key,
+            pr: pr.clone(),
+            threads: cached
+                .map(|cached| ThreadIndex::from_threads(cached.threads))
+                .unwrap_or_default(),
+            loading: !fresh,
+            me_unique,
+            ..PrComments::default()
+        });
     }
 
     /// Load the selected PR's comments for the detail card. The same cache and in-flight request
@@ -18269,6 +18351,9 @@ impl State {
         self.pr_inbox_scrolled = false;
         self.pr_row_menu = None;
         self.pr_cursor = None;
+        self.reset_open_pr_background();
+        self.pr_policies_in_flight.clear();
+        self.repo_branch_warm.clear();
         self.selected_pr = None;
         self.selected_repo = None;
         self.reset_repo_pr_history();
@@ -18975,6 +19060,30 @@ impl State {
         }
     }
 
+    /// Display cached linked Jira issues synchronously when a PR opens. Network refreshes are
+    /// started from `poll` by `load_jira_pr`.
+    fn hydrate_jira_pr_from_cache(&mut self, pr: &PullRequest) {
+        if !self.jira.enabled {
+            return;
+        }
+        let base = self
+            .jira
+            .base_url
+            .text
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        for key in self.linked_jira_keys(pr).into_iter().take(6) {
+            if self.jira_loading.contains(&key) || self.jira_issues.contains_key(&key) {
+                continue;
+            }
+            let cache_key = format!("jira|{base}|{key}");
+            if let Some((issue, _)) = cached_jira_issue(&self.db, &cache_key) {
+                self.jira_issues.insert(key, issue);
+            }
+        }
+    }
+
     fn load_jira_pr(&mut self, pr: &PullRequest, force: bool) {
         if !self.jira.enabled {
             return;
@@ -19005,30 +19114,15 @@ impl State {
                 continue;
             }
             let cache_key = format!("jira|{base}|{key}");
-            let cached = self
-                .db
-                .cache_get(&cache_key)
-                .ok()
-                .flatten()
-                .and_then(|payload| {
-                    serde_json::from_str::<JiraCacheEntry>(&payload)
-                        .ok()
-                        .map(|entry| {
-                            let fresh = age_secs(&entry.fetched_at).is_some_and(|age| age < 1_800);
-                            (entry.issue, fresh)
-                        })
-                        .or_else(|| {
-                            serde_json::from_str::<JiraIssue>(&payload)
-                                .ok()
-                                .map(|issue| (issue, false))
-                        })
-                });
-            if let Some((issue, fresh)) = cached {
+            if let Some((issue, fresh)) = cached_jira_issue(&self.db, &cache_key) {
                 // Show cached issue data straight away; refresh stale entries in the background.
                 self.jira_issues.insert(key.clone(), issue);
                 if fresh && !force {
                     continue;
                 }
+            }
+            if !jira_network_enabled() {
+                continue;
             }
             self.jira_loading.insert(key.clone());
             requests.push(key);
@@ -19055,11 +19149,9 @@ impl State {
             return;
         };
         if let Some(pr) = self
-            .snapshots
-            .values()
-            .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
-            .find(|pr| pr.key() == key)
+            .selected_pr_ref()
             .cloned()
+            .or_else(|| self.pr_by_key(&key))
         {
             self.load_jira_pr(&pr, false);
         }
@@ -19655,6 +19747,7 @@ impl State {
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
+        self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
         self.pr_comments = None;
@@ -19966,6 +20059,7 @@ impl State {
                 self.repo_mode = RepoMode::Files;
                 self.repo_actions_menu = false;
                 self.repo_search_scope_open = false;
+                self.reset_open_pr_background();
                 self.selected_pr = None;
                 self.pr_detail = None;
             }
@@ -20021,6 +20115,7 @@ impl State {
             .as_deref()
             .is_some_and(|key| key.starts_with(&prefix))
         {
+            self.reset_open_pr_background();
             self.selected_pr = None;
             self.pr_detail = None;
         }
@@ -20184,6 +20279,7 @@ impl State {
         self.repo_files_view = RepoFilesView::Browse;
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
+        self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
         // Commit history and branch stats belong to the repository that was open. Dropping the
@@ -20393,6 +20489,7 @@ impl State {
             state.cancel_search();
         }
         self.selected_repo = None;
+        self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
         self.repo_mode = RepoMode::Files;
@@ -20487,6 +20584,45 @@ impl State {
                 shared.post(Msg::RepoTags { key, result });
             })
             .ok();
+    }
+
+    /// Display cached branch names and policy protection synchronously when a PR opens. Stale or
+    /// missing entries are queued for one poll-started refresh instead of spawning from open.
+    fn hydrate_repo_branches_from_cache(&mut self, org_url: &str, project: &str, repository: &str) {
+        let repository = repository.trim();
+        if repository.is_empty() {
+            return;
+        }
+        let key = branch_key(org_url, project, repository);
+        if self.repo_branches.contains_key(&key) {
+            return;
+        }
+        let cache_key = format!("branches|{key}");
+        let cached = self
+            .db
+            .cache_get(&cache_key)
+            .ok()
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<BranchCache>(&payload).ok());
+        let Some(cache) = cached else {
+            self.repo_branch_warm.insert(key);
+            return;
+        };
+        let fresh = cache.protection_loaded
+            && age_secs(&cache.fetched_at).is_some_and(|age| age < BRANCH_CACHE_TTL_SECS);
+        self.repo_branches.insert(
+            key.clone(),
+            BranchState {
+                branches: cache.branches,
+                protected: cache.protected.into_iter().collect(),
+                protection_loaded: cache.protection_loaded,
+                loading: false,
+                error: None,
+            },
+        );
+        if !fresh {
+            self.repo_branch_warm.insert(key);
+        }
     }
 
     /// Fetch the branch list for a repository, reusing a fresh cache and revalidating stale data
@@ -22352,6 +22488,10 @@ impl State {
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.pr_row_menu = None;
+        if let Some(previous) = self.selected_pr.clone() {
+            self.cancel_pr_background(&previous);
+        }
+        self.pr_open_warm = None;
         self.pr_cursor = Some(pr.key());
         self.reset_jira_interaction();
         self.pr_tab = PrTab::Overview;
@@ -22391,6 +22531,53 @@ impl State {
         self.recent_lazy_prs.truncate(RECENT_LAZY_PR_LIMIT);
     }
 
+    /// Cancel tracked in-flight reads for a PR that is closing or being replaced. The existing
+    /// key/request guards still protect the state; removing the entries also stops late replies
+    /// from warming caches after the user has moved on.
+    fn cancel_pr_background(&mut self, key: &str) {
+        self.pr_threads_in_flight.remove(key);
+        self.diff_prefetch_in_flight.remove(key);
+        self.pr_policies_in_flight.remove(key);
+        self.diff_next_file_in_flight
+            .retain(|(candidate, _), _| candidate != key);
+        // Tab snapshots survive history replay, but a canceled loading request must not block
+        // the restored PR's poll warm from starting a fresh read. Invalidate the old request id
+        // so any late reply from the canceled worker is ignored too.
+        if let Some(state) = self
+            .pr_commits
+            .as_mut()
+            .filter(|state| state.key == key && state.loading)
+        {
+            state.loading = false;
+            state.request = 0;
+        }
+        if let Some(state) = self
+            .pr_updates
+            .as_mut()
+            .filter(|state| state.key == key && state.loading)
+        {
+            state.loading = false;
+            state.request = 0;
+        }
+        if let Some(state) = self
+            .pr_conflicts
+            .as_mut()
+            .filter(|state| state.key == key && state.loading)
+        {
+            state.loading = false;
+            state.request = 0;
+        }
+    }
+
+    /// Clear the open-PR warm marker and cancel its tracked in-flight reads. Used when the
+    /// selection is dropped by closing, a scope change or leaving the PR's repository.
+    fn reset_open_pr_background(&mut self) {
+        if let Some(key) = self.selected_pr.clone() {
+            self.cancel_pr_background(&key);
+        }
+        self.pr_open_warm = None;
+    }
+
     fn open_pr_detail(&mut self, pr: &PullRequest) {
         let key = pr.key();
         self.remember_lazy_pr(pr);
@@ -22404,11 +22591,106 @@ impl State {
         }
         self.pr_description_open = true;
         self.jira_detail_open = true;
-        self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
-        self.load_policies(pr, false);
-        self.load_jira_pr(pr, false);
-        self.load_pr_comments(pr, false);
+        // First paint only hydrates local caches and placeholders. Checks, comments, branches,
+        // Jira issues, the diff prefetch and every tab's reads start from `poll`.
+        self.hydrate_pr_policies_from_cache(pr);
+        self.hydrate_pr_comments_from_cache(pr);
+        self.hydrate_jira_pr_from_cache(pr);
+        self.hydrate_repo_branches_from_cache(&pr.org_url, &pr.project, &pr.repo);
+    }
+
+    /// Start every missing PR-scoped background read once for the open PR. Poll owns this so
+    /// opening a PR paints cached/placeholder state immediately and never blocks or fetches.
+    fn poll_open_pr_background(&mut self) -> bool {
+        let Some(key) = self.selected_pr.clone() else {
+            self.pr_open_warm = None;
+            return false;
+        };
+        if !matches!(self.screen, Screen::PullRequests | Screen::Repositories) {
+            return false;
+        }
+        let Some(pr) = self.pr_by_key(&key).or_else(|| {
+            self.diff_view
+                .as_ref()
+                .filter(|view| view.key == key)
+                .map(|view| view.pr.clone())
+        }) else {
+            return false;
+        };
+        if self.pr_open_warm.as_deref() == Some(key.as_str()) {
+            // A tab restored or selected after the one-time warm can make Conflicts relevant;
+            // start that read lazily without re-running the settled warm.
+            return self.poll_open_pr_conflicts(&pr);
+        }
+        self.pr_open_warm = Some(key.clone());
+        self.load_open_pr_background(&pr);
+        true
+    }
+
+    fn poll_open_pr_conflicts(&mut self, pr: &PullRequest) -> bool {
+        let key = pr.key();
+        let relevant =
+            pr.is_active() && (pr.has_conflicts() || self.pr_tab.normalized() == PrTab::Conflicts);
+        if !relevant {
+            return false;
+        }
+        let settled = self.pr_conflicts.as_ref().is_some_and(|state| {
+            state.key == key && (state.loading || state.loaded || state.error.is_some())
+        });
+        if settled {
+            return false;
+        }
+        self.load_pr_conflicts(pr, false);
+        true
+    }
+
+    fn load_open_pr_background(&mut self, pr: &PullRequest) {
+        let key = pr.key();
+        let detail_needs_load = self
+            .pr_detail
+            .as_ref()
+            .is_none_or(|detail| detail.key != key || detail.loading);
+        if detail_needs_load {
+            self.load_policies(pr, false);
+        }
+        let comments_need_load = self
+            .pr_comments
+            .as_ref()
+            .is_none_or(|comments| comments.key != key || comments.loading);
+        if comments_need_load {
+            self.load_pr_comments(pr, false);
+        }
+        let branch = branch_key(&pr.org_url, &pr.project, pr.repo.trim());
+        if self.repo_branch_warm.remove(&branch) {
+            self.repo_branches.remove(&branch);
+            self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
+        } else if !self.repo_branches.contains_key(&branch) {
+            self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
+        }
+        if self.jira.enabled {
+            self.load_jira_pr(pr, false);
+        }
         self.prefetch_diff(pr);
+        let commits_settled = self.pr_commits.as_ref().is_some_and(|state| {
+            state.key == key && (state.loading || state.loaded || state.error.is_some())
+        });
+        if !commits_settled {
+            self.load_pr_commits(pr, false);
+        }
+        let updates_settled = self.pr_updates.as_ref().is_some_and(|state| {
+            state.key == key && (state.loading || state.loaded || state.error.is_some())
+        });
+        if !updates_settled {
+            self.load_pr_updates(pr, false);
+        }
+        let conflicts_relevant =
+            pr.is_active() && (pr.has_conflicts() || self.pr_tab.normalized() == PrTab::Conflicts);
+        let conflicts_settled = self.pr_conflicts.as_ref().is_some_and(|state| {
+            state.key == key && (state.loading || state.loaded || state.error.is_some())
+        });
+        if conflicts_relevant && !conflicts_settled {
+            self.load_pr_conflicts(pr, false);
+        }
     }
 
     /// Explicit refresh from the pull-request card: bypasses cached policy and Jira data.
@@ -22454,8 +22736,10 @@ impl State {
         self.merge_form = None;
         // Keep the list cursor on the PR that was open so closing returns to its row.
         if let Some(key) = self.selected_pr.take() {
+            self.cancel_pr_background(&key);
             self.pr_cursor = Some(key);
         }
+        self.pr_open_warm = None;
         self.selected_pr = None;
         self.pr_detail = None;
         self.pr_comments = None;
@@ -22494,8 +22778,40 @@ impl State {
             })
     }
 
+    /// Display cached policy evaluations synchronously when a PR opens. A fresh cache entry is
+    /// already settled; stale or missing data keeps the loading placeholder until `poll` starts
+    /// the background read.
+    fn hydrate_pr_policies_from_cache(&mut self, pr: &PullRequest) {
+        let key = pr.key();
+        if self
+            .pr_detail
+            .as_ref()
+            .is_some_and(|detail| detail.key == key)
+        {
+            return;
+        }
+        let cached = self.cached_policy_cache(pr);
+        let fresh = cached
+            .as_ref()
+            .and_then(|cache| age_secs(&cache.fetched_at))
+            .is_some_and(|age| age < POLICY_CACHE_TTL_SECS);
+        let policies = cached.map(|cache| cache.policies).unwrap_or_default();
+        if !policies.is_empty() {
+            self.pr_checks.insert(key.clone(), policies.clone());
+        }
+        self.pr_detail = Some(PrDetail {
+            key,
+            policies,
+            loading: !fresh,
+            error: None,
+        });
+    }
+
     fn load_policies(&mut self, pr: &PullRequest, force: bool) {
         let key = pr.key();
+        if !force && self.pr_policies_in_flight.contains(&key) {
+            return;
+        }
         let cache_key = Self::policy_cache_key(pr);
         let cached = self.cached_policy_cache(pr);
         let fresh = !force
@@ -22526,7 +22842,8 @@ impl State {
         let project_id = self.project_id(&pr.org_url, &pr.project);
         let pr = pr.clone();
         let shared = Arc::clone(&self.shared);
-        thread::Builder::new()
+        self.pr_policies_in_flight.insert(key.clone());
+        let spawned = thread::Builder::new()
             .name("devbridge-policies".into())
             .spawn(move || {
                 let result = backend
@@ -22538,8 +22855,14 @@ impl State {
                     result,
                     quiet: false,
                 });
-            })
-            .ok();
+            });
+        if spawned.is_err() {
+            self.pr_policies_in_flight.remove(&key);
+            if let Some(detail) = &mut self.pr_detail {
+                detail.loading = false;
+                detail.error = Some("Could not start the policy worker.".into());
+            }
+        }
     }
 
     /// Hydrate build checks for the first page of Dashboard pull requests. Runs from `poll`, never
@@ -23838,6 +24161,7 @@ impl State {
                 quiet,
             } => {
                 self.running_checks_in_flight.remove(&key);
+                self.pr_policies_in_flight.remove(&key);
                 if let Ok(policies) = &result
                     && let Ok(payload) = serde_json::to_string(&PolicyCache {
                         fetched_at: now_iso(),
@@ -26595,6 +26919,7 @@ impl State {
         for msg in self.shared.drain() {
             changed |= self.apply(msg);
         }
+        changed |= self.poll_open_pr_background();
         changed |= self.poll_pipeline_preview();
         if self.screen == Screen::Pipelines && self.run_view.is_some() {
             if let Some(record_id) = self.run_failed_scroll_pending.take() {
@@ -33814,6 +34139,438 @@ parameters:
                 .map(|state| state.iterations.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn opening_a_pr_shows_cached_detail_and_poll_starts_missing_background_loads() {
+        let mut state = State::init();
+        state.backend = None;
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        let org_url = org().url;
+        let pr_key = Snapshot::key(&org_url, "Platform");
+        let mut pr = state.snapshots[&pr_key].prs_open[0].clone();
+        pr.status = "active".into();
+        pr.merge_status = "succeeded".into();
+        state.snapshots.get_mut(&pr_key).unwrap().prs_open[0] = pr.clone();
+        let key = pr.key();
+
+        let policy = Policy {
+            name: "Build validation".into(),
+            kind: "Build".into(),
+            status: "approved".into(),
+            blocking: true,
+            ..Policy::default()
+        };
+        state
+            .db
+            .cache_put(
+                &State::policy_cache_key(&pr),
+                &serde_json::to_string(&PolicyCache {
+                    fetched_at: now_iso(),
+                    policies: vec![policy.clone()],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        state.pr_threads_cache.insert(
+            key.clone(),
+            CachedThreads {
+                fetched_at: Instant::now(),
+                threads: vec![test_thread(1, None, CommentSide::Right, 0)],
+            },
+        );
+        let branch = branch_key(&pr.org_url, &pr.project, &pr.repo);
+        state
+            .db
+            .cache_put(
+                &format!("branches|{branch}"),
+                &serde_json::to_string(&BranchCache {
+                    fetched_at: now_iso(),
+                    branches: vec!["main".into(), "feature/background".into()],
+                    protected: vec!["main".into()],
+                    protection_loaded: true,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        state.select_pr(&pr);
+
+        let detail = state.pr_detail.as_ref().expect("hydrated policy state");
+        assert_eq!(detail.key, key);
+        assert_eq!(
+            detail
+                .policies
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![policy.name.as_str()]
+        );
+        assert!(
+            !detail.loading,
+            "a fresh cached policy list is already settled"
+        );
+        assert!(state.pr_checks.contains_key(&key));
+        let comments = state.pr_comments.as_ref().expect("hydrated comments");
+        assert_eq!(comments.key, key);
+        assert!(!comments.loading);
+        assert_eq!(comments.threads.total(), 1);
+        let branches = state.repo_branches.get(&branch).expect("cached branches");
+        assert_eq!(branches.branches, ["main", "feature/background"]);
+        assert!(branches.protection_loaded);
+        assert!(!branches.loading);
+        assert!(state.pr_commits.is_none());
+        assert!(state.pr_updates.is_none());
+        assert!(state.pr_conflicts.is_none());
+        assert!(state.pr_policies_in_flight.is_empty());
+        assert!(state.pr_threads_in_flight.is_empty());
+        assert!(state.diff_prefetch_in_flight.is_empty());
+        assert!(state.repo_branch_warm.is_empty());
+        assert!(state.pr_open_warm.is_none());
+        assert!(
+            state.shared.drain().is_empty(),
+            "opening hydrates local caches without starting network work"
+        );
+
+        let mut tx = Tx::default();
+        state.poll(0.1, &mut tx);
+
+        assert_eq!(state.pr_open_warm.as_deref(), Some(key.as_str()));
+        let commits = state.pr_commits.as_ref().expect("commits started");
+        assert_eq!(commits.key, key);
+        assert!(!commits.loading);
+        assert!(
+            commits
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        let updates = state.pr_updates.as_ref().expect("updates started");
+        assert_eq!(updates.key, key);
+        assert!(
+            updates
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(
+            state.pr_conflicts.is_none(),
+            "a clean active PR does not fetch conflict data just to show a hidden tab"
+        );
+        assert_eq!(
+            state.pr_detail.as_ref().map(|detail| detail.policies.len()),
+            Some(1)
+        );
+        assert_eq!(
+            state
+                .pr_comments
+                .as_ref()
+                .map(|comments| comments.threads.total()),
+            Some(1)
+        );
+        let commits_request = state.pr_commits.as_ref().unwrap().request;
+        let updates_request = state.pr_updates.as_ref().unwrap().request;
+        state.poll(0.2, &mut tx);
+        assert_eq!(state.pr_commits.as_ref().unwrap().request, commits_request);
+        assert_eq!(state.pr_updates.as_ref().unwrap().request, updates_request);
+        assert!(state.shared.drain().is_empty());
+
+        // A conflicting active PR is relevant to the Conflicts tab, so the same poll warm
+        // starts one background conflict read and retains it for the unselected tab.
+        pr.merge_status = "conflicts".into();
+        state.snapshots.get_mut(&pr_key).unwrap().prs_open[0] = pr.clone();
+        state.select_pr(&pr);
+        assert!(state.pr_conflicts.is_none());
+        state.poll(0.3, &mut tx);
+        let conflicts = state.pr_conflicts.as_ref().expect("conflicts started");
+        assert_eq!(conflicts.key, key);
+        assert!(
+            conflicts
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+    }
+
+    #[test]
+    fn pr_background_replies_populate_unselected_tabs_and_settle_in_place() {
+        let mut state = State::init();
+        state.backend = None;
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        let org_url = org().url;
+        let pr_key = Snapshot::key(&org_url, "Platform");
+        let mut pr = state.snapshots[&pr_key].prs_open[0].clone();
+        pr.status = "active".into();
+        pr.merge_status = "conflicts".into();
+        state.snapshots.get_mut(&pr_key).unwrap().prs_open[0] = pr.clone();
+        let key = pr.key();
+        state.select_pr(&pr);
+        let mut tx = Tx::default();
+        state.poll(0.1, &mut tx);
+        assert_eq!(state.pr_tab, PrTab::Overview);
+
+        let commits_request = {
+            let commits = state.pr_commits.as_mut().expect("commits state");
+            commits.loading = true;
+            commits.loaded = false;
+            commits.error = None;
+            commits.request
+        };
+        assert!(state.apply(Msg::PrCommits {
+            key: key.clone(),
+            request: commits_request,
+            result: Ok(vec![PrCommit {
+                id: "abc123".into(),
+                message: "Background commit".into(),
+                ..PrCommit::default()
+            }]),
+        }));
+        let updates_request = {
+            let updates = state.pr_updates.as_mut().expect("updates state");
+            updates.loading = true;
+            updates.loaded = false;
+            updates.error = None;
+            updates.request
+        };
+        assert!(state.apply(Msg::PrIterations {
+            key: key.clone(),
+            request: updates_request,
+            result: Ok(vec![PrIteration {
+                id: 7,
+                source_commit: "source".into(),
+                target_commit: "target".into(),
+                created: now_iso(),
+                ..PrIteration::default()
+            }]),
+        }));
+        let conflicts_request = {
+            let conflicts = state.pr_conflicts.as_mut().expect("conflicts state");
+            conflicts.loading = true;
+            conflicts.loaded = false;
+            conflicts.error = None;
+            conflicts.conflicts.clear();
+            conflicts.selected = None;
+            conflicts.request
+        };
+        let conflict = conflicts::parse_conflict(&serde_json::json!({
+            "conflictId": 101,
+            "conflictPath": "src/App.cs",
+            "conflictType": "editEdit",
+            "resolutionStatus": "unresolved"
+        }))
+        .expect("conflict");
+        assert!(state.apply(Msg::PrConflicts {
+            key: key.clone(),
+            request: conflicts_request,
+            result: Ok(vec![conflict]),
+        }));
+        state.pr_threads_in_flight.insert(key.clone(), 42);
+        if let Some(comments) = state.pr_comments.as_mut() {
+            comments.loading = true;
+            comments.error = None;
+        }
+        assert!(state.apply(Msg::Threads {
+            key: key.clone(),
+            request: 42,
+            result: Ok(vec![reply_thread(55)]),
+        }));
+        state.pr_policies_in_flight.insert(key.clone());
+        if let Some(detail) = state.pr_detail.as_mut() {
+            detail.loading = true;
+            detail.error = None;
+            detail.policies.clear();
+        }
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: State::policy_cache_key(&pr),
+            result: Ok(vec![Policy {
+                name: "Background check".into(),
+                kind: "Build".into(),
+                status: "approved".into(),
+                blocking: true,
+                ..Policy::default()
+            }]),
+            quiet: false,
+        }));
+
+        assert_eq!(
+            state.pr_tab,
+            PrTab::Overview,
+            "background data never steals the tab"
+        );
+        let commits = state.pr_commits.as_ref().unwrap();
+        assert!(commits.loaded && commits.commits.len() == 1 && commits.error.is_none());
+        let updates = state.pr_updates.as_ref().unwrap();
+        assert!(updates.loaded && updates.iterations.len() == 1 && updates.error.is_none());
+        let conflicts = state.pr_conflicts.as_ref().unwrap();
+        assert!(conflicts.loaded && conflicts.conflicts.len() == 1 && conflicts.error.is_none());
+        assert_eq!(conflicts.selected, Some(101));
+        let comments = state.pr_comments.as_ref().unwrap();
+        assert!(!comments.loading && comments.threads.total() == 1 && comments.error.is_none());
+        let detail = state.pr_detail.as_ref().unwrap();
+        assert!(!detail.loading && detail.policies.len() == 1 && detail.error.is_none());
+        assert!(state.pr_policies_in_flight.is_empty());
+
+        state.show_pr_commits_tab();
+        assert_eq!(state.pr_commits.as_ref().unwrap().request, commits_request);
+        assert_eq!(state.pr_commits.as_ref().unwrap().commits.len(), 1);
+        state.show_pr_updates_tab();
+        assert_eq!(state.pr_updates.as_ref().unwrap().request, updates_request);
+        assert_eq!(state.pr_updates.as_ref().unwrap().iterations.len(), 1);
+        state.show_pr_conflicts_tab();
+        assert_eq!(
+            state.pr_conflicts.as_ref().unwrap().request,
+            conflicts_request
+        );
+        assert_eq!(state.pr_conflicts.as_ref().unwrap().conflicts.len(), 1);
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pr_background_warm_is_once_per_open_and_stale_replies_are_ignored() {
+        let mut state = State::init();
+        state.backend = None;
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        let org_url = org().url;
+        let pr_key = Snapshot::key(&org_url, "Platform");
+        let mut first = state.snapshots[&pr_key].prs_open[0].clone();
+        first.status = "active".into();
+        first.merge_status = "conflicts".into();
+        let mut second = first.clone();
+        second.id = 99;
+        second.title = "Second pull request".into();
+        second.merge_status = "succeeded".into();
+        state.snapshots.get_mut(&pr_key).unwrap().prs_open = vec![first.clone(), second.clone()];
+        let first_key = first.key();
+        let second_key = second.key();
+
+        state.select_pr(&first);
+        state.pr_threads_in_flight.insert(first_key.clone(), 77);
+        state
+            .diff_prefetch_in_flight
+            .insert(first_key.clone(), (55, first.clone()));
+        let mut tx = Tx::default();
+        state.poll(0.1, &mut tx);
+        let first_commits = state.pr_commits.as_ref().unwrap().request;
+        let first_updates = state.pr_updates.as_ref().unwrap().request;
+        let first_conflicts = state.pr_conflicts.as_ref().unwrap().request;
+        state.poll(0.2, &mut tx);
+        assert_eq!(state.pr_commits.as_ref().unwrap().request, first_commits);
+        assert_eq!(state.pr_updates.as_ref().unwrap().request, first_updates);
+        assert_eq!(
+            state.pr_conflicts.as_ref().unwrap().request,
+            first_conflicts
+        );
+        assert_eq!(state.pr_threads_in_flight.get(&first_key), Some(&77));
+        assert!(state.diff_prefetch_in_flight.contains_key(&first_key));
+
+        state.select_pr(&second);
+        assert!(state.pr_threads_in_flight.is_empty());
+        assert!(state.diff_prefetch_in_flight.is_empty());
+        assert!(state.pr_policies_in_flight.is_empty());
+        assert!(state.pr_commits.is_none());
+        assert!(state.pr_updates.is_none());
+        assert!(state.pr_conflicts.is_none());
+        state.poll(0.3, &mut tx);
+        let second_commits = state.pr_commits.as_ref().unwrap().request;
+        assert_eq!(state.pr_commits.as_ref().unwrap().key, second_key);
+        assert!(state.pr_conflicts.is_none());
+        let second_detail_policies = state
+            .pr_detail
+            .as_ref()
+            .map(|detail| (detail.key.clone(), detail.policies.len()));
+
+        assert!(state.apply(Msg::PrCommits {
+            key: first_key.clone(),
+            request: first_commits,
+            result: Ok(vec![PrCommit {
+                id: "stale".into(),
+                ..PrCommit::default()
+            }]),
+        }));
+        assert!(state.apply(Msg::PrIterations {
+            key: first_key.clone(),
+            request: first_updates,
+            result: Ok(vec![PrIteration {
+                id: 4,
+                ..PrIteration::default()
+            }]),
+        }));
+        assert!(state.apply(Msg::PrConflicts {
+            key: first_key.clone(),
+            request: first_conflicts,
+            result: Ok(vec![
+                conflicts::parse_conflict(&serde_json::json!({
+                    "conflictId": 101,
+                    "conflictPath": "src/App.cs",
+                    "conflictType": "editEdit",
+                    "resolutionStatus": "unresolved"
+                }))
+                .expect("conflict"),
+            ]),
+        }));
+        assert!(state.apply(Msg::Threads {
+            key: first_key.clone(),
+            request: 77,
+            result: Ok(vec![reply_thread(55)]),
+        }));
+        assert!(state.apply(Msg::DiffPrefetch {
+            key: first_key.clone(),
+            request: 55,
+            result: Ok(PrDiffFiles {
+                iteration: diff_iteration(),
+                files: diff_files(),
+                iterations: Vec::new(),
+            }),
+        }));
+        assert!(state.apply(Msg::Policies {
+            key: first_key.clone(),
+            cache_key: State::policy_cache_key(&first),
+            result: Ok(vec![Policy {
+                name: "Stale policy".into(),
+                status: "approved".into(),
+                ..Policy::default()
+            }]),
+            quiet: false,
+        }));
+        assert_eq!(state.pr_commits.as_ref().unwrap().key, second_key);
+        assert_eq!(state.pr_commits.as_ref().unwrap().request, second_commits);
+        assert!(state.pr_commits.as_ref().unwrap().commits.is_empty());
+        assert!(state.pr_updates.as_ref().unwrap().iterations.is_empty());
+        assert!(state.pr_conflicts.is_none());
+        assert!(!state.pr_threads_cache.contains_key(&first_key));
+        assert!(!state.diff_prefetch_cache.contains_key(&first_key));
+        assert_eq!(
+            state
+                .pr_detail
+                .as_ref()
+                .map(|detail| (detail.key.clone(), detail.policies.len())),
+            second_detail_policies
+        );
+
+        state.pr_threads_in_flight.insert(second_key.clone(), 88);
+        state
+            .diff_prefetch_in_flight
+            .insert(second_key.clone(), (66, second.clone()));
+        state.close_pr();
+        assert!(state.pr_open_warm.is_none());
+        assert!(state.pr_threads_in_flight.is_empty());
+        assert!(state.diff_prefetch_in_flight.is_empty());
+        assert!(state.pr_commits.is_none());
+        assert!(state.pr_updates.is_none());
+        assert!(state.pr_conflicts.is_none());
+        assert!(state.apply(Msg::PrCommits {
+            key: second_key.clone(),
+            request: second_commits,
+            result: Ok(vec![PrCommit {
+                id: "after-close".into(),
+                ..PrCommit::default()
+            }]),
+        }));
+        assert!(state.pr_commits.is_none());
     }
 
     #[test]

@@ -17334,6 +17334,79 @@ mod tests {
     }
 
     #[test]
+    fn background_pr_replies_render_on_hidden_tabs_without_extra_requests() {
+        let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
+        runtime.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        let key = runtime.state.selected_pr.clone().expect("selected PR");
+        let commits_request = runtime
+            .state
+            .pr_commits
+            .as_ref()
+            .expect("commits warm started")
+            .request;
+        let updates_request = runtime
+            .state
+            .pr_updates
+            .as_ref()
+            .expect("updates warm started")
+            .request;
+        runtime.update(|s, _| {
+            if let Some(commits) = s.pr_commits.as_mut() {
+                commits.loading = true;
+                commits.loaded = false;
+                commits.error = None;
+            }
+            assert!(s.apply(Msg::PrCommits {
+                key: key.clone(),
+                request: commits_request,
+                result: Ok(vec![crate::diff::PrCommit {
+                    id: "bg123".into(),
+                    message: "Loaded in the background".into(),
+                    author_name: "Alex Morgan".into(),
+                    authored: "2026-12-01T10:00:00Z".into(),
+                    ..crate::diff::PrCommit::default()
+                }]),
+            }));
+            if let Some(updates) = s.pr_updates.as_mut() {
+                updates.loading = true;
+                updates.loaded = false;
+                updates.error = None;
+            }
+            assert!(s.apply(Msg::PrIterations {
+                key: key.clone(),
+                request: updates_request,
+                result: Ok(vec![crate::diff::PrIteration {
+                    id: 7,
+                    source_commit: "source".into(),
+                    target_commit: "target".into(),
+                    common_commit: "common".into(),
+                    created: "2026-12-01T10:00:00Z".into(),
+                }]),
+            }));
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.pr_tab, state::PrTab::Overview);
+        assert!(runtime.find("pr-detail").is_some());
+
+        click(&mut runtime, "pr-tab-commits");
+        assert!(runtime.find("pr-commit-bg123").is_some());
+        assert_eq!(
+            runtime.state.pr_commits.as_ref().unwrap().request,
+            commits_request,
+            "switching to a warmed tab reuses the background result"
+        );
+        click(&mut runtime, "pr-tab-updates");
+        assert!(runtime.find("pr-update-7").is_some());
+        assert_eq!(
+            runtime.state.pr_updates.as_ref().unwrap().request,
+            updates_request
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
     fn commits_and_updates_loading_empty_and_error_states_are_read_only() {
         let mut runtime = render_sized(fixtures::pr_detail, (1040.0, 680.0));
         click(&mut runtime, "pr-tab-commits");
@@ -21696,6 +21769,10 @@ mod tests {
     fn whole_file_first_diff_waits_for_cache_miss_content_before_scrolling() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
         runtime.state.backend = None;
+        // Consume the one-time open-PR background warm before measuring the scroll poll.
+        runtime.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
         runtime.update(|s, _| {
             if let Some(view) = &mut s.diff_view {
                 view.file_contents.remove(&crate::diff::FileSide::Source);
