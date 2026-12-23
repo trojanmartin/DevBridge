@@ -10136,6 +10136,54 @@ impl State {
         // Open queue or the global inbox.
         let _ = self.db.save_snapshot(&snapshot);
         self.snapshots.insert(key, snapshot);
+        self.refresh_cached_pr_copies(pr);
+    }
+
+    /// Update every other cached copy of a fetched PR after a metadata refresh so an open detail
+    /// and a later tab/filter switch never fall back to an older title or description.
+    fn refresh_cached_pr_copies(&mut self, pr: &PullRequest) {
+        let key = pr.key();
+        for row in self
+            .pr_inbox_open
+            .rows
+            .iter_mut()
+            .chain(self.pr_inbox_history.rows.iter_mut())
+            .chain(self.recent_lazy_prs.iter_mut())
+        {
+            if row.key() == key {
+                *row = pr.clone();
+            }
+        }
+        for track in [
+            &mut self.repo_pr_history.open,
+            &mut self.repo_pr_history.merged,
+            &mut self.repo_pr_history.abandoned,
+        ] {
+            for row in &mut track.rows {
+                if row.key() == key {
+                    *row = pr.clone();
+                }
+            }
+        }
+        if let Some(comments) = self
+            .pr_comments
+            .as_mut()
+            .filter(|comments| comments.key == key)
+        {
+            comments.pr = pr.clone();
+        }
+        if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == key) {
+            view.pr = pr.clone();
+        }
+        if let Some(commits) = self.pr_commits.as_mut().filter(|state| state.key == key) {
+            commits.pr = pr.clone();
+        }
+        if let Some(updates) = self.pr_updates.as_mut().filter(|state| state.key == key) {
+            updates.pr = pr.clone();
+        }
+        if let Some(conflicts) = self.pr_conflicts.as_mut().filter(|state| state.key == key) {
+            conflicts.pr = pr.clone();
+        }
     }
 
     /// Run a palette result through the same navigation methods a click uses, then close the
@@ -13537,13 +13585,6 @@ impl State {
     }
 
     /// Retry the comment threads without closing the viewer. The diff stays usable on failure.
-    pub fn reload_diff_threads(&mut self) {
-        let Some(pr) = self.diff_view.as_ref().map(|view| view.pr.clone()) else {
-            return;
-        };
-        self.load_diff_threads(&pr, true);
-    }
-
     fn load_diff_threads(&mut self, pr: &PullRequest, force: bool) {
         let key = pr.key();
         let cached = self.pr_threads_cache.get(&key).cloned();
@@ -19772,30 +19813,23 @@ impl State {
     /// Refresh the screen the user is looking at. Azure DevOps data and ReleaseTracker have
     /// independent caches and refresh paths.
     pub fn refresh_current(&mut self) {
-        if self.selected_pr.is_some() && self.pr_tab == PrTab::Commits {
-            self.reload_pr_commits();
-            return;
-        }
-        if self.selected_pr.is_some() && self.pr_tab == PrTab::Updates {
-            self.reload_pr_updates();
-            return;
-        }
-        if self.selected_pr.is_some() && self.pr_tab == PrTab::Conflicts {
-            self.reload_pr_conflicts();
-            return;
-        }
-        if self.diff_view.is_some() {
-            // The diff's data is already scoped to one PR: reload its threads and the visible
-            // file instead of syncing every project. Both are reads; nothing is written.
-            self.reload_diff_threads();
-            if self
-                .diff_view
-                .as_ref()
-                .is_some_and(|view| view.list_mode == DiffListMode::Source)
-            {
-                self.refresh_diff_source();
-            } else {
-                self.reload_diff_file();
+        if self.selected_pr.is_some() {
+            // A PR detail refresh updates the page itself (metadata/description, checks, comments,
+            // Jira, branches, commits, updates and relevant conflicts) as well as the open diff
+            // file/source. Reload the diff target before the shared PR refresh starts its reads.
+            if self.diff_view.is_some() {
+                if self
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.list_mode == DiffListMode::Source)
+                {
+                    self.refresh_diff_source();
+                } else {
+                    self.reload_diff_file();
+                }
+            }
+            if let Some(pr) = self.selected_pr_ref().cloned() {
+                self.reload_pr(&pr);
             }
             return;
         }
@@ -22693,7 +22727,9 @@ impl State {
         }
     }
 
-    /// Explicit refresh from the pull-request card: bypasses cached policy and Jira data.
+    /// Explicit refresh from the pull-request card, header control or ⌘R: bypasses cached
+    /// policy, Jira, comments and tab data while keeping the loaded view visible until replies
+    /// arrive.
     pub fn reload_pr(&mut self, pr: &PullRequest) {
         self.selected_pr = Some(pr.key());
         self.mark_pr_seen(pr);
@@ -22702,7 +22738,23 @@ impl State {
         self.load_policies(pr, true);
         self.load_jira_pr(pr, true);
         self.load_pr_comments(pr, true);
+        if let Some(view) = self.diff_view.as_mut().filter(|view| view.key == pr.key()) {
+            view.threads_loading = true;
+            view.threads_error = None;
+        }
         self.prefetch_diff(pr);
+        self.load_pr_commits(pr, true);
+        self.load_pr_updates(pr, true);
+        let conflicts_relevant = pr.is_active()
+            && (pr.has_conflicts()
+                || self.pr_tab.normalized() == PrTab::Conflicts
+                || self
+                    .pr_conflicts
+                    .as_ref()
+                    .is_some_and(|state| state.key == pr.key()));
+        if conflicts_relevant {
+            self.load_pr_conflicts(pr, true);
+        }
         if let Some(backend) = self.backend.clone() {
             let key = pr.key();
             let (org_url, project, repository, id) = (
@@ -34571,6 +34623,105 @@ parameters:
             }]),
         }));
         assert!(state.pr_commits.is_none());
+    }
+
+    #[test]
+    fn command_refresh_in_pr_overview_reloads_all_pr_page_data() {
+        let mut state = State::init();
+        state.backend = None;
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        let org_url = org().url;
+        let pr_key = Snapshot::key(&org_url, "Platform");
+        let mut pr = state.snapshots[&pr_key].prs_open[0].clone();
+        pr.status = "active".into();
+        pr.merge_status = "conflicts".into();
+        state.snapshots.get_mut(&pr_key).unwrap().prs_open[0] = pr.clone();
+        let key = pr.key();
+        state.select_pr(&pr);
+        state.pr_tab = PrTab::Overview;
+        state.pr_detail = Some(PrDetail {
+            key: key.clone(),
+            policies: vec![Policy {
+                name: "Cached policy".into(),
+                ..Policy::default()
+            }],
+            loading: false,
+            error: None,
+        });
+        state.pr_comments = Some(PrComments {
+            key: key.clone(),
+            pr: pr.clone(),
+            loading: false,
+            ..PrComments::default()
+        });
+        state.pr_commits = Some(PrCommitsState {
+            key: key.clone(),
+            pr: pr.clone(),
+            loaded: true,
+            request: 10,
+            ..PrCommitsState::default()
+        });
+        state.pr_updates = Some(PrUpdatesState {
+            key: key.clone(),
+            pr: pr.clone(),
+            loaded: true,
+            request: 20,
+            ..PrUpdatesState::default()
+        });
+        state.pr_conflicts = Some(PrConflictsState {
+            key: key.clone(),
+            pr: pr.clone(),
+            loaded: true,
+            request: 30,
+            ..PrConflictsState::default()
+        });
+
+        state.refresh_current();
+
+        assert_eq!(state.pr_tab, PrTab::Overview);
+        let detail = state.pr_detail.as_ref().expect("detail state");
+        assert!(!detail.loading);
+        assert!(
+            detail
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "Command+R must reload the PR page in Overview, including its policies"
+        );
+        let comments = state.pr_comments.as_ref().expect("comments state");
+        assert!(
+            comments
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "the PR comment/thread read refreshes too"
+        );
+        let commits = state.pr_commits.as_ref().expect("commits state");
+        assert_ne!(commits.request, 10);
+        assert!(
+            commits
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        let updates = state.pr_updates.as_ref().expect("updates state");
+        assert_ne!(updates.request, 20);
+        assert!(
+            updates
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        let conflicts = state.pr_conflicts.as_ref().expect("conflicts state");
+        assert_ne!(conflicts.request, 30);
+        assert!(
+            conflicts
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
     }
 
     #[test]

@@ -17277,6 +17277,73 @@ mod tests {
     }
 
     #[test]
+    fn command_refresh_in_pr_overview_reloads_pr_page_and_description() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            let before = runtime.state.selected_pr_ref().cloned().expect("open PR");
+            assert!(
+                runtime
+                    .state
+                    .pr_detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.error.is_none()),
+                "{size:?}"
+            );
+
+            press(&mut runtime, mod_r_key());
+
+            let detail = runtime.state.pr_detail.as_ref().expect("detail state");
+            assert!(
+                detail
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("No Azure DevOps provider")),
+                "{size:?} Command+R must refresh the PR page from Overview"
+            );
+            let comments = runtime.state.pr_comments.as_ref().expect("comments state");
+            assert!(
+                comments
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("No Azure DevOps provider")),
+                "{size:?} Command+R refreshes PR comments too"
+            );
+            assert!(runtime.find("pr-detail").is_some(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} no backend work starts in tests"
+            );
+
+            let mut updated = before.clone();
+            updated.title = "Refreshed pull request title".into();
+            updated.description = "Refreshed description from Azure DevOps.".into();
+            runtime.update(|s, _| {
+                assert!(s.apply(Msg::PrRefreshed {
+                    key: updated.key(),
+                    result: Ok(updated.clone()),
+                }));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .state
+                    .selected_pr_ref()
+                    .is_some_and(|pr| pr.description == "Refreshed description from Azure DevOps."),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .elements()
+                    .iter()
+                    .any(|element| element.text.as_deref().is_some_and(
+                        |text| text.contains("Refreshed description from Azure DevOps.")
+                    )),
+                "{size:?} the refreshed description renders in Overview"
+            );
+        }
+    }
+
+    #[test]
     fn pr_shell_header_drops_navigation_and_keeps_review_actions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::pr_detail, size);
@@ -30018,6 +30085,20 @@ mod tests {
                 cmd: true,
                 ..rune::Mods::default()
             },
+        }
+    }
+
+    fn mod_r_key() -> rune::KeyEvent {
+        if cfg!(target_os = "macos") {
+            command_key('r')
+        } else {
+            rune::KeyEvent {
+                key: rune::Key::Text("r".into()),
+                mods: rune::Mods {
+                    ctrl: true,
+                    ..rune::Mods::default()
+                },
+            }
         }
     }
 
