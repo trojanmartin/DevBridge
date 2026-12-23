@@ -1,6 +1,6 @@
 [package]
 name = "devbridge"
-version = "0.7.10"
+version = "0.7.11"
 edition = "2024"
 description = "Local-first Azure DevOps desktop viewer built with Rust and Rune"
 
