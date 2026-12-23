@@ -12384,6 +12384,69 @@ mod tests {
     }
 
     #[test]
+    fn run_dialog_hydrates_runtime_parameters_from_the_yaml_wrapper() {
+        let mut runtime = render(fixtures::trigger);
+        let wrapped = serde_json::to_string(&serde_json::json!({
+            "yaml": "parameters:\r\n- name: environment\r\n  displayName: Environment\r\n  type: string\r\n  default: prod\r\n  values: [dev, prod]\r\n- name: dryRun\r\n  type: boolean\r\n  default: true\r\n"
+        }))
+        .expect("wrapper");
+        runtime.update(move |state, _| {
+            if let Some(form) = state.trigger.as_mut() {
+                form.parameter_fields.clear();
+                form.parameters_loading = true;
+                form.parameters_error = None;
+            }
+            assert!(state.apply(state::Msg::PipelineParameters {
+                org_url: "https://dev.azure.com/contoso".into(),
+                project: "Platform".into(),
+                pipeline_id: 101,
+                result: Ok(wrapped),
+            }));
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("trigger-parameter-0").is_some());
+        assert!(runtime.find("trigger-parameter-1").is_some());
+        assert!(runtime.find("trigger-manual-parameters").is_some());
+        let form = runtime.state.trigger.as_ref().expect("trigger form");
+        assert!(!form.parameters_loading);
+        assert_eq!(form.parameter_fields[0].value.text.as_str(), "prod");
+        assert_eq!(form.parameter_fields[1].value.text.as_str(), "true");
+        assert_eq!(form.parameter_fields[0].definition.label(), "Environment");
+
+        click(&mut runtime, "trigger-parameter-0-value-0");
+        assert_eq!(
+            runtime
+                .state
+                .trigger
+                .as_ref()
+                .expect("trigger form")
+                .parameter_fields[0]
+                .value
+                .text
+                .as_str(),
+            "dev"
+        );
+        assert!(has_text(&runtime, "Additional parameters"));
+    }
+
+    #[test]
+    fn run_dialog_keeps_manual_parameters_as_the_optional_fallback() {
+        let mut runtime = render(fixtures::trigger);
+        runtime.update(|state, _| {
+            let form = state.trigger.as_mut().expect("trigger form");
+            form.parameter_fields.clear();
+            form.parameters_loading = false;
+            form.parameters_error = Some("Parameter metadata unavailable".into());
+            form.parameters = rune::TextEdit::new("releaseNotes=ship it");
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("trigger-manual-parameters").is_some());
+        assert!(has_text(&runtime, "Runtime parameters"));
+        let form = runtime.state.trigger.as_ref().expect("trigger form");
+        assert_eq!(form.parameters.text.as_str(), "releaseNotes=ship it");
+    }
+
+    #[test]
     fn run_again_opens_the_trigger_dialog_with_the_run_branch() {
         let mut runtime = render(fixtures::pipelines);
         let run = runtime

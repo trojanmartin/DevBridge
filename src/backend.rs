@@ -818,7 +818,7 @@ impl Backend {
         project: &str,
         pipeline_id: i64,
         branch: &str,
-        parameters: &str,
+        parameters: &[(String, String)],
     ) -> Result<PipelineRun, AzRestError> {
         self.rest
             .trigger(org_url, project, pipeline_id, branch, parameters)

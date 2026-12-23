@@ -4666,7 +4666,17 @@ pub struct TriggerParameter {
 
 impl TriggerParameter {
     fn new(definition: PipelineParameter) -> TriggerParameter {
-        let value = definition.default.clone().unwrap_or_default();
+        let value = definition
+            .default
+            .clone()
+            .or_else(|| definition.values.first().cloned())
+            .or_else(|| {
+                definition
+                    .kind
+                    .eq_ignore_ascii_case("boolean")
+                    .then(|| "false".to_string())
+            })
+            .unwrap_or_default();
         TriggerParameter {
             definition,
             value: TextEdit::new(value),
@@ -23659,31 +23669,13 @@ impl State {
         if form.running {
             return;
         }
-        let mut params: Vec<(String, String)> = Vec::new();
-        for field in &form.parameter_fields {
-            let value = field.value.text.trim();
-            if !value.is_empty() {
-                params.push((field.definition.name.clone(), value.to_string()));
-            }
-        }
-        for line in form.parameters.text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((name, value)) = line.split_once('=') else {
-                form.error = Some(format!("Runtime parameters need name=value: `{line}`"));
-                return;
-            };
-            let name = name.trim();
-            if name.is_empty() {
-                form.error = Some(format!("Runtime parameters need a name: `{line}`"));
+        let params = match collect_trigger_parameters(form) {
+            Ok(params) => params,
+            Err(error) => {
+                form.error = Some(error);
                 return;
             }
-            if !params.iter().any(|(existing, _)| existing == name) {
-                params.push((name.to_string(), value.trim().to_string()));
-            }
-        }
+        };
         let branch = form.branch.text.trim().to_string();
         if branch.is_empty() {
             form.error = Some("Choose a branch.".into());
@@ -23698,17 +23690,12 @@ impl State {
         let org_url = form.org_url.clone();
         let project = form.project.clone();
         let pipeline_id = form.pipeline_id;
-        let parameters = params
-            .into_iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join(" ");
         let shared = Arc::clone(&self.shared);
         thread::Builder::new()
             .name("devbridge-trigger".into())
             .spawn(move || {
                 let result = backend
-                    .trigger(&org_url, &project, pipeline_id, &branch, &parameters)
+                    .trigger(&org_url, &project, pipeline_id, &branch, &params)
                     .map_err(|err| err.message());
                 shared.post(Msg::RunQueued { result });
             })
@@ -27602,10 +27589,58 @@ pub fn sync_label(state: &State) -> String {
     }
 }
 
-/// Extract runtime parameter declarations from a YAML pipeline definition. Template-expanded
-/// YAML can contain expressions, so parsing is best-effort: malformed documents simply leave the
-/// manual parameter field in place.
+/// Collect the explicit values from the trigger form: resolved YAML fields first, then optional
+/// manual `name=value` lines. Field values win over duplicate manual lines, and blank fields are
+/// omitted so Azure DevOps applies the pipeline default.
+fn collect_trigger_parameters(form: &TriggerForm) -> Result<Vec<(String, String)>, String> {
+    let mut params: Vec<(String, String)> = Vec::new();
+    for field in &form.parameter_fields {
+        let value = field.value.text.trim();
+        if !value.is_empty() {
+            params.push((field.definition.name.clone(), value.to_string()));
+        }
+    }
+    for line in form.parameters.text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(format!("Runtime parameters need name=value: `{line}`"));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(format!("Runtime parameters need a name: `{line}`"));
+        }
+        if !params.iter().any(|(existing, _)| existing == name) {
+            params.push((name.to_string(), value.trim().to_string()));
+        }
+    }
+    Ok(params)
+}
+
+/// Extract runtime parameter declarations from a YAML pipeline definition. The `Yaml - Get`
+/// response is normally `{ "yaml": "..." }`, which the REST layer unwraps, but accept the wrapper
+/// here too so a raw response body still resolves. Template-expanded YAML can contain expressions,
+/// so parsing is best-effort: malformed documents simply leave the manual parameter field in place.
 pub(crate) fn parse_pipeline_parameters(yaml: &str) -> Vec<PipelineParameter> {
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    let wrapped = yaml
+        .trim_start()
+        .starts_with('{')
+        .then(|| {
+            serde_json::from_str::<serde_json::Value>(yaml)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("yaml")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+        })
+        .flatten();
+    let yaml = wrapped.as_deref().unwrap_or(yaml);
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
     let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
         return Vec::new();
     };
@@ -27619,44 +27654,13 @@ pub(crate) fn parse_pipeline_parameters(yaml: &str) -> Vec<PipelineParameter> {
                 let Some(map) = item.as_mapping() else {
                     continue;
                 };
-                let Some(name) = map
-                    .get(serde_yaml::Value::String("name".into()))
-                    .and_then(serde_yaml::Value::as_str)
+                let Some(name) = yaml_string(map, "name")
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                 else {
                     continue;
                 };
-                let display_name = map
-                    .get(serde_yaml::Value::String("displayName".into()))
-                    .and_then(serde_yaml::Value::as_str)
-                    .map(str::to_string);
-                let kind = map
-                    .get(serde_yaml::Value::String("type".into()))
-                    .and_then(serde_yaml::Value::as_str)
-                    .unwrap_or("string")
-                    .to_ascii_lowercase();
-                let default = map
-                    .get(serde_yaml::Value::String("default".into()))
-                    .map(yaml_scalar);
-                let values = map
-                    .get(serde_yaml::Value::String("values".into()))
-                    .and_then(serde_yaml::Value::as_sequence)
-                    .map(|values| values.iter().map(yaml_scalar).collect())
-                    .unwrap_or_default();
-                let help = map
-                    .get(serde_yaml::Value::String("help".into()))
-                    .or_else(|| map.get(serde_yaml::Value::String("description".into())))
-                    .and_then(serde_yaml::Value::as_str)
-                    .map(str::to_string);
-                out.push(PipelineParameter {
-                    name: name.to_string(),
-                    display_name,
-                    kind,
-                    default,
-                    values,
-                    help,
-                });
+                out.push(parse_parameter_map(map, name));
             }
         }
         serde_yaml::Value::Mapping(map) => {
@@ -27664,6 +27668,12 @@ pub(crate) fn parse_pipeline_parameters(yaml: &str) -> Vec<PipelineParameter> {
                 let Some(name) = key.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
                     continue;
                 };
+                if let Some(declaration) = value.as_mapping()
+                    && mapping_declares_parameter(declaration)
+                {
+                    out.push(parse_parameter_map(declaration, name));
+                    continue;
+                }
                 let kind = match value {
                     serde_yaml::Value::Bool(_) => "boolean",
                     serde_yaml::Value::Number(_) => "number",
@@ -27683,6 +27693,58 @@ pub(crate) fn parse_pipeline_parameters(yaml: &str) -> Vec<PipelineParameter> {
         _ => {}
     }
     out
+}
+
+fn yaml_string<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
+    map.get(serde_yaml::Value::String(key.into()))
+        .and_then(serde_yaml::Value::as_str)
+}
+
+fn yaml_value<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a serde_yaml::Value> {
+    map.get(serde_yaml::Value::String(key.into()))
+}
+
+fn mapping_declares_parameter(map: &serde_yaml::Mapping) -> bool {
+    [
+        "type",
+        "default",
+        "values",
+        "displayName",
+        "help",
+        "description",
+    ]
+    .iter()
+    .any(|key| yaml_value(map, key).is_some())
+}
+
+fn parse_parameter_map(map: &serde_yaml::Mapping, name: &str) -> PipelineParameter {
+    let display_name = yaml_string(map, "displayName")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let kind = yaml_string(map, "type")
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("string")
+        .to_ascii_lowercase();
+    let default = yaml_value(map, "default").map(yaml_scalar);
+    let values = yaml_value(map, "values")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map(|values| values.iter().map(yaml_scalar).collect())
+        .unwrap_or_default();
+    let help = yaml_string(map, "help")
+        .or_else(|| yaml_string(map, "description"))
+        .map(str::trim)
+        .filter(|help| !help.is_empty())
+        .map(str::to_string);
+    PipelineParameter {
+        name: name.to_string(),
+        display_name,
+        kind,
+        default,
+        values,
+        help,
+    }
 }
 
 fn yaml_scalar(value: &serde_yaml::Value) -> String {
@@ -33595,6 +33657,200 @@ parameters:
                 .iter()
                 .any(|param| param.name == "clean" && param.kind == "boolean")
         );
+    }
+
+    #[test]
+    fn pipeline_yaml_parameters_parse_wrapped_real_world_documents() {
+        let yaml = r#"# CI pipeline
+trigger:
+- main
+
+parameters:
+- name: deployEnvironment
+  displayName: Deploy environment
+  type: string
+  default: staging
+  values:
+  - staging
+  - production
+  help: Target environment
+- name: runSmokeTests
+  type: boolean
+  default: false
+- name: retries
+  type: number
+  default: 2
+  values: [1, 2, 4]
+- name: regions
+  type: stringList
+  displayName: Regions
+  default:
+  - westeurope
+  - eastus
+- name: labels
+  type: object
+  default:
+    team: platform
+    count: 3
+- name: noDefault
+  type: string
+
+variables:
+  buildConfiguration: Release
+
+stages:
+- stage: Build
+  condition: eq('${{ parameters.deployEnvironment }}', 'production')
+  jobs:
+  - job: Build
+    steps:
+    - ${{ if eq(parameters.runSmokeTests, true) }}:
+      - script: echo smoke
+"#;
+        let crlf_bom = format!("\u{feff}{}", yaml.replace('\n', "\r\n"));
+        let wrapped =
+            serde_json::to_string(&serde_json::json!({ "yaml": crlf_bom })).expect("wrapper");
+        let params = parse_pipeline_parameters(&wrapped);
+        let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "deployEnvironment",
+                "runSmokeTests",
+                "retries",
+                "regions",
+                "labels",
+                "noDefault"
+            ]
+        );
+        assert_eq!(params[0].default.as_deref(), Some("staging"));
+        assert_eq!(params[0].values, ["staging", "production"]);
+        assert_eq!(params[1].kind, "boolean");
+        assert_eq!(params[1].default.as_deref(), Some("false"));
+        assert_eq!(params[2].kind, "number");
+        assert_eq!(params[2].values, ["1", "2", "4"]);
+        assert_eq!(params[3].kind, "stringlist");
+        assert_eq!(params[3].default.as_deref(), Some("- westeurope\n- eastus"));
+        assert!(
+            params[4]
+                .default
+                .as_deref()
+                .is_some_and(|default| default.contains("team: platform"))
+        );
+        assert_eq!(params[5].default, None);
+
+        // Values fall back to the first allowed choice, and booleans default to false.
+        let form_fields: Vec<TriggerParameter> =
+            params.iter().cloned().map(TriggerParameter::new).collect();
+        assert_eq!(
+            form_fields
+                .iter()
+                .find(|field| field.definition.name == "regions")
+                .map(|field| field.value.text.as_str()),
+            Some("- westeurope\n- eastus")
+        );
+        let no_default_values = parse_pipeline_parameters(
+            "parameters:\n- name: choice\n  type: string\n  values: [first, second]\n- name: flag\n  type: boolean\n",
+        );
+        let fields: Vec<TriggerParameter> = no_default_values
+            .into_iter()
+            .map(TriggerParameter::new)
+            .collect();
+        assert_eq!(fields[0].value.text.as_str(), "first");
+        assert_eq!(fields[1].value.text.as_str(), "false");
+
+        let mapped_declarations = parse_pipeline_parameters(
+            "parameters:\n  environment:\n    type: string\n    default: dev\n",
+        );
+        assert_eq!(mapped_declarations.len(), 1);
+        assert_eq!(mapped_declarations[0].default.as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn pipeline_parameter_reply_populates_form_fields_and_defaults() {
+        let mut state = State::init();
+        state.trigger = Some(TriggerForm {
+            org_url: "https://dev.azure.com/contoso".into(),
+            org_name: "contoso".into(),
+            project: "Platform".into(),
+            pipeline_id: 101,
+            pipeline_name: "Catalog CI".into(),
+            repo: "Catalog".into(),
+            branch: TextEdit::new("main"),
+            parameters_loading: true,
+            ..TriggerForm::default()
+        });
+        let wrapped = serde_json::to_string(&serde_json::json!({
+            "yaml": "parameters:\r\n- name: environment\r\n  displayName: Environment\r\n  type: string\r\n  default: prod\r\n  values: [dev, prod]\r\n- name: dryRun\r\n  type: boolean\r\n  default: true\r\n"
+        }))
+        .expect("wrapper");
+        assert!(state.apply(Msg::PipelineParameters {
+            org_url: "https://dev.azure.com/contoso".into(),
+            project: "Platform".into(),
+            pipeline_id: 101,
+            result: Ok(wrapped),
+        }));
+        let form = state.trigger.as_ref().expect("trigger form");
+        assert!(!form.parameters_loading);
+        assert_eq!(form.parameters_error, None);
+        assert_eq!(form.parameter_fields.len(), 2);
+        assert_eq!(form.parameter_fields[0].definition.name, "environment");
+        assert_eq!(form.parameter_fields[0].definition.label(), "Environment");
+        assert_eq!(form.parameter_fields[0].value.text.as_str(), "prod");
+        assert_eq!(form.parameter_fields[1].value.text.as_str(), "true");
+
+        assert!(!state.apply(Msg::PipelineParameters {
+            org_url: "https://dev.azure.com/contoso".into(),
+            project: "Platform".into(),
+            pipeline_id: 999,
+            result: Ok("parameters:\n- name: stale\n".into()),
+        }));
+    }
+
+    #[test]
+    fn trigger_parameters_include_resolved_fields_and_optional_manual_lines() {
+        let form = TriggerForm {
+            parameter_fields: vec![
+                TriggerParameter::new(PipelineParameter {
+                    name: "environment".into(),
+                    display_name: Some("Environment".into()),
+                    kind: "string".into(),
+                    default: Some("staging".into()),
+                    values: vec!["staging".into(), "production".into()],
+                    help: None,
+                }),
+                TriggerParameter {
+                    definition: PipelineParameter {
+                        name: "optionalNote".into(),
+                        display_name: None,
+                        kind: "string".into(),
+                        default: None,
+                        values: Vec::new(),
+                        help: None,
+                    },
+                    value: TextEdit::default(),
+                },
+            ],
+            parameters: TextEdit::new(
+                "# additional runtime parameters\nreleaseNotes=ship it now\nenvironment=ignored\nflag=true\n",
+            ),
+            ..TriggerForm::default()
+        };
+        let params = collect_trigger_parameters(&form).expect("parameters");
+        assert_eq!(
+            params,
+            vec![
+                ("environment".into(), "staging".into()),
+                ("releaseNotes".into(), "ship it now".into()),
+                ("flag".into(), "true".into()),
+            ]
+        );
+
+        let invalid = TriggerForm {
+            parameters: TextEdit::new("not-a-pair\n"),
+            ..TriggerForm::default()
+        };
+        assert!(collect_trigger_parameters(&invalid).is_err());
     }
 
     #[test]

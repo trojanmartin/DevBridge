@@ -606,7 +606,8 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
                         2
                     })
                     .on_edit(|s: &mut State| &mut s.trigger.as_mut().expect("open").parameters)
-                    .build(k),
+                    .build(k)
+                    .key("trigger-manual-parameters"),
             )
             .build(k),
     )
@@ -669,19 +670,39 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
             .build(k)
             .key(format!("trigger-parameter-{index}"));
     }
+    let kind = definition.kind.to_ascii_lowercase();
+    let multiline = kind == "object"
+        || kind.contains("list")
+        || field.value.text.contains('\n')
+        || definition
+            .default
+            .as_deref()
+            .is_some_and(|default| default.contains('\n'));
+    let control = if multiline {
+        TextArea::new(&field.value)
+            .label(definition.label())
+            .placeholder(definition.default.clone().unwrap_or_default())
+            .width(None)
+            .rows(3)
+            .max_height(140.0)
+            .on_edit(move |s: &mut State| {
+                &mut s.trigger.as_mut().expect("open").parameter_fields[index].value
+            })
+            .build(k)
+    } else {
+        TextInput::new(&field.value)
+            .label(definition.label())
+            .placeholder(definition.default.clone().unwrap_or_default())
+            .width(None)
+            .on_edit(move |s: &mut State| {
+                &mut s.trigger.as_mut().expect("open").parameter_fields[index].value
+            })
+            .build(k)
+    };
     Field::new()
         .label(label)
         .suffix(suffix)
-        .control(
-            TextInput::new(&field.value)
-                .label(definition.label())
-                .placeholder(definition.default.clone().unwrap_or_default())
-                .width(None)
-                .on_edit(move |s: &mut State| {
-                    &mut s.trigger.as_mut().expect("open").parameter_fields[index].value
-                })
-                .build(k),
-        )
+        .control(control)
         .build(k)
         .key(format!("trigger-parameter-{index}"))
 }

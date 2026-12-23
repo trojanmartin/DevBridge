@@ -1829,7 +1829,7 @@ impl AzRest {
         project: &str,
         pipeline_id: i64,
         branch: &str,
-        parameters: &str,
+        parameters: &[(String, String)],
     ) -> Result<PipelineRun, AzRestError> {
         let body = trigger_body(pipeline_id, branch, parameters)?;
         let url = project_api(org_url, project, "build/builds?api-version=7.1");
@@ -1844,6 +1844,10 @@ impl AzRest {
 
     /// The YAML source for a YAML pipeline definition. Read-only; the run dialog parses its
     /// runtime parameter declarations.
+    ///
+    /// Azure DevOps' `Yaml - Get` endpoint answers with a JSON `YamlBuild` wrapper
+    /// (`{ "yaml": "..." }`), not a raw YAML body. Unwrap that wrapper here so the state layer
+    /// always receives pipeline YAML text; raw YAML bodies are tolerated as a fallback.
     pub fn pipeline_yaml(
         &self,
         org_url: &str,
@@ -1855,19 +1859,13 @@ impl AzRest {
             project,
             &format!("build/definitions/{pipeline_id}/yaml?api-version=7.1"),
         );
-        let response = self.request_limited(
-            &url,
-            "application/yaml, text/yaml, text/plain, */*",
-            MAX_ITEM_RESPONSE_BYTES,
-        )?;
+        let response = self.request_limited(&url, "application/json", MAX_ITEM_RESPONSE_BYTES)?;
         if response.truncated {
             return Err(AzRestError::Malformed(format!(
                 "the YAML definition at {url} is too large to parse"
             )));
         }
-        String::from_utf8(response.body).map_err(|_| {
-            AzRestError::Malformed(format!("the YAML definition at {url} is not UTF-8"))
-        })
+        parse_pipeline_yaml_response(&response.body, &response.content_type, &url)
     }
 
     /// Cancel a run through the Build API. Mutating; only used from explicit user actions.
@@ -4125,7 +4123,15 @@ fn parse_policies(value: &Value) -> Vec<Policy> {
 }
 
 /// Build the JSON body for `POST /_apis/build/builds`.
-fn trigger_body(pipeline_id: i64, branch: &str, parameters: &str) -> Result<Value, AzRestError> {
+///
+/// YAML runtime parameters belong in `templateParameters` (an object of string values, matching
+/// Azure DevOps' template-expression dictionary). The legacy `parameters` field is a stringified
+/// object of queue-time variables and does not override `parameters:` declarations in YAML.
+fn trigger_body(
+    pipeline_id: i64,
+    branch: &str,
+    parameters: &[(String, String)],
+) -> Result<Value, AzRestError> {
     let mut body = Map::new();
     body.insert("definition".into(), json!({ "id": pipeline_id }));
 
@@ -4137,37 +4143,71 @@ fn trigger_body(pipeline_id: i64, branch: &str, parameters: &str) -> Result<Valu
         );
     }
 
-    let parameters = parse_parameters(parameters)?;
-    if !parameters.is_empty() {
-        let encoded = serde_json::to_string(&parameters).map_err(|err| {
-            AzRestError::Malformed(format!("could not encode runtime parameters: {err}"))
-        })?;
-        body.insert("parameters".into(), Value::String(encoded));
+    let mut template_parameters = Map::new();
+    for (name, value) in parameters {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AzRestError::Command(
+                "Runtime parameters need a name before `=`.".into(),
+            ));
+        }
+        template_parameters.insert(name.to_string(), Value::String(value.clone()));
+    }
+    if !template_parameters.is_empty() {
+        body.insert(
+            "templateParameters".into(),
+            Value::Object(template_parameters),
+        );
     }
     Ok(Value::Object(body))
 }
 
-fn parse_parameters(input: &str) -> Result<Map<String, Value>, AzRestError> {
-    let mut map = Map::new();
-    for token in input.split_whitespace() {
-        let token = token.trim();
-        if token.is_empty() || token.starts_with('#') {
-            continue;
-        }
-        let Some((name, value)) = token.split_once('=') else {
-            return Err(AzRestError::Command(format!(
-                "Runtime parameters need name=value: `{token}`"
-            )));
-        };
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(AzRestError::Command(format!(
-                "Runtime parameters need a name before `=`: `{token}`"
-            )));
-        }
-        map.insert(name.to_string(), Value::String(value.to_string()));
+/// Decode the `Yaml - Get` response. The REST contract returns JSON shaped as `{ "yaml": "..." }`;
+/// older/proxied endpoints may return the YAML document directly, so accept both.
+fn parse_pipeline_yaml_response(
+    body: &[u8],
+    content_type: &str,
+    url: &str,
+) -> Result<String, AzRestError> {
+    let text = String::from_utf8(body.to_vec()).map_err(|_| {
+        AzRestError::Malformed(format!("the YAML definition at {url} is not UTF-8"))
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
     }
-    Ok(map)
+    let content_type = content_type.to_ascii_lowercase();
+    let looks_json = content_type.contains("json") || trimmed.starts_with('{');
+    if looks_json {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(mut map)) => {
+                let yaml = map.remove("yaml").and_then(|value| match value {
+                    Value::String(yaml) => Some(yaml),
+                    _ => None,
+                });
+                return match yaml {
+                    Some(yaml) => Ok(yaml.strip_prefix('\u{feff}').unwrap_or(&yaml).to_string()),
+                    None => Err(AzRestError::Malformed(format!(
+                        "the YAML definition response from {url} did not include a `yaml` field"
+                    ))),
+                };
+            }
+            Ok(_) if content_type.contains("json") => {
+                return Err(AzRestError::Malformed(format!(
+                    "the YAML definition response from {url} is not a JSON object"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if content_type.contains("json") => {
+                return Err(AzRestError::Malformed(format!(
+                    "invalid JSON from the YAML definition endpoint {url}: {err}"
+                )));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(text.to_string())
 }
 
 fn parse_token_response(value: &Value) -> Result<Token, AzRestError> {
@@ -5394,22 +5434,71 @@ mod tests {
     }
 
     #[test]
-    fn trigger_body_encodes_parameters_and_branch() {
-        let body = trigger_body(101, "refs/heads/feature/cache", "env=prod count=2").expect("body");
+    fn trigger_body_encodes_runtime_parameters_as_template_parameters() {
+        let parameters = vec![
+            ("env".to_string(), "prod".to_string()),
+            ("count".to_string(), "2".to_string()),
+            ("runSmokeTests".to_string(), "true".to_string()),
+            ("releaseNotes".to_string(), "ship it".to_string()),
+        ];
+        let body = trigger_body(101, "refs/heads/feature/cache", &parameters).expect("body");
         assert_eq!(body["definition"]["id"], 101);
         assert_eq!(body["sourceBranch"], "refs/heads/feature/cache");
-        let parameters: Value =
-            serde_json::from_str(body["parameters"].as_str().expect("parameters"))
-                .expect("parameter JSON");
-        assert_eq!(parameters, json!({ "count": "2", "env": "prod" }));
+        assert_eq!(
+            body["templateParameters"],
+            json!({
+                "env": "prod",
+                "count": "2",
+                "runSmokeTests": "true",
+                "releaseNotes": "ship it"
+            })
+        );
+        assert!(
+            body.get("parameters").is_none(),
+            "YAML runtime parameters must not be sent as legacy queue-time variables"
+        );
 
-        let body = trigger_body(101, "main", "").expect("body");
+        let body = trigger_body(101, "main", &[]).expect("body");
         assert_eq!(body["sourceBranch"], "refs/heads/main");
-        assert!(body.get("parameters").is_none());
+        assert!(body.get("templateParameters").is_none());
 
-        let body = trigger_body(101, "", "").expect("body");
+        let body = trigger_body(101, "", &[]).expect("body");
         assert!(body.get("sourceBranch").is_none());
-        assert!(trigger_body(101, "main", "not-a-pair").is_err());
+        assert!(trigger_body(101, "main", &[(" ".into(), "x".into())]).is_err());
+    }
+
+    #[test]
+    fn yaml_definition_response_unwraps_the_json_yaml_build_wrapper() {
+        let response = json!({
+            "yaml": "parameters:\r\n- name: environment\r\n  type: string\r\n  default: staging\r\n"
+        });
+        let body = serde_json::to_vec(&response).expect("JSON body");
+        let yaml = parse_pipeline_yaml_response(&body, "application/json", "https://test/yaml")
+            .expect("yaml");
+        assert!(yaml.contains("parameters:"));
+        let params = crate::state::parse_pipeline_parameters(&yaml);
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].name, "environment");
+        assert_eq!(params[0].default.as_deref(), Some("staging"));
+
+        // A BOM-prefixed wrapper and a raw YAML fallback both decode.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(&body);
+        let yaml = parse_pipeline_yaml_response(&bom, "application/json", "https://test/yaml")
+            .expect("BOM wrapper");
+        assert!(yaml.contains("parameters:"));
+        let raw = "parameters:\n- name: retries\n  type: number\n  default: 2\n".as_bytes();
+        let yaml = parse_pipeline_yaml_response(raw, "application/yaml", "https://test/raw")
+            .expect("raw yaml");
+        assert_eq!(yaml, String::from_utf8(raw.to_vec()).expect("utf8"));
+
+        assert!(
+            parse_pipeline_yaml_response(b"{}", "application/json", "https://test/yaml").is_err()
+        );
+        assert!(
+            parse_pipeline_yaml_response(b"not-json", "application/json", "https://test/yaml")
+                .is_err()
+        );
     }
 
     #[test]
