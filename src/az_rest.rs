@@ -1842,18 +1842,48 @@ impl AzRest {
         ))
     }
 
-    /// The YAML source for a YAML pipeline definition. Read-only; the run dialog parses its
-    /// runtime parameter declarations.
+    /// The YAML source for a pipeline definition. Read-only; the run dialog parses its runtime
+    /// parameter declarations.
     ///
-    /// Azure DevOps' `Yaml - Get` endpoint answers with a JSON `YamlBuild` wrapper
-    /// (`{ "yaml": "..." }`), not a raw YAML body. Unwrap that wrapper here so the state layer
-    /// always receives pipeline YAML text; raw YAML bodies are tolerated as a fallback.
+    /// For YAML pipelines Azure DevOps stores the pipeline in a Git repository: the definition
+    /// carries `process.yamlFilename` plus its repository/default branch. `Yaml - Get` only
+    /// converts classic designer definitions ("Build pipeline N is not designer" otherwise), so
+    /// read the YAML file from Git first and keep the `Yaml - Get` wrapper as the designer
+    /// fallback.
     pub fn pipeline_yaml(
         &self,
         org_url: &str,
         project: &str,
         pipeline_id: i64,
     ) -> Result<String, AzRestError> {
+        let definition_url = project_api(
+            org_url,
+            project,
+            &format!("build/definitions/{pipeline_id}?api-version=7.1"),
+        );
+        let definition = self.request(Method::GET, &definition_url, None)?;
+        if let Some((repository, path, branch)) = pipeline_yaml_git_source(&definition) {
+            let content =
+                self.file_content_at(org_url, project, &repository, &path, &branch, "branch")?;
+            if content.binary {
+                return Err(AzRestError::Malformed(format!(
+                    "the pipeline YAML file {path} in {repository} is binary"
+                )));
+            }
+            if content.too_large {
+                return Err(AzRestError::Malformed(format!(
+                    "the pipeline YAML file {path} in {repository} is too large to parse"
+                )));
+            }
+            if content.missing {
+                return Err(AzRestError::Malformed(format!(
+                    "the pipeline YAML file {path} was not found in {repository} at {branch}."
+                )));
+            }
+            if let Some(text) = content.text {
+                return Ok(text);
+            }
+        }
         let url = project_api(
             org_url,
             project,
@@ -4187,6 +4217,61 @@ fn trigger_body(
     Ok(Value::Object(body))
 }
 
+/// Resolve a build definition's YAML file from its repository metadata, returning
+/// `(repository, yaml path, default branch)`. Designer definitions have no `yamlFilename` and
+/// return `None`.
+fn pipeline_yaml_git_source(definition: &Value) -> Option<(String, String, String)> {
+    let process = definition.get("process");
+    let path = process
+        .and_then(|value| value.get("yamlFilename"))
+        .and_then(Value::as_str)
+        .or_else(|| definition.get("yamlFilename").and_then(Value::as_str))?
+        .trim()
+        .trim_start_matches(['/', '\\']);
+    if path.is_empty() {
+        return None;
+    }
+    let repository = definition.get("repository");
+    let repository_name = repository
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            repository
+                .and_then(|value| value.get("properties"))
+                .and_then(|properties| properties.get("fullName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|full_name| {
+                    full_name
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(full_name)
+                        .to_string()
+                })
+        })?;
+    let branch = repository
+        .and_then(|value| value.get("defaultBranch"))
+        .and_then(Value::as_str)
+        .map(strip_ref)
+        .map(|branch| branch.trim().to_string())
+        .filter(|branch| !branch.is_empty())
+        .or_else(|| {
+            repository
+                .and_then(|value| value.get("properties"))
+                .and_then(|properties| properties.get("defaultBranch"))
+                .and_then(Value::as_str)
+                .map(strip_ref)
+                .map(|branch| branch.trim().to_string())
+                .filter(|branch| !branch.is_empty())
+        })
+        .unwrap_or_else(|| "main".into());
+    Some((repository_name, path.to_string(), branch))
+}
+
 /// Decode the `Yaml - Get` response. The REST contract returns JSON shaped as `{ "yaml": "..." }`;
 /// older/proxied endpoints may return the YAML document directly, so accept both.
 fn parse_pipeline_yaml_response(
@@ -5529,6 +5614,54 @@ mod tests {
         let body = trigger_body(101, "", &[]).expect("body");
         assert!(body.get("sourceBranch").is_none());
         assert!(trigger_body(101, "main", &[(" ".into(), "x".into())]).is_err());
+    }
+
+    #[test]
+    fn pipeline_yaml_git_source_reads_definition_repository_and_yaml_path() {
+        let definition = json!({
+            "id": 207,
+            "process": { "type": 2, "yamlFilename": "/pipelines/validate-pr.yaml" },
+            "repository": {
+                "name": "ci-definitions",
+                "defaultBranch": "refs/heads/main"
+            }
+        });
+        assert_eq!(
+            pipeline_yaml_git_source(&definition),
+            Some((
+                "ci-definitions".into(),
+                "pipelines/validate-pr.yaml".into(),
+                "main".into()
+            ))
+        );
+
+        let full_name = json!({
+            "process": { "yamlFilename": "azure-pipelines.yml" },
+            "repository": {
+                "properties": {
+                    "fullName": "Platform/pipelines-repo",
+                    "defaultBranch": "refs/heads/release/7.2"
+                }
+            }
+        });
+        assert_eq!(
+            pipeline_yaml_git_source(&full_name),
+            Some((
+                "pipelines-repo".into(),
+                "azure-pipelines.yml".into(),
+                "release/7.2".into()
+            ))
+        );
+
+        let designer = json!({
+            "process": { "type": 1, "phases": [] },
+            "repository": { "name": "Catalog", "defaultBranch": "refs/heads/main" }
+        });
+        assert_eq!(pipeline_yaml_git_source(&designer), None);
+        let no_repository = json!({
+            "process": { "yamlFilename": "azure-pipelines.yml" }
+        });
+        assert_eq!(pipeline_yaml_git_source(&no_repository), None);
     }
 
     #[test]
