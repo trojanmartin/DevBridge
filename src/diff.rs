@@ -773,6 +773,158 @@ pub fn first_changed_split_row(
     })
 }
 
+/// One contiguous changed block in a rendered diff line list: a run of added/removed rows with
+/// no context or hunk row between them. `start`/`end` are half-open indexes into the slice passed
+/// to [`change_blocks`]; `old_line`/`new_line` are the first removed/added line numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffChangeBlock {
+    pub start: usize,
+    pub end: usize,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+}
+
+/// Group consecutive added/removed rows into change blocks for in-file navigation. Context and
+/// hunk rows break a block, so a hunk with separated edits yields separate stops. Runs on already
+/// loaded display lines, including an ignore-whitespace presentation, and never allocates more
+/// than one entry per changed run.
+pub fn change_blocks(lines: &[DiffLine]) -> Vec<DiffChangeBlock> {
+    let mut blocks = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        if !matches!(
+            lines[index].kind,
+            DiffLineKind::Added | DiffLineKind::Removed
+        ) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut old_line = None;
+        let mut new_line = None;
+        while index < lines.len() {
+            match lines[index].kind {
+                DiffLineKind::Removed => {
+                    if old_line.is_none() {
+                        old_line = lines[index].old_no;
+                    }
+                    index += 1;
+                }
+                DiffLineKind::Added => {
+                    if new_line.is_none() {
+                        new_line = lines[index].new_no;
+                    }
+                    index += 1;
+                }
+                _ => break,
+            }
+        }
+        blocks.push(DiffChangeBlock {
+            start,
+            end: index,
+            old_line,
+            new_line,
+        });
+    }
+    blocks
+}
+
+/// The side-by-side row index that renders one diff-line index. Mirrors `split_rows` pairing
+/// without borrowing UI elements, so navigation can target the paired row in both wrapped and
+/// unwrapped split layouts.
+pub fn split_row_index_for_line(lines: &[DiffLine], target: usize) -> Option<usize> {
+    if target >= lines.len() {
+        return None;
+    }
+    let mut row = 0usize;
+    let mut index = 0usize;
+    while index < lines.len() {
+        match lines[index].kind {
+            DiffLineKind::Hunk | DiffLineKind::Context => {
+                if index == target {
+                    return Some(row);
+                }
+                row += 1;
+                index += 1;
+            }
+            DiffLineKind::Removed | DiffLineKind::Added => {
+                let removed_start = index;
+                while index < lines.len() && lines[index].kind == DiffLineKind::Removed {
+                    index += 1;
+                }
+                let removed_count = index - removed_start;
+                let added_start = index;
+                while index < lines.len() && lines[index].kind == DiffLineKind::Added {
+                    index += 1;
+                }
+                let added_count = index - added_start;
+                let total = removed_count + added_count;
+                if target >= removed_start && target < removed_start + total {
+                    let offset = target - removed_start;
+                    let pair = if offset < removed_count {
+                        offset
+                    } else {
+                        offset - removed_count
+                    };
+                    return Some(row + pair);
+                }
+                row += removed_count.max(added_count);
+            }
+        }
+    }
+    None
+}
+
+fn diff_line_numbers_mappable(diff: &FileDiff) -> bool {
+    !diff.binary && !diff.too_large && !diff.truncated
+}
+
+/// Resolve a change block to a rendered 1-based line on one side of the whole-file view.
+/// Source uses the block's first added line and Base uses its first removed line; a block that
+/// only changes the opposite side maps to the nearest context line, matching the first-diff
+/// anchor. `max_line` caps targets to the bounded rendered preview.
+pub fn change_block_line(
+    diff: &FileDiff,
+    block: &DiffChangeBlock,
+    side: FileSide,
+    max_line: u32,
+) -> Option<u32> {
+    if !diff_line_numbers_mappable(diff) {
+        return None;
+    }
+    let line = match side {
+        FileSide::Source => block
+            .new_line
+            .or_else(|| nearest_context_line(&diff.lines, block.start, side))?,
+        FileSide::Base => block
+            .old_line
+            .or_else(|| nearest_context_line(&diff.lines, block.start, side))?,
+    };
+    (line > 0 && line <= max_line).then_some(line)
+}
+
+/// Resolve a change block to its paired whole-file split row. The aligned row list is built from
+/// the same loaded diff and bounded side totals the split renderer uses; an untrusted diff, a
+/// missing pair or a change outside the preview returns `None`.
+pub fn change_block_split_row(
+    diff: &FileDiff,
+    block: &DiffChangeBlock,
+    left_total: u32,
+    right_total: u32,
+) -> Option<usize> {
+    if !diff_line_numbers_mappable(diff) {
+        return None;
+    }
+    let rows = diff_aligned_whole_file_rows(diff, left_total, right_total)?;
+    rows.iter()
+        .position(|(left, right)| match (block.old_line, block.new_line) {
+            (Some(old), Some(new)) => *left == Some(old) && *right == Some(new),
+            (Some(old), None) => *left == Some(old),
+            (None, Some(new)) => *right == Some(new),
+            (None, None) => false,
+        })
+}
+
 fn whitespace_equivalent(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
@@ -2278,6 +2430,108 @@ mod tests {
             None,
             "a deleted Base line past the preview cap is not targeted"
         );
+    }
+
+    #[test]
+    fn change_blocks_group_contiguous_edits_and_split_rows_pair_them() {
+        let lines = vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(1), Some(1)),
+            diff_row(DiffLineKind::Removed, Some(2), None),
+            diff_row(DiffLineKind::Removed, Some(3), None),
+            diff_row(DiffLineKind::Added, None, Some(2)),
+            diff_row(DiffLineKind::Context, Some(4), Some(3)),
+            diff_row(DiffLineKind::Added, None, Some(4)),
+            diff_row(DiffLineKind::Context, Some(5), Some(5)),
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Removed, Some(9), None),
+            diff_row(DiffLineKind::Added, None, Some(9)),
+        ];
+        let blocks = change_blocks(&lines);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].start, 2);
+        assert_eq!(blocks[0].end, 5);
+        assert_eq!(blocks[0].old_line, Some(2));
+        assert_eq!(blocks[0].new_line, Some(2));
+        assert_eq!(blocks[1].start, 6);
+        assert_eq!(blocks[1].end, 7);
+        assert_eq!(blocks[1].old_line, None);
+        assert_eq!(blocks[1].new_line, Some(4));
+        assert_eq!(blocks[2].old_line, Some(9));
+        assert_eq!(blocks[2].new_line, Some(9));
+        assert!(change_blocks(&lines[..2]).is_empty());
+
+        assert_eq!(split_row_index_for_line(&lines, 2), Some(2));
+        assert_eq!(
+            split_row_index_for_line(&lines, 3),
+            Some(3),
+            "the second removed line pairs in the next split row"
+        );
+        assert_eq!(split_row_index_for_line(&lines, 6), Some(5));
+        assert_eq!(split_row_index_for_line(&lines, 9), Some(8));
+        assert_eq!(split_row_index_for_line(&lines, 99), None);
+    }
+
+    #[test]
+    fn change_block_targets_map_to_whole_file_lines_and_split_rows() {
+        let diff = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(1), Some(1)),
+            diff_row(DiffLineKind::Context, Some(2), Some(2)),
+            diff_row(DiffLineKind::Removed, Some(3), None),
+            diff_row(DiffLineKind::Removed, Some(4), None),
+            diff_row(DiffLineKind::Added, None, Some(3)),
+            diff_row(DiffLineKind::Context, Some(5), Some(4)),
+            diff_row(DiffLineKind::Added, None, Some(5)),
+            diff_row(DiffLineKind::Context, Some(6), Some(6)),
+        ]);
+        let blocks = change_blocks(&diff.lines);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            change_block_line(&diff, &blocks[0], FileSide::Source, 20),
+            Some(3)
+        );
+        assert_eq!(
+            change_block_line(&diff, &blocks[0], FileSide::Base, 20),
+            Some(3)
+        );
+        assert_eq!(
+            change_block_line(&diff, &blocks[0], FileSide::Source, 2),
+            None,
+            "a target past the rendered preview is skipped"
+        );
+        assert_eq!(
+            change_block_line(&diff, &blocks[1], FileSide::Base, 20),
+            Some(6),
+            "Base maps a pure Source addition to the nearest Base context"
+        );
+        assert_eq!(change_block_split_row(&diff, &blocks[0], 10, 10), Some(2));
+        assert_eq!(
+            change_block_split_row(&diff, &blocks[1], 10, 10),
+            Some(5),
+            "a pure addition targets its paired Source split row"
+        );
+
+        let pure_deletion = first_diff_fixture(vec![
+            diff_row(DiffLineKind::Hunk, None, None),
+            diff_row(DiffLineKind::Context, Some(1), Some(1)),
+            diff_row(DiffLineKind::Removed, Some(2), None),
+            diff_row(DiffLineKind::Context, Some(3), Some(2)),
+        ]);
+        let deletion = change_blocks(&pure_deletion.lines)[0];
+        assert_eq!(
+            change_block_line(&pure_deletion, &deletion, FileSide::Source, 20),
+            Some(2),
+            "Source maps a removed-only block to the nearest Source context"
+        );
+
+        let mut binary = diff;
+        binary.binary = true;
+        assert_eq!(
+            change_block_line(&binary, &blocks[0], FileSide::Source, 20),
+            None
+        );
+        assert_eq!(change_block_split_row(&binary, &blocks[0], 10, 10), None);
     }
 
     #[test]

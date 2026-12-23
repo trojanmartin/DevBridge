@@ -1344,9 +1344,9 @@ fn changed_file_row(k: &Kit, view: &DiffView, change: &PrChange, depth: usize) -
         .interactive(checkbox(k, viewed))
         .key(format!("diff-viewed-{}", change.path))
         .help(if viewed {
-            "Mark this file unviewed"
+            format!("Mark this file unviewed ({})", super::shortcut_label("v"))
         } else {
-            "Mark this file viewed"
+            format!("Mark this file viewed ({})", super::shortcut_label("v"))
         })
         .on_press(move |s: &mut State| s.toggle_diff_viewed(&toggle_path));
     let fill = if selected {
@@ -2715,8 +2715,8 @@ fn file_header(
     find_hits: &FindHits,
     layers: &mut Vec<El>,
 ) -> El {
-    let can_prev = view.diff_file_step_enabled(-1);
-    let can_next = view.diff_file_step_enabled(1);
+    let can_prev = view.diff_change_step_enabled(-1);
+    let can_next = view.diff_change_step_enabled(1);
     let is_image = crate::diff::is_image_path(&change.path);
     let width = pane_width("diff-file-header");
     // Scaled text needs proportionally more room for the same identity/controls row; fall back
@@ -2770,17 +2770,27 @@ fn file_header(
     let prev = IconButton::new(&icons::ARROW_UP)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .help("Previous changed file (Alt+↑)")
+        .help(format!(
+            "Previous diff in this file, or previous file at its first diff ({})",
+            super::shortcut_label("alt+shift+up")
+        ))
         .disabled(!can_prev)
-        .on_press(|s: &mut State| s.select_adjacent_diff_file(-1))
+        .on_press(|s: &mut State| {
+            s.step_diff_change(-1);
+        })
         .build(k)
         .key("diff-file-prev");
     let next = IconButton::new(&icons::ARROW_DOWN)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .help("Next changed file (Alt+↓)")
+        .help(format!(
+            "Next diff in this file, or next file at its last diff ({})",
+            super::shortcut_label("alt+shift+down")
+        ))
         .disabled(!can_next)
-        .on_press(|s: &mut State| s.select_adjacent_diff_file(1))
+        .on_press(|s: &mut State| {
+            s.step_diff_change(1);
+        })
         .build(k)
         .key("diff-file-next");
     let comments = comments_control(k, view, change, layers);
@@ -5613,7 +5623,8 @@ fn unified_row(
         wrap,
         width,
         content,
-    );
+    )
+    .key(format!("diff-nav-row-{index}"));
     let composer = (!view.comments_hidden)
         .then(|| line_anchor(line))
         .flatten()

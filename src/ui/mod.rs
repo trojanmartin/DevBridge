@@ -327,18 +327,27 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.show_pr_overview_tab();
             return true;
         }
-        if s.diff_view_open() && !pr_nav_blocked(s) && ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl
-        {
-            match ev.key {
-                rune::Key::Up => {
-                    s.select_adjacent_diff_file(-1);
-                    return true;
+        if s.diff_view_open() && !pr_nav_blocked(s) {
+            if DIFF_PREV_CHANGE.matches_tx(ev, tx) {
+                s.step_diff_change(-1);
+                return true;
+            }
+            if DIFF_NEXT_CHANGE.matches_tx(ev, tx) {
+                s.step_diff_change(1);
+                return true;
+            }
+            if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift {
+                match ev.key {
+                    rune::Key::Up => {
+                        s.select_adjacent_diff_file(-1);
+                        return true;
+                    }
+                    rune::Key::Down => {
+                        s.select_adjacent_diff_file(1);
+                        return true;
+                    }
+                    _ => {}
                 }
-                rune::Key::Down => {
-                    s.select_adjacent_diff_file(1);
-                    return true;
-                }
-                _ => {}
             }
         }
         if ev.key == rune::Key::Escape
@@ -1276,7 +1285,15 @@ pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("m", "More actions for the focused pull request (no field)"),
             (
                 "v",
-                "View selected pull request changes, or mark the open diff file viewed (no field)",
+                "View selected pull request changes, or mark the selected changed file viewed in the diff viewer (no field)",
+            ),
+            (
+                "alt+shift+up",
+                "Previous diff change in this file, or previous file at its first change",
+            ),
+            (
+                "alt+shift+down",
+                "Next diff change in this file, or next file at its last change",
             ),
             ("n", "Next unreviewed diff file (no field)"),
         ],
@@ -1321,6 +1338,10 @@ static REPO_PULL_REQUESTS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+shift+p").expect("valid chord"));
 static PR_PREV: LazyLock<Chord> = LazyLock::new(|| Chord::parse("alt+up").expect("valid chord"));
 static PR_NEXT: LazyLock<Chord> = LazyLock::new(|| Chord::parse("alt+down").expect("valid chord"));
+static DIFF_PREV_CHANGE: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("alt+shift+up").expect("valid chord"));
+static DIFF_NEXT_CHANGE: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("alt+shift+down").expect("valid chord"));
 
 /// Toggle the sidebar from a global chord. The chord needs the platform's command modifier, so
 /// a plain `b` typed into a focused field is never consumed; when the call came from a field,
@@ -1711,7 +1732,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The diff workspace is an ordinary location, not a modal. It only claims the keys that
     // mean something inside it; palette, settings, links and screen shortcuts still work.
     if s.diff_view_open() && !pr_nav_blocked(s) {
-        if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl {
+        if DIFF_PREV_CHANGE.matches_tx(ev, tx) {
+            s.step_diff_change(-1);
+            return true;
+        }
+        if DIFF_NEXT_CHANGE.matches_tx(ev, tx) {
+            s.step_diff_change(1);
+            return true;
+        }
+        if ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift {
             match ev.key {
                 rune::Key::Up => {
                     s.select_adjacent_diff_file(-1);
@@ -1762,14 +1791,16 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return false;
         }
-        if ev.mods == rune::Mods::default()
+        if !tx.text_focused()
+            && ev.mods == rune::Mods::default()
             && let rune::Key::Text(text) = &ev.key
             && text.eq_ignore_ascii_case("v")
             && s.toggle_selected_diff_viewed()
         {
             return true;
         }
-        if ev.mods == rune::Mods::default()
+        if !tx.text_focused()
+            && ev.mods == rune::Mods::default()
             && let rune::Key::Text(text) = &ev.key
             && text.eq_ignore_ascii_case("n")
         {

@@ -3382,6 +3382,48 @@ pub struct FirstDiffScroll {
     pub path: String,
 }
 
+/// Which change a queued in-file diff navigation should land on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffChangeTarget {
+    First,
+    Last,
+    Index(usize),
+}
+
+/// One change block that can be scrolled to in the current mode and layout. `keys` are the Rune
+/// element key(s) to reveal; unwrapped split panes use two so both sides stay level.
+struct DiffChangeNavItem {
+    block_index: usize,
+    keys: Vec<String>,
+}
+
+/// Result of resolving the visible change blocks for one loaded diff.
+enum DiffChangeNavigation {
+    /// Whole-file content the target needs is still loading; `poll` keeps the request.
+    Wait,
+    Ready(Vec<DiffChangeNavItem>),
+}
+
+/// Which rendered text a whole-file side currently provides for change navigation.
+enum WholeFileSideText<'a> {
+    Wait,
+    Missing,
+    Text(&'a str),
+}
+
+/// One pending scroll to a diff change block. `poll` resolves it once the selected file's diff
+/// and visible whole-file content exist, so a cross-file step can wait for the bounded reads
+/// without blocking key or pointer handlers. `path` and `mode` reject stale requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffChangeScroll {
+    pub path: String,
+    pub mode: DiffContentMode,
+    pub target: DiffChangeTarget,
+}
+
+/// How far below the viewport top a navigated diff change lands.
+const DIFF_CHANGE_SCROLL_MARGIN: f32 = 24.0;
+
 /// How far below the viewport top a first-diff line/row lands, leaving a little context above it.
 const FIRST_DIFF_SCROLL_MARGIN: f32 = 24.0;
 
@@ -3566,6 +3608,13 @@ pub struct DiffView {
     /// viewport (for example when whole-file content finishes loading). `poll` issues the scroll
     /// and clears it; render and key handlers never resolve it.
     pub pending_find_scroll: bool,
+    /// Index into the current display diff's change blocks that the chevrons last navigated to.
+    /// `None` means the reader is before the first change; file/mode/scope changes clear it.
+    pub change_cursor: Option<usize>,
+    /// One-shot in-file change scroll resolved and applied by `poll`. Cleared by file, mode,
+    /// layout, wrap, side, whitespace, update or scope changes so a stale key never lands on
+    /// another file.
+    pub pending_change_scroll: Option<DiffChangeScroll>,
     /// Bumped whenever the file list or folder expansion changes.
     pub(crate) tree_revision: u64,
     pub(crate) tree_builds: std::cell::Cell<u64>,
@@ -3688,6 +3737,7 @@ impl DiffView {
         self.selected_line_range = None;
         self.first_diff_scroll = None;
         self.pending_find_scroll = false;
+        self.reset_diff_change_nav();
         self.reveal_path(&path);
         self.selected = Some(path);
         self.file = Some(diff);
@@ -3882,6 +3932,22 @@ impl DiffView {
         self.image_request = self.image_request.wrapping_add(1);
         self.first_diff_scroll = None;
         self.pending_find_scroll = false;
+        self.change_cursor = None;
+        self.pending_change_scroll = None;
+    }
+
+    /// Drop a pending in-file change scroll, leaving the last change cursor alone. File, mode,
+    /// layout, wrap, side, whitespace and scope changes call this so a stale key can never land
+    /// after the rendered rows move.
+    pub fn cancel_diff_change_scroll(&mut self) {
+        self.pending_change_scroll = None;
+    }
+
+    /// Drop both the pending change scroll and the remembered change position. File and scope
+    /// changes use this because block indexes from the old diff no longer describe the new one.
+    pub fn reset_diff_change_nav(&mut self) {
+        self.change_cursor = None;
+        self.pending_change_scroll = None;
     }
 
     /// Matches for the content the viewer is currently showing. This is recomputed from the
@@ -3976,23 +4042,200 @@ impl DiffView {
         self.files.len()
     }
 
-    /// Whether changed-file navigation can move in `direction` in the current filtered list.
-    pub fn diff_file_step_enabled(&self, direction: isize) -> bool {
+    /// The nearest reviewable changed file before or after the selection in the filtered list.
+    /// Folders and known binary/oversized files are skipped without a read; an unloaded file is
+    /// a candidate until its bounded diff proves it has no changes.
+    fn adjacent_reviewable_diff_path(&self, direction: isize) -> Option<String> {
         let files = self.visible_files();
         if files.is_empty() {
-            return false;
+            return None;
         }
-        let Some(index) = self
+        let selected = self
             .selected
             .as_deref()
-            .and_then(|path| files.iter().position(|change| change.path == path))
-        else {
-            return true;
+            .and_then(|path| files.iter().position(|change| change.path == path));
+        match (direction < 0, selected) {
+            (false, Some(index)) => files[index + 1..]
+                .iter()
+                .find(|change| self.is_reviewable(change))
+                .map(|change| change.path.clone()),
+            (true, Some(index)) => files[..index]
+                .iter()
+                .rev()
+                .find(|change| self.is_reviewable(change))
+                .map(|change| change.path.clone()),
+            (false, None) => files
+                .iter()
+                .find(|change| self.is_reviewable(change))
+                .map(|change| change.path.clone()),
+            (true, None) => files
+                .iter()
+                .rev()
+                .find(|change| self.is_reviewable(change))
+                .map(|change| change.path.clone()),
+        }
+    }
+
+    /// The content a whole-file side can render right now, or that the bounded read is still in
+    /// flight. Mirrors the first-diff reveal's readiness checks.
+    fn whole_file_side_text(&self, side: FileSide) -> WholeFileSideText<'_> {
+        if self.is_file_content_loading(side) {
+            return WholeFileSideText::Wait;
+        }
+        let Some(content) = self.content_for(side) else {
+            return WholeFileSideText::Missing;
         };
-        if direction < 0 {
-            index > 0
+        if content.binary || content.too_large || content.missing {
+            return WholeFileSideText::Missing;
+        }
+        match content.text.as_deref() {
+            Some("") | None => WholeFileSideText::Missing,
+            Some(text) => WholeFileSideText::Text(text),
+        }
+    }
+
+    /// Resolve every change block that has a rendered scroll target in the current presentation.
+    /// Diff mode follows the visible (optionally ignore-whitespace) rows; Whole file waits for
+    /// the bounded side reads and resolves each block to a rendered line or paired split row.
+    /// Blocks with no target (binary, unchanged, truncated whole-file or beyond the preview) are
+    /// omitted so callers skip them deterministically.
+    fn change_navigation(&self, diff: &FileDiff, change: &PrChange) -> DiffChangeNavigation {
+        if diff.binary || diff.too_large || diff.path != change.display_path() {
+            return DiffChangeNavigation::Ready(Vec::new());
+        }
+        if self.content_mode == DiffContentMode::Diff {
+            let ignored;
+            let lines: &[crate::diff::DiffLine] = if self.ignore_whitespace {
+                ignored = crate::diff::ignore_whitespace_lines(&diff.lines);
+                ignored.as_slice()
+            } else {
+                diff.lines.as_slice()
+            };
+            let layout = self.effective_layout();
+            let mut items = Vec::new();
+            for (block_index, block) in crate::diff::change_blocks(lines).into_iter().enumerate() {
+                let keys = match layout {
+                    DiffLayout::Unified => vec![format!("diff-nav-row-{}", block.start)],
+                    DiffLayout::SideBySide => {
+                        let Some(row) = crate::diff::split_row_index_for_line(lines, block.start)
+                        else {
+                            continue;
+                        };
+                        if self.wraps() {
+                            vec![format!("diff-split-row-{row}")]
+                        } else {
+                            vec![
+                                format!("diff-split-row-{row}"),
+                                format!("diff-split-unit-{row}-new"),
+                            ]
+                        }
+                    }
+                };
+                items.push(DiffChangeNavItem { block_index, keys });
+            }
+            return DiffChangeNavigation::Ready(items);
+        }
+        if diff.truncated {
+            return DiffChangeNavigation::Ready(Vec::new());
+        }
+        if self.whole_file_split() {
+            let (base, source) = (
+                self.whole_file_side_text(FileSide::Base),
+                self.whole_file_side_text(FileSide::Source),
+            );
+            let (base, source) = match (base, source) {
+                (WholeFileSideText::Wait, _) | (_, WholeFileSideText::Wait) => {
+                    return DiffChangeNavigation::Wait;
+                }
+                (WholeFileSideText::Text(base), WholeFileSideText::Text(source)) => (base, source),
+                _ => return DiffChangeNavigation::Ready(Vec::new()),
+            };
+            let left_total = whole_file_preview_lines(base);
+            let right_total = whole_file_preview_lines(source);
+            let wrapped = self.wraps();
+            let mut items = Vec::new();
+            for (block_index, block) in crate::diff::change_blocks(&diff.lines)
+                .into_iter()
+                .enumerate()
+            {
+                let Some(row) =
+                    crate::diff::change_block_split_row(diff, &block, left_total, right_total)
+                else {
+                    continue;
+                };
+                let keys = if wrapped {
+                    vec![format!("diff-whole-file-split-row-{row}")]
+                } else {
+                    vec![
+                        format!("diff-whole-file-split-unit-{row}-base"),
+                        format!("diff-whole-file-split-unit-{row}-source"),
+                    ]
+                };
+                items.push(DiffChangeNavItem { block_index, keys });
+            }
+            return DiffChangeNavigation::Ready(items);
+        }
+        let side = self.file_side;
+        if !change.side_available(side) {
+            return DiffChangeNavigation::Ready(Vec::new());
+        }
+        let text = match self.whole_file_side_text(side) {
+            WholeFileSideText::Wait => return DiffChangeNavigation::Wait,
+            WholeFileSideText::Missing => return DiffChangeNavigation::Ready(Vec::new()),
+            WholeFileSideText::Text(text) => text,
+        };
+        let max_line = whole_file_preview_lines(text);
+        let side_name = match side {
+            FileSide::Base => "left",
+            FileSide::Source => "right",
+        };
+        let mut items = Vec::new();
+        for (block_index, block) in crate::diff::change_blocks(&diff.lines)
+            .into_iter()
+            .enumerate()
+        {
+            let Some(line) = crate::diff::change_block_line(diff, &block, side, max_line) else {
+                continue;
+            };
+            items.push(DiffChangeNavItem {
+                block_index,
+                keys: vec![format!("diff-whole-file-code-{side_name}-{line}")],
+            });
+        }
+        DiffChangeNavigation::Ready(items)
+    }
+
+    /// Whether the header chevron for `direction` has somewhere to go: another change block in
+    /// this file, or the adjacent reviewable changed file when the boundary is reached.
+    pub fn diff_change_step_enabled(&self, direction: isize) -> bool {
+        let items = match (self.file.as_deref(), self.selected_change()) {
+            (Some(diff), Some(change)) if diff.path == change.display_path() => {
+                match self.change_navigation(diff, change) {
+                    DiffChangeNavigation::Wait => return false,
+                    DiffChangeNavigation::Ready(items) => items,
+                }
+            }
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            return self.adjacent_reviewable_diff_path(direction).is_some();
+        }
+        let position = self
+            .change_cursor
+            .and_then(|block| items.iter().position(|item| item.block_index == block));
+        if direction > 0 {
+            match position {
+                None => true,
+                Some(pos) => {
+                    pos + 1 < items.len() || self.adjacent_reviewable_diff_path(1).is_some()
+                }
+            }
         } else {
-            index + 1 < files.len()
+            match position {
+                Some(pos) if pos > 0 => true,
+                Some(_) => self.adjacent_reviewable_diff_path(-1).is_some(),
+                None => false,
+            }
         }
     }
 
@@ -13491,6 +13734,95 @@ impl State {
         }
     }
 
+    /// Move to the previous or next change block inside the open diff file. At the last/first
+    /// change another step advances/returns to the adjacent reviewable changed file and lands on
+    /// its first/last change; the file list clamps at either end like file navigation. Returns
+    /// whether anything moved or a scroll was queued.
+    pub fn step_diff_change(&mut self, direction: isize) -> bool {
+        let Some(view) = self.diff_view.as_ref() else {
+            return false;
+        };
+        let items = match (view.file.as_deref(), view.selected_change()) {
+            (Some(diff), Some(change)) if diff.path == change.display_path() => {
+                match view.change_navigation(diff, change) {
+                    DiffChangeNavigation::Wait => return false,
+                    DiffChangeNavigation::Ready(items) => items,
+                }
+            }
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            return self.select_adjacent_change_file(direction);
+        }
+        let position = view
+            .change_cursor
+            .and_then(|block| items.iter().position(|item| item.block_index == block));
+        let next = if direction > 0 {
+            match position {
+                None => Some(0),
+                Some(pos) => (pos + 1 < items.len()).then_some(pos + 1),
+            }
+        } else {
+            match position {
+                Some(pos) if pos > 0 => Some(pos - 1),
+                _ => None,
+            }
+        };
+        let Some(next) = next else {
+            if direction < 0 && position.is_none() {
+                return false;
+            }
+            return self.select_adjacent_change_file(direction);
+        };
+        let block_index = items[next].block_index;
+        let Some(view) = self.diff_view.as_mut() else {
+            return false;
+        };
+        let Some(path) = view.selected.clone() else {
+            return false;
+        };
+        view.change_cursor = Some(block_index);
+        view.pending_change_scroll = Some(DiffChangeScroll {
+            path,
+            mode: view.content_mode,
+            target: DiffChangeTarget::Index(block_index),
+        });
+        view.cancel_first_diff_scroll();
+        true
+    }
+
+    /// Move to the adjacent reviewable changed file and queue landing on its first (next) or last
+    /// (previous) change once its diff is ready. A composer draft blocks file switching through
+    /// the same path as an ordinary selection.
+    fn select_adjacent_change_file(&mut self, direction: isize) -> bool {
+        let Some(path) = self
+            .diff_view
+            .as_ref()
+            .and_then(|view| view.adjacent_reviewable_diff_path(direction))
+        else {
+            return false;
+        };
+        self.select_diff_file(path.clone());
+        let Some(view) = self.diff_view.as_mut() else {
+            return false;
+        };
+        if view.selected.as_deref() != Some(path.as_str()) {
+            return false;
+        }
+        view.reset_diff_change_nav();
+        view.pending_change_scroll = Some(DiffChangeScroll {
+            path,
+            mode: view.content_mode,
+            target: if direction > 0 {
+                DiffChangeTarget::First
+            } else {
+                DiffChangeTarget::Last
+            },
+        });
+        view.cancel_first_diff_scroll();
+        true
+    }
+
     /// Move to the previous or next file in the current filter. The same composer guard as a
     /// click applies, so a draft is never silently moved to another file.
     pub fn select_adjacent_diff_file(&mut self, direction: isize) {
@@ -13626,7 +13958,7 @@ impl State {
     /// Select a changed file. Cached diffs render immediately; otherwise the two sides are
     /// fetched on a worker thread and cached for this open PR.
     pub fn select_diff_file(&mut self, path: String) {
-        let Some(view) = &self.diff_view else {
+        let Some(view) = self.diff_view.as_ref() else {
             return;
         };
         if view.selected.as_deref() == Some(path.as_str())
@@ -13672,6 +14004,7 @@ impl State {
             {
                 view.composer = None;
             }
+            view.pending_change_scroll = None;
             if selection_changed {
                 view.selected_line = None;
                 view.selected_line_range = None;
@@ -13921,6 +14254,7 @@ impl State {
         view.diff_layout = layout;
         view.selected_line_range = None;
         view.split_scroll.set(SplitPaneScroll::default());
+        view.cancel_diff_change_scroll();
         view.sync_find();
         let whole_file = view.content_mode == DiffContentMode::File;
         self.note_diff_defaults_hint();
@@ -13935,6 +14269,7 @@ impl State {
         };
         view.ignore_whitespace = !view.ignore_whitespace;
         view.selected_line_range = None;
+        view.reset_diff_change_nav();
         view.sync_find();
         self.note_diff_defaults_hint();
     }
@@ -13949,6 +14284,7 @@ impl State {
         view.wrap = Some(wrap);
         view.selected_line_range = None;
         view.split_scroll.set(SplitPaneScroll::default());
+        view.cancel_diff_change_scroll();
         view.sync_find();
         self.note_diff_defaults_hint();
     }
@@ -14070,6 +14406,7 @@ impl State {
         }
         view.content_mode = mode;
         view.selected_line_range = None;
+        view.reset_diff_change_nav();
         if mode == DiffContentMode::File {
             let default_side = view
                 .selected_change()
@@ -14116,6 +14453,7 @@ impl State {
         }
         view.file_side = side;
         view.selected_line_range = None;
+        view.reset_diff_change_nav();
         view.sync_find();
         if view.content_mode == DiffContentMode::File && !view.whole_file_split() {
             view.arm_first_diff_scroll();
@@ -14144,6 +14482,7 @@ impl State {
         if let Some(view) = self.diff_view.as_mut() {
             view.selected_line_range = None;
             view.cancel_first_diff_scroll();
+            view.reset_diff_change_nav();
         }
         if is_image {
             self.reload_diff_image();
@@ -15660,6 +15999,98 @@ impl State {
             return false;
         };
         tx.scroll_center_in(scope, key);
+        true
+    }
+
+    /// Apply a pending in-file change scroll once the selected file's diff and visible
+    /// whole-file content exist. Crossing a file boundary waits for the bounded diff/content
+    /// reads; an empty/binary/unchanged file is skipped deterministically to the next reviewable
+    /// neighbor, and reaching either end of the filtered list drops the request.
+    fn apply_pending_diff_change_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(view) = self.diff_view.as_ref() else {
+            return false;
+        };
+        let Some(pending) = view.pending_change_scroll.clone() else {
+            return false;
+        };
+        if view.selected.as_deref() != Some(pending.path.as_str())
+            || view.content_mode != pending.mode
+        {
+            if let Some(view) = self.diff_view.as_mut() {
+                view.pending_change_scroll = None;
+            }
+            return true;
+        }
+        let Some(change) = view.selected_change().cloned() else {
+            if let Some(view) = self.diff_view.as_mut() {
+                view.reset_diff_change_nav();
+            }
+            return true;
+        };
+        if change.is_folder || crate::diff::is_image_path(&change.path) {
+            return match pending.target {
+                DiffChangeTarget::First => self.skip_empty_change_file(1),
+                DiffChangeTarget::Last => self.skip_empty_change_file(-1),
+                DiffChangeTarget::Index(_) => {
+                    if let Some(view) = self.diff_view.as_mut() {
+                        view.reset_diff_change_nav();
+                    }
+                    true
+                }
+            };
+        }
+        let Some(diff) = view.file.clone() else {
+            if view.file_loading {
+                return false;
+            }
+            if let Some(view) = self.diff_view.as_mut() {
+                view.reset_diff_change_nav();
+            }
+            return true;
+        };
+        let navigation = view.change_navigation(&diff, &change);
+        let items = match navigation {
+            DiffChangeNavigation::Wait => return false,
+            DiffChangeNavigation::Ready(items) => items,
+        };
+        let chosen = match pending.target {
+            DiffChangeTarget::First => items.first(),
+            DiffChangeTarget::Last => items.last(),
+            DiffChangeTarget::Index(index) => items.iter().find(|item| item.block_index == index),
+        };
+        let Some(item) = chosen else {
+            return match pending.target {
+                DiffChangeTarget::Index(_) => {
+                    if let Some(view) = self.diff_view.as_mut() {
+                        view.reset_diff_change_nav();
+                    }
+                    true
+                }
+                DiffChangeTarget::First => self.skip_empty_change_file(1),
+                DiffChangeTarget::Last => self.skip_empty_change_file(-1),
+            };
+        };
+        let block_index = item.block_index;
+        let keys = item.keys.clone();
+        if let Some(view) = self.diff_view.as_mut() {
+            view.pending_change_scroll = None;
+            view.change_cursor = Some(block_index);
+        }
+        for key in keys {
+            tx.scroll_key_to(key, DIFF_CHANGE_SCROLL_MARGIN);
+        }
+        true
+    }
+
+    /// Continue past a changed file with no navigable text changes (binary, oversized, unchanged
+    /// or beyond the whole-file preview) in the same direction, or consume the request at the end.
+    fn skip_empty_change_file(&mut self, direction: isize) -> bool {
+        if self.select_adjacent_change_file(direction) {
+            return true;
+        }
+        if let Some(view) = self.diff_view.as_mut() {
+            view.reset_diff_change_nav();
+        }
         true
     }
 
@@ -26188,6 +26619,7 @@ impl State {
         {
             changed |= self.sync_diff_image_viewer();
         }
+        changed |= self.apply_pending_diff_change_scroll(tx);
         changed |= self.apply_pending_diff_first_scroll(tx);
         changed |= self.apply_pending_diff_find_scroll(tx);
 
@@ -32204,6 +32636,33 @@ mod tests {
         assert!(state.diff_view.is_some());
     }
 
+    fn change_nav_diff(path: &str, lines: Vec<crate::diff::DiffLine>) -> FileDiff {
+        FileDiff {
+            path: path.trim_start_matches('/').into(),
+            change_type: "edit".into(),
+            lines,
+            additions: 1,
+            deletions: 1,
+            old_line_count: 20,
+            new_line_count: 20,
+            ..FileDiff::default()
+        }
+    }
+
+    fn change_nav_line(
+        kind: crate::diff::DiffLineKind,
+        old: Option<u32>,
+        new: Option<u32>,
+    ) -> crate::diff::DiffLine {
+        crate::diff::DiffLine {
+            kind,
+            old_no: old,
+            new_no: new,
+            text: format!("{kind:?} {old:?}/{new:?}"),
+            ..crate::diff::DiffLine::default()
+        }
+    }
+
     #[test]
     fn adjacent_file_navigation_respects_the_visible_filtered_list() {
         let mut state = State::init();
@@ -32237,6 +32696,196 @@ mod tests {
             Some("/src/Bar.cs"),
             "navigation follows the filtered list"
         );
+    }
+
+    #[test]
+    fn diff_change_navigation_steps_within_files_and_skips_empty_neighbors() {
+        use crate::diff::DiffLineKind;
+        let mut state = State::init();
+        let pr = diff_pr();
+        state.backend = None;
+        let a = change_nav_diff(
+            "/a.cs",
+            vec![
+                change_nav_line(DiffLineKind::Hunk, None, None),
+                change_nav_line(DiffLineKind::Context, Some(1), Some(1)),
+                change_nav_line(DiffLineKind::Removed, Some(2), None),
+                change_nav_line(DiffLineKind::Added, None, Some(2)),
+                change_nav_line(DiffLineKind::Context, Some(3), Some(3)),
+                change_nav_line(DiffLineKind::Added, None, Some(4)),
+                change_nav_line(DiffLineKind::Context, Some(4), Some(5)),
+            ],
+        );
+        let empty = change_nav_diff(
+            "/empty.cs",
+            vec![
+                change_nav_line(DiffLineKind::Hunk, None, None),
+                change_nav_line(DiffLineKind::Context, Some(1), Some(1)),
+            ],
+        );
+        let c = change_nav_diff(
+            "/c.cs",
+            vec![
+                change_nav_line(DiffLineKind::Hunk, None, None),
+                change_nav_line(DiffLineKind::Added, None, Some(1)),
+                change_nav_line(DiffLineKind::Context, Some(1), Some(2)),
+            ],
+        );
+        let mut view = diff_view(&pr);
+        view.files = vec![
+            PrChange {
+                path: "/a.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/empty.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/binary.bin".into(),
+                change_type: "edit".into(),
+                is_binary: Some(true),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/c.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+        ];
+        view.selected = Some("/a.cs".into());
+        view.file = Some(Arc::new(a.clone()));
+        view.file_cache.insert("/a.cs".into(), Arc::new(a));
+        view.file_cache.insert("/empty.cs".into(), Arc::new(empty));
+        view.file_cache.insert("/c.cs".into(), Arc::new(c));
+        state.diff_view = Some(view);
+
+        let view = state.diff_view.as_ref().unwrap();
+        assert!(
+            !view.diff_change_step_enabled(-1),
+            "before the first change there is no previous target"
+        );
+        assert!(view.diff_change_step_enabled(1));
+
+        let mut tx = Tx::default();
+        assert!(state.step_diff_change(1));
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().change_cursor,
+            Some(0),
+            "the first step lands on the first change block"
+        );
+        state.poll(0.1, &mut tx);
+        assert!(
+            state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .pending_change_scroll
+                .is_none()
+        );
+        assert!(state.step_diff_change(1));
+        assert_eq!(state.diff_view.as_ref().unwrap().change_cursor, Some(1));
+        state.poll(0.1, &mut tx);
+
+        // The next step crosses into the adjacent empty file and skips it to the next readable
+        // changed file, skipping a known binary file without reading it.
+        assert!(state.step_diff_change(1));
+        assert_eq!(
+            state.diff_view.as_ref().unwrap().selected.as_deref(),
+            Some("/empty.cs")
+        );
+        for _ in 0..4 {
+            state.poll(0.1, &mut tx);
+        }
+        let view = state.diff_view.as_ref().unwrap();
+        assert_eq!(view.selected.as_deref(), Some("/c.cs"));
+        assert_eq!(view.change_cursor, Some(0));
+        assert!(view.pending_change_scroll.is_none());
+        assert!(!view.diff_change_step_enabled(1), "the last file clamps");
+
+        // Previous from the first change returns through the empty file to A's last change.
+        assert!(state.step_diff_change(-1));
+        for _ in 0..4 {
+            state.poll(0.1, &mut tx);
+        }
+        let view = state.diff_view.as_ref().unwrap();
+        assert_eq!(view.selected.as_deref(), Some("/a.cs"));
+        assert_eq!(view.change_cursor, Some(1), "prev lands on the last change");
+        assert!(view.diff_change_step_enabled(-1));
+        assert!(state.step_diff_change(-1));
+        assert_eq!(state.diff_view.as_ref().unwrap().change_cursor, Some(0));
+        assert!(
+            !state
+                .diff_view
+                .as_ref()
+                .unwrap()
+                .diff_change_step_enabled(-1),
+            "the first file clamps before its first change"
+        );
+        assert!(
+            !state.step_diff_change(-1),
+            "a disabled boundary never moves the selection"
+        );
+    }
+
+    #[test]
+    fn diff_change_navigation_clears_stale_state_and_skips_unloaded_empties() {
+        use crate::diff::DiffLineKind;
+        let mut state = State::init();
+        let pr = diff_pr();
+        state.backend = None;
+        let mut view = diff_view(&pr);
+        view.file = Some(Arc::new(change_nav_diff(
+            "/src/Foo.cs",
+            vec![
+                change_nav_line(DiffLineKind::Hunk, None, None),
+                change_nav_line(DiffLineKind::Added, None, Some(1)),
+            ],
+        )));
+        view.files = vec![
+            PrChange {
+                path: "/src/Foo.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Bar.cs".into(),
+                change_type: "edit".into(),
+                ..PrChange::default()
+            },
+        ];
+        view.change_cursor = Some(0);
+        view.pending_change_scroll = Some(DiffChangeScroll {
+            path: "/src/Foo.cs".into(),
+            mode: DiffContentMode::Diff,
+            target: DiffChangeTarget::Index(0),
+        });
+        state.diff_view = Some(view);
+
+        state.toggle_ignore_whitespace();
+        let view = state.diff_view.as_ref().unwrap();
+        assert!(view.change_cursor.is_none() && view.pending_change_scroll.is_none());
+
+        state.diff_view.as_mut().unwrap().change_cursor = Some(0);
+        state.diff_view.as_mut().unwrap().pending_change_scroll = Some(DiffChangeScroll {
+            path: "/src/Foo.cs".into(),
+            mode: DiffContentMode::Diff,
+            target: DiffChangeTarget::Index(0),
+        });
+        state.toggle_diff_wrap();
+        let view = state.diff_view.as_ref().unwrap();
+        assert!(
+            view.pending_change_scroll.is_none(),
+            "wrap clears the pending scroll key"
+        );
+        assert_eq!(view.change_cursor, Some(0), "wrap keeps the change cursor");
+
+        state.set_diff_default_content_mode(DiffContentMode::File);
+        state.set_diff_content_mode(DiffContentMode::File);
+        let view = state.diff_view.as_ref().unwrap();
+        assert!(view.pending_change_scroll.is_none() && view.change_cursor.is_none());
     }
 
     #[test]

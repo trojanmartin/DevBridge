@@ -16786,9 +16786,100 @@ mod tests {
     }
 
     #[test]
-    fn diff_file_header_previous_next_follow_the_filtered_list() {
+    fn diff_file_header_chevrons_navigate_changes_and_roll_to_neighbor_file() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::diff_viewer, size);
+            let program = "/src/Catalog.Api/Program.cs";
+            let gastro = "/src/Catalog.Modules/Gastro/GastroModule.cs";
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some(program),
+                "{size:?}"
+            );
+            assert!(disabled(&runtime, "diff-file-prev"), "{size:?}");
+            assert!(!disabled(&runtime, "diff-file-next"), "{size:?}");
+
+            click(&mut runtime, "diff-file-next");
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some(program),
+                "{size:?} the first press moves to the first change in the file"
+            );
+            poll_diff_change(&mut runtime);
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                Some(0),
+                "{size:?}"
+            );
+            assert!(!disabled(&runtime, "diff-file-prev"), "{size:?}");
+            assert!(!disabled(&runtime, "diff-file-next"), "{size:?}");
+
+            click(&mut runtime, "diff-file-next");
+            poll_diff_change(&mut runtime);
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some(program),
+                "{size:?} the second press moves to the second change in the same file"
+            );
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                Some(1),
+                "{size:?}"
+            );
+
+            click(&mut runtime, "diff-file-next");
+            poll_diff_change(&mut runtime);
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(gastro),
+                "{size:?} a further press at the last change rolls to the next file"
+            );
+            assert_eq!(
+                view.change_cursor,
+                Some(0),
+                "{size:?} the next file lands on its first change"
+            );
+
+            click(&mut runtime, "diff-file-prev");
+            poll_diff_change(&mut runtime);
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(program),
+                "{size:?} previous at the first change rolls back to the previous file"
+            );
+            assert_eq!(
+                view.change_cursor,
+                Some(1),
+                "{size:?} the previous file lands on its last change"
+            );
+
+            // Alt+Up/Down keeps changing files directly; the new change shortcut is
+            // Alt+Shift+Up/Down on the same layout.
+            press(&mut runtime, alt_arrow(rune::Key::Down));
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some(gastro),
+                "{size:?} Alt+Down still follows the file list"
+            );
+
             runtime.update(|s, _| {
                 if let Some(view) = &mut s.diff_view {
                     view.filter = rune::TextEdit::new("ocelot");
@@ -16809,34 +16900,6 @@ mod tests {
             let second = paths[1].clone();
             runtime.update(|s, _| s.select_diff_file(first.clone()));
             runtime.frame(1.0 / 60.0);
-            assert!(runtime.find("diff-file-prev").is_some(), "{size:?}");
-            assert!(runtime.find("diff-file-next").is_some(), "{size:?}");
-            assert!(disabled(&runtime, "diff-file-prev"), "{size:?}");
-            assert!(!disabled(&runtime, "diff-file-next"), "{size:?}");
-
-            click(&mut runtime, "diff-file-next");
-            assert_eq!(
-                runtime
-                    .state
-                    .diff_view
-                    .as_ref()
-                    .and_then(|view| view.selected.clone()),
-                Some(second.clone()),
-                "{size:?}"
-            );
-            assert!(!disabled(&runtime, "diff-file-prev"), "{size:?}");
-            assert!(disabled(&runtime, "diff-file-next"), "{size:?}");
-
-            click(&mut runtime, "diff-file-prev");
-            assert_eq!(
-                runtime
-                    .state
-                    .diff_view
-                    .as_ref()
-                    .and_then(|view| view.selected.clone()),
-                Some(first),
-                "{size:?}"
-            );
             press(&mut runtime, alt_arrow(rune::Key::Down));
             assert_eq!(
                 runtime
@@ -16847,8 +16910,370 @@ mod tests {
                 Some(second),
                 "{size:?} Alt+Down still follows the filtered list"
             );
-            assert!(runtime.state.shared.drain().is_empty());
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
+    }
+
+    #[test]
+    fn diff_change_shortcuts_navigate_within_and_across_files() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            let program = "/src/Catalog.Api/Program.cs";
+            let gastro = "/src/Catalog.Modules/Gastro/GastroModule.cs";
+            press(&mut runtime, alt_shift_arrow(rune::Key::Down));
+            assert_eq!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .and_then(|view| view.selected.as_deref()),
+                Some(program),
+                "{size:?}"
+            );
+            poll_diff_change(&mut runtime);
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                Some(0),
+                "{size:?}"
+            );
+            press(&mut runtime, alt_shift_arrow(rune::Key::Down));
+            poll_diff_change(&mut runtime);
+            assert_eq!(
+                runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                Some(1),
+                "{size:?}"
+            );
+            press(&mut runtime, alt_shift_arrow(rune::Key::Down));
+            poll_diff_change(&mut runtime);
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert_eq!(view.selected.as_deref(), Some(gastro), "{size:?}");
+            assert_eq!(view.change_cursor, Some(0), "{size:?}");
+            press(&mut runtime, alt_shift_arrow(rune::Key::Up));
+            poll_diff_change(&mut runtime);
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert_eq!(view.selected.as_deref(), Some(program), "{size:?}");
+            assert_eq!(view.change_cursor, Some(1), "{size:?}");
+            assert!(
+                ui::SHORTCUTS
+                    .iter()
+                    .any(|(chord, label)| *chord == "alt+shift+down"
+                        && label.contains("Next diff change")),
+                "the shortcut sheet advertises the next change chord"
+            );
+            assert!(
+                ui::SHORTCUTS.iter().any(|(chord, label)| {
+                    *chord == "alt+shift+up" && label.contains("Previous diff change")
+                }),
+                "the shortcut sheet advertises the previous change chord"
+            );
+            assert!(
+                element_info(&runtime, "diff-file-next")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("Next diff")),
+                "{size:?}"
+            );
+            assert!(
+                element_info(&runtime, "diff-file-prev")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("Previous diff")),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn diff_chevrons_scroll_within_diff_mode_layouts() {
+        let path = "src/Catalog.Api/Program.cs";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (layout, wrap) in [
+                (state::DiffLayout::Unified, true),
+                (state::DiffLayout::SideBySide, true),
+                (state::DiffLayout::SideBySide, false),
+            ] {
+                let mut runtime = render_sized(fixtures::diff_viewer, size);
+                install_long_change_view(&mut runtime, layout, wrap, state::DiffContentMode::Diff);
+                let viewport = format!("diff-scroll-{path}");
+                let left_viewport = format!("diff-pane-scroll-{path}-old");
+                let right_viewport = format!("diff-pane-scroll-{path}-new");
+                let context = format!("{size:?} {layout:?} wrap {wrap}");
+
+                click(&mut runtime, "diff-file-next");
+                poll_diff_change(&mut runtime);
+                assert_eq!(
+                    runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                    Some(0),
+                    "{context}"
+                );
+                if layout == state::DiffLayout::Unified || wrap {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-code-right-40",
+                        &viewport,
+                        &format!("{context} first change"),
+                    );
+                } else {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-code-left-40",
+                        &left_viewport,
+                        &format!("{context} first change left"),
+                    );
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-code-right-40",
+                        &right_viewport,
+                        &format!("{context} first change right"),
+                    );
+                }
+
+                click(&mut runtime, "diff-file-next");
+                poll_diff_change(&mut runtime);
+                assert_eq!(
+                    runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                    Some(1),
+                    "{context}"
+                );
+                if layout == state::DiffLayout::Unified || wrap {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-code-right-120",
+                        &viewport,
+                        &format!("{context} second change"),
+                    );
+                } else {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-code-left-120",
+                        &left_viewport,
+                        &format!("{context} second change left"),
+                    );
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-code-right-120",
+                        &right_viewport,
+                        &format!("{context} second change right"),
+                    );
+                }
+
+                click(&mut runtime, "diff-file-prev");
+                poll_diff_change(&mut runtime);
+                assert_eq!(
+                    runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                    Some(0),
+                    "{context}"
+                );
+                assert_whole_file_line_near_top(
+                    &runtime,
+                    "diff-code-right-40",
+                    if layout == state::DiffLayout::Unified || wrap {
+                        &viewport
+                    } else {
+                        &right_viewport
+                    },
+                    &format!("{context} previous change"),
+                );
+                assert!(runtime.state.shared.drain().is_empty(), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn diff_chevrons_scroll_within_whole_file_layouts() {
+        let path = "src/Catalog.Api/Program.cs";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (layout, wrap) in [
+                (state::DiffLayout::Unified, true),
+                (state::DiffLayout::Unified, false),
+                (state::DiffLayout::SideBySide, true),
+                (state::DiffLayout::SideBySide, false),
+            ] {
+                let mut runtime = render_sized(fixtures::diff_viewer, size);
+                install_long_change_view(&mut runtime, layout, wrap, state::DiffContentMode::File);
+                let unified_viewport = format!("diff-whole-file-scroll-{path}");
+                let base_viewport = format!("diff-whole-file-pane-scroll-{path}-base");
+                let source_viewport = format!("diff-whole-file-pane-scroll-{path}-source");
+                let split = layout == state::DiffLayout::SideBySide;
+                let context = format!("{size:?} {layout:?} wrap {wrap}");
+
+                click(&mut runtime, "diff-file-next");
+                poll_diff_change(&mut runtime);
+                assert_eq!(
+                    runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                    Some(0),
+                    "{context}"
+                );
+                if !split {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-40",
+                        &unified_viewport,
+                        &format!("{context} first change"),
+                    );
+                } else if wrap {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-40",
+                        &unified_viewport,
+                        &format!("{context} first change source"),
+                    );
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-left-40",
+                        &unified_viewport,
+                        &format!("{context} first change base"),
+                    );
+                } else {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-40",
+                        &source_viewport,
+                        &format!("{context} first change source"),
+                    );
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-left-40",
+                        &base_viewport,
+                        &format!("{context} first change base"),
+                    );
+                }
+
+                click(&mut runtime, "diff-file-next");
+                poll_diff_change(&mut runtime);
+                assert_eq!(
+                    runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                    Some(1),
+                    "{context}"
+                );
+                if !split {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-120",
+                        &unified_viewport,
+                        &format!("{context} second change"),
+                    );
+                } else if wrap {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-120",
+                        &unified_viewport,
+                        &format!("{context} second change source"),
+                    );
+                } else {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-120",
+                        &source_viewport,
+                        &format!("{context} second change source"),
+                    );
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-left-120",
+                        &base_viewport,
+                        &format!("{context} second change base"),
+                    );
+                }
+
+                click(&mut runtime, "diff-file-prev");
+                poll_diff_change(&mut runtime);
+                assert_eq!(
+                    runtime.state.diff_view.as_ref().unwrap().change_cursor,
+                    Some(0),
+                    "{context}"
+                );
+                if !split || wrap {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-40",
+                        &unified_viewport,
+                        &format!("{context} previous change"),
+                    );
+                } else {
+                    assert_whole_file_line_near_top(
+                        &runtime,
+                        "diff-whole-file-code-right-40",
+                        &source_viewport,
+                        &format!("{context} previous change"),
+                    );
+                }
+                assert!(runtime.state.shared.drain().is_empty(), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn diff_viewed_shortcut_works_from_tree_focus_and_respects_fields_and_menus() {
+        let program = "/src/Catalog.Api/Program.cs";
+        let gastro = "/src/Catalog.Modules/Gastro/GastroModule.cs";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer_files, size);
+            let checkbox = format!("diff-viewed-{program}");
+            assert!(
+                element_info(&runtime, &checkbox)
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("(V)")),
+                "{size:?} the viewed control names its shortcut"
+            );
+            runtime.update(|_, tx| tx.focus(&checkbox, false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Text("v".into())));
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert!(view.is_viewed(program), "{size:?} V works from tree focus");
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(gastro),
+                "{size:?} marking viewed still auto-advances to the next unreviewed file"
+            );
+
+            // A modal toolbar menu blocks the shortcut.
+            open_diff_view_menu(&mut runtime);
+            assert!(runtime.state.modal_overlay_open(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Text("v".into())));
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert!(!view.is_viewed(gastro), "{size:?}");
+            assert_eq!(view.selected.as_deref(), Some(gastro), "{size:?}");
+            assert!(view.view_menu_open, "{size:?} the menu stays open");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(!runtime.state.modal_overlay_open(), "{size:?}");
+
+            // Typing V in the file search field stays in the field.
+            runtime.update(|s, _| {
+                if let Some(view) = &mut s.diff_view {
+                    view.files_open = true;
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            runtime.update(|_, tx| tx.focus("diff-file-search", false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Text("v".into())));
+            let view = runtime.state.diff_view.as_ref().expect("diff open");
+            assert_eq!(
+                view.filter.text, "v",
+                "{size:?} the filter field receives the typed V"
+            );
+            assert!(!view.is_viewed(gastro), "{size:?}");
+            assert_eq!(view.selected.as_deref(), Some(gastro), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+
+            // The repository-scoped PR detail uses the same shortcut with no focus.
+            let mut repo = render_sized(fixtures::repository_diff, size);
+            press(&mut repo, plain_key(rune::Key::Text("v".into())));
+            let view = repo.state.diff_view.as_ref().expect("repository diff open");
+            assert!(
+                view.is_viewed(program),
+                "{size:?} V marks the open file viewed in repository PR detail"
+            );
+            assert!(repo.state.shared.drain().is_empty(), "{size:?}");
+        }
+        assert!(
+            ui::SHORTCUTS.iter().any(|(chord, label)| {
+                *chord == "v" && label.contains("mark the selected changed file viewed")
+            }),
+            "the shortcut sheet advertises V for marking the open file viewed"
+        );
     }
 
     #[test]
@@ -20752,6 +21177,117 @@ mod tests {
     fn poll_whole_file_scroll(runtime: &mut Runtime<State>) {
         runtime.update(|s, tx| {
             s.poll(0.1, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn poll_diff_change(runtime: &mut Runtime<State>) {
+        runtime.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn alt_shift_arrow(key: rune::Key) -> rune::KeyEvent {
+        rune::KeyEvent {
+            key,
+            mods: rune::Mods {
+                alt: true,
+                shift: true,
+                ..rune::Mods::default()
+            },
+        }
+    }
+
+    fn long_change_diff(path: &str) -> crate::diff::FileDiff {
+        let mut lines = vec![crate::diff::DiffLine {
+            kind: crate::diff::DiffLineKind::Hunk,
+            text: "@@ -1,180 +1,180 @@".into(),
+            ..crate::diff::DiffLine::default()
+        }];
+        for number in 1..=180u32 {
+            if number == 40 || number == 120 {
+                lines.push(crate::diff::DiffLine {
+                    kind: crate::diff::DiffLineKind::Removed,
+                    old_no: Some(number),
+                    text: format!("old line {number}"),
+                    ..crate::diff::DiffLine::default()
+                });
+                lines.push(crate::diff::DiffLine {
+                    kind: crate::diff::DiffLineKind::Added,
+                    new_no: Some(number),
+                    text: format!("new line {number}"),
+                    ..crate::diff::DiffLine::default()
+                });
+            } else {
+                lines.push(crate::diff::DiffLine {
+                    kind: crate::diff::DiffLineKind::Context,
+                    old_no: Some(number),
+                    new_no: Some(number),
+                    text: format!("line {number}"),
+                    ..crate::diff::DiffLine::default()
+                });
+            }
+        }
+        crate::diff::FileDiff {
+            path: path.trim_start_matches('/').into(),
+            change_type: "edit".into(),
+            additions: 2,
+            deletions: 2,
+            old_line_count: 180,
+            new_line_count: 180,
+            lines,
+            ..crate::diff::FileDiff::default()
+        }
+    }
+
+    fn long_change_text() -> String {
+        (1..=180)
+            .map(|number| format!("line {number}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn install_long_change_view(
+        runtime: &mut Runtime<State>,
+        layout: state::DiffLayout,
+        wrap: bool,
+        content_mode: state::DiffContentMode,
+    ) {
+        runtime.state.backend = None;
+        runtime.update(|s, _| {
+            let Some(view) = s.diff_view.as_mut() else {
+                return;
+            };
+            let path = "/src/Catalog.Api/Program.cs";
+            let diff = Arc::new(long_change_diff(path));
+            view.file = Some(diff.clone());
+            view.file_cache.insert(path.into(), diff);
+            view.diff_layout = layout;
+            view.wrap = Some(wrap);
+            view.content_mode = content_mode;
+            view.file_side = crate::diff::FileSide::Source;
+            view.file_contents.clear();
+            view.file_contents.insert(
+                crate::diff::FileSide::Base,
+                Arc::new(crate::diff::FileContent::text(long_change_text())),
+            );
+            view.file_contents.insert(
+                crate::diff::FileSide::Source,
+                Arc::new(crate::diff::FileContent::text(long_change_text())),
+            );
+            view.file_content_loading = None;
+            view.file_content_queued = None;
+            view.file_content_error = None;
+            view.threads = crate::comments::ThreadIndex::default();
+            view.first_diff_scroll = None;
+            view.pending_find_scroll = false;
+            view.change_cursor = None;
+            view.pending_change_scroll = None;
+            view.selected_line = None;
+            view.selected_line_range = None;
+            view.comments_hidden = true;
+            view.files_open = false;
         });
         runtime.frame(1.0 / 60.0);
     }
