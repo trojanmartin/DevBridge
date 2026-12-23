@@ -13762,7 +13762,14 @@ mod tests {
             );
             let view = runtime.state.diff_view.as_ref().expect("diff view");
             assert_eq!(view.wrap, Some(false));
-            assert!(runtime.state.diff_defaults.wrap, "the default stays on");
+            assert!(
+                !runtime.state.diff_defaults.wrap,
+                "the toolbar change is remembered"
+            );
+            assert_eq!(
+                runtime.state.db.pref("diff_wrap").unwrap().as_deref(),
+                Some("0")
+            );
 
             let code_before = keyed_rect(&runtime, "diff-code-right-1");
             let gutter_before = keyed_rect(&runtime, "diff-line-right-1");
@@ -24562,6 +24569,11 @@ mod tests {
                 "settings-diff-ignore-whitespace",
                 "settings-diff-auto-advance",
                 "settings-diff-wrap",
+                "settings-diff-hide-viewed",
+                "settings-diff-comments-hidden",
+                "settings-diff-thread-filter-all",
+                "settings-diff-thread-filter-unresolved",
+                "settings-diff-thread-filter-mine",
             ] {
                 assert!(
                     runtime.find(key).is_some(),
@@ -24571,12 +24583,26 @@ mod tests {
         }
 
         let mut runtime = render_sized(fixtures::settings, (1360.0, 860.0));
-        runtime.pointer_move(600.0, 480.0);
-        runtime.wheel(600.0, 480.0, -800.0);
-        for _ in 0..30 {
-            runtime.frame(1.0 / 60.0);
-        }
-        click(&mut runtime, "settings-diff-content-file");
+        let click_control = |runtime: &mut Runtime<State>, key: &str| {
+            for _ in 0..12 {
+                let rect = keyed_rect(runtime, key);
+                let center = rect[1] + rect[3] / 2.0;
+                let delta = if center < 180.0 {
+                    220.0
+                } else if center > 680.0 {
+                    -220.0
+                } else {
+                    break;
+                };
+                runtime.pointer_move(600.0, 480.0);
+                runtime.wheel(600.0, 480.0, delta);
+                for _ in 0..10 {
+                    runtime.frame(1.0 / 60.0);
+                }
+            }
+            click(runtime, key);
+        };
+        click_control(&mut runtime, "settings-diff-content-file");
         assert_eq!(
             runtime.state.diff_defaults.content_mode,
             state::DiffContentMode::File
@@ -24591,7 +24617,7 @@ mod tests {
             Some("file")
         );
 
-        click(&mut runtime, "settings-diff-layout-split");
+        click_control(&mut runtime, "settings-diff-layout-split");
         assert_eq!(
             runtime.state.diff_defaults.layout,
             state::DiffLayout::SideBySide
@@ -24601,7 +24627,7 @@ mod tests {
             Some("split")
         );
 
-        click(&mut runtime, "settings-diff-ignore-whitespace");
+        click_control(&mut runtime, "settings-diff-ignore-whitespace");
         assert!(runtime.state.diff_defaults.ignore_whitespace);
         assert_eq!(
             runtime
@@ -24614,7 +24640,7 @@ mod tests {
         );
 
         assert!(runtime.state.diff_defaults.auto_advance);
-        click(&mut runtime, "settings-diff-auto-advance");
+        click_control(&mut runtime, "settings-diff-auto-advance");
         assert!(!runtime.state.diff_defaults.auto_advance);
         assert_eq!(
             runtime
@@ -24626,22 +24652,103 @@ mod tests {
             Some("0")
         );
 
-        click(&mut runtime, "settings-diff-wrap");
+        click_control(&mut runtime, "settings-diff-wrap");
         assert!(!runtime.state.diff_defaults.wrap);
         assert_eq!(
             runtime.state.db.pref("diff_wrap").unwrap().as_deref(),
             Some("0")
         );
+
+        click_control(&mut runtime, "settings-diff-hide-viewed");
+        assert!(runtime.state.diff_defaults.hide_viewed);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_hide_viewed")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        click_control(&mut runtime, "settings-diff-comments-hidden");
+        assert!(runtime.state.diff_defaults.comments_hidden);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_comments_hidden")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        click_control(&mut runtime, "settings-diff-thread-filter-mine");
+        assert_eq!(
+            runtime.state.diff_defaults.thread_filter,
+            crate::comments::PrThreadFilter::Mine
+        );
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_thread_filter")
+                .unwrap()
+                .as_deref(),
+            Some("mine")
+        );
         assert!(
             runtime.state.toast.is_none(),
-            "Settings never shows the per-view hint"
+            "Settings never shows the diff preference hint"
         );
     }
 
     #[test]
-    fn diff_toolbar_first_change_shows_the_settings_hint_once() {
+    fn rendering_diff_fixtures_never_writes_presentation_preferences() {
+        for scene in [
+            fixtures::diff_viewer,
+            fixtures::diff_viewer_split,
+            fixtures::diff_viewer_file,
+            fixtures::diff_viewer_files,
+            fixtures::diff_viewer_hide_viewed,
+            fixtures::diff_viewer_comments,
+            fixtures::diff_viewer_all_viewed,
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized(scene, size);
+                runtime.frame(1.0 / 60.0);
+                for pref in [
+                    "diff_content_mode",
+                    "diff_layout",
+                    "diff_ignore_whitespace",
+                    "diff_auto_advance",
+                    "diff_wrap",
+                    "diff_hide_viewed",
+                    "diff_comments_hidden",
+                    "diff_thread_filter",
+                    "diff_defaults_hint_seen",
+                ] {
+                    assert_eq!(
+                        runtime.state.db.pref(pref).unwrap(),
+                        None,
+                        "rendering a diff fixture must not write {pref} at {size:?}"
+                    );
+                }
+                assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn diff_toolbar_changes_are_remembered_and_show_the_hint_once() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
-        let before = runtime.state.diff_defaults;
+        let pr = runtime
+            .state
+            .diff_view
+            .as_ref()
+            .expect("diff view")
+            .pr
+            .clone();
         click(&mut runtime, "diff-content-file");
         assert_eq!(
             runtime
@@ -24653,13 +24760,23 @@ mod tests {
             state::DiffContentMode::File
         );
         assert_eq!(
-            runtime.state.diff_defaults, before,
-            "the diff toolbar never writes the saved defaults"
+            runtime.state.diff_defaults.content_mode,
+            state::DiffContentMode::File,
+            "the diff toolbar updates the remembered defaults"
+        );
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_content_mode")
+                .unwrap()
+                .as_deref(),
+            Some("file")
         );
         assert!(runtime.find("toast").is_some());
         assert!(has_text(
             &runtime,
-            "Diff view changed for this view only. Set the default in Settings → General."
+            "Diff view preference remembered for all PRs. Change defaults in Settings → General."
         ));
         assert_eq!(
             runtime
@@ -24679,9 +24796,114 @@ mod tests {
             "the hint is shown only once per install"
         );
         assert_eq!(
-            runtime.state.diff_defaults, before,
-            "later toolbar changes still leave the defaults alone"
+            runtime.state.diff_defaults.layout,
+            state::DiffLayout::SideBySide
         );
+        assert_eq!(
+            runtime.state.db.pref("diff_layout").unwrap().as_deref(),
+            Some("split")
+        );
+
+        choose_diff_view(&mut runtime, "diff-wrap-toggle");
+        assert!(!runtime.state.diff_defaults.wrap);
+        assert_eq!(
+            runtime.state.db.pref("diff_wrap").unwrap().as_deref(),
+            Some("0")
+        );
+
+        choose_diff_view(&mut runtime, "diff-ignore-whitespace");
+        assert!(runtime.state.diff_defaults.ignore_whitespace);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_ignore_whitespace")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        choose_diff_review(&mut runtime, "diff-auto-advance");
+        assert!(!runtime.state.diff_defaults.auto_advance);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_auto_advance")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+
+        choose_diff_review(&mut runtime, "diff-hide-viewed");
+        assert!(runtime.state.diff_defaults.hide_viewed);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_hide_viewed")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        click(&mut runtime, "diff-comments-toggle");
+        assert!(runtime.state.diff_defaults.comments_hidden);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_comments_hidden")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        open_diff_comments_menu(&mut runtime);
+        click(&mut runtime, "diff-thread-filter-mine");
+        assert_eq!(
+            runtime.state.diff_defaults.thread_filter,
+            crate::comments::PrThreadFilter::Mine
+        );
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_thread_filter")
+                .unwrap()
+                .as_deref(),
+            Some("mine")
+        );
+        // Choosing a filter reveals comments, so hide them again to verify visibility persists.
+        assert!(!runtime.state.diff_defaults.comments_hidden);
+        click(&mut runtime, "diff-comments-toggle");
+        assert!(runtime.state.diff_defaults.comments_hidden);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("diff_comments_hidden")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        // Reopening the same PR, or opening a different one, starts from the remembered values.
+        runtime.update(|s, _| {
+            s.close_diff_view();
+            s.diff_view = None;
+            s.open_diff_view(&pr);
+        });
+        runtime.frame(1.0 / 60.0);
+        let view = runtime.state.diff_view.as_ref().expect("reopened diff");
+        assert_eq!(view.content_mode, state::DiffContentMode::File);
+        assert_eq!(view.diff_layout, state::DiffLayout::SideBySide);
+        assert!(!view.wraps());
+        assert!(view.ignore_whitespace);
+        assert!(!view.auto_advance);
+        assert!(view.hide_viewed);
+        assert!(view.comments_hidden);
+        assert_eq!(view.thread_filter, crate::comments::PrThreadFilter::Mine);
     }
 
     #[test]
@@ -24863,6 +25085,11 @@ mod tests {
             "diff_content_mode",
             "diff_layout",
             "diff_ignore_whitespace",
+            "diff_auto_advance",
+            "diff_wrap",
+            "diff_hide_viewed",
+            "diff_comments_hidden",
+            "diff_thread_filter",
             "diff_defaults_hint_seen",
         ] {
             assert_eq!(

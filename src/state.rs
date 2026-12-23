@@ -188,13 +188,17 @@ const DIFF_PREFETCH_ATTEMPTS: usize = 6;
 const DIFF_PREFETCH_CACHE_LIMIT: usize = 8;
 /// Prefix for the locally persisted "viewed files" review state. This never leaves the device.
 const VIEWED_PREF_PREFIX: &str = "diff_viewed";
-/// Global presentation defaults for newly opened PR diffs, edited only from Settings. They live
-/// in `prefs` beside the other auto-saved choices; the diff toolbar stays per-view.
+/// Remembered presentation preferences for PR diffs. They live in `prefs` beside the other
+/// auto-saved choices and are updated from Settings → General or directly from the diff viewer
+/// toolbar (which also updates the open view).
 const DIFF_CONTENT_MODE_PREF: &str = "diff_content_mode";
 const DIFF_LAYOUT_PREF: &str = "diff_layout";
 const DIFF_IGNORE_WHITESPACE_PREF: &str = "diff_ignore_whitespace";
 const DIFF_AUTO_ADVANCE_PREF: &str = "diff_auto_advance";
 const DIFF_WRAP_PREF: &str = "diff_wrap";
+const DIFF_HIDE_VIEWED_PREF: &str = "diff_hide_viewed";
+const DIFF_COMMENTS_HIDDEN_PREF: &str = "diff_comments_hidden";
+const DIFF_THREAD_FILTER_PREF: &str = "diff_thread_filter";
 /// Persisted point width of the diff viewer's changed-files column and ratio of its old/new
 /// split. Written only by explicit drag or keyboard resize handlers.
 const DIFF_FILES_WIDTH_PREF: &str = "diff_files_width";
@@ -2769,18 +2773,26 @@ impl DiffLayout {
 }
 
 /// Remembered presentation choices for every newly opened PR diff. They are global, not
-/// per-pull-request overrides: only Settings writes them, and reopening a diff seeds a new
-/// [`DiffView`] from them. The toolbar controls stay local to the open view.
+/// per-pull-request overrides: Settings and the diff viewer's presentation controls update them,
+/// and opening or reopening a diff seeds a new [`DiffView`] from them. Per-PR review state
+/// (viewed marks, drafts, selection, scroll, find text, update scope, source tree state) stays
+/// transient or in its own per-PR store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffDefaults {
     pub content_mode: DiffContentMode,
     pub layout: DiffLayout,
     pub ignore_whitespace: bool,
-    /// Marking the open file viewed selects the next unreviewed file. On by default; the per-view
-    /// toggle follows this value when a diff opens.
+    /// Marking the open file viewed selects the next unreviewed file. On by default; the diff
+    /// viewer toggle updates the remembered default when a diff opens.
     pub auto_advance: bool,
     /// Wrap long code lines. On by default, matching the viewer's long-standing behavior.
     pub wrap: bool,
+    /// Omit viewed files from the changed-file tree. Off by default.
+    pub hide_viewed: bool,
+    /// Hide inline comment cards and their gutter counts. Off by default.
+    pub comments_hidden: bool,
+    /// Inline comment thread filter. Defaults to showing all threads.
+    pub thread_filter: PrThreadFilter,
 }
 
 impl Default for DiffDefaults {
@@ -2791,6 +2803,9 @@ impl Default for DiffDefaults {
             ignore_whitespace: false,
             auto_advance: true,
             wrap: true,
+            hide_viewed: false,
+            comments_hidden: false,
+            thread_filter: PrThreadFilter::All,
         }
     }
 }
@@ -3564,7 +3579,7 @@ pub struct DiffView {
     /// diff threads. Refreshed when the view opens and when its threads arrive; render only reads
     /// it and never fetches.
     pub prose: crate::prose::ProseLinks,
-    /// Active All / Unresolved / Mine inline-thread filter.
+    /// Active All / Unresolved / Mine inline-thread filter, seeded from the remembered default.
     pub thread_filter: PrThreadFilter,
     /// The line the user last selected, highlighted in the diff.
     pub selected_line: Option<DiffLineSelection>,
@@ -3577,16 +3592,16 @@ pub struct DiffView {
     /// Paths marked viewed for this pull request. App-local only; never sent to Azure DevOps.
     pub viewed: HashSet<String>,
     /// Omit viewed files (and folders with no visible descendant) from the changed-file tree.
-    /// Transient per view; the open file's detail stays visible while it is hidden from the tree.
+    /// Seeded from the remembered default; the open file's detail stays visible while hidden.
     pub hide_viewed: bool,
     /// Marking the open file viewed advances to the next unreviewed file. Seeded from the
-    /// remembered default when the view opens and adjustable for this view only.
+    /// remembered default when the view opens and updated from the diff viewer menu.
     pub auto_advance: bool,
     /// Inline line threads are capped per file so a heavily reviewed file does not become an
     /// unbounded wall. "Show all" expands them for this file/selection.
     pub show_all_inline_threads: bool,
-    /// Hide inline comment cards and their gutter counts in the diff workspace. The toggle is
-    /// per open diff view and does not discard threads or drafts.
+    /// Hide inline comment cards and their gutter counts in the diff workspace. Seeded from the
+    /// remembered default; toggling updates the default without discarding threads or drafts.
     pub comments_hidden: bool,
     /// Inline threads collapsed to their header by the user. Unlike `comments_hidden`, this is
     /// per thread and keeps the header visible so the comment remains discoverable.
@@ -5814,6 +5829,14 @@ fn load_diff_defaults(db: &Store) -> DiffDefaults {
         auto_advance: db.pref(DIFF_AUTO_ADVANCE_PREF).ok().flatten().as_deref() != Some("0"),
         // Only an explicit saved "0" turns wrapping off; a missing preference keeps the default.
         wrap: db.pref(DIFF_WRAP_PREF).ok().flatten().as_deref() != Some("0"),
+        hide_viewed: db.pref(DIFF_HIDE_VIEWED_PREF).ok().flatten().as_deref() == Some("1"),
+        comments_hidden: db.pref(DIFF_COMMENTS_HIDDEN_PREF).ok().flatten().as_deref() == Some("1"),
+        thread_filter: db
+            .pref(DIFF_THREAD_FILTER_PREF)
+            .ok()
+            .flatten()
+            .map(|value| PrThreadFilter::parse(&value))
+            .unwrap_or_default(),
     }
 }
 
@@ -5959,14 +5982,22 @@ impl State {
         } else {
             Store::open_default()
         };
-        let mut db = match opened {
+        let db = match opened {
             Ok(store) => store,
             Err(err) => {
                 db_error = Some(err);
                 Store::open_in_memory().expect("in-memory SQLite must open")
             }
         };
+        State::from_store(db, db_error, headless)
+    }
 
+    #[cfg(test)]
+    fn init_with_store(db: Store) -> State {
+        State::from_store(db, None, true)
+    }
+
+    fn from_store(mut db: Store, db_error: Option<String>, headless: bool) -> State {
         let orgs = db.load_orgs().unwrap_or_default();
         let mut projects = Vec::new();
         for org in &orgs {
@@ -11670,6 +11701,9 @@ impl State {
             ignore_whitespace: defaults.ignore_whitespace,
             auto_advance: defaults.auto_advance,
             wrap: Some(defaults.wrap),
+            hide_viewed: defaults.hide_viewed,
+            comments_hidden: defaults.comments_hidden,
+            thread_filter: defaults.thread_filter,
             me_unique,
             ..DiffView::default()
         });
@@ -11795,13 +11829,21 @@ impl State {
 
     /// Hide or show viewed files in the changed-file tree. The open file's detail is never
     /// closed; if it is now hidden the tree shows a small hint with an explicit Show action.
+    /// The choice is remembered for later PR diffs.
     pub fn set_diff_hide_viewed(&mut self, hide: bool) {
-        if let Some(view) = self.diff_view.as_mut()
-            && view.hide_viewed != hide
-        {
-            view.hide_viewed = hide;
-            view.tree_revision = view.tree_revision.wrapping_add(1);
+        let Some(view) = self.diff_view.as_mut() else {
+            return;
+        };
+        if view.hide_viewed == hide {
+            return;
         }
+        view.hide_viewed = hide;
+        view.tree_revision = view.tree_revision.wrapping_add(1);
+        self.remember_diff_defaults(DiffDefaults {
+            hide_viewed: hide,
+            ..self.diff_defaults
+        });
+        self.note_diff_defaults_hint();
     }
 
     pub fn toggle_diff_hide_viewed(&mut self) {
@@ -11812,11 +11854,18 @@ impl State {
         self.set_diff_hide_viewed(hide);
     }
 
-    /// Flip auto-advance for this view only. Settings owns the remembered default.
+    /// Flip auto-advance and remember it for later PR diffs.
     pub fn toggle_diff_auto_advance(&mut self) {
-        if let Some(view) = self.diff_view.as_mut() {
-            view.auto_advance = !view.auto_advance;
-        }
+        let Some(view) = self.diff_view.as_mut() else {
+            return;
+        };
+        view.auto_advance = !view.auto_advance;
+        let auto_advance = view.auto_advance;
+        self.remember_diff_defaults(DiffDefaults {
+            auto_advance,
+            ..self.diff_defaults
+        });
+        self.note_diff_defaults_hint();
     }
 
     pub fn selected_pr_ref(&self) -> Option<&PullRequest> {
@@ -14312,6 +14361,23 @@ impl State {
                 .db
                 .set_pref(DIFF_WRAP_PREF, if defaults.wrap { "1" } else { "0" });
         }
+        if self.diff_defaults.hide_viewed != defaults.hide_viewed {
+            let _ = self.db.set_pref(
+                DIFF_HIDE_VIEWED_PREF,
+                if defaults.hide_viewed { "1" } else { "0" },
+            );
+        }
+        if self.diff_defaults.comments_hidden != defaults.comments_hidden {
+            let _ = self.db.set_pref(
+                DIFF_COMMENTS_HIDDEN_PREF,
+                if defaults.comments_hidden { "1" } else { "0" },
+            );
+        }
+        if self.diff_defaults.thread_filter != defaults.thread_filter {
+            let _ = self
+                .db
+                .set_pref(DIFF_THREAD_FILTER_PREF, defaults.thread_filter.key());
+        }
         self.diff_defaults = defaults;
     }
 
@@ -14352,23 +14418,45 @@ impl State {
         });
     }
 
-    /// The toolbar controls are per-view. The first time any of them changes, point the user at
-    /// Settings for the remembered default. The transient toast is non-blocking; the preference
-    /// makes this a once-per-install notice.
+    pub fn set_diff_default_hide_viewed(&mut self, hide: bool) {
+        self.remember_diff_defaults(DiffDefaults {
+            hide_viewed: hide,
+            ..self.diff_defaults
+        });
+    }
+
+    pub fn set_diff_default_comments_hidden(&mut self, hidden: bool) {
+        self.remember_diff_defaults(DiffDefaults {
+            comments_hidden: hidden,
+            ..self.diff_defaults
+        });
+    }
+
+    pub fn set_diff_default_thread_filter(&mut self, filter: PrThreadFilter) {
+        self.remember_diff_defaults(DiffDefaults {
+            thread_filter: filter,
+            ..self.diff_defaults
+        });
+    }
+
+    /// The diff viewer controls remember presentation preferences across PRs. The first time any
+    /// of them changes, a one-time non-blocking notice points at Settings → General for resetting
+    /// the defaults. The preference makes this a once-per-install notice.
     fn note_diff_defaults_hint(&mut self) {
         if self.diff_defaults_hint_seen {
             return;
         }
         self.diff_defaults_hint_seen = true;
         self.toast(
-            "Diff view changed for this view only. Set the default in Settings → General.",
+            "Diff view preference remembered for all PRs. Change defaults in Settings → General.",
             false,
         );
         let _ = self.db.set_pref(DIFF_DEFAULTS_HINT_PREF, "1");
     }
 
     /// Switch the code layout. Entering Split while the whole file is showing starts the bounded
-    /// read for the other side; rendering never does. This changes the open view only.
+    /// read for the other side; rendering never does. This also remembers the layout for later
+    /// PR diffs.
     pub fn set_diff_layout(&mut self, layout: DiffLayout) {
         let Some(view) = self.diff_view.as_mut() else {
             return;
@@ -14390,6 +14478,10 @@ impl State {
         view.cancel_diff_change_scroll();
         view.sync_find();
         let whole_file = view.content_mode == DiffContentMode::File;
+        self.remember_diff_defaults(DiffDefaults {
+            layout,
+            ..self.diff_defaults
+        });
         self.note_diff_defaults_hint();
         if whole_file {
             self.load_selected_diff_file_content();
@@ -14401,14 +14493,18 @@ impl State {
             return;
         };
         view.ignore_whitespace = !view.ignore_whitespace;
+        let ignore_whitespace = view.ignore_whitespace;
         view.selected_line_range = None;
         view.reset_diff_change_nav();
         view.sync_find();
+        self.remember_diff_defaults(DiffDefaults {
+            ignore_whitespace,
+            ..self.diff_defaults
+        });
         self.note_diff_defaults_hint();
     }
 
-    /// Toggle wrapping for the open view only. Settings owns the remembered default; the same
-    /// once-per-install hint as the other toolbar controls points there.
+    /// Toggle wrapping and remember it for all later PR diffs.
     pub fn toggle_diff_wrap(&mut self) {
         let Some(view) = self.diff_view.as_mut() else {
             return;
@@ -14419,17 +14515,29 @@ impl State {
         view.split_scroll.set(SplitPaneScroll::default());
         view.cancel_diff_change_scroll();
         view.sync_find();
+        self.remember_diff_defaults(DiffDefaults {
+            wrap,
+            ..self.diff_defaults
+        });
         self.note_diff_defaults_hint();
     }
 
-    /// Show or hide inline comment cards in the diff workspace. Threads and drafts stay loaded.
+    /// Show or hide inline comment cards in the diff workspace. Threads and drafts stay loaded;
+    /// the visibility choice is remembered for later PR diffs.
     pub fn toggle_diff_comments(&mut self) {
-        if let Some(view) = self.diff_view.as_mut() {
-            view.comments_hidden = !view.comments_hidden;
-            if view.comments_hidden {
-                view.selected_line_range = None;
-            }
+        let Some(view) = self.diff_view.as_mut() else {
+            return;
+        };
+        view.comments_hidden = !view.comments_hidden;
+        let comments_hidden = view.comments_hidden;
+        if comments_hidden {
+            view.selected_line_range = None;
         }
+        self.remember_diff_defaults(DiffDefaults {
+            comments_hidden,
+            ..self.diff_defaults
+        });
+        self.note_diff_defaults_hint();
     }
 
     pub fn set_diff_update_select_open(&mut self, open: bool) {
@@ -14500,9 +14608,18 @@ impl State {
 
     /// Choosing an inline-thread filter also reveals the cards it filters.
     pub fn show_diff_comments(&mut self) {
-        if let Some(view) = self.diff_view.as_mut() {
-            view.comments_hidden = false;
+        let Some(view) = self.diff_view.as_mut() else {
+            return;
+        };
+        if !view.comments_hidden {
+            return;
         }
+        view.comments_hidden = false;
+        self.remember_diff_defaults(DiffDefaults {
+            comments_hidden: false,
+            ..self.diff_defaults
+        });
+        self.note_diff_defaults_hint();
     }
 
     /// Collapse or expand one inline comment thread without changing its Azure DevOps status.
@@ -14528,8 +14645,8 @@ impl State {
     }
 
     /// Switch the right pane between the unified diff and the whole file. Selecting "File" is the
-    /// only path that starts a whole-file read; rendering never does. This changes the open view
-    /// only; Settings owns the remembered default.
+    /// only path that starts a whole-file read; rendering never does. Remembered for later PR
+    /// diffs.
     pub fn set_diff_content_mode(&mut self, mode: DiffContentMode) {
         let Some(view) = self.diff_view.as_mut() else {
             return;
@@ -14563,6 +14680,10 @@ impl State {
         } else {
             view.cancel_first_diff_scroll();
         }
+        self.remember_diff_defaults(DiffDefaults {
+            content_mode: mode,
+            ..self.diff_defaults
+        });
         self.note_diff_defaults_hint();
         if mode == DiffContentMode::File {
             self.load_selected_diff_file_content();
@@ -15681,11 +15802,20 @@ impl State {
         self.pr_thread_filter = filter;
     }
 
-    /// Apply the diff All / Unresolved / Mine filter. Local UI state only.
+    /// Apply the diff All / Unresolved / Mine filter and remember it for later PR diffs.
     pub fn set_diff_thread_filter(&mut self, filter: PrThreadFilter) {
-        if let Some(view) = self.diff_view.as_mut() {
-            view.thread_filter = filter;
+        let Some(view) = self.diff_view.as_mut() else {
+            return;
+        };
+        if view.thread_filter == filter {
+            return;
         }
+        view.thread_filter = filter;
+        self.remember_diff_defaults(DiffDefaults {
+            thread_filter: filter,
+            ..self.diff_defaults
+        });
+        self.note_diff_defaults_hint();
     }
 
     /// Toggle the Overview thread header's overflow menu. Pressing the same trigger again closes
@@ -38825,6 +38955,9 @@ stages:
                 ignore_whitespace: false,
                 auto_advance: true,
                 wrap: true,
+                hide_viewed: false,
+                comments_hidden: false,
+                thread_filter: PrThreadFilter::All,
             }
         );
         for pref in [
@@ -38833,16 +38966,20 @@ stages:
             DIFF_IGNORE_WHITESPACE_PREF,
             DIFF_AUTO_ADVANCE_PREF,
             DIFF_WRAP_PREF,
+            DIFF_HIDE_VIEWED_PREF,
+            DIFF_COMMENTS_HIDDEN_PREF,
+            DIFF_THREAD_FILTER_PREF,
         ] {
             assert_eq!(state.db.pref(pref).unwrap(), None, "{pref} is unset");
         }
     }
 
     #[test]
-    fn diff_toolbar_controls_are_per_view_and_show_one_hint() {
+    fn diff_toolbar_controls_update_defaults_and_persist_with_one_hint() {
         let mut state = State::init();
         let pr = diff_pr();
-        state.diff_view = Some(diff_view(&pr));
+        state.backend = None;
+        state.enter_diff_view(&pr);
         assert!(!state.diff_defaults_hint_seen);
 
         state.set_diff_content_mode(DiffContentMode::File);
@@ -38851,23 +38988,21 @@ stages:
             DiffContentMode::File
         );
         assert_eq!(
-            state.diff_defaults,
-            DiffDefaults::default(),
-            "the toolbar changes only the open view"
+            state.diff_defaults.content_mode,
+            DiffContentMode::File,
+            "the toolbar control is remembered for later PRs"
         );
-        for pref in [
-            DIFF_CONTENT_MODE_PREF,
-            DIFF_LAYOUT_PREF,
-            DIFF_IGNORE_WHITESPACE_PREF,
-        ] {
-            assert_eq!(state.db.pref(pref).unwrap(), None, "{pref} stays unset");
-        }
+        assert_eq!(
+            state.db.pref(DIFF_CONTENT_MODE_PREF).unwrap().as_deref(),
+            Some("file")
+        );
         assert!(
             state
                 .toast
                 .as_ref()
-                .is_some_and(|toast| toast.text.contains("Settings → General")),
-            "the first change explains where the default lives"
+                .is_some_and(|toast| toast.text.contains("remembered for all PRs")
+                    && toast.text.contains("Settings → General")),
+            "the first change explains that it is remembered and where defaults live"
         );
         assert!(state.diff_defaults_hint_seen);
         assert_eq!(
@@ -38881,11 +39016,15 @@ stages:
             state.diff_view.as_ref().expect("diff open").diff_layout,
             DiffLayout::SideBySide
         );
+        assert_eq!(state.diff_defaults.layout, DiffLayout::SideBySide);
+        assert_eq!(
+            state.db.pref(DIFF_LAYOUT_PREF).unwrap().as_deref(),
+            Some("split")
+        );
         assert!(
             state.toast.is_none(),
             "the hint is shown at most once per install"
         );
-        assert_eq!(state.diff_defaults, DiffDefaults::default());
 
         state.toggle_ignore_whitespace();
         assert!(
@@ -38895,22 +39034,66 @@ stages:
                 .expect("diff open")
                 .ignore_whitespace
         );
-        assert!(!state.diff_defaults.ignore_whitespace);
+        assert!(state.diff_defaults.ignore_whitespace);
         assert_eq!(
-            state.db.pref(DIFF_IGNORE_WHITESPACE_PREF).unwrap(),
-            None,
-            "the whitespace control never writes the saved default"
+            state
+                .db
+                .pref(DIFF_IGNORE_WHITESPACE_PREF)
+                .unwrap()
+                .as_deref(),
+            Some("1")
         );
 
         state.toggle_diff_wrap();
         let view = state.diff_view.as_ref().expect("diff open");
         assert!(!view.wraps(), "the open view stops wrapping");
         assert_eq!(view.wrap, Some(false));
-        assert!(state.diff_defaults.wrap, "the saved default stays wrapped");
+        assert!(!state.diff_defaults.wrap);
+        assert_eq!(state.db.pref(DIFF_WRAP_PREF).unwrap().as_deref(), Some("0"));
+
+        state.toggle_diff_auto_advance();
+        assert!(!state.diff_view.as_ref().expect("diff open").auto_advance);
+        assert!(!state.diff_defaults.auto_advance);
         assert_eq!(
-            state.db.pref(DIFF_WRAP_PREF).unwrap(),
-            None,
-            "the wrap control never writes the saved default"
+            state.db.pref(DIFF_AUTO_ADVANCE_PREF).unwrap().as_deref(),
+            Some("0")
+        );
+
+        state.toggle_diff_hide_viewed();
+        assert!(state.diff_view.as_ref().expect("diff open").hide_viewed);
+        assert!(state.diff_defaults.hide_viewed);
+        assert_eq!(
+            state.db.pref(DIFF_HIDE_VIEWED_PREF).unwrap().as_deref(),
+            Some("1")
+        );
+
+        state.toggle_diff_comments();
+        assert!(state.diff_view.as_ref().expect("diff open").comments_hidden);
+        assert!(state.diff_defaults.comments_hidden);
+        assert_eq!(
+            state.db.pref(DIFF_COMMENTS_HIDDEN_PREF).unwrap().as_deref(),
+            Some("1")
+        );
+        state.show_diff_comments();
+        assert!(!state.diff_view.as_ref().expect("diff open").comments_hidden);
+        assert!(!state.diff_defaults.comments_hidden);
+        assert_eq!(
+            state.db.pref(DIFF_COMMENTS_HIDDEN_PREF).unwrap().as_deref(),
+            Some("0")
+        );
+
+        state.set_diff_thread_filter(PrThreadFilter::Unresolved);
+        assert_eq!(
+            state.diff_view.as_ref().expect("diff open").thread_filter,
+            PrThreadFilter::Unresolved
+        );
+        assert_eq!(
+            state.diff_defaults.thread_filter,
+            PrThreadFilter::Unresolved
+        );
+        assert_eq!(
+            state.db.pref(DIFF_THREAD_FILTER_PREF).unwrap().as_deref(),
+            Some("unresolved")
         );
     }
 
@@ -38923,7 +39106,11 @@ stages:
         state.set_diff_default_content_mode(DiffContentMode::File);
         state.set_diff_default_layout(DiffLayout::SideBySide);
         state.set_diff_default_ignore_whitespace(true);
+        state.set_diff_default_auto_advance(false);
         state.set_diff_default_wrap(false);
+        state.set_diff_default_hide_viewed(true);
+        state.set_diff_default_comments_hidden(true);
+        state.set_diff_default_thread_filter(PrThreadFilter::Mine);
 
         assert_eq!(
             state.diff_defaults,
@@ -38931,8 +39118,11 @@ stages:
                 content_mode: DiffContentMode::File,
                 layout: DiffLayout::SideBySide,
                 ignore_whitespace: true,
-                auto_advance: true,
+                auto_advance: false,
                 wrap: false,
+                hide_viewed: true,
+                comments_hidden: true,
+                thread_filter: PrThreadFilter::Mine,
             }
         );
         assert_eq!(
@@ -38951,13 +39141,32 @@ stages:
                 .as_deref(),
             Some("1")
         );
+        assert_eq!(
+            state.db.pref(DIFF_AUTO_ADVANCE_PREF).unwrap().as_deref(),
+            Some("0")
+        );
         assert_eq!(state.db.pref(DIFF_WRAP_PREF).unwrap().as_deref(), Some("0"));
+        assert_eq!(
+            state.db.pref(DIFF_HIDE_VIEWED_PREF).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            state.db.pref(DIFF_COMMENTS_HIDDEN_PREF).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            state.db.pref(DIFF_THREAD_FILTER_PREF).unwrap().as_deref(),
+            Some("mine")
+        );
 
         let view = state.diff_view.as_ref().expect("diff stays open");
         assert_eq!(view.content_mode, DiffContentMode::Diff);
         assert_eq!(view.diff_layout, DiffLayout::Unified);
         assert!(!view.ignore_whitespace);
         assert!(view.wraps(), "settings never change the open view");
+        assert!(!view.hide_viewed);
+        assert!(!view.comments_hidden);
+        assert_eq!(view.thread_filter, PrThreadFilter::All);
         assert!(state.toast.is_none());
         assert_eq!(state.db.pref(DIFF_DEFAULTS_HINT_PREF).unwrap(), None);
     }
@@ -38968,7 +39177,11 @@ stages:
         state.set_diff_default_content_mode(DiffContentMode::File);
         state.set_diff_default_layout(DiffLayout::SideBySide);
         state.set_diff_default_ignore_whitespace(true);
+        state.set_diff_default_auto_advance(false);
         state.set_diff_default_wrap(false);
+        state.set_diff_default_hide_viewed(true);
+        state.set_diff_default_comments_hidden(true);
+        state.set_diff_default_thread_filter(PrThreadFilter::Mine);
 
         let pr = diff_pr();
         state.enter_diff_view(&pr);
@@ -38976,8 +39189,12 @@ stages:
         assert_eq!(view.content_mode, DiffContentMode::File);
         assert_eq!(view.diff_layout, DiffLayout::SideBySide);
         assert!(view.ignore_whitespace);
+        assert!(!view.auto_advance);
         assert!(!view.wraps());
         assert_eq!(view.wrap, Some(false));
+        assert!(view.hide_viewed);
+        assert!(view.comments_hidden);
+        assert_eq!(view.thread_filter, PrThreadFilter::Mine);
 
         state.close_diff_view();
         state.enter_diff_view(&pr);
@@ -38985,7 +39202,115 @@ stages:
         assert_eq!(view.content_mode, DiffContentMode::File);
         assert_eq!(view.diff_layout, DiffLayout::SideBySide);
         assert!(view.ignore_whitespace);
+        assert!(!view.auto_advance);
         assert!(!view.wraps());
+        assert!(view.hide_viewed);
+        assert!(view.comments_hidden);
+        assert_eq!(view.thread_filter, PrThreadFilter::Mine);
+    }
+
+    #[test]
+    fn diff_toolbar_preferences_survive_pr_switch_and_state_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "devbridge-diff-toolbar-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let expected = DiffDefaults {
+            content_mode: DiffContentMode::File,
+            layout: DiffLayout::SideBySide,
+            ignore_whitespace: true,
+            auto_advance: false,
+            wrap: false,
+            hide_viewed: true,
+            comments_hidden: true,
+            thread_filter: PrThreadFilter::Mine,
+        };
+        {
+            let store = Store::open(&path).expect("open temp store");
+            let mut state = State::init_with_store(store);
+            state.backend = None;
+            let pr = diff_pr();
+            state.enter_diff_view(&pr);
+            state.set_diff_content_mode(DiffContentMode::File);
+            state.set_diff_layout(DiffLayout::SideBySide);
+            state.toggle_ignore_whitespace();
+            state.toggle_diff_wrap();
+            state.toggle_diff_auto_advance();
+            state.toggle_diff_hide_viewed();
+            state.toggle_diff_comments();
+            state.set_diff_thread_filter(PrThreadFilter::Mine);
+            assert_eq!(state.diff_defaults, expected);
+
+            state.close_diff_view();
+            state.clear_diff_context();
+            let mut another = pr.clone();
+            another.id = 99;
+            another.title = "another pull request".into();
+            state.enter_diff_view(&another);
+            let view = state.diff_view.as_ref().expect("another diff opened");
+            assert_eq!(view.key, another.key());
+            assert_eq!(view.content_mode, expected.content_mode);
+            assert_eq!(view.diff_layout, expected.layout);
+            assert_eq!(view.ignore_whitespace, expected.ignore_whitespace);
+            assert_eq!(view.auto_advance, expected.auto_advance);
+            assert_eq!(view.wrap, Some(expected.wrap));
+            assert_eq!(view.hide_viewed, expected.hide_viewed);
+            assert_eq!(view.comments_hidden, expected.comments_hidden);
+            assert_eq!(view.thread_filter, expected.thread_filter);
+        }
+
+        let store = Store::open(&path).expect("reopen temp store");
+        let mut restarted = State::init_with_store(store);
+        assert_eq!(restarted.diff_defaults, expected);
+        restarted.backend = None;
+        let pr = diff_pr();
+        restarted.enter_diff_view(&pr);
+        let view = restarted.diff_view.as_ref().expect("restored diff opened");
+        assert_eq!(view.content_mode, expected.content_mode);
+        assert_eq!(view.diff_layout, expected.layout);
+        assert_eq!(view.ignore_whitespace, expected.ignore_whitespace);
+        assert_eq!(view.auto_advance, expected.auto_advance);
+        assert_eq!(view.wrap, Some(expected.wrap));
+        assert_eq!(view.hide_viewed, expected.hide_viewed);
+        assert_eq!(view.comments_hidden, expected.comments_hidden);
+        assert_eq!(view.thread_filter, expected.thread_filter);
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn opening_and_polling_a_diff_never_writes_presentation_preferences() {
+        let mut state = State::init();
+        state.backend = None;
+        let pr = diff_pr();
+        state.enter_diff_view(&pr);
+        let mut tx = Tx::default();
+        for _ in 0..3 {
+            state.poll(0.5, &mut tx);
+        }
+        for pref in [
+            DIFF_CONTENT_MODE_PREF,
+            DIFF_LAYOUT_PREF,
+            DIFF_IGNORE_WHITESPACE_PREF,
+            DIFF_AUTO_ADVANCE_PREF,
+            DIFF_WRAP_PREF,
+            DIFF_HIDE_VIEWED_PREF,
+            DIFF_COMMENTS_HIDDEN_PREF,
+            DIFF_THREAD_FILTER_PREF,
+        ] {
+            assert_eq!(
+                state.db.pref(pref).unwrap(),
+                None,
+                "opening/polling the diff must not write {pref}"
+            );
+        }
+        assert_eq!(state.db.pref(DIFF_DEFAULTS_HINT_PREF).unwrap(), None);
     }
 
     #[test]
@@ -39003,7 +39328,11 @@ stages:
             store.set_pref(DIFF_CONTENT_MODE_PREF, "file").unwrap();
             store.set_pref(DIFF_LAYOUT_PREF, "split").unwrap();
             store.set_pref(DIFF_IGNORE_WHITESPACE_PREF, "1").unwrap();
+            store.set_pref(DIFF_AUTO_ADVANCE_PREF, "0").unwrap();
             store.set_pref(DIFF_WRAP_PREF, "0").unwrap();
+            store.set_pref(DIFF_HIDE_VIEWED_PREF, "1").unwrap();
+            store.set_pref(DIFF_COMMENTS_HIDDEN_PREF, "1").unwrap();
+            store.set_pref(DIFF_THREAD_FILTER_PREF, "mine").unwrap();
         }
         let store = Store::open(&path).expect("reopen temp store");
         assert_eq!(
@@ -39012,12 +39341,16 @@ stages:
                 content_mode: DiffContentMode::File,
                 layout: DiffLayout::SideBySide,
                 ignore_whitespace: true,
-                auto_advance: true,
+                auto_advance: false,
                 wrap: false,
+                hide_viewed: true,
+                comments_hidden: true,
+                thread_filter: PrThreadFilter::Mine,
             }
         );
         assert_eq!(DiffContentMode::parse("unknown"), DiffContentMode::Diff);
         assert_eq!(DiffLayout::parse("unknown"), DiffLayout::Unified);
+        assert_eq!(PrThreadFilter::parse("unknown"), PrThreadFilter::All);
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));

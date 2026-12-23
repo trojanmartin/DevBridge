@@ -148,7 +148,7 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 - `DEBRIDGE_AZ` — custom `az` executable.
 - `DEBRIDGE_DISABLE_UPDATE_CHECK=1` — disable automatic update checks.
 - **Settings → Connections** — choose Azure CLI or a saved personal access token.
-- **Settings** (`⌘,`) — theme, startup, diff defaults, connections, ReleaseTracker/Jira, link routing, storage and updates.
+- **Settings** (`⌘,`) — theme, startup, remembered pull-request diff presentation defaults, connections, ReleaseTracker/Jira, link routing, storage and updates.
 
 ## Keyboard
 

@@ -338,8 +338,8 @@ fn general_settings(s: &State, k: &Kit) -> El {
     content
 }
 
-/// The global defaults for newly opened pull-request diffs. The diff toolbar controls stay
-/// per-view; this is the only place that writes these preferences.
+/// The remembered defaults for newly opened pull-request diffs. The diff viewer controls update
+/// these too; this section edits the same preferences without changing the already open view.
 fn diff_defaults_section(s: &State, k: &Kit) -> El {
     let card = padded_card(k)
         .w_full()
@@ -357,7 +357,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                         .gap(2.0)
                         .child(card_title(k, "Remembered defaults"))
                         .child(
-                            text("Every new or reopened pull-request diff starts with these choices. The diff toolbar changes only the view you have open.")
+                            text("Every new or reopened pull-request diff starts with these choices. Changes made in the diff viewer are saved here too.")
                                 .font(k.ty.small)
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -495,12 +495,107 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                         .build(k)
                         .key("settings-diff-wrap"),
                 ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Hide viewed files"))
+                        .child(
+                            text("Omit files already marked viewed from the changed-file tree.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.diff_defaults.hide_viewed)
+                        .label("Hide viewed files")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_diff_default_hide_viewed(!s.diff_defaults.hide_viewed)
+                        })
+                        .build(k)
+                        .key("settings-diff-hide-viewed"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Hide inline comments"))
+                        .child(
+                            text("Start diffs with inline comment cards and their gutter counts hidden.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Switch::new(s.diff_defaults.comments_hidden)
+                        .label("Hide inline comments")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_diff_default_comments_hidden(!s.diff_defaults.comments_hidden)
+                        })
+                        .build(k)
+                        .key("settings-diff-comments-hidden"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(card_title(k, "Inline comment filter"))
+                        .child(
+                            text("Show all inline threads, only unresolved threads, or threads you authored.")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(diff_thread_filter_choices(s, k)),
         );
     col()
         .w_full()
         .gap(14.0)
         .child(section_label(k, "Pull request diffs"))
         .child(card)
+}
+
+fn diff_thread_filter_choices(s: &State, k: &Kit) -> El {
+    let mut group = segmented(k);
+    for choice in crate::comments::PrThreadFilter::ALL {
+        group = group.child(segment_button(
+            k,
+            choice.label(),
+            s.diff_defaults.thread_filter == choice,
+            format!("settings-diff-thread-filter-{}", choice.key()),
+            move |s: &mut State| s.set_diff_default_thread_filter(choice),
+        ));
+    }
+    group
 }
 
 fn diff_content_choices(s: &State, k: &Kit) -> El {

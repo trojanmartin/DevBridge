@@ -649,6 +649,14 @@ impl PrThreadFilter {
             PrThreadFilter::Mine => "mine",
         }
     }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "unresolved" => PrThreadFilter::Unresolved,
+            "mine" => PrThreadFilter::Mine,
+            _ => PrThreadFilter::All,
+        }
+    }
 }
 
 impl PrThreadComment {
