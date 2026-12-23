@@ -11539,6 +11539,120 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_runs_associated_with_a_pr_navigate_to_it() {
+        fn mark_run_pr(runtime: &mut Runtime<State>, run_id: i64, pr_id: i64) {
+            runtime.update(|state, _| {
+                for snapshot in state.snapshots.values_mut() {
+                    for run in &mut snapshot.runs {
+                        if run.id == run_id {
+                            run.pr_id = Some(pr_id);
+                        }
+                    }
+                }
+                if let Some(detail) = state
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.detail.as_mut())
+                    && detail.run.id == run_id
+                {
+                    detail.run.pr_id = Some(pr_id);
+                }
+                if let Some(detail) = state
+                    .pipeline_preview
+                    .as_mut()
+                    .and_then(|preview| preview.detail.as_mut())
+                    && detail.run.id == run_id
+                {
+                    detail.run.pr_id = Some(pr_id);
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Run detail header action.
+            let mut detail = render_sized(fixtures::pipelines_live, size);
+            mark_run_pr(&mut detail, 8842, 31915);
+            assert!(
+                detail.find("run-open-pr").is_some(),
+                "run detail exposes its PR at {size:?}"
+            );
+            assert!(has_text(&detail, "PR #31915"), "{size:?}");
+            let urls = click_and_take_urls(&mut detail, "run-open-pr");
+            assert!(
+                urls.is_empty(),
+                "a cached PR navigates inside DevBridge at {size:?}: {urls:?}"
+            );
+            assert_eq!(detail.state.screen, Screen::Repositories, "{size:?}");
+            assert_eq!(
+                detail.state.repo_mode,
+                state::RepoMode::PullRequests,
+                "{size:?}"
+            );
+            assert_eq!(
+                detail.state.selected_pr_ref().map(|pr| pr.id),
+                Some(31915),
+                "{size:?}"
+            );
+            assert_eq!(
+                detail
+                    .state
+                    .selected_repo_ref()
+                    .map(|repo| repo.name.as_str()),
+                Some("Catalog"),
+                "{size:?}"
+            );
+            assert!(detail.find("pr-detail").is_some(), "{size:?}");
+
+            // Inspector action, including the compact inspector surface.
+            let mut inspector = render_sized(fixtures::pipelines_overview, size);
+            mark_run_pr(&mut inspector, 3120, 31915);
+            if size.0 < 1180.0 {
+                let row = run_in_list_key(&inspector.state, "Platform", 3120);
+                click(&mut inspector, &row);
+                for _ in 0..3 {
+                    inspector.frame(1.0 / 60.0);
+                }
+            }
+            assert!(
+                inspector.find("pipeline-inspector-open-pr").is_some(),
+                "inspector exposes its PR at {size:?}"
+            );
+            let inspector_urls = click_and_take_urls(&mut inspector, "pipeline-inspector-open-pr");
+            assert!(inspector_urls.is_empty(), "{size:?}");
+            assert_eq!(inspector.state.screen, Screen::Repositories, "{size:?}");
+            assert_eq!(
+                inspector.state.selected_pr_ref().map(|pr| pr.id),
+                Some(31915),
+                "{size:?}"
+            );
+
+            // Run overflow menu action.
+            let mut menu = render_sized(fixtures::pipelines_overview, size);
+            mark_run_pr(&mut menu, 3120, 31915);
+            click(&mut menu, "pipeline-run-more-3120");
+            for _ in 0..3 {
+                menu.frame(1.0 / 60.0);
+            }
+            assert!(
+                menu.find("pipeline-run-menu-pr-3120").is_some(),
+                "run menu exposes its PR at {size:?}"
+            );
+            assert!(
+                click_and_take_urls(&mut menu, "pipeline-run-menu-pr-3120").is_empty(),
+                "{size:?}"
+            );
+            assert_eq!(menu.state.screen, Screen::Repositories, "{size:?}");
+            assert_eq!(
+                menu.state.selected_pr_ref().map(|pr| pr.id),
+                Some(31915),
+                "{size:?}"
+            );
+            assert!(menu.state.pipeline_run_menu.is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
     fn pipeline_inspector_and_run_detail_show_run_parameters() {
         let mut overview = render(fixtures::pipelines_overview);
         assert!(overview.find("pipeline-inspector-parameters").is_some());

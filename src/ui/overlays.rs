@@ -1242,6 +1242,7 @@ fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
     let open_url = run.web_url.clone();
     let running = run.running();
     let cancel_run = run.clone();
+    let pr_id = s.pipeline_run_pr_target(run).map(|(id, _)| id);
     let mut rows = col().gap(2.0).w_full();
     rows = rows
         .child(action_menu_item(
@@ -1276,22 +1277,40 @@ fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
                     s.rerun_run(&run);
                 }
             },
-        ))
-        .child(action_menu_item_tx(
+        ));
+    if pr_id.is_some() {
+        let pr_run = run.clone();
+        rows = rows.child(action_menu_item(
             k,
-            &icons::EXTERNAL,
-            "Open in Azure DevOps",
+            &icons::PULL_REQUEST,
+            "Open pull request",
             "",
             false,
             false,
             false,
-            format!("pipeline-run-menu-ado-{}", run.id),
-            "Open this run in Azure DevOps in the default browser",
-            move |s: &mut State, tx: &mut rune::Tx| {
+            format!("pipeline-run-menu-pr-{}", run.id),
+            "Open the pull request for this run in DevBridge",
+            move |s: &mut State| {
                 s.close_pipeline_run_menu();
-                open_external(tx, &open_url);
+                s.open_pipeline_run_pr(&pr_run);
             },
         ));
+    }
+    rows = rows.child(action_menu_item_tx(
+        k,
+        &icons::EXTERNAL,
+        "Open in Azure DevOps",
+        "",
+        false,
+        false,
+        false,
+        format!("pipeline-run-menu-ado-{}", run.id),
+        "Open this run in Azure DevOps in the default browser",
+        move |s: &mut State, tx: &mut rune::Tx| {
+            s.close_pipeline_run_menu();
+            open_external(tx, &open_url);
+        },
+    ));
     if let Some(pipeline) = pipeline {
         rows = rows.child(action_menu_item(
             k,
@@ -1335,11 +1354,17 @@ fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
         .label("Run actions")
         .child(
             row().w_full().padding(6.0).pb(2.0).child(
-                text(format!("{} · #{}", run.pipeline_name, run.build_number))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .grow(1.0)
-                    .truncate(),
+                text(match pr_id {
+                    Some(pr_id) => format!(
+                        "{} · #{} · PR #{pr_id}",
+                        run.pipeline_name, run.build_number
+                    ),
+                    None => format!("{} · #{}", run.pipeline_name, run.build_number),
+                })
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .grow(1.0)
+                .truncate(),
             ),
         )
         .child(rows);

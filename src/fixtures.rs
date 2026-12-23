@@ -513,6 +513,7 @@ fn run(
         repo: repo.into(),
         web_url: crate::model::run_web_url(org_url, project, id),
         parameters,
+        pr_id: None,
     }
 }
 

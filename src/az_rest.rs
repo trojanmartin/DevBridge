@@ -3877,6 +3877,7 @@ fn parse_runs(value: &Value, org_url: &str, project: &str) -> Vec<PipelineRun> {
 fn parse_run_value(item: &Value, org_url: &str, org_name: &str, project: &str) -> PipelineRun {
     let definition = item.get("definition").unwrap_or(&Value::Null);
     let id = as_i64(item.get("id")).unwrap_or(0);
+    let source_branch = s(item, "sourceBranch");
     PipelineRun {
         org_url: org_url.to_string(),
         org_name: org_name.to_string(),
@@ -3890,7 +3891,7 @@ fn parse_run_value(item: &Value, org_url: &str, org_name: &str, project: &str) -
         queue_time: opt_s(item, "queueTime").unwrap_or_default(),
         start_time: opt_s(item, "startTime"),
         finish_time: opt_s(item, "finishTime"),
-        source_branch: strip_ref(&s(item, "sourceBranch")),
+        source_branch: strip_ref(&source_branch),
         requested_by: item
             .get("requestedBy")
             .map(|user| s(user, "displayName"))
@@ -3903,7 +3904,31 @@ fn parse_run_value(item: &Value, org_url: &str, org_name: &str, project: &str) -
             .unwrap_or_default(),
         web_url: run_web_url(org_url, project, id),
         parameters: parse_run_parameters(item),
+        pr_id: parse_run_pr_id(item, &source_branch),
     }
+}
+
+/// Extract the pull-request id from a build. PR validation and PR-trigger runs carry it in
+/// `triggerInfo["pr.number"]` (sometimes `pr.id`), while their source ref is also
+/// `refs/pull/{id}/merge` or `head`.
+fn parse_run_pr_id(item: &Value, source_branch: &str) -> Option<i64> {
+    if let Some(info) = item.get("triggerInfo").and_then(Value::as_object) {
+        for key in ["pr.number", "pr.id"] {
+            if let Some(id) = info.get(key).and_then(positive_i64_value) {
+                return Some(id);
+            }
+        }
+    }
+    crate::model::pull_request_id_from_ref(source_branch)
+}
+
+fn positive_i64_value(value: &Value) -> Option<i64> {
+    let id = match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    (id > 0).then_some(id)
 }
 
 const MAX_RUN_PARAMETERS: usize = 100;
@@ -5250,6 +5275,45 @@ mod tests {
         assert_eq!(runs[1].requested_by, "—");
         assert_eq!(runs[1].repo, "");
         assert_eq!(runs[1].result, "");
+    }
+
+    #[test]
+    fn parses_pull_request_runs_from_trigger_info_and_source_refs() {
+        let value = json!({
+            "count": 5,
+            "value": [
+                {
+                    "id": 9001,
+                    "sourceBranch": "refs/pull/31915/merge",
+                    "triggerInfo": { "pr.number": "31915", "pr.id": "guid-ignored" }
+                },
+                {
+                    "id": 9002,
+                    "sourceBranch": "refs/heads/feature/cache",
+                    "triggerInfo": { "pr.number": "42" }
+                },
+                {
+                    "id": 9003,
+                    "sourceBranch": "refs/pull/77/head"
+                },
+                {
+                    "id": 9004,
+                    "sourceBranch": "refs/heads/main",
+                    "triggerInfo": { "pr.number": "not-a-number" }
+                },
+                {
+                    "id": 9005,
+                    "sourceBranch": "refs/heads/main",
+                    "triggerInfo": { "pr.id": 88 }
+                }
+            ]
+        });
+        let runs = parse_runs(&value, "https://dev.azure.com/contoso", "Platform");
+        let ids: Vec<Option<i64>> = runs.iter().map(PipelineRun::pull_request_id).collect();
+        assert_eq!(ids, vec![Some(31915), Some(42), Some(77), None, Some(88)]);
+        assert_eq!(runs[0].pr_id, Some(31915));
+        assert_eq!(runs[2].pr_id, Some(77));
+        assert_eq!(runs[3].pr_id, None);
     }
 
     #[test]

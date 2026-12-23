@@ -52,7 +52,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
         .child(status)
         .child(el().grow(1.0));
 
-    let mut actions = row().gap(8.0).center_y().wrap();
+    let mut actions = row().w_full().justify_end().gap(8.0).center_y().flex_wrap();
     if view.loading {
         actions = actions.child(Spinner::new().size(14.0).build(k));
     }
@@ -77,22 +77,37 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                     })
                     .build(k)
                     .key("run-again"),
-            )
-            .child(
-                Button::new("Open")
+            );
+        if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
+            let pr_run = run.clone();
+            actions = actions.child(
+                Button::new(format!("PR #{pr_id}"))
                     .variant(ButtonVariant::Outline)
-                    .icon(&icons::EXTERNAL)
+                    .icon(&icons::PULL_REQUEST)
                     .control_size(ControlSize::Small)
-                    .help("Open this run in Azure DevOps in the default browser")
-                    .on_press({
-                        let url = run.web_url.clone();
-                        move |_: &mut State, tx: &mut rune::Tx| {
-                            open_external(tx, &url);
-                        }
+                    .help(format!("Open pull request #{pr_id} in DevBridge"))
+                    .on_press(move |s: &mut State| {
+                        s.open_pipeline_run_pr(&pr_run);
                     })
                     .build(k)
-                    .key("run-open-ado"),
+                    .key("run-open-pr"),
             );
+        }
+        actions = actions.child(
+            Button::new("Open")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::EXTERNAL)
+                .control_size(ControlSize::Small)
+                .help("Open this run in Azure DevOps in the default browser")
+                .on_press({
+                    let url = run.web_url.clone();
+                    move |_: &mut State, tx: &mut rune::Tx| {
+                        open_external(tx, &url);
+                    }
+                })
+                .build(k)
+                .key("run-open-ado"),
+        );
         if run.running() {
             let run = run.clone();
             actions = actions.child(
@@ -107,19 +122,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
         }
     }
 
-    if compact {
-        page = page.child(
-            col().w_full().gap(10.0).child(controls).child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(el().grow(1.0))
-                    .child(actions),
-            ),
-        );
-    } else {
-        page = page.child(controls.child(actions));
-    }
+    page = page.child(col().w_full().gap(10.0).child(controls).child(actions));
 
     if let Some(error) = &view.error {
         page = page.child(banner(

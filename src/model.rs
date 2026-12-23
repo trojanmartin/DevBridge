@@ -644,11 +644,34 @@ pub struct PipelineRun {
     /// and queued responses readable.
     #[serde(default)]
     pub parameters: Vec<RunParameter>,
+    /// Pull-request id when this run was queued for PR validation or a PR trigger. Older cached
+    /// snapshots deserialize `None`; [`Self::pull_request_id`] can still recover it from a
+    /// `refs/pull/{id}/...` source branch.
+    #[serde(default)]
+    pub pr_id: Option<i64>,
+}
+
+/// Parse a pull-request id from Azure DevOps' `refs/pull/{id}/merge` / `head` build branch.
+pub fn pull_request_id_from_ref(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let rest = value
+        .strip_prefix("refs/pull/")
+        .or_else(|| value.strip_prefix("pull/"))?;
+    let number = rest.split('/').next()?.trim();
+    number.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
 impl PipelineRun {
     pub fn key(&self) -> String {
         format!("{}|{}|{}", self.org_url, self.project, self.id)
+    }
+
+    /// The pull-request associated with this run, when Azure DevOps reported one via
+    /// `triggerInfo.pr.number` or the build source ref.
+    pub fn pull_request_id(&self) -> Option<i64> {
+        self.pr_id
+            .filter(|id| *id > 0)
+            .or_else(|| pull_request_id_from_ref(&self.source_branch))
     }
 
     pub fn running(&self) -> bool {
@@ -1634,6 +1657,37 @@ mod tests {
         };
         assert!(!task.is_implicit_stage());
         assert!(!task.is_defined_stage());
+    }
+
+    #[test]
+    fn pipeline_run_detects_pull_request_ids_from_refs_and_trigger_info() {
+        assert_eq!(
+            pull_request_id_from_ref("refs/pull/31915/merge"),
+            Some(31915)
+        );
+        assert_eq!(pull_request_id_from_ref("pull/42/head"), Some(42));
+        assert_eq!(pull_request_id_from_ref("refs/heads/main"), None);
+        assert_eq!(pull_request_id_from_ref("refs/pull/0/merge"), None);
+        assert_eq!(
+            pull_request_id_from_ref("refs/pull/not-a-number/merge"),
+            None
+        );
+        let run = PipelineRun {
+            source_branch: "refs/pull/55/merge".into(),
+            ..PipelineRun::default()
+        };
+        assert_eq!(run.pull_request_id(), Some(55));
+        let explicit = PipelineRun {
+            pr_id: Some(31915),
+            source_branch: "main".into(),
+            ..PipelineRun::default()
+        };
+        assert_eq!(explicit.pull_request_id(), Some(31915));
+        let mut legacy = serde_json::to_value(PipelineRun::default()).expect("run JSON");
+        legacy.as_object_mut().expect("run object").remove("pr_id");
+        let legacy: PipelineRun = serde_json::from_value(legacy).expect("older cached run JSON");
+        assert_eq!(legacy.pr_id, None);
+        assert_eq!(legacy.pull_request_id(), None);
     }
 
     #[test]

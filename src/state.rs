@@ -22329,6 +22329,31 @@ impl State {
         self.request_focus(FocusTarget::PipelineDefinition);
     }
 
+    /// Resolve the pull request behind a PR-triggered pipeline run to an id and repository.
+    /// Cached PRs are authoritative for the repository; otherwise the run's own repository is
+    /// used. Returns `None` when the run has no PR association or no repository can be resolved.
+    pub fn pipeline_run_pr_target(&self, run: &PipelineRun) -> Option<(i64, String)> {
+        let id = run.pull_request_id()?;
+        let key = format!("{}|{}|{id}", run.org_url, run.project);
+        let repo = self.pr_by_key(&key).map(|pr| pr.repo).or_else(|| {
+            let repo = run.repo.trim();
+            (!repo.is_empty()).then(|| repo.to_string())
+        })?;
+        Some((id, repo))
+    }
+
+    /// Navigate from a PR-triggered run to its pull request using the same cached-or-fetch deep
+    /// link path as other in-app PR links. The run screens are left cleanly through `set_screen`.
+    pub fn open_pipeline_run_pr(&mut self, run: &PipelineRun) -> bool {
+        let Some((id, repo)) = self.pipeline_run_pr_target(run) else {
+            return false;
+        };
+        self.pipeline_run_menu = None;
+        let url = crate::model::pr_web_url(&run.org_url, &run.project, &repo, id);
+        self.open_pull_request_link(&url);
+        true
+    }
+
     /// Update the wide overview's inspector preview from keyboard focus or a cursor move. This
     /// only touches local state and the SQLite cache; any missing REST read is started by
     /// `poll`, so focus changes and render never start network work.

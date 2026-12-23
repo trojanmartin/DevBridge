@@ -2093,13 +2093,8 @@ fn inspector_run(
     );
 
     let open_run = run.clone();
-    let mut actions = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .wrap()
-        .key("pipeline-inspector-actions");
-    actions = actions.child(
+    let mut primary_actions = row().gap(6.0).center_y();
+    primary_actions = primary_actions.child(
         Button::new("Open run")
             .variant(ButtonVariant::Submit)
             .icon(&icons::CLOCK)
@@ -2109,8 +2104,24 @@ fn inspector_run(
             .build(k)
             .key("pipeline-open-run"),
     );
+    if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
+        let pr_run = run.clone();
+        primary_actions = primary_actions.child(
+            Button::new(format!("PR #{pr_id}"))
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PULL_REQUEST)
+                .control_size(ControlSize::Small)
+                .help(format!("Open pull request #{pr_id} in DevBridge"))
+                .on_press(move |s: &mut State| {
+                    s.open_pipeline_run_pr(&pr_run);
+                })
+                .build(k)
+                .key("pipeline-inspector-open-pr"),
+        );
+    }
+    let mut secondary_actions = row().gap(6.0).center_y();
     let rerun = run.clone();
-    actions = actions.child(
+    secondary_actions = secondary_actions.child(
         Button::new("Run again")
             .variant(ButtonVariant::Outline)
             .icon(&icons::PLAY)
@@ -2122,7 +2133,7 @@ fn inspector_run(
     );
     if run.running() {
         let cancel_run = run.clone();
-        actions = actions.child(
+        secondary_actions = secondary_actions.child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Danger)
                 .icon(&icons::STOP)
@@ -2134,7 +2145,7 @@ fn inspector_run(
         );
     }
     let open_url = run.web_url.clone();
-    actions = actions.child(
+    secondary_actions = secondary_actions.child(
         Button::new("ADO")
             .variant(ButtonVariant::GhostMuted)
             .icon(&icons::EXTERNAL)
@@ -2146,7 +2157,14 @@ fn inspector_run(
             .build(k)
             .key("pipeline-inspector-open-ado"),
     );
-    body = body.child(actions);
+    body = body.child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .key("pipeline-inspector-actions")
+            .child(primary_actions)
+            .child(secondary_actions),
+    );
 
     body = body.child(
         padded_card(k)
