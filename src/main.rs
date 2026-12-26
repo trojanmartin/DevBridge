@@ -11580,7 +11580,7 @@ mod tests {
                 detail.find("run-open-pr").is_some(),
                 "run detail exposes its PR at {size:?}"
             );
-            assert!(has_text(&detail, "PR #31915"), "{size:?}");
+            assert!(has_text(&detail, "Pull request #31915"), "{size:?}");
             let urls = click_and_take_urls(&mut detail, "run-open-pr");
             assert!(
                 urls.is_empty(),
@@ -15550,7 +15550,6 @@ mod tests {
                     "pr-approve",
                     "pr-reject",
                     "pr-checks-summary",
-                    "pr-viewed-summary",
                     "pr-open-ado",
                     "pr-refresh",
                 ] {
@@ -31088,9 +31087,9 @@ mod tests {
         assert!(runtime.find("release-jira-PROJ-42007").is_some());
         assert!(
             runtime.find("release-jira-unpaired-PROJ-42007").is_some(),
-            "a Jira row without PRs shows the explicit No PR state"
+            "a Jira row without pull requests shows the explicit No pull request state"
         );
-        assert!(has_text(&runtime, "No PR"));
+        assert!(has_text(&runtime, "No pull request"));
         for key in [
             "release-jira-toggle-PROJ-41851",
             "release-jira-body-PROJ-41851",
@@ -31719,7 +31718,7 @@ mod tests {
         assert!(runtime.find("release-service-matrix").is_some());
         expand_service_filters(&mut runtime);
         assert!(has_text(&runtime, "No Jira 1"));
-        assert!(has_text(&runtime, "No PR 1"));
+        assert!(has_text(&runtime, "No pull request 1"));
         assert!(
             !has_text(&runtime, "No Jira"),
             "service headers no longer carry a No Jira badge"

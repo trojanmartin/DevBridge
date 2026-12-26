@@ -1591,7 +1591,11 @@ fn source_tree_row(k: &Kit, view: &DiffView, source: &RepoExplorerState, item: &
                 k.c.icon_faint
             })
         } else {
-            file_badge(k, &item.path)
+            icon(&icons::FILE, 13.0).color(if selected {
+                k.c.icon_accent
+            } else {
+                k.c.icon_faint
+            })
         })
         .child(
             text(item.name.clone())

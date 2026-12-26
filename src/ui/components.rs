@@ -123,12 +123,27 @@ pub fn segmented_compact(k: &Kit) -> El {
 /// onboarding Links step.
 pub fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -> El {
     let tone = if ok { Tone::Success } else { Tone::Warning };
+    let brand = match label {
+        "Finicky" => Some(&icons::LINK),
+        "Default browser" => Some(&icons::EDGE),
+        _ => None,
+    };
+    let leading = match brand {
+        Some(i) => icon(i, 13.0).color(k.c.icon_faint),
+        None => el().w(13.0).h(13.0),
+    };
     row()
         .key(key)
         .w_full()
         .gap(10.0)
         .center_y()
-        .child(text(label).font(k.ty.small).color(k.c.text_faint).w(104.0))
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(leading)
+                .child(text(label).font(k.ty.small).color(k.c.text_faint).w(104.0)),
+        )
         .child(
             text(value)
                 .font(k.ty.small)
@@ -1697,67 +1712,6 @@ fn initials_from(name: &str) -> String {
         initials = name.chars().take(2).collect();
     }
     initials.to_ascii_uppercase()
-}
-
-pub fn file_badge(k: &Kit, path: &str) -> El {
-    let (label, tone) = file_type_label(path);
-    el().w(k.text_size(22.0))
-        .h(k.text_size(18.0))
-        .radius(4.0)
-        .center()
-        .fill(tone_fg(k, tone).alpha(0.14))
-        .child(
-            text(label)
-                .font(k.text(ts(8.0, 700.0, 10.0)))
-                .color(tone_fg(k, tone)),
-        )
-}
-
-pub fn file_type_label(path: &str) -> (String, Tone) {
-    let extension = path
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    let (label, tone) = match extension.as_str() {
-        "rs" => ("RS", Tone::Warning),
-        "cs" => ("CS", Tone::Accent),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => ("JS", Tone::Info),
-        "py" => ("PY", Tone::Success),
-        "go" => ("GO", Tone::Info),
-        "java" | "kt" | "kts" => ("JVM", Tone::Danger),
-        "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" => ("C", Tone::Info),
-        "rb" => ("RB", Tone::Danger),
-        "php" => ("PHP", Tone::Accent),
-        "swift" => ("SW", Tone::Warning),
-        "sql" => ("SQL", Tone::Warning),
-        "md" | "mdx" => ("MD", Tone::Info),
-        "json" => ("JSON", Tone::Warning),
-        "yml" | "yaml" => ("YML", Tone::Warning),
-        "toml" | "ini" | "conf" | "config" | "dotsettings" => ("CFG", Tone::Muted),
-        "xml" | "html" | "htm" | "csproj" | "props" | "targets" => ("XML", Tone::Info),
-        "css" | "scss" | "sass" | "less" => ("CSS", Tone::Accent),
-        "sh" | "bash" | "zsh" | "ps1" | "cmd" | "bat" => ("SH", Tone::Success),
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("IMG", Tone::Accent),
-        "sln" => ("SLN", Tone::Info),
-        "" => ("TXT", Tone::Muted),
-        _ => {
-            let label: String = extension
-                .chars()
-                .filter(|ch| ch.is_ascii_alphanumeric())
-                .take(3)
-                .map(|ch| ch.to_ascii_uppercase())
-                .collect();
-            return (
-                if label.is_empty() {
-                    "TXT".into()
-                } else {
-                    label
-                },
-                Tone::Muted,
-            );
-        }
-    };
-    (label.to_string(), tone)
 }
 
 pub fn banner(k: &Kit, tone: Tone, title: &str, body: &str, action: Option<El>) -> El {

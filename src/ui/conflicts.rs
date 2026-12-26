@@ -44,6 +44,22 @@ fn status_tone(status: ResolutionStatus) -> Tone {
     }
 }
 
+/// Resolution status marker: unresolved is the only filled exception badge; resolved is a quiet
+/// check with a muted label, and partial progress keeps plain info text.
+fn status_marker(k: &Kit, status: ResolutionStatus) -> El {
+    let label = status.label();
+    let tone = status_tone(status);
+    match status {
+        ResolutionStatus::Unresolved => badge(k, label, tone),
+        ResolutionStatus::Resolved => row()
+            .gap(4.0)
+            .center_y()
+            .child(icon_el(&icons::CHECK, 11.0, tone_fg(k, tone)))
+            .child(text(label).font(k.ty.small).color(k.c.text_muted)),
+        ResolutionStatus::PartiallyResolved => text(label).font(k.ty.small).color(tone_fg(k, tone)),
+    }
+}
+
 fn side_slug(side: ConflictSide) -> &'static str {
     match side {
         ConflictSide::Base => "base",
@@ -367,7 +383,6 @@ fn list_pane(k: &Kit, state: &PrConflictsState, width: Option<f32>) -> El {
 fn conflict_row(k: &Kit, state: &PrConflictsState, conflict: &PrConflict) -> El {
     let selected = state.selected == Some(conflict.id);
     let status = conflict.status;
-    let tone = status_tone(status);
     let type_label = conflict.type_label();
     let body = col()
         .w_full()
@@ -410,8 +425,7 @@ fn conflict_row(k: &Kit, state: &PrConflictsState, conflict: &PrConflict) -> El 
                         .help(type_label),
                 )
                 .child(
-                    badge(k, status.label(), tone)
-                        .key(format!("conflict-file-status-{}", conflict.id)),
+                    status_marker(k, status).key(format!("conflict-file-status-{}", conflict.id)),
                 ),
         );
     let id = conflict.id;
@@ -523,10 +537,7 @@ fn detail_header(
                 .color(k.c.text_faint)
                 .truncate(),
         )
-        .child(
-            badge(k, conflict.status.label(), status_tone(conflict.status))
-                .key("conflict-detail-status"),
-        );
+        .child(status_marker(k, conflict.status).key("conflict-detail-status"));
     if saving || conflict_blobs_loading(state, conflict) {
         top = top.child(Spinner::new().size(12.0).build(k));
     }

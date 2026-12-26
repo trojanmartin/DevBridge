@@ -488,7 +488,7 @@ impl PrSort {
         match self {
             PrSort::Updated => "Updated",
             PrSort::Created => "Created",
-            PrSort::Number => "PR number",
+            PrSort::Number => "Pull request number",
             PrSort::Title => "Title",
         }
     }
@@ -894,7 +894,7 @@ impl ReleaseServiceFilter {
             ReleaseServiceFilter::All => "All",
             ReleaseServiceFilter::Changed => "Changed",
             ReleaseServiceFilter::NoJira => "No Jira",
-            ReleaseServiceFilter::NoPr => "No PR",
+            ReleaseServiceFilter::NoPr => "No pull request",
             ReleaseServiceFilter::Warnings => "Warnings",
         }
     }

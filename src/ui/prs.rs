@@ -925,7 +925,6 @@ fn pr_inbox_history_footer(s: &State, k: &Kit) -> El {
         .px(12.0)
         .gap(8.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .on_visible(|s: &mut State, on, _| {
             if on {
                 s.maybe_load_older_inbox_prs();
@@ -989,7 +988,6 @@ fn pr_inbox_open_footer(s: &State, k: &Kit) -> El {
         .px(12.0)
         .gap(8.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .on_visible(|s: &mut State, on, _| {
             if on {
                 s.maybe_load_older_inbox_open_prs();
@@ -1533,7 +1531,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     .font(k.ty.small_medium)
                     .color(k.c.text_faint)
                     .w(PR_UPDATED_COLUMN_W),
-            );
+            )
+            .child(el().w(13.0).h(13.0));
     }
     list = list.child(header);
 
@@ -2548,6 +2547,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 ),
         );
     }
+    row = row.child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
 
     let key = pr_row_key(pr);
     let pr_for_press = pr.clone();
@@ -2837,7 +2837,9 @@ fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El 
                 .help("Build and policy checks for this pull request"),
         );
     }
-    if let Some(stats) = s.diff_stats_for(pr).filter(|stats| stats.files > 0) {
+    if s.pr_tab.normalized() != PrTab::Diff
+        && let Some(stats) = s.diff_stats_for(pr).filter(|stats| stats.files > 0)
+    {
         let viewed = text(format!("{}/{} viewed", stats.viewed, stats.files))
             .font(k.ty.small_medium)
             .color(k.c.text_muted)
@@ -3913,7 +3915,7 @@ fn pr_comments_section(
                     .center_y()
                     .selection_group(true)
                     .key(format!("pr-comments-file-{path}"))
-                    .child(file_badge(k, path))
+                    .child(icon_el(&icons::FILE, 12.0, k.c.icon_faint))
                     .child(selectable_text(
                         k,
                         text(crate::comments::file_label(path))
@@ -5345,7 +5347,7 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .w_full()
         .gap(7.0)
         .center_y()
-        .child(icon_el(&icons::LINK, 13.0, k.c.icon_muted))
+        .child(icon_el(&icons::JIRA, 13.0, k.c.icon_muted))
         .child(selectable_text(k, card_title(k, "Linked Jira issues")));
     if loading {
         header = header.child(Spinner::new().size(11.0).build(k));
@@ -6318,6 +6320,7 @@ pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El
     let mut line = row()
         .gap(4.0)
         .center_y()
+        .child(icon(&icons::JIRA, 11.0).color(k.c.icon_faint))
         .child(text("Jira").font(k.ty.small).color(k.c.text_faint));
     for key in keys.iter().take(2) {
         if let Some(url) = jira_issue_url(s, key) {

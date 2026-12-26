@@ -186,7 +186,7 @@ fn general_settings(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(14.0);
     content = content.child(section_label(k, "Appearance"));
     content = content.child(
-        padded_card(k)
+        section_card(k)
             .w_full()
             .key("settings-appearance")
             .gap(10.0)
@@ -200,7 +200,7 @@ fn general_settings(s: &State, k: &Kit) -> El {
 
     content = content.child(section_label(k, "Startup"));
     content = content.child(
-        padded_card(k)
+        section_card(k)
             .w_full()
             .key("settings-startup")
             .gap(10.0)
@@ -210,7 +210,7 @@ fn general_settings(s: &State, k: &Kit) -> El {
 
     content = content.child(section_label(k, "Unread activity"));
     content = content.child(
-        padded_card(k)
+        section_card(k)
             .w_full()
             .key("settings-unread")
             .gap(10.0)
@@ -239,7 +239,7 @@ fn general_settings(s: &State, k: &Kit) -> El {
 /// The remembered defaults for newly opened pull-request diffs. The diff viewer controls update
 /// these too; this section edits the same preferences without changing the already open view.
 fn diff_defaults_section(s: &State, k: &Kit) -> El {
-    let card = padded_card(k)
+    let card = section_card(k)
         .w_full()
         .key("settings-diff-defaults")
         .gap(10.0)
@@ -528,14 +528,14 @@ fn connection_settings(s: &State, k: &Kit) -> El {
 
 fn jira_settings(s: &State, k: &Kit) -> El {
     let (status, tone) = jira_status(s);
-    let mut card = padded_card(k).w_full().key("jira-connection").gap(10.0);
+    let mut card = section_card(k).w_full().key("jira-connection").gap(10.0);
     card = card.child(
         row()
             .w_full()
             .center_y()
             .gap(10.0)
             .child(
-                card_title(k, "Jira")
+                brand_title(k, &icons::JIRA, "Jira")
                     .help("Find Jira issues in pull request titles and branches, and link or create issues from a pull request.")
                     .grow(1.0),
             )
@@ -655,7 +655,7 @@ fn jira_settings(s: &State, k: &Kit) -> El {
 
     let mut content = col().w_full().gap(14.0).child(card);
     content = content.child(
-        padded_card(k).w_full()
+        section_card(k).w_full()
             .key("jira-detection")
             .gap(6.0)
             .child(
@@ -696,7 +696,7 @@ fn release_settings(s: &State, k: &Kit) -> El {
 }
 
 fn release_components(s: &State, k: &Kit) -> El {
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .w_full()
         .key("release-components")
         .gap(10.0)
@@ -749,7 +749,7 @@ fn storage_settings(s: &State, k: &Kit) -> El {
     content = content.child(section_label(k, "Local storage"));
     content = content.child(local_cache(s, k));
     content = content.child(
-        padded_card(k).w_full()
+        section_card(k).w_full()
             .key("storage-policy")
             .gap(6.0)
             .child(card_title(k, "What is stored"))
@@ -773,7 +773,7 @@ fn about_settings(s: &State, k: &Kit) -> El {
     content = content.child(diagnostics_card(s, k));
     content = content.child(section_label(k, "Help"));
     content = content.child(
-        padded_card(k).w_full().key("about-help").gap(8.0).child(
+        section_card(k).w_full().key("about-help").gap(8.0).child(
             row()
                 .w_full()
                 .center_y()
@@ -812,7 +812,7 @@ fn version_card(s: &State, k: &Kit) -> El {
     } else {
         "Release"
     };
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .w_full()
         .key("about-version")
         .gap(8.0)
@@ -918,7 +918,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
             .unwrap_or_else(|| "The update check failed.".to_string()),
     };
 
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .w_full()
         .key("about-updates")
         .gap(10.0)
@@ -1055,7 +1055,7 @@ fn diagnostics_card(s: &State, k: &Kit) -> El {
     } else {
         "Configured"
     };
-    padded_card(k)
+    section_card(k)
         .w_full()
         .key("about-diagnostics")
         .gap(6.0)
@@ -1093,7 +1093,7 @@ fn info_row(k: &Kit, label: &str, value: &str) -> El {
 
 fn search_miss_body(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) -> El {
     col().w_full().gap(14.0).child(
-        padded_card(k).w_full()
+        section_card(k).w_full()
             .key("settings-search-miss")
             .gap(8.0)
             .child(
@@ -1183,14 +1183,14 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
     if cfg!(windows) {
         return windows_deep_links_card(s, k);
     }
-    let mut card = padded_card(k).w_full().key("deep-links").gap(10.0);
+    let mut card = section_card(k).w_full().key("deep-links").gap(10.0);
     card = card.child(
         row()
             .w_full()
             .center_y()
             .gap(10.0)
             .child(
-                card_title(k, "Open Azure DevOps links in DevBridge")
+                brand_title(k, &icons::AZURE_DEVOPS, "Open Azure DevOps links in DevBridge")
                     .help("Open Azure DevOps pull request, pipeline run and repository links clicked in Teams, Slack or Mail in DevBridge.")
                     .grow(1.0),
             )
@@ -1507,14 +1507,14 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
 }
 
 fn windows_deep_links_card(s: &State, k: &Kit) -> El {
-    let mut card = padded_card(k).w_full().key("deep-links").gap(10.0);
+    let mut card = section_card(k).w_full().key("deep-links").gap(10.0);
     card = card.child(
         row()
             .w_full()
             .center_y()
             .gap(10.0)
             .child(
-                card_title(k, "Open Azure DevOps links in DevBridge")
+                brand_title(k, &icons::AZURE_DEVOPS, "Open Azure DevOps links in DevBridge")
                     .help("Open Azure DevOps pull request, pipeline run and repository links clicked in Teams, Slack or Mail in DevBridge.")
                     .grow(1.0),
             )
@@ -2006,9 +2006,28 @@ fn divider_vertical(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }
 
+/// A settings section inside the already-bordered modal frame. It keeps the padded-card
+/// geometry and inset fill without drawing a second border.
+fn section_card(k: &Kit) -> El {
+    col()
+        .fill(k.c.bg_base)
+        .radius(k.radius.lg)
+        .padding(16.0)
+        .gap(12.0)
+}
+
+/// A card heading with a subtle leading brand mark.
+fn brand_title(k: &Kit, glyph: &'static rune::Icon, label: &str) -> El {
+    row()
+        .gap(7.0)
+        .center_y()
+        .child(icon(glyph, 14.0).color(k.c.icon_muted))
+        .child(card_title(k, label))
+}
+
 fn release_tracker(s: &State, k: &Kit) -> El {
     let configured = !s.release_tracker_base.trim().is_empty();
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .w_full()
         .key("release-tracker-settings")
         .gap(8.0)
@@ -2018,7 +2037,7 @@ fn release_tracker(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    card_title(k, "ReleaseTracker")
+                    brand_title(k, &icons::RELEASE_TRACKER, "ReleaseTracker")
                         .help("Platform release evidence for the Releases tab.")
                         .grow(1.0),
                 )
@@ -2105,7 +2124,7 @@ fn release_tracker(s: &State, k: &Kit) -> El {
 
 fn local_cache(s: &State, k: &Kit) -> El {
     let stats = s.cache_stats;
-    let mut card = padded_card(k).w_full().key("local-cache").gap(8.0).child(
+    let mut card = section_card(k).w_full().key("local-cache").gap(8.0).child(
         row()
             .w_full()
             .gap(8.0)
@@ -2162,7 +2181,7 @@ fn rest_connection(s: &State, k: &Kit) -> El {
     } else {
         ("Sign-in needed", Tone::Warning)
     };
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .w_full()
         .key("rest-connection")
         .gap(8.0)
@@ -2171,7 +2190,7 @@ fn rest_connection(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(card_title(k, "Azure DevOps").grow(1.0))
+                .child(brand_title(k, &icons::AZURE_DEVOPS, "Azure DevOps").grow(1.0))
                 .child(status_marker(k, status, tone)),
         );
 

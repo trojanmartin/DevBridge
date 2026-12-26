@@ -581,13 +581,14 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
     } else {
         "Additional parameters"
     };
+    let manual_help = "One name=value pair per line. Leave blank for pipeline defaults.";
     content.child(
         Field::new()
             .label(label)
-            .suffix("One name=value pair per line. Leave blank for pipeline defaults.")
             .control(
                 TextArea::new(&form.parameters)
                     .label(label)
+                    .description(manual_help)
                     .placeholder("name=value")
                     .width(None)
                     .rows(if form.parameter_fields.is_empty() {
@@ -597,7 +598,8 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
                     })
                     .on_edit(|s: &mut State| &mut s.trigger.as_mut().expect("open").parameters)
                     .build(k)
-                    .key("trigger-manual-parameters"),
+                    .key("trigger-manual-parameters")
+                    .help(manual_help),
             )
             .build(k),
     )
@@ -621,7 +623,6 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
         let checked = field.value.text.trim().eq_ignore_ascii_case("true");
         return Checkbox::new(checked)
             .label(label)
-            .description(suffix)
             .on_toggle(move |s: &mut State| {
                 let Some(form) = &mut s.trigger else {
                     return;
@@ -633,7 +634,9 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
                 field.value = rune::TextEdit::new(if on { "false" } else { "true" });
             })
             .build(k)
-            .key(format!("trigger-parameter-{index}"));
+            .key(format!("trigger-parameter-{index}"))
+            .description(suffix.clone())
+            .help(suffix);
     }
     if !definition.values.is_empty() {
         let mut values = row().w_full().gap(5.0).flex_wrap();
@@ -655,10 +658,11 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
         }
         return Field::new()
             .label(label)
-            .suffix(suffix)
             .control(values)
             .build(k)
-            .key(format!("trigger-parameter-{index}"));
+            .key(format!("trigger-parameter-{index}"))
+            .description(suffix.clone())
+            .help(suffix);
     }
     let kind = definition.kind.to_ascii_lowercase();
     let multiline = kind == "object"
@@ -679,6 +683,7 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
                 &mut s.trigger.as_mut().expect("open").parameter_fields[index].value
             })
             .build(k)
+            .help(suffix.clone())
     } else {
         TextInput::new(&field.value)
             .label(definition.label())
@@ -688,13 +693,14 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
                 &mut s.trigger.as_mut().expect("open").parameter_fields[index].value
             })
             .build(k)
+            .help(suffix.clone())
     };
     Field::new()
         .label(label)
-        .suffix(suffix)
         .control(control)
         .build(k)
         .key(format!("trigger-parameter-{index}"))
+        .description(suffix)
 }
 
 fn trigger_modal(s: &State, k: &Kit) -> El {
@@ -1340,15 +1346,15 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
         header = header.child(Spinner::new().size(12.0).build(k));
     } else if let Some(vote) = my_vote {
         let (label, tone) = super::prs::vote_state_summary(vote, reapprove);
-        if vote == 0 && !reapprove {
+        if matches!(tone, Tone::Warning | Tone::Danger) {
+            header = header.child(badge(k, label, tone).key("pr-action-menu-state"));
+        } else {
             header = header.child(
                 text(label)
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
+                    .font(k.ty.small_medium)
+                    .color(tone_fg(k, tone))
                     .key("pr-action-menu-state"),
             );
-        } else {
-            header = header.child(badge(k, label, tone).key("pr-action-menu-state"));
         }
     }
 
@@ -3607,12 +3613,13 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                                 .truncate(),
                         ),
                 )
-                .child(if reviewer.vote == 0 {
-                    text(reviewer.vote_label())
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                } else {
+                .child(if reviewer.rejected() {
                     badge(k, reviewer.vote_label(), reviewer_tone(reviewer))
+                } else {
+                    let tone = reviewer_tone(reviewer);
+                    text(reviewer.vote_label())
+                        .font(k.ty.small_medium)
+                        .color(tone_fg(k, tone))
                 })
                 .child(if removing {
                     Spinner::new().size(12.0).build(k)
