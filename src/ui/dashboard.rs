@@ -7,7 +7,7 @@ use super::components::*;
 use super::open_favorite;
 use super::releases::is_rc_warning;
 use crate::icons;
-use crate::model::{Favorite, PullRequest, contains_ignore_ascii_case, relative_time};
+use crate::model::{Favorite, PullRequest, contains_ignore_ascii_case};
 use crate::release_tracker::ReleaseManifest;
 use crate::state::{DASHBOARD_PR_LIMIT, DashboardChecks, PrView, Screen, State};
 
@@ -19,24 +19,21 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     let projects = s.selected_projects();
 
     if projects.is_empty() {
-        return col()
-            .key("screen-dashboard")
-            .gap(18.0)
-            .child(
-                padded_card(k).child(empty_state(
-                    k,
-                    &icons::GLOBE,
-                    "Connect your first organization",
-                    "Choose an Azure DevOps organization and the projects you want to see here. Everything stays local.",
-                    Some(
-                        Button::new("Connect organization")
-                            .variant(ButtonVariant::Submit)
-                            .icon(&icons::PLUS)
-                            .on_press(|s: &mut State| s.open_org_form())
-                            .build(k),
-                    ),
-                )),
-            );
+        return col().key("screen-dashboard").gap(18.0).child(
+            padded_card(k).child(empty_state(
+                k,
+                &icons::GLOBE,
+                "Connect your first organization",
+                "Choose an Azure DevOps organization and the projects you want to see here.",
+                Some(
+                    Button::new("Connect organization")
+                        .variant(ButtonVariant::Submit)
+                        .icon(&icons::PLUS)
+                        .on_press(|s: &mut State| s.open_org_form())
+                        .build(k),
+                ),
+            )),
+        );
     }
 
     let query = s.search.text.trim();
@@ -93,14 +90,9 @@ fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {
             )
         })
         .collect();
-    let tone = if active.is_empty() {
-        Tone::Muted
-    } else {
-        Tone::Warning
-    };
     let mut card = padded_card(k)
         .key("dashboard-active-releases")
-        .child(section_header(k, "Active releases", filtered.len(), tone));
+        .child(card_title(k, "Active releases"));
 
     if s.releases.loading && s.releases.releases.is_empty() {
         return card.child(section_loading(
@@ -141,7 +133,7 @@ fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {
 
     if active.is_empty() {
         let body = if s.releases.releases.is_empty() {
-            "Active releases will appear after the release list loads."
+            "Active releases will appear here once the release list loads."
         } else {
             "No release candidate is newer than the latest stable release."
         };
@@ -197,11 +189,32 @@ fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
     };
     let changed = release.changed_services();
     let rc = release.rc_components();
-    let meta = format!(
-        "Helm {helm} · {} changed service{}",
+    let meta_help = format!(
+        "Helm {helm}. {} changed service{}.",
         changed,
         if changed == 1 { "" } else { "s" }
     );
+    let meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(
+            text(format!("Helm {helm}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+        .child(
+            text(format!(
+                "{} changed service{}",
+                changed,
+                if changed == 1 { "" } else { "s" }
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .truncate(),
+        )
+        .help(meta_help);
     let warning = release
         .warning
         .clone()
@@ -215,7 +228,7 @@ fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
     };
 
     let mut title = row()
-        .gap(6.0)
+        .gap(10.0)
         .center_y()
         .child(
             text(format!("v{}", release.version))
@@ -223,9 +236,13 @@ fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
                 .color(k.c.text_base)
                 .truncate(),
         )
-        .child(badge(k, "Candidate", Tone::Warning));
+        .child(text("Candidate").font(k.ty.small).color(k.c.text_muted));
     if rc > 0 {
-        title = title.child(badge(k, format!("{rc} RC"), Tone::Info));
+        title = title.child(
+            text(format!("{rc} RC"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
     }
     title = title.child(warning_el);
 
@@ -240,18 +257,10 @@ fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
                 28.0,
                 &icons::TAG,
                 14.0,
-                k.c.warning.fg,
-                k.c.warning.fg.alpha(0.12),
+                k.c.icon_muted,
+                k.c.layer_02,
             ))
-            .child(
-                col().grow(1.0).min_w(0.0).gap(1.0).child(title).child(
-                    text(meta.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .help(meta),
-                ),
-            )
+            .child(col().grow(1.0).min_w(0.0).gap(1.0).child(title).child(meta))
             .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint)),
     )
     .key(format!("dashboard-release-{}", release.version))
@@ -279,12 +288,7 @@ fn favourites_card(s: &State, k: &Kit, query: &str) -> El {
         .collect();
     let mut card = padded_card(k)
         .key("dashboard-favourites")
-        .child(section_header(
-            k,
-            "Favourites",
-            filtered.len(),
-            Tone::Accent,
-        ));
+        .child(card_title(k, "Favourites"));
 
     if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
         return card.child(section_loading(
@@ -324,19 +328,21 @@ fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
     let org = s
         .selected_project(&favorite.org_url, &favorite.project)
         .map_or("", |project| project.org_name.as_str());
-    let kind = if favorite.kind == "pipeline" {
-        "Pipeline"
+    let i = if favorite.kind == "pipeline" {
+        &icons::PIPELINE
     } else {
-        "Repository"
-    };
-    let meta = format!("{} · {} · {}", favorite.project, org, kind);
-    let (i, tone) = if favorite.kind == "pipeline" {
-        (&icons::PIPELINE, Tone::Info)
-    } else {
-        (&icons::REPO, Tone::Accent)
+        &icons::REPO
     };
     let favorite = favorite.clone();
-    let fg = tone_fg(k, tone);
+    let mut meta = row().w_full().min_w(0.0).gap(10.0).child(
+        text(favorite.project.clone())
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .truncate(),
+    );
+    if !org.is_empty() {
+        meta = meta.child(text(org).font(k.ty.small).color(k.c.text_muted).truncate());
+    }
 
     k.interactive(
         row()
@@ -345,7 +351,7 @@ fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
             .gap(10.0)
             .center_y()
             .radius(k.radius.md)
-            .child(icon_tile(28.0, i, 14.0, fg, fg.alpha(0.12)))
+            .child(icon_tile(28.0, i, 14.0, k.c.icon_muted, k.c.layer_02))
             .child(
                 col()
                     .grow(1.0)
@@ -357,7 +363,7 @@ fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
                             .color(k.c.text_base)
                             .truncate(),
                     )
-                    .child(text(meta).font(k.ty.small).color(k.c.text_muted).truncate()),
+                    .child(meta),
             )
             .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint)),
     )
@@ -388,12 +394,9 @@ fn my_pull_requests_card(s: &State, k: &Kit, query: &str) -> El {
             )
         })
         .collect();
-    let mut card = padded_card(k).key("dashboard-my-prs").child(section_header(
-        k,
-        "My pull requests",
-        filtered.len(),
-        Tone::Accent,
-    ));
+    let mut card = padded_card(k)
+        .key("dashboard-my-prs")
+        .child(card_title(k, "My pull requests"));
 
     if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
         return card.child(section_loading(
@@ -538,24 +541,66 @@ fn merge_tone(pr: &PullRequest) -> Tone {
 }
 
 fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
-    let tone = pr_tone(pr);
-    let fg = tone_fg(k, tone);
     let checks_key = format!("dashboard-my-pr-checks-{}", pr.key());
     let merge_key = format!("dashboard-my-pr-merge-{}", pr.key());
     let checks = s.dashboard_checks.get(&pr.key());
     let build = build_checks_status(checks);
     let checks_help = checks.and_then(|checks| checks.error.clone());
+    let repo_available = s.repo_for_pr(pr).is_some();
 
-    let mut checks_badge = row().gap(4.0).center_y();
+    let mut checks_status = row().gap(4.0).center_y();
     if build.loading {
-        checks_badge = checks_badge.child(Spinner::new().size(10.0).build(k));
+        checks_status = checks_status.child(Spinner::new().size(10.0).build(k));
     }
-    checks_badge = checks_badge.child(badge(k, build.label, build.tone).key(checks_key));
+    let checks_label = if matches!(build.tone, Tone::Danger | Tone::Warning) {
+        badge(k, build.label, build.tone).key(checks_key)
+    } else {
+        text(build.label)
+            .font(k.ty.small_medium)
+            .color(tone_fg(k, build.tone))
+            .key(checks_key)
+    };
+    checks_status = checks_status.child(checks_label);
     if let Some(help) = checks_help {
-        checks_badge = checks_badge.help(help);
+        checks_status = checks_status.help(help);
     }
 
-    let body = row()
+    let readiness = merge_tone(pr);
+    let merge_status = if matches!(readiness, Tone::Danger | Tone::Warning) {
+        badge(k, pr.merge_label(), readiness)
+    } else {
+        text(pr.merge_label())
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted)
+    };
+    let merge_status = merge_status
+        .key(merge_key)
+        .help("Azure DevOps merge status");
+
+    let meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            text(pr.project.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+        .child(
+            text(pr.repo.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+        .child(
+            text(pr_state_label(pr))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+
+    let mut body = row()
         .w_full()
         .padding(8.0)
         .gap(10.0)
@@ -565,8 +610,8 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
             28.0,
             &icons::PULL_REQUEST,
             14.0,
-            fg,
-            fg.alpha(0.12),
+            k.c.icon_muted,
+            k.c.layer_02,
         ))
         .child(
             col()
@@ -576,7 +621,7 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(6.0)
+                        .gap(10.0)
                         .center_y()
                         .child(
                             text(pr.title.clone())
@@ -586,33 +631,15 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(
-                            badge(k, pr.merge_label(), merge_tone(pr))
-                                .key(merge_key)
-                                .help("Azure DevOps merge status"),
-                        ),
+                        .child(merge_status),
                 )
-                .child(
-                    text(format!(
-                        "{} · {} · {}",
-                        pr.project,
-                        pr.repo,
-                        pr_state_label(pr)
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate(),
-                ),
+                .child(meta),
         )
-        .child(
-            col().gap(2.0).items_end().child(checks_badge).child(
-                text(format!("updated {}", relative_time(&pr.updated)))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-        );
+        .child(checks_status);
+    if repo_available {
+        body = body.child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
+    }
 
-    let repo_available = s.repo_for_pr(pr).is_some();
     let mut node = body
         .key(format!("dashboard-my-pr-{}", pr.key()))
         .help(if repo_available {
@@ -637,24 +664,16 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
     node
 }
 
-fn section_header(k: &Kit, title: &str, count: usize, tone: Tone) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(card_title(k, title).grow(1.0).min_w(0.0))
-        .child(badge(k, count.to_string(), tone))
-}
-
 fn section_loading(k: &Kit, label: &str, key: &str) -> El {
     row()
         .w_full()
-        .padding(14.0)
-        .gap(9.0)
+        .h(44.0)
+        .padding(8.0)
+        .gap(10.0)
         .center_y()
         .key(key)
-        .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
-        .child(text(label).font(k.ty.ui).color(k.c.text_muted))
+        .child(el().size(28.0, 28.0).radius(k.radius.md).fill(k.c.layer_02))
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
 }
 
 fn section_empty(k: &Kit, i: &'static rune::Icon, title: &str, hint: &str, key: &str) -> El {

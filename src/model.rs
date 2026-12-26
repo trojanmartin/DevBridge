@@ -309,7 +309,7 @@ impl IdentityRef {
         {
             self.display_name.clone()
         } else {
-            format!("{} · {}", self.display_name, self.unique_name)
+            format!("{} ({})", self.display_name, self.unique_name)
         }
     }
 }

@@ -32,6 +32,10 @@ const PREVIEW_LINES: usize = if conflicts::MAX_REGION_PREVIEW_LINES < 12 {
 const PREVIEW_LINE_CHARS: usize = 320;
 const PICK_PREVIEW_LINES: usize = 40;
 
+fn section_label(k: &Kit, label: &str) -> El {
+    text(label).font(section(k)).color(k.c.text_faint)
+}
+
 fn status_tone(status: ResolutionStatus) -> Tone {
     match status {
         ResolutionStatus::Unresolved => Tone::Warning,
@@ -92,7 +96,7 @@ fn open_ado_button(k: &Kit, pr: &PullRequest, key: &str) -> El {
 fn toolbar(k: &Kit, state: &PrConflictsState, pr: &PullRequest, compact: bool) -> El {
     let summary = if state.loaded {
         format!(
-            "{} unresolved · {} resolved",
+            "{} unresolved, {} resolved",
             state.unresolved_count(),
             state.resolved_count()
         )
@@ -108,19 +112,25 @@ fn toolbar(k: &Kit, state: &PrConflictsState, pr: &PullRequest, compact: bool) -
         if branch.trim().is_empty() {
             return el();
         }
-        text(format!("{label} · {branch}"))
+        row()
             .key(key)
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .max_w(branch_max)
-            .truncate()
+            .gap(6.0)
+            .center_y()
+            .child(text(label).font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(branch)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .max_w(branch_max)
+                    .truncate(),
+            )
             .help(format!("{label} branch {branch}"))
     };
     let mut bar = row()
         .w_full()
         .px(12.0)
         .py(8.0)
-        .gap(8.0)
+        .gap(14.0)
         .flex_wrap()
         .center_y()
         .fill(k.c.bg_base)
@@ -238,9 +248,9 @@ pub(crate) fn page(s: &State, k: &Kit, compact: bool) -> El {
                 &icons::CHECK,
                 "No merge conflicts",
                 if pr.is_active() {
-                    "Azure DevOps reports no unresolved merge conflicts for this pull request."
+                    "This pull request has no unresolved conflicts."
                 } else {
-                    "This pull request is no longer active, so it has no conflicts to resolve."
+                    "This pull request is no longer active."
                 },
                 Some(open_ado_button(k, pr, "conflicts-empty-open-ado")),
             )
@@ -336,7 +346,6 @@ fn list_pane(k: &Kit, state: &PrConflictsState, width: Option<f32>) -> El {
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
             .child(section_label(k, "Files"))
-            .child(badge(k, state.conflicts.len().to_string(), Tone::Accent))
             .child(el().grow(1.0)),
     );
     let mut rows = col().w_full().gap(0.0).py(2.0).key("conflicts-list-rows");
@@ -372,24 +381,19 @@ fn conflict_row(k: &Kit, state: &PrConflictsState, conflict: &PrConflict) -> El 
             rune::Color::TRANSPARENT
         })
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(file_badge(k, &conflict.path))
-                .child(
-                    text(conflict.path.clone())
-                        .font(k.ty.ui)
-                        .color(if selected {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .help(conflict.path.clone()),
-                ),
+            row().w_full().gap(6.0).center_y().child(
+                text(conflict.path.clone())
+                    .font(k.ty.ui)
+                    .color(if selected {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .help(conflict.path.clone()),
+            ),
         )
         .child(
             row()
@@ -414,8 +418,8 @@ fn conflict_row(k: &Kit, state: &PrConflictsState, conflict: &PrConflict) -> El 
     let path = conflict.path.clone();
     k.interactive(body)
         .key(format!("conflict-file-{id}"))
-        .help(format!("{} · {}", conflict.path, conflict.type_label()))
-        .label(format!("{} · {}", path, status.label()))
+        .help(format!("{}, {}", conflict.path, conflict.type_label()))
+        .label(format!("{}, {}", path, status.label()))
         .on_press(move |s: &mut State| s.select_conflict(id))
         .focusable(true)
         .focus_selected(selected)
@@ -436,7 +440,7 @@ fn detail_pane(s: &State, k: &Kit, state: &PrConflictsState, compact: bool) -> E
                 k,
                 &icons::PULL_REQUEST,
                 "Select a conflict",
-                "Choose a conflicted file to inspect and resolve its merge regions.",
+                "Select a conflicted file to resolve its merge regions.",
                 None,
             ));
     };
@@ -502,7 +506,6 @@ fn detail_header(
         );
     }
     top = top
-        .child(file_badge(k, &conflict.path))
         .child(
             text(conflict.path.clone())
                 .key("conflict-detail-path")
@@ -513,7 +516,13 @@ fn detail_header(
                 .truncate()
                 .help(conflict.path.clone()),
         )
-        .child(badge(k, conflict.type_label(), Tone::Info).key("conflict-detail-type"))
+        .child(
+            text(conflict.type_label())
+                .key("conflict-detail-type")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate(),
+        )
         .child(
             badge(k, conflict.status.label(), status_tone(conflict.status))
                 .key("conflict-detail-status"),
@@ -521,22 +530,20 @@ fn detail_header(
     if saving || conflict_blobs_loading(state, conflict) {
         top = top.child(Spinner::new().size(12.0).build(k));
     }
-    let branch_chip = |label: &str, branch: &str, tone: Tone, key: &str| {
+    let branch_chip = |label: &str, branch: &str, key: &str| {
         if branch.trim().is_empty() {
             return el();
         }
-        let fg = tone_fg(k, tone);
         row()
-            .px(7.0)
-            .py(2.0)
-            .radius(k.radius.sm + 2.0)
-            .fill(fg.alpha(0.10))
+            .gap(4.0)
+            .center_y()
             .key(key)
             .help(format!("{label} branch {branch}"))
+            .child(text(label).font(k.ty.small).color(k.c.text_faint))
             .child(
-                text(format!("{label} · {branch}"))
+                text(branch)
                     .font(k.ty.small)
-                    .color(fg)
+                    .color(k.c.text_muted)
                     .max_w(230.0)
                     .truncate(),
             )
@@ -545,23 +552,13 @@ fn detail_header(
         .w_full()
         .px(12.0)
         .py(7.0)
-        .gap(6.0)
+        .gap(10.0)
         .flex_wrap()
         .center_y()
         .fill(k.c.bg_base)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(branch_chip(
-            "Target",
-            &pr.target,
-            Tone::Info,
-            "conflict-target-branch",
-        ))
-        .child(branch_chip(
-            "Source",
-            &pr.source,
-            Tone::Accent,
-            "conflict-source-branch",
-        ));
+        .child(branch_chip("Target", &pr.target, "conflict-target-branch"))
+        .child(branch_chip("Source", &pr.source, "conflict-source-branch"));
     if let Some(commit) = conflict
         .merge_base_commit
         .as_deref()
@@ -586,7 +583,7 @@ fn detail_header(
         .filter(|commit| !commit.trim().is_empty());
     if let (Some(parent), Some(source)) = (parent, source) {
         branches = branches.help(format!(
-            "Target branch {} at {} · source branch {} at {}",
+            "Target branch {} at {}. Source branch {} at {}.",
             pr.target,
             &parent[..parent.len().min(8)],
             pr.source,
@@ -635,6 +632,11 @@ fn feedback_row(k: &Kit, state: &PrConflictsState, conflict_id: i64) -> Option<E
 
 fn resolved_summary(k: &Kit, conflict: &PrConflict) -> Option<El> {
     let summary = conflict.resolution_summary()?;
+    let label = if summary.eq_ignore_ascii_case("resolved") {
+        "Resolved".to_string()
+    } else {
+        format!("Resolved: {summary}")
+    };
     let fg = k.c.success.fg;
     Some(
         row()
@@ -644,11 +646,10 @@ fn resolved_summary(k: &Kit, conflict: &PrConflict) -> Option<El> {
             .center_y()
             .radius(k.radius.md)
             .fill(fg.alpha(0.09))
-            .border(1.0, fg.alpha(0.22))
             .key("conflict-resolved-summary")
             .child(icon_el(&icons::CHECK, 14.0, fg))
             .child(
-                text(format!("Resolved · {summary}"))
+                text(label)
                     .font(k.ty.small_medium)
                     .color(k.c.text_base)
                     .grow(1.0)
@@ -871,29 +872,22 @@ fn whole_file_row(s: &State, k: &Kit, conflict: &PrConflict, saving: bool, verb:
 fn side_metadata(conflict: &PrConflict, side: ConflictSide) -> String {
     match conflict.blob(side) {
         Some(blob) => match blob.size {
-            Some(size) => format!(
-                "{} · {}",
-                side.label(),
-                crate::diff::human_size(size as usize)
-            ),
-            None => side.label().to_string(),
+            Some(size) => crate::diff::human_size(size as usize),
+            None => String::new(),
         },
-        None => format!("{} · deleted", side.label()),
+        None => "deleted".to_string(),
     }
 }
 
 fn pick_one_sides(k: &Kit, state: &PrConflictsState, conflict: &PrConflict) -> El {
     let mut row_el = row().w_full().gap(8.0).items_start();
-    for (side, tone) in [
-        (ConflictSide::Target, Tone::Info),
-        (ConflictSide::Source, Tone::Accent),
-    ] {
+    for side in [ConflictSide::Target, ConflictSide::Source] {
         let mut pane = col()
             .grow(1.0)
             .min_w(0.0)
             .gap(0.0)
             .radius(k.radius.md)
-            .border(1.0, k.c.border_muted)
+            .fill(k.c.layer_01)
             .key(format!("conflict-pick-{}", side_slug(side)))
             .child(
                 row()
@@ -902,11 +896,10 @@ fn pick_one_sides(k: &Kit, state: &PrConflictsState, conflict: &PrConflict) -> E
                     .py(5.0)
                     .gap(6.0)
                     .center_y()
-                    .fill(tone_fg(k, tone).alpha(0.12))
                     .child(
                         text(side.label())
                             .font(k.ty.small_medium)
-                            .color(tone_fg(k, tone)),
+                            .color(k.c.text_base),
                     )
                     .child(el().grow(1.0))
                     .child(
@@ -964,18 +957,19 @@ fn region_base_strip(k: &Kit, conflict_id: i64, region: &ConflictRegion) -> El {
         140,
     );
     let base_text = if region.base_text.is_empty() {
-        "no base lines".to_string()
+        String::new()
     } else if compact_base.trim().is_empty() {
         "blank lines".to_string()
     } else {
         compact_base
     };
-    row()
+    let mut strip = row()
         .w_full()
-        .px(10.0)
-        .py(5.0)
+        .px(8.0)
+        .py(4.0)
         .gap(6.0)
         .center_y()
+        .radius(k.radius.sm + 2.0)
         .fill(k.c.layer_01)
         .key(format!(
             "conflict-region-{conflict_id}-{}-base",
@@ -987,15 +981,18 @@ fn region_base_strip(k: &Kit, conflict_id: i64, region: &ConflictRegion) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         )
-        .child(el().grow(1.0))
-        .child(
+        .child(el().grow(1.0));
+    if !base_text.is_empty() {
+        strip = strip.child(
             text(base_text)
                 .font(k.ty.mono)
                 .color(k.c.text_muted)
                 .min_w(0.0)
                 .truncate()
                 .help(region.base_text.clone()),
-        )
+        );
+    }
+    strip
 }
 
 fn code_preview(k: &Kit, value: &str, start_line: usize, key: &str, max_lines: usize) -> El {
@@ -1077,12 +1074,6 @@ fn region_card(
         .map(|merge| merge.regions.len())
         .unwrap_or(0);
     let chosen = draft.choices.get(index).copied().flatten();
-    let meta = format!(
-        "Base {} · Target {} · Source {}",
-        region.base_range.label(),
-        region.target_range.label(),
-        region.source_range.label()
-    );
     let choice_button = |label: &str, choice: MergeChoice, selected: bool, key_suffix: &str| {
         Button::new(label)
             .variant(if selected {
@@ -1102,32 +1093,24 @@ fn region_card(
     col()
         .w_full()
         .min_w(0.0)
-        .gap(0.0)
-        .radius(k.radius.md)
-        .border(1.0, k.c.border_base)
-        .fill(k.c.layer_01)
+        .gap(6.0)
         .key(format!("conflict-region-{id}-{index}"))
         .child(
             row()
                 .w_full()
-                .px(10.0)
-                .py(7.0)
                 .gap(6.0)
-                .flex_wrap()
                 .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
                 .child(
                     text(format!("Region {} of {}", index + 1, total))
                         .font(k.ty.small_medium)
                         .color(k.c.text_base),
                 )
-                .child(
-                    text(meta.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .truncate()
-                        .help(meta),
-                )
+                .help(format!(
+                    "Base {}, target {}, source {}",
+                    region.base_range.label(),
+                    region.target_range.label(),
+                    region.source_range.label()
+                ))
                 .child(el().grow(1.0)),
         )
         .child(region_base_strip(k, id, region))
@@ -1137,11 +1120,9 @@ fn region_card(
                 .min_w(0.0)
                 .gap(8.0)
                 .items_start()
-                .padding(8.0)
                 .child(region_side_pane(
                     k,
                     "Target",
-                    Tone::Info,
                     &region.target_text,
                     region.target_range.start,
                     &format!("conflict-region-{id}-{index}-target-pane"),
@@ -1149,7 +1130,6 @@ fn region_card(
                 .child(region_side_pane(
                     k,
                     "Source",
-                    Tone::Accent,
                     &region.source_text,
                     region.source_range.start,
                     &format!("conflict-region-{id}-{index}-source-pane"),
@@ -1158,12 +1138,10 @@ fn region_card(
         .child(
             row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
+                .py(2.0)
                 .gap(6.0)
                 .flex_wrap()
                 .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
                 .child(choice_button(
                     MergeChoice::Target.label(),
                     MergeChoice::Target,
@@ -1186,33 +1164,23 @@ fn region_card(
         )
 }
 
-fn region_side_pane(
-    k: &Kit,
-    label: &str,
-    tone: Tone,
-    value: &str,
-    start_line: usize,
-    key: &str,
-) -> El {
-    let fg = tone_fg(k, tone);
+fn region_side_pane(k: &Kit, label: &str, value: &str, start_line: usize, key: &str) -> El {
     let line_count = value.split_inclusive('\n').count();
     col()
         .grow(1.0)
         .min_w(0.0)
         .gap(0.0)
         .radius(k.radius.sm + 2.0)
-        .border(1.0, k.c.border_muted)
-        .fill(k.c.bg_base)
+        .fill(k.c.layer_01)
         .key(key)
         .child(
             row()
                 .w_full()
                 .px(8.0)
-                .py(5.0)
+                .py(4.0)
                 .gap(6.0)
                 .center_y()
-                .fill(fg.alpha(0.12))
-                .child(text(label).font(k.ty.small_medium).color(fg))
+                .child(text(label).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(el().grow(1.0))
                 .child(
                     text(if line_count == 0 {
@@ -1279,6 +1247,7 @@ fn result_pane(k: &Kit, conflict: &PrConflict, draft: &ConflictDraft, saving: bo
             })
             .truncate(),
     );
+    let helper_tip = "Unresolved regions keep merge markers: <<<<<<< Target, =======, >>>>>>> Source. Manual edits apply as user-merged content.";
     let mut editor = TextArea::new(&draft.editor)
         .label("Merged result")
         .placeholder("Merged file contents")
@@ -1309,14 +1278,8 @@ fn result_pane(k: &Kit, conflict: &PrConflict, draft: &ConflictDraft, saving: bo
         .child(
             editor
                 .build(k)
-                .key(format!("conflict-result-editor-{id}")),
-        )
-        .child(
-            text("Unresolved regions show <<<<<<< Target / ======= / >>>>>>> Source markers. Manual edits apply as user-merged content.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap(),
+                .key(format!("conflict-result-editor-{id}"))
+                .help(helper_tip),
         )
 }
 
@@ -1337,7 +1300,6 @@ fn detail_footer(
         .flex_wrap()
         .center_y()
         .fill(k.c.bg_base)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .key("conflict-detail-footer");
     match conflict.kind() {
         ConflictKind::Unsupported => None,

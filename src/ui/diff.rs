@@ -598,9 +598,14 @@ fn view_controls(
             .key("diff-view-controls")
             .gap(8.0)
             .center_y()
-            .child(badge(k, "Image", Tone::Info).key("diff-image-badge"))
             .child(
-                text("Before / after")
+                text("Image")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .key("diff-image-badge"),
+            )
+            .child(
+                text("Before and after")
                     .font(k.ty.small)
                     .color(k.c.text_faint),
             );
@@ -609,11 +614,11 @@ fn view_controls(
     // One-sided files always render unified, so Unified reads as selected even when the view's
     // remembered layout is Split. The remembered value stays untouched for two-sided files.
     let split_selected = split_available && view.diff_layout == DiffLayout::SideBySide;
-    let trigger = Button::new("View")
+    let trigger = Button::new("View options")
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .expanded(view.view_menu_open)
-        .help("Layout, wrapping and whitespace options")
+        .help("Choose layout, wrapping and whitespace options")
         .on_press(|s: &mut State, tx: &mut rune::Tx| {
             s.open_diff_view_menu();
             tx.focus_when_shown("diff-layout-unified", true);
@@ -629,7 +634,7 @@ fn view_controls(
                 Some(!split_selected),
                 true,
                 false,
-                "Show one old/new column",
+                "Show old and new code in one column",
                 |s: &mut State| {
                     s.set_diff_layout(DiffLayout::Unified);
                     s.close_diff_view_menu();
@@ -752,9 +757,9 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
     for iteration in view.iterations.iter().rev() {
         options.push(format!("Update {}", iteration.id));
         details.push(Some(format!(
-            "{} · source {}",
-            relative_time(&iteration.created),
-            short_commit(&iteration.source_commit)
+            "source {}, {}",
+            short_commit(&iteration.source_commit),
+            relative_time(&iteration.created)
         )));
     }
     let current = view
@@ -804,7 +809,6 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
         .gap(4.0)
         .px(12.0)
         .py(5.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(row_el);
     if let Some(error) = &view.update_error {
         bar = bar.child(
@@ -815,7 +819,7 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
     bar
 }
 
-fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, primary: bool) -> El {
+fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, _primary: bool) -> El {
     let changed_mode = view.list_mode == DiffListMode::Changed;
     let visible = view.visible_files();
     let filtered = !view.filter.text.trim().is_empty();
@@ -824,11 +828,6 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
     if changed_mode {
         title = title
             .child(section_label(k, "Changed files"))
-            .child(
-                text(view.total_files().to_string())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint),
-            )
             .child(list_mode_controls(k, view))
             .child(el().grow(1.0))
             .child(
@@ -874,37 +873,29 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                 .key("diff-files-close"),
         );
     }
-    let mut header = col()
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(title);
+    let mut header = col().w_full().padding(12.0).gap(8.0).child(title);
     if changed_mode {
         // This is the only editable binding for `DiffView.filter`. The topbar hides its
         // changed-file field while the diff is open so two inputs never edit the same TextEdit.
-        header = header
-            .child(
-                TextInput::new(&view.filter)
-                    .label("Search changed files")
-                    .placeholder("Search files…")
-                    .leading_icon(&icons::SEARCH)
-                    .clear_button()
-                    .width(None)
-                    .height(30.0)
-                    .on_edit(|s: &mut State| {
-                        &mut s.diff_view.as_mut().expect("diff view open").filter
-                    })
-                    .on_action(|s: &mut State, _: &mut rune::Tx| {
-                        if let Some(view) = s.diff_view.as_mut() {
-                            view.filter = rune::TextEdit::default();
-                        }
-                    })
-                    .build(k)
-                    .key("diff-file-search"),
-            )
-            .child(
-                // Counts stay in the tree header; the review cluster lives on the scope bar.
+        header = header.child(
+            TextInput::new(&view.filter)
+                .label("Search changed files")
+                .placeholder("Search files…")
+                .leading_icon(&icons::SEARCH)
+                .clear_button()
+                .width(None)
+                .height(30.0)
+                .on_edit(|s: &mut State| &mut s.diff_view.as_mut().expect("diff view open").filter)
+                .on_action(|s: &mut State, _: &mut rune::Tx| {
+                    if let Some(view) = s.diff_view.as_mut() {
+                        view.filter = rune::TextEdit::default();
+                    }
+                })
+                .build(k)
+                .key("diff-file-search"),
+        );
+        if filtered || view.hide_viewed || view.displayed_file_count() != view.total_files() {
+            header = header.child(
                 row().w_full().center_y().child(
                     text(format!("{} shown", view.displayed_file_count()))
                         .font(k.ty.small)
@@ -912,6 +903,7 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
                         .key("diff-files-shown"),
                 ),
             );
+        }
         if view.selected_hidden() {
             header = header.child(selected_hidden_hint(k));
         }
@@ -920,49 +912,48 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
         // changed-file tree, so switching to All files never removes the field. The source tree
         // filters and highlights from the same `source.search` binding.
         if let Some(source) = &view.source {
-            header = header
-                .child(
-                    TextInput::new(&source.search)
-                        .label("Search source files")
-                        .placeholder("Search loaded folders…")
-                        .leading_icon(&icons::SEARCH)
-                        .clear_button()
-                        .width(None)
-                        .height(30.0)
-                        .on_edit(|s: &mut State| {
-                            &mut s
-                                .diff_view
-                                .as_mut()
-                                .expect("diff view open")
-                                .source
-                                .as_mut()
-                                .expect("source browser open")
-                                .search
-                        })
-                        .on_action(|s: &mut State, _: &mut rune::Tx| {
-                            if let Some(source) =
-                                s.diff_view.as_mut().and_then(|view| view.source.as_mut())
-                            {
-                                source.search = rune::TextEdit::default();
-                            }
-                        })
-                        .build(k)
-                        .key("diff-source-search"),
-                )
-                .child(
+            header = header.child(
+                TextInput::new(&source.search)
+                    .label("Search source files")
+                    .placeholder("Search loaded folders…")
+                    .leading_icon(&icons::SEARCH)
+                    .clear_button()
+                    .width(None)
+                    .height(30.0)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .diff_view
+                            .as_mut()
+                            .expect("diff view open")
+                            .source
+                            .as_mut()
+                            .expect("source browser open")
+                            .search
+                    })
+                    .on_action(|s: &mut State, _: &mut rune::Tx| {
+                        if let Some(source) =
+                            s.diff_view.as_mut().and_then(|view| view.source.as_mut())
+                        {
+                            source.search = rune::TextEdit::default();
+                        }
+                    })
+                    .build(k)
+                    .key("diff-source-search"),
+            );
+            let query = source.search.text.trim();
+            if !query.is_empty() {
+                header = header.child(
                     row().w_full().center_y().child(
                         text(format!(
                             "{} shown",
-                            source
-                                .visible_rows_matching(source.search.text.trim())
-                                .rows
-                                .len()
+                            source.visible_rows_matching(query).rows.len()
                         ))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .key("diff-source-shown"),
                     ),
                 );
+            }
         }
     }
 
@@ -971,9 +962,6 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, prim
         Some(width) => panel.w(width),
         None => panel.w_full(),
     };
-    if !primary {
-        panel = panel.border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base);
-    }
     panel = panel.child(header);
     if changed_mode && let Some(error) = &view.error {
         panel = panel.child(
@@ -1027,7 +1015,7 @@ fn review_controls(k: &Kit, view: &DiffView, remaining: usize, layers: &mut Vec<
     let next_label = if remaining == 0 {
         "All reviewed".to_string()
     } else {
-        format!("Next unreviewed · {remaining}")
+        format!("Next unreviewed ({remaining})")
     };
     let trigger = IconButton::new(&icons::CHEVRON_DOWN)
         .variant(IconButtonVariant::Ghost)
@@ -1150,7 +1138,6 @@ fn selected_hidden_hint(k: &Kit) -> El {
         .w_full()
         .center_y()
         .gap(6.0)
-        .child(icon(&icons::INFO, 11.0).color(k.c.text_faint))
         .child(
             text("Selected file is hidden")
                 .font(k.ty.small)
@@ -1158,7 +1145,7 @@ fn selected_hidden_hint(k: &Kit) -> El {
                 .grow(1.0),
         )
         .child(
-            text_action(k, "Show", k.c.text_accent, |s: &mut State| {
+            text_action(k, "Show viewed", k.c.text_accent, |s: &mut State| {
                 s.set_diff_hide_viewed(false)
             })
             .key("diff-selected-hidden-show")
@@ -1367,15 +1354,11 @@ fn changed_file_row(k: &Kit, view: &DiffView, change: &PrChange, depth: usize) -
         .fill(fill)
         .child(viewed_toggle)
         .child(
-            el().size(18.0, 18.0)
-                .radius(k.radius.sm)
-                .center()
-                .fill(tone_fg(k, tone).alpha(if viewed { 0.07 } else { 0.13 }))
-                .child(
-                    text(change.label())
-                        .font(k.text(ts(10.0, 700.0, 12.0)))
-                        .color(tone_fg(k, tone).alpha(if viewed { 0.55 } else { 1.0 })),
-                ),
+            text(change.label())
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, tone).alpha(if viewed { 0.55 } else { 1.0 }))
+                .w(12.0)
+                .center(),
         )
         .child(
             text(
@@ -1396,8 +1379,8 @@ fn changed_file_row(k: &Kit, view: &DiffView, change: &PrChange, depth: usize) -
         )
         .child(stats_row);
     let help = change.old_path().map_or_else(
-        || format!("{path} · {}", change.change_label()),
-        |old| format!("{path} · {} from {old}", change.change_label()),
+        || format!("{path} ({})", change.change_label()),
+        |old| format!("{path} ({} from {old})", change.change_label()),
     );
     let path = change.path.clone();
     k.interactive(line)
@@ -1411,7 +1394,7 @@ fn source_tree_body(k: &Kit, view: &DiffView) -> El {
         return compact_notice(
             k,
             "Source browser unavailable",
-            "Switch to Source again once the pull-request iteration is loaded.",
+            "Switch to Source again once the pull request is loaded.",
         )
         .key("diff-source-unavailable");
     };
@@ -1468,7 +1451,7 @@ fn source_tree_body(k: &Kit, view: &DiffView) -> El {
         return compact_notice(
             k,
             "This commit is empty",
-            "There are no files at the pull-request source commit.",
+            "There are no files at the source commit.",
         )
         .key("diff-source-empty");
     }
@@ -1487,12 +1470,11 @@ fn source_tree_body(k: &Kit, view: &DiffView) -> El {
     }
     if tree.truncated {
         rows = rows.child(
-            text(format!(
-                "Showing the first {MAX_VISIBLE_ROWS} rows. Collapse a folder to narrow the tree."
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .padding(10.0),
+            text(format!("Showing the first {MAX_VISIBLE_ROWS} rows."))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .padding(10.0)
+                .help("Collapse a folder or filter to narrow the tree."),
         );
     }
     if let Some(root) = root
@@ -1511,30 +1493,23 @@ fn source_tree_body(k: &Kit, view: &DiffView) -> El {
         rows = rows.child(
             col()
                 .w_full()
-                .gap(2.0)
                 .padding(10.0)
                 .key("diff-source-auto-expand-limit")
                 .child(
                     text(format!(
-                        "Auto-expanded {} folders. Deeper folders stay collapsed to keep the tree responsive.",
+                        "Expanded {} folders automatically. Deeper folders stay collapsed.",
                         view.source_auto_expanded
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .w_full()
-                    .wrap(),
-                )
-                .child(
-                    text(format!(
-                        "Budget: {} folders, {} entries, {} levels.",
+                    .wrap()
+                    .help(format!(
+                        "Limits: {} folders, {} entries, {} levels",
                         crate::state::SOURCE_AUTO_EXPAND_DIRS,
                         crate::state::SOURCE_AUTO_EXPAND_ENTRIES,
                         crate::state::SOURCE_AUTO_EXPAND_DEPTH
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint.alpha(0.8))
-                    .w_full()
-                    .wrap(),
+                    )),
                 ),
         );
     }
@@ -1560,9 +1535,6 @@ fn source_tree_row(k: &Kit, view: &DiffView, source: &RepoExplorerState, item: &
         } else {
             Color::TRANSPARENT
         });
-    if let Some(color) = change_color {
-        line = line.border_sides([2.0, 0.0, 0.0, 0.0], color.alpha(0.8));
-    }
     match &item.status {
         ExplorerRowStatus::Loading => {
             return line
@@ -1635,7 +1607,9 @@ fn source_tree_row(k: &Kit, view: &DiffView, source: &RepoExplorerState, item: &
         );
     if let Some(change) = change {
         line = line.child(
-            badge(k, change.label(), change_tone(change))
+            text(change.label())
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, change_tone(change)))
                 .key(format!("diff-source-changed-{}", item.path))
                 .help(format!(
                     "Changed in this pull request: {}",
@@ -1697,7 +1671,7 @@ fn list_mode_controls(k: &Kit, view: &DiffView) -> El {
                 "diff-list-source",
                 |s: &mut State| s.set_diff_list_mode(DiffListMode::Source),
             )
-            .help("Browse the repository at the pull-request source commit"),
+            .help("Browse the repository at the source commit"),
         )
 }
 
@@ -1727,7 +1701,7 @@ fn content_mode_controls(k: &Kit, view: &DiffView, icon_only: bool) -> El {
                     "diff-content-file",
                     |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
                 )
-                .help("Show the whole file at the pull-request iteration"),
+                .help("Show the whole file at the source or base commit"),
             );
     }
     group = group
@@ -1749,7 +1723,7 @@ fn content_mode_controls(k: &Kit, view: &DiffView, icon_only: bool) -> El {
                 "diff-content-file",
                 |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
             )
-            .help("Show the whole file at the pull-request iteration"),
+            .help("Show the whole file at the source or base commit"),
         );
     group
 }
@@ -1787,7 +1761,7 @@ fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
                     )
                     .key(format!("{key}-unavailable"))
                     .help(format!(
-                        "This file has no {} side at the pull-request iteration",
+                        "This file has no {} side",
                         side.label().to_ascii_lowercase()
                     )),
             );
@@ -1833,11 +1807,11 @@ fn file_panel(
             Some(error) => ("Changed files unavailable", error.as_str()),
             None if view.selected_update.is_some() => (
                 "No files in this update",
-                "This push did not change any files in the pull request.",
+                "This push did not change any files.",
             ),
             None => (
                 "No changed files",
-                "This pull request has no files to review in its latest iteration.",
+                "This pull request has no files to review.",
             ),
         };
         return panel
@@ -1854,9 +1828,9 @@ fn file_panel(
                 &icons::PULL_REQUEST,
                 "Select a file",
                 if compact {
-                    "Open Files to browse the changed files, or use Alt+↑/↓ to step through them."
+                    "Open Files to browse changed files, or use Alt+↑/↓ to step through them."
                 } else {
-                    "Changed files are listed on the left. Pick one to load its diff; file contents are fetched only when you ask for them."
+                    "Pick a changed file on the left to load its diff."
                 },
                 compact.then(|| {
                     Button::new("Browse files")
@@ -1905,7 +1879,7 @@ fn file_panel(
                 k,
                 &icons::PULL_REQUEST,
                 "Select a file",
-                "The selected file has not been loaded yet.",
+                "The file has not been loaded yet.",
                 None,
             ))
             .child(el().grow(1.0));
@@ -1996,16 +1970,12 @@ fn file_panel(
                     .py(4.0)
                     .gap(6.0)
                     .center_y()
-                    .fill(k.c.layer_02)
                     .child(icon_el(&icons::COMMENT, 12.0, k.c.icon_accent))
                     .child(
-                        text(format!(
-                            "Showing all {} line comments on this file",
-                            inline.total
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .grow(1.0),
+                        text(format!("Showing all {} line comments", inline.total))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .grow(1.0),
                     )
                     .child(
                         text_action(k, "Collapse", k.c.icon_accent, |s: &mut State| {
@@ -2014,7 +1984,7 @@ fn file_panel(
                             }
                         })
                         .key("diff-inline-collapse")
-                        .help("Return to the capped inline comment list"),
+                        .help("Show fewer inline comments"),
                     ),
             );
         }
@@ -2153,7 +2123,7 @@ fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compa
             k,
             &icons::WARNING,
             "Image not loaded",
-            "Select this file again to read its before and after sides.",
+            "Select this file again to reload the image.",
             None,
         )
         .key("diff-image-empty");
@@ -2179,8 +2149,6 @@ fn image_diff_body(k: &Kit, s: &State, view: &DiffView, change: &PrChange, compa
         .secondary(secondary)
         .key("diff-image-viewer")
         .label(format!("Before and after comparison for {path}"))
-        .primary_badge("Before")
-        .secondary_badge("After")
         .read_only(true)
         .on_mode_change(|s: &mut State, mode, tx| {
             // The library's "1" key selects its single-slot view. A comparison must keep both
@@ -2293,7 +2261,7 @@ fn image_diff_toolbar(k: &Kit, s: &State, natural: Option<[f32; 2]>) -> El {
                 .min_w(42.0)
                 .center()
                 .key("diff-image-zoom-level")
-                .help("Zoom relative to the capped fit; the camera is shared by both sides"),
+                .help("Zoom level; both sides share one view"),
         )
         .child(
             IconButton::new(&rune_kit::glyphs::PLUS)
@@ -2308,7 +2276,7 @@ fn image_diff_toolbar(k: &Kit, s: &State, natural: Option<[f32; 2]>) -> El {
             IconButton::new(&rune_kit::glyphs::FIT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .help("Fit the comparison to the capped pane (Esc)")
+                .help("Fit the image to the pane (Esc)")
                 .on_press(|s: &mut State| {
                     s.fit_diff_image_viewer();
                 })
@@ -2350,7 +2318,7 @@ fn diff_image_side_meta(
         .min_w(0.0)
         .child(text(title).font(k.ty.small_medium).color(k.c.text_base));
     if let Some((label, tone)) = one_sided {
-        heading = heading.child(badge(k, label, tone));
+        heading = heading.child(text(label).font(k.ty.small_medium).color(tone_fg(k, tone)));
     }
     if !short_commit.is_empty() {
         heading = heading.child(
@@ -2363,7 +2331,7 @@ fn diff_image_side_meta(
     let detail = if let Some(image) = preview.ready() {
         match image.size() {
             Some([width, height]) => format!(
-                "{width}×{height} · {}",
+                "{width}×{height}, {}",
                 preview
                     .bytes()
                     .map(crate::diff::human_size)
@@ -2385,11 +2353,8 @@ fn diff_image_side_meta(
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .px(10.0)
-        .py(6.0)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
+        .px(4.0)
+        .py(4.0)
         .child(heading)
         .child(
             text(detail)
@@ -2450,7 +2415,7 @@ fn diff_image_media(k: &Kit, change: &PrChange, side: FileSide, preview: &DiffIm
                 .unwrap_or("image");
             if let Some([width, height]) = image.size() {
                 let description = format!(
-                    "{name} · {width}×{height} · {}",
+                    "{name}, {width}×{height}, {}",
                     preview
                         .bytes()
                         .map(crate::diff::human_size)
@@ -2621,7 +2586,7 @@ fn comments_control(k: &Kit, view: &DiffView, change: &PrChange, layers: &mut Ve
             rows.push(diff_menu_row(
                 k,
                 key.clone(),
-                format!("{} · {}", filter.label(), counts[index]),
+                format!("{} ({})", filter.label(), counts[index]),
                 Some(view.thread_filter == filter),
                 true,
                 false,
@@ -2743,13 +2708,20 @@ fn file_header(
         .truncate()
         .key("diff-file-path")
         .help(change.display_path());
-    let change_badge = if icon_controls {
-        badge(k, change.label(), change_tone(change)).help(change.change_label())
+    let change_status = if icon_controls {
+        text(change.label())
+            .font(k.ty.small_medium)
+            .color(tone_fg(k, change_tone(change)))
+            .help(change.change_label())
     } else {
-        badge(k, change.change_label(), change_tone(change))
+        text(change.change_label())
+            .font(k.ty.small_medium)
+            .color(tone_fg(k, change_tone(change)))
     };
-    let update_badge = match view.selected_update {
-        Some(update) => badge(k, format!("Update {update}"), Tone::Info),
+    let update_label = match view.selected_update {
+        Some(update) => text(format!("Update {update}"))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
         None => el(),
     };
     let stats = match view.file.as_ref() {
@@ -2802,8 +2774,7 @@ fn file_header(
         .key("diff-file-header")
         .w_full()
         .padding(if icon_controls { 10.0 } else { 12.0 })
-        .gap(if narrow { 6.0 } else { 0.0 })
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+        .gap(if narrow { 6.0 } else { 0.0 });
     if narrow {
         let mut identity = row().w_full().gap(gap).center_y();
         if compact {
@@ -2811,8 +2782,8 @@ fn file_header(
         }
         identity = identity
             .child(path)
-            .child(change_badge)
-            .child(update_badge)
+            .child(change_status)
+            .child(update_label)
             .child(stats)
             .child(prev)
             .child(next)
@@ -2829,15 +2800,14 @@ fn file_header(
         }
         identity = identity
             .child(path)
-            .child(change_badge)
-            .child(update_badge)
+            .child(change_status)
+            .child(update_label)
             .child(stats)
             .child(prev)
             .child(next)
             .child(comments)
             .child(find)
             .child(overflow)
-            .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
             .child(controls);
         header = header.child(identity);
     }
@@ -3016,6 +2986,11 @@ fn whole_file_unified_body(
         .unwrap_or_default();
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
 
+    let whole_file_label = if commit.is_empty() {
+        format!("{} whole file", side.label())
+    } else {
+        format!("{} whole file at {commit}", side.label())
+    };
     let mut meta = row()
         .w_full()
         .px(12.0)
@@ -3023,10 +2998,9 @@ fn whole_file_unified_body(
         .gap(8.0)
         .center_y()
         .fill(k.c.layer_02)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .key("diff-whole-file-meta")
         .child(
-            text(format!("Whole file · {} @ {commit}", side.label()))
+            text(whole_file_label)
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         )
@@ -3052,7 +3026,7 @@ fn whole_file_unified_body(
                 ))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
-                .help("Changed lines highlighted from the loaded pull-request diff")
+                .help("Changed lines in this pull request")
                 .key("diff-whole-file-changes"),
             );
         }
@@ -3065,7 +3039,7 @@ fn whole_file_unified_body(
             &icons::WARNING,
             "Side not available",
             &format!(
-                "This {} file has no {} side at the pull-request iteration.",
+                "This {} file has no {} side.",
                 change.change_label().to_ascii_lowercase(),
                 side.label().to_ascii_lowercase()
             ),
@@ -3604,7 +3578,6 @@ fn whole_file_split_header(
         .py(5.0)
         .center_y()
         .fill(k.c.layer_02)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(whole_file_split_label(k, view, base, ratio))
         .child(
             el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
@@ -3626,10 +3599,6 @@ fn whole_file_split_label(
         .as_ref()
         .map(|iteration| short_commit(iteration.commit_for(side)))
         .unwrap_or_default();
-    let tone = match side {
-        FileSide::Base => Tone::Muted,
-        FileSide::Source => Tone::Info,
-    };
     let mut label = row()
         .key(format!("diff-whole-file-split-{}-label", side.action_key()))
         .w_full()
@@ -3637,7 +3606,11 @@ fn whole_file_split_label(
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .child(badge(k, side.label(), tone));
+        .child(
+            text(side.label())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        );
     if !commit.is_empty() {
         label = label.child(
             text(format!("@ {commit}"))
@@ -3668,7 +3641,7 @@ fn whole_file_side_summary(column: &WholeFileSplitSide<'_>) -> String {
                 && marks.total > 0
             {
                 summary.push_str(&format!(
-                    " · {} {}",
+                    ", {} {}",
                     marks.total,
                     if column.side == FileSide::Base {
                         "removed"
@@ -3745,7 +3718,7 @@ fn whole_file_split_column(
                     &icons::WARNING,
                     "Side not available",
                     &format!(
-                        "This {} file has no {} side at the pull-request iteration.",
+                        "This {} file has no {} side.",
                         change.change_label().to_ascii_lowercase(),
                         side.label().to_ascii_lowercase()
                     ),
@@ -3856,7 +3829,7 @@ fn whole_file_split_column(
                     .gap(8.0)
                     .child(
                         text(format!(
-                            "The {} whole file has not been loaded yet.",
+                            "The {} version has not been loaded yet.",
                             side.label().to_ascii_lowercase()
                         ))
                         .font(k.ty.ui)
@@ -4566,8 +4539,7 @@ fn source_panel(
         .w_full()
         .padding(12.0)
         .gap(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+        .center_y();
     if compact {
         header = header.child(files_toggle(k));
     }
@@ -4581,7 +4553,7 @@ fn source_panel(
                 .truncate()
                 .help(selected.to_string()),
         )
-        .child(badge(k, "Source", Tone::Info))
+        .child(text("Source").font(k.ty.small_medium).color(k.c.text_muted))
         .child(
             text(format!("@ {commit}"))
                 .font(k.ty.small)
@@ -4598,9 +4570,7 @@ fn source_panel(
                 .key("diff-source-file-reload"),
         );
     }
-    let header = header
-        .child(el().w(1.0).h(18.0).fill(k.c.border_muted))
-        .child(view_controls(k, view, None, false, layers));
+    let header = header.child(view_controls(k, view, None, false, layers));
 
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
     if is_folder {
@@ -4616,7 +4586,7 @@ fn source_panel(
                         .color(k.c.text_base),
                 )
                 .child(
-                    text("Choose a file below this folder to preview its source at the pull-request commit.")
+                    text("Choose a file in this folder to preview it.")
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap(),
@@ -4813,16 +4783,15 @@ fn diff_columns(k: &Kit) -> El {
         .py(3.0)
         .center_y()
         .fill(k.c.layer_02)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(
-            text("OLD")
+            text("Old")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .w(38.0)
                 .pr(6.0),
         )
         .child(
-            text("NEW")
+            text("New")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .w(38.0)
@@ -4831,7 +4800,7 @@ fn diff_columns(k: &Kit) -> El {
         .child(el().w(14.0))
         .child(el().w(26.0))
         .child(
-            text("Unified diff")
+            text("Unified")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .grow(1.0),
@@ -4847,17 +4816,8 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
     let mut card = col()
         .w_full()
         .min_w(0.0)
-        .padding(8.0)
+        .padding(6.0)
         .gap(5.0)
-        .radius(k.radius.sm)
-        .border(
-            1.0,
-            if thread.is_active() {
-                k.c.border_muted
-            } else {
-                k.c.border_muted.alpha(0.55)
-            },
-        )
         .key(format!("diff-thread-{}", thread.id))
         .child({
             let mut header = row().w_full().min_w(0.0).gap(6.0).center_y();
@@ -5071,9 +5031,7 @@ fn thread_card(k: &Kit, view: &DiffView, thread: &PrThread, compact: bool) -> El
                             })
                             .build(k)
                             .key(format!("diff-comment-cancel-{}-{}", thread.id, comment.id)),
-                    )
-                    .child(el().grow(1.0))
-                    .child(text("Markdown").font(k.ty.small).color(k.c.text_faint));
+                    );
                 edit = edit.child(controls);
                 if let Some(error) = &editor.error {
                     edit = edit.child(
@@ -5323,7 +5281,7 @@ pub(super) fn thread_status_tone(thread: &PrThread) -> Tone {
 }
 
 fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: bool) -> El {
-    let scope_label = composer.scope_label();
+    let scope_copy = composer.scope_label();
     let placeholder = composer.placeholder();
     let mut body = col()
         .key("diff-comment-composer")
@@ -5339,11 +5297,11 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
             .gap(6.0)
             .center_y()
             .child(
-                text(scope_label.clone())
+                text(scope_copy.clone())
                     .font(k.ty.small_medium)
-                    .color(k.c.icon_accent)
+                    .color(k.c.text_muted)
                     .truncate()
-                    .help(scope_label),
+                    .help(scope_copy),
             )
             .child(el().grow(1.0)),
     );
@@ -5426,6 +5384,11 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
             .icon(&icons::COMMENT)
             .control_size(ControlSize::Small)
             .disabled(composer.posting)
+            .help(if composer.reply.is_some() {
+                "Post reply (⌘↵)"
+            } else {
+                "Post comment (⌘↵)"
+            })
             .on_press(|s: &mut State| s.submit_diff_comment())
             .build(k)
             .key("diff-comment-submit"),
@@ -5448,10 +5411,6 @@ fn comment_composer(k: &Kit, composer: &crate::state::CommentComposer, compact: 
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         );
-    } else if !compact {
-        // The compact diff composer sits in a half-width split pane; the keyboard hint would
-        // clip the Cancel action instead of fitting beside it.
-        actions = actions.child(text("⌘↵ to post").font(k.ty.small).color(k.c.text_faint));
     }
     body.child(actions)
 }
@@ -5767,14 +5726,13 @@ fn split_columns(k: &Kit, ratio: f32) -> El {
         .w_full()
         .center_y()
         .fill(k.c.layer_02)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .child(side("OLD", ratio))
+        .child(side("Old", ratio))
         .child(
             el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
                 .h(18.0)
                 .fill(k.c.border_muted),
         )
-        .child(side("NEW", 1.0 - ratio))
+        .child(side("New", 1.0 - ratio))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5881,7 +5839,7 @@ fn split_side_row(
                 }
             ))
             .help(format!(
-                "Comment on line {line_no} · Shift-click another line to extend"
+                "Comment on line {line_no}. Shift-click another line to extend."
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if let Some(view) = s.diff_view.as_mut()
@@ -6811,7 +6769,7 @@ fn diff_line(
                 }
             ))
             .help(format!(
-                "Comment on line {line_no} · Shift-click another line to extend"
+                "Comment on line {line_no}. Shift-click another line to extend."
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 // Shift-click extends the open line draft on the same file and side; otherwise

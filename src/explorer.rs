@@ -81,7 +81,7 @@ impl RepoRef {
     }
 
     pub fn label(&self) -> String {
-        format!("{} · {}", self.kind.label(), self.name)
+        format!("{} {}", self.kind.label().to_ascii_lowercase(), self.name)
     }
 }
 

@@ -6,7 +6,6 @@
 //! credential store and sent as Basic auth. Neither credential is written to SQLite, logs or
 //! fixtures.
 //!
-//! See [`AuthMethod::token_source`] for the short version of that policy.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -98,13 +97,6 @@ impl AuthMethod {
         match self {
             AuthMethod::AzureCli => "Azure CLI",
             AuthMethod::Pat => "Personal access token",
-        }
-    }
-
-    pub fn token_source(self) -> &'static str {
-        match self {
-            AuthMethod::AzureCli => "OAuth tokens are minted by the Azure CLI and kept in memory.",
-            AuthMethod::Pat => "A PAT from the OS keychain is sent as Basic auth over HTTPS.",
         }
     }
 }
@@ -4131,9 +4123,9 @@ fn parse_policies(value: &Value) -> Vec<Policy> {
                     .filter(|name| !name.is_empty())
             });
         let name = match (kind.to_ascii_lowercase().contains("build"), build) {
-            (true, Some(build)) => format!("Build · {build}"),
+            (true, Some(build)) => format!("Build: {build}"),
             (_, Some(extra)) if !extra.eq_ignore_ascii_case(&kind) => {
-                format!("{kind} · {extra}")
+                format!("{kind}: {extra}")
             }
             _ => kind.clone(),
         };
@@ -5494,7 +5486,7 @@ mod tests {
         });
         let policies = parse_policies(&value);
         assert_eq!(policies.len(), 2);
-        assert_eq!(policies[0].name, "Build · Catalog CI");
+        assert_eq!(policies[0].name, "Build: Catalog CI");
         assert_eq!(policies[0].kind, "Build");
         assert!(policies[0].blocking);
         assert_eq!(policies[0].detail, "/src/*");
@@ -5502,7 +5494,7 @@ mod tests {
         assert_eq!(policies[0].build_id, Some(8842));
         assert!(policies[0].passed());
         assert!(!policies[0].can_rerun());
-        assert_eq!(policies[1].name, "Required reviewers · Team leads");
+        assert_eq!(policies[1].name, "Required reviewers: Team leads");
         assert!(!policies[1].blocking);
         assert!(policies[1].failed());
         assert_eq!(policies[1].detail, "Team leads");
@@ -6176,7 +6168,6 @@ mod tests {
         // Compile-time coverage for the provider surface the app uses.
         let org = Org::new("contoso", "https://dev.azure.com/contoso");
         assert_eq!(org.name, "contoso");
-        let _ = AuthMethod::AzureCli.token_source();
     }
 
     /// Read-only smoke test against the signed-in Azure CLI. Opt in with

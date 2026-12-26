@@ -17,6 +17,43 @@ use crate::model::{
 };
 use crate::state::{PipelineStatusFilter, State, first_error_line};
 
+fn section_label(k: &Kit, label: &str) -> El {
+    text(label).font(section(k)).color(k.c.text_faint)
+}
+
+/// Plain status for the default completed state; badges are reserved for failures and active runs.
+pub(super) fn run_status_marker(k: &Kit, run: &PipelineRun) -> El {
+    let tone = run_tone(run);
+    let label = run_label(run);
+    if matches!(tone, Tone::Danger | Tone::Info) {
+        badge(k, label, tone)
+    } else {
+        row()
+            .gap(4.0)
+            .center_y()
+            .child(
+                icon(
+                    if tone == Tone::Success {
+                        &icons::CHECK
+                    } else {
+                        &icons::STOP
+                    },
+                    10.0,
+                )
+                .color(tone_fg(k, tone)),
+            )
+            .child(
+                text(label)
+                    .font(k.ty.small)
+                    .color(if tone == Tone::Success {
+                        k.c.text_muted
+                    } else {
+                        k.c.text_faint
+                    }),
+            )
+    }
+}
+
 /// Azure DevOps' folder glyph, kept local because `icons.rs` is outside this screen.
 static FOLDER_ICON: Icon = Icon {
     name: "pipeline_folder",
@@ -811,9 +848,9 @@ fn running_progress(s: &State, run_key: &str) -> Option<String> {
         });
     let name = current.map(|record| record.name.clone());
     match (name, total) {
-        (Some(name), total) if total > 0 => Some(format!("{name} · {done}/{total} tasks")),
+        (Some(name), total) if total > 0 => Some(format!("{name}: {done}/{total} tasks")),
         (Some(name), _) => Some(format!("{name} running")),
-        (None, total) if total > 0 => Some(format!("{done}/{total} tasks")),
+        (None, total) if total > 0 => Some(format!("{done} of {total} tasks")),
         _ => None,
     }
 }
@@ -986,9 +1023,9 @@ fn project_key(project: &Project) -> String {
 fn group_summary(count: usize, failed: usize, running: usize) -> String {
     let mut summary = format!("{count} pipeline{}", if count == 1 { "" } else { "s" });
     if failed > 0 {
-        summary.push_str(&format!(" · {failed} failed"));
+        summary.push_str(&format!(", {failed} failed"));
     } else if running > 0 {
-        summary.push_str(&format!(" · {running} running"));
+        summary.push_str(&format!(", {running} running"));
     }
     summary
 }
@@ -1011,7 +1048,6 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
             .child(card_title(k, "Projects").grow(1.0))
-            .child(badge(k, scoped.len().to_string(), Tone::Accent))
             .child(
                 IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
@@ -1129,8 +1165,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                         })
                         .grow(1.0)
                         .truncate(),
-                )
-                .child(badge(k, scoped.len().to_string(), Tone::Muted)),
+                ),
         )
         .on_press(|s: &mut State| s.select_pipeline_group(None, None))
         .key(all_key)
@@ -1476,7 +1511,7 @@ fn tree_folder_header(
     .focus_fill(k.c.hover)
     .no_focus_ring()
     .help(format!(
-        "{} · {count} pipeline{}{}",
+        "{}, {count} pipeline{}{}",
         if is_root {
             "Root folder".to_string()
         } else {
@@ -1484,9 +1519,9 @@ fn tree_folder_header(
         },
         if count == 1 { "" } else { "s" },
         if failed > 0 {
-            format!(" · {failed} failed")
+            format!(", {failed} failed")
         } else if active > 0 {
-            format!(" · {active} running")
+            format!(", {active} running")
         } else {
             String::new()
         }
@@ -1512,8 +1547,7 @@ fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compac
             .gap(8.0)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-            .child(card_title(k, "Runs").grow(1.0))
-            .child(badge(k, rows.len().to_string(), Tone::Accent)),
+            .child(card_title(k, "Runs").grow(1.0)),
     );
 
     if rows.is_empty() {
@@ -1573,13 +1607,13 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
                 .map(|(task, error)| {
                     (
                         task,
-                        error.unwrap_or_else(|| "Open run to inspect failure".into()),
+                        error.unwrap_or_else(|| "Open the run to inspect the failure".into()),
                     )
                 })
                 .unwrap_or_else(|| {
                     (
                         "Run failed".to_string(),
-                        "Open run to inspect failure".to_string(),
+                        "Open the run to inspect the failure".to_string(),
                     )
                 }),
         )
@@ -1587,7 +1621,8 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
         None
     };
     let running_hint: Option<String> = running.then(|| {
-        running_progress(s, &run.key()).unwrap_or_else(|| "Open run for live progress".to_string())
+        running_progress(s, &run.key())
+            .unwrap_or_else(|| "Open the run for live progress".to_string())
     });
     let mut content = row()
         .w_full()
@@ -1643,10 +1678,6 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
                     row()
                         .gap(3.0)
                         .center_y()
-                        .radius(k.radius.sm)
-                        .px(5.0)
-                        .h(18.0)
-                        .fill(k.c.layer_02)
                         .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
                         .child(
                             text(run.source_branch.clone())
@@ -1663,11 +1694,11 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
                         .truncate()
                         .grow(1.0)
                         .min_w(0.0)
-                        .help(format!("{} · {}", run.project, data.folder())),
+                        .help(format!("Project {} in {}", run.project, data.folder())),
                 ),
         );
     if let Some((task, error)) = &failed_hint {
-        let label = format!("{task} · {error}");
+        let label = format!("{task}: {error}");
         info = info.child(
             row()
                 .w_full()
@@ -1733,18 +1764,19 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
             .preserve_focus_on_press(true)
             .key(format!("pipeline-run-more-{}", run.id)),
     );
-    content = content
-        .child(
-            col()
-                .gap(0.0)
-                .items_end()
-                .key(format!("pipeline-run-timing-{}", run.key()))
-                .child(text(age).font(k.ty.small).color(k.c.text_faint))
-                .child(text(run.duration()).font(k.ty.small).color(k.c.text_muted)),
-        )
-        .child(row().w(84.0).justify_end().center_y().child(
-            badge(k, run_label(run), tone).key(format!("pipeline-run-status-{}", run.key())),
-        ));
+    content =
+        content
+            .child(
+                col()
+                    .gap(0.0)
+                    .items_end()
+                    .key(format!("pipeline-run-timing-{}", run.key()))
+                    .child(text(age).font(k.ty.small).color(k.c.text_faint))
+                    .child(text(run.duration()).font(k.ty.small).color(k.c.text_muted)),
+            )
+            .child(row().w(84.0).justify_end().center_y().child(
+                run_status_marker(k, run).key(format!("pipeline-run-status-{}", run.key())),
+            ));
     let run_for_press = run.clone();
     let run_for_focus = run.clone();
     content
@@ -1753,7 +1785,7 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
         .on_press(move |s: &mut State| s.open_pipeline_inspector(&run_for_press, compact))
         .key(pipeline_run_key(data.run))
         .label(format!(
-            "{} · #{} · {}",
+            "{} run #{}, {}",
             data.name(),
             run.build_number,
             run_label(run)
@@ -1794,20 +1826,7 @@ fn run_inspector(
             .gap(8.0)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(card_title(k, "Inspector").grow(1.0))
-            .child(badge(
-                k,
-                if selected.is_some() {
-                    "Run"
-                } else {
-                    "Attention"
-                },
-                if selected.is_some() {
-                    Tone::Accent
-                } else {
-                    Tone::Warning
-                },
-            )),
+            .child(card_title(k, "Inspector").grow(1.0)),
     );
     let body = match selected {
         Some(row) => inspector_run(s, k, row, pipelines, runs),
@@ -1971,7 +1990,6 @@ fn inspector_run_link(s: &State, k: &Kit, data: &RunRow<'_>, key_prefix: &str) -
                                     .font(k.ty.small)
                                     .color(k.c.text_faint),
                             )
-                            .child(text("·").font(k.ty.small).color(k.c.text_faint))
                             .child(
                                 text(run_label(run))
                                     .font(k.ty.small)
@@ -2050,7 +2068,7 @@ fn inspector_run(
                             .gap(6.0)
                             .center_y()
                             .wrap()
-                            .child(badge(k, run_label(run), tone))
+                            .child(run_status_marker(k, run))
                             .child(
                                 text(format!("#{}", run.build_number))
                                     .font(k.ty.small)
@@ -2060,10 +2078,6 @@ fn inspector_run(
                                 row()
                                     .gap(3.0)
                                     .center_y()
-                                    .radius(k.radius.sm)
-                                    .px(5.0)
-                                    .h(20.0)
-                                    .fill(k.c.layer_02)
                                     .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
                                     .child(
                                         text(run.source_branch.clone())
@@ -2093,9 +2107,9 @@ fn inspector_run(
     );
 
     let open_run = run.clone();
-    let mut primary_actions = row().gap(6.0).center_y();
+    let mut primary_actions = row().gap(6.0).center_y().wrap();
     primary_actions = primary_actions.child(
-        Button::new("Open run")
+        Button::new("Open run details")
             .variant(ButtonVariant::Submit)
             .icon(&icons::CLOCK)
             .control_size(ControlSize::Small)
@@ -2119,7 +2133,7 @@ fn inspector_run(
                 .key("pipeline-inspector-open-pr"),
         );
     }
-    let mut secondary_actions = row().gap(6.0).center_y();
+    let mut secondary_actions = row().gap(6.0).center_y().wrap();
     let rerun = run.clone();
     secondary_actions = secondary_actions.child(
         Button::new("Run again")
@@ -2146,7 +2160,7 @@ fn inspector_run(
     }
     let open_url = run.web_url.clone();
     secondary_actions = secondary_actions.child(
-        Button::new("ADO")
+        Button::new("Open in Azure DevOps")
             .variant(ButtonVariant::GhostMuted)
             .icon(&icons::EXTERNAL)
             .control_size(ControlSize::Small)
@@ -2167,9 +2181,9 @@ fn inspector_run(
     );
 
     body = body.child(
-        padded_card(k)
+        col()
+            .w_full()
             .key("pipeline-inspector-facts")
-            .padding(10.0)
             .gap(8.0)
             .child(
                 row()
@@ -2224,12 +2238,8 @@ fn inspector_run(
                 stage_row = stage_row.child(
                     row()
                         .h(24.0)
-                        .px(6.0)
                         .gap(4.0)
                         .center_y()
-                        .radius(k.radius.sm + 1.0)
-                        .fill(fg.alpha(if tone == Tone::Muted { 0.05 } else { 0.09 }))
-                        .border(1.0, fg.alpha(if tone == Tone::Muted { 0.16 } else { 0.24 }))
                         .child(icon(stage_icon, 10.0).color(fg))
                         .child(
                             text(stage.name.clone())
@@ -2255,7 +2265,7 @@ fn inspector_run(
             Some((task, error)) => (task, error),
             None => (
                 "Run failed".to_string(),
-                Some("Open run to inspect failure".to_string()),
+                Some("Open the run to inspect the failure".to_string()),
             ),
         };
         body = body.child(
@@ -2266,7 +2276,6 @@ fn inspector_run(
                 .gap(3.0)
                 .radius(k.radius.md)
                 .fill(k.c.danger.fg.alpha(0.08))
-                .border(1.0, k.c.danger.fg.alpha(0.22))
                 .child(
                     row()
                         .w_full()
@@ -2283,15 +2292,15 @@ fn inspector_run(
                         ),
                 )
                 .child(
-                    text(error.unwrap_or_else(|| "Open run to inspect failure".into()))
+                    text(error.unwrap_or_else(|| "Open the run to inspect the failure".into()))
                         .font(k.ty.small)
                         .color(k.c.danger.fg)
                         .wrap_anywhere(),
                 ),
         );
     } else if run.running() {
-        let progress =
-            running_progress(s, &key).unwrap_or_else(|| "Open run for the live timeline".into());
+        let progress = running_progress(s, &key)
+            .unwrap_or_else(|| "Open the run for the live timeline".into());
         body = body.child(
             col()
                 .w_full()
@@ -2300,7 +2309,6 @@ fn inspector_run(
                 .gap(3.0)
                 .radius(k.radius.md)
                 .fill(k.c.info.fg.alpha(0.07))
-                .border(1.0, k.c.info.fg.alpha(0.2))
                 .child(
                     row()
                         .w_full()
@@ -2336,8 +2344,6 @@ fn inspector_run(
             col()
                 .w_full()
                 .gap(6.0)
-                .pt(10.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
                 .key("pipeline-inspector-pipeline")
                 .child(
                     row()
@@ -2453,11 +2459,6 @@ pub(super) fn run_parameters_block(
         .gap(6.0)
         .center_y()
         .child(section_label(k, "Parameters"))
-        .child(
-            text(visible.len().to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        )
         .child(el().grow(1.0));
     if system_count > 0 {
         header = header.child(
@@ -2488,7 +2489,7 @@ pub(super) fn run_parameters_block(
     }
     if visible.is_empty() {
         return block.child(
-            text("No user parameters; system parameters are hidden.")
+            text("No user parameters. System parameters are hidden.")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .key(format!("{row_prefix}-system-hidden")),
@@ -2499,8 +2500,7 @@ pub(super) fn run_parameters_block(
         .gap(4.0)
         .padding(8.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted);
+        .fill(k.c.layer_01);
     for (index, parameter) in visible.iter().enumerate() {
         let value = if parameter.value.is_empty() {
             "—".to_string()
@@ -2622,8 +2622,6 @@ fn definition_surface(s: &State, k: &Kit, pipelines: &[&Pipeline], runs: &[&Pipe
 
 fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -> El {
     let pipeline = data.pipeline;
-    let latest_tone = data.latest.map(run_tone).unwrap_or(Tone::Muted);
-    let latest_label = data.latest.map(run_label).unwrap_or("No runs");
     let selected_run = s
         .selected_pipeline_run
         .as_deref()
@@ -2660,7 +2658,11 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                                 .truncate()
                                 .help(pipeline.name.clone()),
                         )
-                        .child(badge(k, latest_label, latest_tone))
+                        .child(if let Some(run) = data.latest {
+                            run_status_marker(k, run)
+                        } else {
+                            text("No runs").font(k.ty.small).color(k.c.text_muted)
+                        })
                         .child(if pipeline.disabled {
                             badge(k, "Disabled", Tone::Muted)
                         } else {
@@ -2694,7 +2696,7 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
         .gap(6.0)
         .child(
             row().w_full().gap(6.0).center_y().wrap().child(
-                Button::new("Run")
+                Button::new("Run pipeline")
                     .variant(ButtonVariant::Submit)
                     .icon(&icons::PLAY)
                     .disabled(!s.ready() || pipeline.disabled)
@@ -2710,7 +2712,7 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                 .center_y()
                 .wrap()
                 .child(
-                    Button::new("Open run")
+                    Button::new("Open run details")
                         .variant(ButtonVariant::Outline)
                         .icon(&icons::CLOCK)
                         .disabled(open_run.is_none())
@@ -2727,9 +2729,10 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                         .key("pipeline-open-run"),
                 )
                 .child(
-                    Button::new("Open")
+                    Button::new("Open in Azure DevOps")
                         .variant(ButtonVariant::GhostMuted)
                         .icon(&icons::EXTERNAL)
+                        .help("Open this pipeline in Azure DevOps")
                         .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                             let _ = tx.open_url(&open_url);
                         })
@@ -2774,25 +2777,15 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
         ))
         .child(detail_meta(k, "Repository", repository));
 
-    let mut card_el = padded_card(k)
+    let card_el = padded_card(k)
         .key("pipeline-detail")
         .gap(10.0)
         .child(header)
         .child(actions)
         .child(meta);
-    if data.latest.is_none() {
-        card_el = card_el.child(empty_note(
-            k,
-            &icons::PLAY,
-            "No runs yet",
-            "Trigger this pipeline to create its first run.",
-        ));
-    }
 
     let mut runs_header = row().w_full().center_y().gap(6.0).pt(4.0);
-    runs_header = runs_header
-        .child(card_title(k, "Recent runs").grow(1.0))
-        .child(badge(k, data.runs.len().to_string(), Tone::Muted));
+    runs_header = runs_header.child(card_title(k, "Recent runs").grow(1.0));
     if data.active > 0 {
         runs_header = runs_header.child(badge(k, format!("{} running", data.active), Tone::Info));
     }
@@ -2816,12 +2809,6 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
             run_list = run_list.child(definition_run_row(s, k, run));
         }
     }
-    run_list = run_list.child(
-        text("Select a recent run to open its timeline and logs.")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .pt(4.0),
-    );
     card_el.child(run_list)
 }
 
@@ -2868,10 +2855,10 @@ fn definition_run_row(s: &State, k: &Kit, run: &PipelineRun) -> El {
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(badge(k, run_label(run), tone)),
+                        .child(run_status_marker(k, run)),
                 )
                 .child(
-                    text(format!("{} · {}", run.repo, run.requested_by))
+                    text(format!("{} by {}", run.repo, run.requested_by))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .truncate(),

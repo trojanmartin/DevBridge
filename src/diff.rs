@@ -1163,22 +1163,6 @@ pub fn is_image_path(path: &str) -> bool {
     )
 }
 
-/// The short format badge for an image path, for example `PNG` or `WebP`.
-pub fn image_format_label(path: &str) -> Option<&'static str> {
-    let extension = path
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    Some(match extension.as_str() {
-        "png" => "PNG",
-        "jpg" | "jpeg" => "JPEG",
-        "gif" => "GIF",
-        "webp" => "WebP",
-        "bmp" => "BMP",
-        _ => return None,
-    })
-}
-
 /// A cheap magic-byte check for the raster formats Rune decodes. It rejects an HTML sign-in page,
 /// a JSON error body or a text file that happened to arrive under a `.png` path before the bytes
 /// reach the image cache.
@@ -2005,10 +1989,6 @@ mod tests {
         ] {
             assert!(!is_image_path(path), "{path}");
         }
-        assert_eq!(image_format_label("logo.PNG"), Some("PNG"));
-        assert_eq!(image_format_label("photo.jpeg"), Some("JPEG"));
-        assert_eq!(image_format_label("shot.webp"), Some("WebP"));
-        assert_eq!(image_format_label("icon.svg"), None);
     }
 
     #[test]

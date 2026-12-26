@@ -19,7 +19,7 @@ pub fn pr_markdown(pr: &PullRequest) -> String {
     };
     let mut lines = vec![title, String::new()];
     lines.push(format!(
-        "{} / {} · {} · {} → {}",
+        "{} / {} by {}, {} → {}",
         one_line(&pr.project),
         one_line(&pr.repo),
         one_line(&pr.author),
@@ -55,7 +55,7 @@ pub fn pr_markdown_html(pr: &PullRequest) -> String {
     };
     let mut paragraphs = vec![format!("<p><strong>{}</strong></p>", escape_html(&title))];
     paragraphs.push(format!(
-        "<p>{} / {} · {} · {} → {}</p>",
+        "<p>{} / {} by {}, {} → {}</p>",
         escape_html(&one_line(&pr.project)),
         escape_html(&one_line(&pr.repo)),
         escape_html(&one_line(&pr.author)),
@@ -112,9 +112,9 @@ fn state_line(pr: &PullRequest) -> String {
         "Merged".to_string()
     } else if pr.is_active() {
         if pr.draft {
-            "Active · Draft".to_string()
+            "Active, Draft".to_string()
         } else {
-            format!("Active · {}", pr.merge_label())
+            format!("Active, {}", pr.merge_label())
         }
     } else {
         "Closed".to_string()
@@ -129,7 +129,7 @@ fn state_line(pr: &PullRequest) -> String {
             parts.push(format!("{rejected} rejected"));
         }
     }
-    format!("**Status:** {}", parts.join(" · "))
+    format!("**Status:** {}", parts.join(", "))
 }
 
 /// Collapse all whitespace runs to one space. Titles, names and branches must stay on the line
@@ -239,9 +239,9 @@ mod tests {
             Some("#31931 fix: retry gateway timeouts")
         );
         assert!(
-            markdown.contains("\nPlatform / GatewayApi · Alex Morgan · fix/gateway-retry → main\n")
+            markdown.contains("\nPlatform / GatewayApi by Alex Morgan, fix/gateway-retry → main\n")
         );
-        assert!(markdown.contains("**Status:** Active · Mergeable · 1/2 approved · 1 rejected"));
+        assert!(markdown.contains("**Status:** Active, Mergeable, 1/2 approved, 1 rejected"));
         assert!(
             markdown.contains(
                 "https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931"
@@ -263,7 +263,7 @@ mod tests {
             html.starts_with("<p><strong>#31931 fix: &lt;gateway&gt; &amp; retries</strong></p>")
         );
         assert!(html.contains(
-            "<p><strong>Status:</strong> Active · Mergeable · 1/2 approved · 1 rejected</p>"
+            "<p><strong>Status:</strong> Active, Mergeable, 1/2 approved, 1 rejected</p>"
         ));
         assert!(html.contains(
             "<p><a href=\"https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931\">https://dev.azure.com/contoso/Platform/_git/GatewayApi/pullrequest/31931</a></p>"
@@ -291,10 +291,10 @@ mod tests {
     fn drafts_merge_states_and_closed_rows_use_cached_readiness() {
         let mut pr = sample();
         pr.draft = true;
-        assert!(pr_markdown(&pr).contains("Active · Draft"));
+        assert!(pr_markdown(&pr).contains("Active, Draft"));
         pr.draft = false;
         pr.merge_status = "conflicts".into();
-        assert!(pr_markdown(&pr).contains("Active · Conflicts"));
+        assert!(pr_markdown(&pr).contains("Active, Conflicts"));
         pr.status = "completed".into();
         assert!(pr_markdown(&pr).contains("**Status:** Merged"));
         pr.status = "abandoned".into();

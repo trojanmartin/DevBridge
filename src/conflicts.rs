@@ -358,7 +358,7 @@ impl PrConflict {
             .as_deref()
             .filter(|d| !d.trim().is_empty())
         {
-            summary.push_str(&format!(" · {date}"));
+            summary.push_str(&format!(" on {date}"));
         }
         Some(summary)
     }

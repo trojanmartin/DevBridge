@@ -32,17 +32,10 @@ pub fn modal(s: &State, k: &Kit) -> El {
         .gap(12.0)
         .center_y()
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("Settings").font(subpage(k)).color(k.c.text_base))
-                .child(
-                    text("Appearance, connections, releases, links, storage and about.")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                ),
+            text("Settings")
+                .font(subpage(k))
+                .color(k.c.text_base)
+                .grow(1.0),
         )
         .child(
             TextInput::new(&s.settings_search)
@@ -125,9 +118,9 @@ fn category_nav(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) 
         let row = k.interactive(
             row()
                 .w_full()
-                .min_h(46.0)
+                .min_h(38.0)
                 .px(10.0)
-                .py(7.0)
+                .py(6.0)
                 .gap(9.0)
                 .center_y()
                 .radius(k.radius.md)
@@ -142,25 +135,14 @@ fn category_nav(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) 
                     k.c.icon_muted
                 }))
                 .child(
-                    col()
+                    text(category.label())
                         .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(category.label())
-                                .font(if selected { k.ty.ui_medium } else { k.ty.ui })
-                                .color(if selected {
-                                    k.c.text_base
-                                } else {
-                                    k.c.text_muted
-                                }),
-                        )
-                        .child(
-                            text(category.description())
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .truncate(),
-                        ),
+                        .font(if selected { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if selected {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        }),
                 ),
         );
         let key = format!("settings-cat-{}", category.slug());
@@ -176,18 +158,10 @@ fn category_nav(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) 
                 .key("settings-search-none-nav")
                 .w_full()
                 .padding(10.0)
-                .gap(3.0)
                 .child(
                     text("No matches")
                         .font(k.ty.small_medium)
                         .color(k.c.text_muted),
-                )
-                .child(
-                    text("Try another term.")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .w_full()
-                        .wrap(),
                 ),
         );
     }
@@ -212,89 +186,32 @@ fn general_settings(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(14.0);
     content = content.child(section_label(k, "Appearance"));
     content = content.child(
-        padded_card(k).w_full()
+        padded_card(k)
+            .w_full()
             .key("settings-appearance")
             .gap(10.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(card_title(k, "Theme"))
-                            .child(
-                                text("System follows the macOS appearance. The sidebar button and ⌘⇧L cycle the same three choices.")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .w_full()
-                                    .wrap_anywhere(),
-                            ),
-                    )
-                    .child(auto_saved(k)),
-            )
+            .child(card_title(k, "Theme"))
             .child(theme_choices(k, s.theme))
             .child(divider(k))
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(card_title(k, "Text size"))
-                            .child(
-                                text("Follow the system text size or choose a fixed percentage. Larger text grows rows and controls instead of clipping them.")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .w_full()
-                                    .wrap_anywhere(),
-                            ),
-                    )
-                    .child(auto_saved(k)),
-            )
+            .child(card_title(k, "Text size"))
             .child(text_scale_choices(k, s.text_scale)),
     );
     content = content.child(diff_defaults_section(s, k));
 
     content = content.child(section_label(k, "Startup"));
     content = content.child(
-        padded_card(k).w_full()
+        padded_card(k)
+            .w_full()
             .key("settings-startup")
             .gap(10.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(card_title(k, "When DevBridge opens"))
-                            .child(
-                                text("Restore reopens the last screen, scope, repository and pull request. Open Dashboard always lands on the overview.")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .w_full()
-                                    .wrap_anywhere(),
-                            ),
-                    )
-                    .child(auto_saved(k)),
-            )
+            .child(card_title(k, "When DevBridge opens"))
             .child(startup_choices(s, k)),
     );
 
     content = content.child(section_label(k, "Unread activity"));
     content = content.child(
-        padded_card(k).w_full()
+        padded_card(k)
+            .w_full()
             .key("settings-unread")
             .gap(10.0)
             .child(
@@ -302,35 +219,16 @@ fn general_settings(s: &State, k: &Kit) -> El {
                     .w_full()
                     .center_y()
                     .gap(10.0)
+                    .child(card_title(k, "Show unread markers").grow(1.0))
                     .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(card_title(k, "Show unread markers"))
-                            .child(
-                                text("Mark pull requests New, Updated or Unread until they are opened. Hiding markers never marks anything read.")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .w_full()
-                                    .wrap_anywhere(),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                Switch::new(s.show_unread_markers)
-                                    .label("Show unread markers")
-                                    .hide_label()
-                                    .on_toggle(|s: &mut State| {
-                                        s.set_show_unread_markers(!s.show_unread_markers)
-                                    })
-                                    .build(k)
-                                    .key("settings-unread-switch"),
-                            )
-                            .child(auto_saved(k)),
+                        Switch::new(s.show_unread_markers)
+                            .label("Show unread markers")
+                            .hide_label()
+                            .on_toggle(|s: &mut State| {
+                                s.set_show_unread_markers(!s.show_unread_markers)
+                            })
+                            .build(k)
+                            .key("settings-unread-switch"),
                     ),
             ),
     );
@@ -346,45 +244,15 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
         .key("settings-diff-defaults")
         .gap(10.0)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Remembered defaults"))
-                        .child(
-                            text("Every new or reopened pull-request diff starts with these choices. Changes made in the diff viewer are saved here too.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
-                .child(auto_saved(k)),
+            card_title(k, "Remembered defaults")
+                .help("Applies to new and reopened pull request diffs. Changes in the diff viewer are saved here."),
         )
         .child(
             row()
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Default view"))
-                        .child(
-                            text("Show the unified diff or the whole file at the pull-request iteration.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Default view").grow(1.0))
                 .child(diff_content_choices(s, k)),
         )
         .child(
@@ -392,20 +260,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Default layout"))
-                        .child(
-                            text("Show one code column or old and new side by side.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Default layout").grow(1.0))
                 .child(diff_layout_choices(s, k)),
         )
         .child(
@@ -413,20 +268,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Ignore whitespace-only changes"))
-                        .child(
-                            text("Start diffs with whitespace-only removed and added pairs hidden.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Ignore whitespace-only changes").grow(1.0))
                 .child(
                     Switch::new(s.diff_defaults.ignore_whitespace)
                         .label("Ignore whitespace-only changes")
@@ -443,20 +285,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Advance to the next unreviewed file"))
-                        .child(
-                            text("Marking the open file viewed selects the next file that still needs review.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Advance to the next unreviewed file").grow(1.0))
                 .child(
                     Switch::new(s.diff_defaults.auto_advance)
                         .label("Advance to the next unreviewed file")
@@ -473,20 +302,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Wrap long lines"))
-                        .child(
-                            text("Wrap code to the pane width. Turn this off to scroll wide code horizontally instead.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Wrap long lines").grow(1.0))
                 .child(
                     Switch::new(s.diff_defaults.wrap)
                         .label("Wrap long lines")
@@ -501,20 +317,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Hide viewed files"))
-                        .child(
-                            text("Omit files already marked viewed from the changed-file tree.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Hide viewed files").grow(1.0))
                 .child(
                     Switch::new(s.diff_defaults.hide_viewed)
                         .label("Hide viewed files")
@@ -531,20 +334,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Hide inline comments"))
-                        .child(
-                            text("Start diffs with inline comment cards and their gutter counts hidden.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Hide inline comments").grow(1.0))
                 .child(
                     Switch::new(s.diff_defaults.comments_hidden)
                         .label("Hide inline comments")
@@ -561,20 +351,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Inline comment filter"))
-                        .child(
-                            text("Show all inline threads, only unresolved threads, or threads you authored.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
+                .child(card_title(k, "Inline comment filter").grow(1.0))
                 .child(diff_thread_filter_choices(s, k)),
         );
     col()
@@ -730,19 +507,21 @@ fn startup_choices(s: &State, k: &Kit) -> El {
     group
 }
 
-fn auto_saved(k: &Kit) -> El {
-    row()
-        .gap(4.0)
-        .center_y()
-        .child(icon(&icons::CHECK, 11.0).color(k.c.success.fg))
-        .child(text("Auto-saved").font(k.ty.small).color(k.c.text_faint))
+fn status_marker(k: &Kit, status: &str, tone: Tone) -> El {
+    match tone {
+        Tone::Warning | Tone::Danger => badge(k, status, tone),
+        Tone::Success => row()
+            .gap(4.0)
+            .center_y()
+            .child(icon(&icons::CHECK, 11.0).color(k.c.success.fg))
+            .child(text(status).font(k.ty.small).color(k.c.text_muted)),
+        _ => text(status).font(k.ty.small).color(k.c.text_muted),
+    }
 }
 
 fn connection_settings(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(14.0);
-    content = content.child(section_label(k, "Azure DevOps"));
     content = content.child(rest_connection(s, k));
-    content = content.child(section_label(k, "Jira · linked issues"));
     content = content.child(jira_settings(s, k));
     content
 }
@@ -756,38 +535,18 @@ fn jira_settings(s: &State, k: &Kit) -> El {
             .center_y()
             .gap(10.0)
             .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(card_title(k, "Jira"))
-                            .child(badge(k, status, tone)),
-                    )
-                    .child(
-                        text("Show PROJ-1234 style issues found in PR titles and branches, and link or create issues from the PR overview.")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .w_full()
-                            .wrap_anywhere(),
-                    ),
+                card_title(k, "Jira")
+                    .help("Find Jira issues in pull request titles and branches, and link or create issues from a pull request.")
+                    .grow(1.0),
             )
+            .child(status_marker(k, status, tone))
             .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        Switch::new(s.jira.enabled)
-                            .label("Enable Jira integration")
-                            .hide_label()
-                            .on_toggle(|s: &mut State| s.set_jira_enabled(!s.jira.enabled))
-                            .build(k)
-                            .key("jira-enabled-switch"),
-                    )
-                    .child(auto_saved(k)),
+                Switch::new(s.jira.enabled)
+                    .label("Enable Jira integration")
+                    .hide_label()
+                    .on_toggle(|s: &mut State| s.set_jira_enabled(!s.jira.enabled))
+                    .build(k)
+                    .key("jira-enabled-switch"),
             ),
     );
 
@@ -795,21 +554,20 @@ fn jira_settings(s: &State, k: &Kit) -> El {
         card = card.child(
             Field::new()
                 .label("Jira site URL")
-                .suffix("Stored in SQLite. HTTPS only, for example https://company.atlassian.net")
                 .control(
                     TextInput::new(&s.jira.base_url)
                         .label("Jira site URL")
                         .placeholder("https://company.atlassian.net")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.base_url)
-                        .build(k),
+                        .build(k)
+                        .help("Use an HTTPS URL, for example https://company.atlassian.net."),
                 )
                 .build(k),
         );
         card = card.child(
             Field::new()
                 .label("Jira account email")
-                .suffix("Stored in SQLite. Used as the Basic auth username and token key.")
                 .control(
                     TextInput::new(&s.jira.email)
                         .label("Jira account email")
@@ -823,21 +581,20 @@ fn jira_settings(s: &State, k: &Kit) -> El {
         card = card.child(
             Field::new()
                 .label("Jira project keys")
-                .suffix("Stored in SQLite. Optional comma-separated keys such as PROJ, ABC. Limits issue detection to these projects.")
                 .control(
                     TextInput::new(&s.jira.projects)
                         .label("Jira project keys")
                         .placeholder("PROJ, ABC")
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.projects)
-                        .build(k),
+                        .build(k)
+                        .help("Optional comma-separated project keys, for example PROJ, ABC."),
                 )
                 .build(k),
         );
         card = card.child(
             Field::new()
                 .label("Jira API token")
-                .suffix("Stored only in the OS keychain (macOS Keychain, Windows Credential Manager or Secret Service), never in SQLite. Leave blank to keep the saved token.")
                 .control(
                     TextInput::new(&s.jira.token)
                         .label("Jira API token")
@@ -845,7 +602,8 @@ fn jira_settings(s: &State, k: &Kit) -> El {
                         .secure()
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.token)
-                        .build(k),
+                        .build(k)
+                        .help("Stored in the OS keychain. Leave blank to keep the saved token."),
                 )
                 .build(k),
         );
@@ -875,14 +633,6 @@ fn jira_settings(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("jira-clear-token"),
         );
-        actions = actions.child(
-            text("Explicit save only.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        );
         card = card.child(actions);
 
         if let Some((ok, message)) = &s.jira.status {
@@ -897,7 +647,7 @@ fn jira_settings(s: &State, k: &Kit) -> El {
         }
     } else {
         card = card.child(
-            text("Jira is off and makes no network requests. Turn it on to configure a site, account and token.")
+            text("Jira is off. No network requests are made.")
                 .font(k.ty.small)
                 .color(k.c.text_faint),
         );
@@ -908,14 +658,10 @@ fn jira_settings(s: &State, k: &Kit) -> El {
         padded_card(k).w_full()
             .key("jira-detection")
             .gap(6.0)
-            .child(card_title(k, "How issue keys are found"))
             .child(
-                text("DevBridge scans pull-request titles and source branch names for keys such as PROJ-1234. When project keys are configured, only those prefixes are matched. Issues are fetched once per PR and cached locally.")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            )
+                card_title(k, "Issue detection")
+                    .help("Scans pull request titles and source branches for keys such as PROJ-1234. Configured project keys limit matching, and issues are fetched once per pull request and cached locally."),
+            ),
     );
     content
 }
@@ -943,9 +689,8 @@ fn jira_status(s: &State) -> (&'static str, Tone) {
 
 fn release_settings(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(14.0);
-    content = content.child(section_label(k, "ReleaseTracker"));
     content = content.child(release_tracker(s, k));
-    content = content.child(section_label(k, "Release Jira scope"));
+    content = content.child(section_label(k, "Release Jira"));
     content = content.child(release_components(s, k));
     content
 }
@@ -956,24 +701,12 @@ fn release_components(s: &State, k: &Kit) -> El {
         .key("release-components")
         .gap(10.0)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(card_title(k, "Jira Platform components").grow(1.0))
-                .child(badge(k, "Releases", Tone::Info)),
+            card_title(k, "Jira Platform components")
+                .help("Comma-separated Jira component names. The release Jira tab shows fix-version issues with one of these components."),
         );
-    card = card.child(
-        text("Comma-separated Jira component names. The release Jira tab only shows fix-version issues with one of these components.")
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
-    );
     card = card.child(
         Field::new()
             .label("Jira Platform components")
-            .suffix("Stored in SQLite. This setting belongs to Releases, not the Jira connection.")
             .control(
                 TextInput::new(&s.jira.platform_components)
                     .label("Jira Platform components")
@@ -981,7 +714,8 @@ fn release_components(s: &State, k: &Kit) -> El {
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.jira.platform_components)
                     .build(k)
-                    .key("jira-platform-components"),
+                    .key("jira-platform-components")
+                    .help("Comma-separated component names, for example Platform, Edge."),
             )
             .build(k),
     );
@@ -998,12 +732,7 @@ fn release_components(s: &State, k: &Kit) -> El {
                     .build(k)
                     .key("jira-components-save"),
             )
-            .child(el().grow(1.0))
-            .child(
-                text("Used by the release Jira gap.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
+            .child(el().grow(1.0)),
     );
     if let Some((ok, message)) = &s.jira_components_status {
         card = card.child(if *ok {
@@ -1025,16 +754,9 @@ fn storage_settings(s: &State, k: &Kit) -> El {
             .gap(6.0)
             .child(card_title(k, "What is stored"))
             .child(
-                text("Snapshots, pull-request policies, repository tags and branches, pipeline logs and Jira issue lookups. Preferences, favourites and credentials are not part of this cache.")
+                text("Snapshots, pull request policies, repository tags and branches, pipeline logs and Jira issue lookups.")
                     .font(k.ty.small)
                     .color(k.c.text_muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            )
-            .child(
-                text("Clearing the cache keeps organizations, projects, repository selections, settings, favourites and the OS keychain token.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
                     .w_full()
                     .wrap_anywhere(),
             ),
@@ -1051,47 +773,28 @@ fn about_settings(s: &State, k: &Kit) -> El {
     content = content.child(diagnostics_card(s, k));
     content = content.child(section_label(k, "Help"));
     content = content.child(
-        padded_card(k).w_full()
-            .key("about-help")
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(card_title(k, "Keyboard shortcuts"))
-                            .child(
-                                text("Every global chord, including ⌘, for Settings and ⌘⇧L for the theme.")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .w_full()
-                                    .wrap_anywhere(),
-                            ),
-                    )
-                    .child(
-                        Button::new("Open shortcut sheet")
-                            .variant(ButtonVariant::Outline)
-                            .icon(&icons::KEYBOARD)
-                            .on_press(|s: &mut State| {
-                                s.settings_open = false;
-                                s.shortcuts_open = true;
-                            })
-                            .build(k)
-                            .key("settings-open-shortcuts"),
-                    ),
-            )
-            .child(
-                text("The pull-request diff viewer is always available from the Diff viewer tab. Diff/Whole file, Unified/Split, whitespace and update-scope controls live in the diff toolbar, not in Settings.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap_anywhere(),
-            ),
+        padded_card(k).w_full().key("about-help").gap(8.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    card_title(k, "Keyboard shortcuts")
+                        .help("Global keys, including ⌘ for Settings and ⌘⇧L for the theme.")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Open shortcut sheet")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::KEYBOARD)
+                        .on_press(|s: &mut State| {
+                            s.settings_open = false;
+                            s.shortcuts_open = true;
+                        })
+                        .build(k)
+                        .key("settings-open-shortcuts"),
+                ),
+        ),
     );
     content
 }
@@ -1109,18 +812,11 @@ fn version_card(s: &State, k: &Kit) -> El {
     } else {
         "Release"
     };
-    let mut card = padded_card(k).w_full().key("about-version").gap(8.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(10.0)
-            .child(card_title(k, "DevBridge").grow(1.0))
-            .child(badge(
-                k,
-                format!("v{}", env!("CARGO_PKG_VERSION")),
-                Tone::Accent,
-            )),
-    );
+    let mut card = padded_card(k)
+        .w_full()
+        .key("about-version")
+        .gap(8.0)
+        .child(card_title(k, "DevBridge"));
     card = card.child(info_row(k, "Version", env!("CARGO_PKG_VERSION")));
     card = card.child(info_row(k, "Build", build));
     card = card.child(info_row(k, "Platform", platform));
@@ -1128,7 +824,7 @@ fn version_card(s: &State, k: &Kit) -> El {
     card = card.child(info_row(
         k,
         "Jira token",
-        &format!("OS keychain · {}", crate::jira::CREDENTIAL_SERVICE),
+        &format!("OS keychain ({})", crate::jira::CREDENTIAL_SERVICE),
     ));
     card = card.child(info_row(k, "Azure token", "Memory only"));
     card
@@ -1163,11 +859,6 @@ fn updates_card(s: &State, k: &Kit) -> El {
         .map(str::trim)
         .filter(|published| !published.is_empty())
         .map(relative_time);
-    let meta = [size, published]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
     let status = match phase {
         UpdatePhase::Idle => checked
             .as_ref()
@@ -1175,7 +866,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
             .unwrap_or_else(|| "Not checked yet.".to_string()),
         UpdatePhase::Checking => "Checking GitHub Releases…".to_string(),
         UpdatePhase::UpToDate => match &checked {
-            Some(checked) => format!("DevBridge v{current} is up to date · {checked}."),
+            Some(checked) => format!("DevBridge v{current} is up to date. Last {checked}."),
             None => format!("DevBridge v{current} is up to date."),
         },
         UpdatePhase::Available => {
@@ -1197,13 +888,16 @@ fn updates_card(s: &State, k: &Kit) -> El {
                     .map(|version| format!("v{current} → v{version}"))
                     .unwrap_or_else(|| format!("v{current} → newer")),
             ];
-            if !meta.is_empty() {
-                parts.push(meta.clone());
+            if let Some(size) = &size {
+                parts.push(size.clone());
+            }
+            if let Some(published) = &published {
+                parts.push(format!("published {published}"));
             }
             if let Some(checked) = &checked {
                 parts.push(checked.clone());
             }
-            let mut status = format!("{}.", parts.join(" · "));
+            let mut status = format!("{}.", parts.join(", "));
             if skipped {
                 status.push_str(" Automatic prompts are skipped for this version.");
             }
@@ -1229,25 +923,8 @@ fn updates_card(s: &State, k: &Kit) -> El {
         .key("about-updates")
         .gap(10.0)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(card_title(k, "Updates"))
-                        .child(
-                            text("Public GitHub Releases. No account or token is used.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
-                .child(badge(k, format!("v{current}"), Tone::Muted)),
+            card_title(k, "Updates")
+                .help("Updates come from public GitHub Releases. No account or token is used."),
         )
         .child(
             row()
@@ -1255,22 +932,10 @@ fn updates_card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .gap(10.0)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text("Check automatically")
-                                .font(k.ty.ui)
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("Hourly, from GitHub Releases.")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
+                    text("Check automatically")
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0),
                 )
                 .child(
                     Switch::new(s.update.auto_check)
@@ -1334,14 +999,7 @@ fn updates_card(s: &State, k: &Kit) -> El {
     );
     card = card.child(actions);
 
-    let mut footer = row().w_full().gap(10.0).center_y().child(
-        text("Downloads start only when you ask.")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .grow(1.0)
-            .min_w(0.0)
-            .wrap_anywhere(),
-    );
+    let mut footer = row().w_full().gap(10.0).center_y().child(el().grow(1.0));
     if matches!(
         phase,
         UpdatePhase::Available | UpdatePhase::Ready | UpdatePhase::Error | UpdatePhase::UpToDate
@@ -1385,9 +1043,9 @@ fn diagnostics_card(s: &State, k: &Kit) -> El {
         .unwrap_or_else(|| "Not checked yet".to_string());
     let jira = if s.jira.enabled {
         if s.jira_token.is_some() {
-            "On · token in OS keychain"
+            "On, token saved"
         } else {
-            "On · token not loaded"
+            "On, token not loaded"
         }
     } else {
         "Off"
@@ -1409,7 +1067,7 @@ fn diagnostics_card(s: &State, k: &Kit) -> El {
             k,
             "Cache",
             &format!(
-                "{} response{} · {}",
+                "{} response{}, {}",
                 s.cache_stats.entries,
                 if s.cache_stats.entries == 1 { "" } else { "s" },
                 cache_size(s.cache_stats.bytes)
@@ -1434,7 +1092,7 @@ fn info_row(k: &Kit, label: &str, value: &str) -> El {
 }
 
 fn search_miss_body(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) -> El {
-    let mut content = col().w_full().gap(14.0).child(
+    col().w_full().gap(14.0).child(
         padded_card(k).w_full()
             .key("settings-search-miss")
             .gap(8.0)
@@ -1509,74 +1167,16 @@ fn search_miss_body(s: &State, k: &Kit, matching: &[SettingsCategory], query: &s
                     )
                     .child(el().grow(1.0)),
             ),
-    );
-    content = content.child(
-        text("Search matches category names, setting labels, descriptions and keywords. Your selected category is kept.")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap_anywhere(),
-    );
-    content
+    )
 }
 
 fn links_settings(s: &State, k: &Kit) -> El {
-    let windows = cfg!(windows);
-    let mut content = col().w_full().gap(14.0);
-    content = content.child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(section_label(k, "Links from other apps").grow(1.0))
-            .child(badge(
-                k,
-                if windows { "Windows" } else { "macOS" },
-                Tone::Muted,
-            )),
-    );
-    content = content.child(
-        text(if windows {
-            "These controls register devbridge:// and set up Browser Picker on Windows. The scheme is registered for your user only."
-        } else {
-            "These controls install and configure Finicky on macOS. On other platforms links stay with the system browser."
-        })
-        .font(k.ty.small)
-        .color(k.c.text_faint)
+    col()
         .w_full()
-        .wrap_anywhere(),
-    );
-    content = content.child(deep_links_card(s, k));
-    content = content.child(
-        padded_card(k)
-            .w_full()
-            .key("deep-links-policy")
-            .gap(6.0)
-            .child(card_title(k, "How it works"))
-            .child(
-                text(if windows {
-                    "DevBridge registers the devbridge:// scheme for your Windows user and configures its own portable Browser Picker. The DevBridge browser entry and a regex rule for the Azure DevOps pull request, pipeline-run and repository links are added automatically. Every other link falls back to the previous default browser, and Browser Picker itself must be the default browser."
-                } else {
-                    "DevBridge registers the devbridge:// scheme. Finicky needs to be the default browser: it sends Azure DevOps pull requests, pipeline runs and repository links here, while every other link still opens in your normal browser."
-                })
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap_anywhere(),
-            )
-            .child(
-                text(if windows {
-                    "DevBridge writes only its managed portable Browser Picker settings and the per-user devbridge:// registration. It never stores Azure DevOps or Jira credentials there, and a Browser Picker installed elsewhere is left untouched."
-                } else {
-                    "The managed Finicky config contains no Azure DevOps or Jira credentials. Only the browser bundle id and the DevBridge bundle id are written."
-                })
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap_anywhere(),
-            ),
-    );
-    content
+        .key("deep-links-policy")
+        .gap(14.0)
+        .child(section_label(k, "Links from other apps"))
+        .child(deep_links_card(s, k))
 }
 
 fn deep_links_card(s: &State, k: &Kit) -> El {
@@ -1590,15 +1190,9 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
             .center_y()
             .gap(10.0)
             .child(
-                col()
-                    .grow(1.0)
-                    .gap(2.0)
-                    .child(card_title(k, "Open Azure DevOps links in DevBridge"))
-                    .child(
-                        text("Pull requests, pipeline runs and repositories clicked in Teams, Slack or Mail.")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
+                card_title(k, "Open Azure DevOps links in DevBridge")
+                    .help("Open Azure DevOps pull request, pipeline run and repository links clicked in Teams, Slack or Mail in DevBridge.")
+                    .grow(1.0),
             )
             .child(
                 Switch::new(s.deep_links.enabled)
@@ -1634,7 +1228,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
             (
                 "Set up DevBridge link routing",
                 format!(
-                    "DevBridge will write the managed Finicky config, register devbridge:// and open Finicky. Make Finicky the default browser when macOS asks; every other link then keeps opening in {fallback_name}."
+                    "DevBridge will update its Finicky config and open Finicky. Make Finicky the default browser; other links keep opening in {fallback_name}."
                 ),
                 "Enable routing",
             )
@@ -1642,7 +1236,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
             (
                 "Finicky will be installed",
                 format!(
-                    "DevBridge will run `brew install --cask finicky`, write the DevBridge Finicky config, register devbridge:// and open Finicky. Make Finicky the default browser when macOS asks; every other link then keeps opening in {fallback_name}."
+                    "DevBridge will install Finicky with Homebrew, add its config and open Finicky. Make Finicky the default browser; other links keep opening in {fallback_name}."
                 ),
                 "Install Finicky & enable",
             )
@@ -1685,7 +1279,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                     text(if s.deep_links.enabled {
                         "Disabling link routing…"
                     } else {
-                        "Installing Finicky and writing the config… This can take a few minutes."
+                        "Installing Finicky… This can take a few minutes."
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted),
@@ -1729,7 +1323,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                 .config_path
                 .as_deref()
                 .map(pretty_path)
-                .map(|path| format!("{} · {}", status.config_state.label(), path))
+                .map(|path| format!("{}, {}", status.config_state.label(), path))
                 .unwrap_or_else(|| status.config_state.label().into()),
             matches!(
                 status.config_state,
@@ -1896,7 +1490,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .child(Spinner::new().size(14.0).build(k))
                 .child(
-                    text("Checking Finicky and Launch Services…")
+                    text("Checking link routing…")
                         .font(k.ty.small)
                         .color(k.c.text_faint),
                 ),
@@ -1920,15 +1514,9 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             .center_y()
             .gap(10.0)
             .child(
-                col()
-                    .grow(1.0)
-                    .gap(2.0)
-                    .child(card_title(k, "Open Azure DevOps links in DevBridge"))
-                    .child(
-                        text("Pull requests, pipeline runs and repositories clicked in Teams, Slack or Mail.")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
+                card_title(k, "Open Azure DevOps links in DevBridge")
+                    .help("Open Azure DevOps pull request, pipeline run and repository links clicked in Teams, Slack or Mail in DevBridge.")
+                    .grow(1.0),
             )
             .child(
                 Switch::new(s.deep_links.enabled)
@@ -1961,19 +1549,19 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
         let (title, body, action) = if picker_installed && picker_managed {
             (
                 "Set up DevBridge link routing",
-                "DevBridge will add itself and the Azure DevOps link rule to its portable Browser Picker, set the previous default browser as the fallback, register the devbridge:// scheme, and open Browser Picker. Then make Browser Picker the default.",
+                "DevBridge will add itself and the Azure DevOps rule to Browser Picker, set your previous browser as the fallback, register devbridge:// and open Browser Picker. Then make Browser Picker the default.",
                 "Configure & enable",
             )
         } else if picker_installed {
             (
                 "Set up DevBridge link routing",
-                "DevBridge will register the devbridge:// scheme and open Browser Picker. Add DevBridge as a browser with the program path shown, add the DevBridge link rule, and make Browser Picker the default browser.",
+                "DevBridge will register devbridge:// and open Browser Picker. Add DevBridge as a browser and add the DevBridge link rule, then make Browser Picker the default.",
                 "Register links",
             )
         } else {
             (
                 "Browser Picker will be installed",
-                "DevBridge will download the self-contained portable Browser Picker for your Windows user, add DevBridge and the Azure DevOps link rule, set the previous default browser as the fallback, register the devbridge:// scheme, then open Browser Picker. Then make Browser Picker the default.",
+                "DevBridge will install portable Browser Picker for your Windows user, add DevBridge and the Azure DevOps rule, set your previous browser as the fallback, register devbridge:// and open it. Then make Browser Picker the default.",
                 "Install & configure",
             )
         };
@@ -2012,7 +1600,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
                 .child(
-                    text("Downloading and installing Browser Picker… This can take a few minutes.")
+                    text("Installing Browser Picker… This can take a few minutes.")
                         .font(k.ty.ui)
                         .color(k.c.text_muted),
                 ),
@@ -2034,9 +1622,9 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                     text(if s.deep_links.enabled {
                         "Removing the devbridge:// scheme…"
                     } else if picker_installed {
-                        "Registering the devbridge:// scheme and opening Browser Picker…"
+                        "Registering devbridge:// and opening Browser Picker…"
                     } else {
-                        "Installing Browser Picker, registering devbridge:// and opening it… This can take a few minutes."
+                        "Installing Browser Picker… This can take a few minutes."
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted),
@@ -2058,7 +1646,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             k,
             "devbridge://",
             if status.scheme_registered {
-                "Registered for this user"
+                "Registered"
             } else {
                 "Not registered"
             },
@@ -2082,7 +1670,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 k,
                 "DevBridge setup",
                 if status.browser_picker_configured {
-                    "Configured automatically"
+                    "Configured"
                 } else {
                     "Needs setup"
                 },
@@ -2153,13 +1741,6 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                     )
                     .child(el().grow(1.0)),
             );
-            card = card.child(
-                text("Uses the self-contained portable build: no .NET runtime or administrator prompt, and it installs only for your Windows user.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
         } else {
             if !status.browser_picker_default {
                 card = card.child(
@@ -2181,16 +1762,14 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 );
             }
             if status.browser_picker_configured {
-                let fallback = status
-                    .browser_picker_fallback
-                    .as_deref()
-                    .map(|name| format!(" The fallback browser is {name}."))
-                    .unwrap_or_else(|| {
-                        " Choose your normal browser as the fallback in Behaviour.".into()
-                    });
+                let fallback = if status.browser_picker_fallback.is_none() {
+                    " Choose a fallback browser in Behaviour."
+                } else {
+                    ""
+                };
                 card = card.child(
                     text(format!(
-                        "DevBridge and the Azure DevOps link rule are configured in Browser Picker.{fallback}{}",
+                        "Browser Picker is configured.{fallback}{}",
                         if status.browser_picker_default {
                             " Link routing is ready."
                         } else {
@@ -2205,7 +1784,7 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             } else {
                 if status.browser_picker_managed {
                     card = card.child(
-                        text("This portable Browser Picker is ready. Enabling link routing adds DevBridge and the Azure DevOps link rule automatically; you can also use the steps below.")
+                        text("Enabling link routing configures Browser Picker automatically, or follow the steps below.")
                             .font(k.ty.small)
                             .color(k.c.text_faint)
                             .w_full()
@@ -2214,9 +1793,9 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 }
                 card = card.child(
                     text(if status.browser_picker_default {
-                        "1. In Browser Picker → Browsers, press Add browser and paste the program path below. 2. In Defaults, add a Regex rule for DevBridge with the pattern below. 3. In Behaviour, turn on Use defaults even when browser is not running and choose your previous browser as the fallback."
+                        "1. In Browser Picker → Browsers, add a browser and paste the program path below. 2. In Defaults, add a Regex rule for DevBridge with the pattern below. 3. In Behaviour, enable defaults when the browser is not running and choose your previous browser as the fallback."
                     } else {
-                        "1. In Browser Picker → Browsers, press Add browser and paste the program path below. 2. In Defaults, add a Regex rule for DevBridge with the pattern below. 3. In Behaviour, turn on Use defaults even when browser is not running and choose your previous browser as the fallback. 4. Make Browser Picker the default browser."
+                        "1. In Browser Picker → Browsers, add a browser and paste the program path below. 2. In Defaults, add a Regex rule for DevBridge with the pattern below. 3. In Behaviour, enable defaults when the browser is not running and choose your previous browser as the fallback. 4. Make Browser Picker the default browser."
                     })
                         .font(k.ty.small)
                         .color(k.c.text_muted)
@@ -2438,24 +2017,28 @@ fn release_tracker(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(card_title(k, "ReleaseTracker").grow(1.0))
-                .child(if configured {
-                    badge(k, "Configured", Tone::Success)
-                } else {
-                    badge(k, "Not configured", Tone::Warning)
-                }),
+                .child(
+                    card_title(k, "ReleaseTracker")
+                        .help("Platform release evidence for the Releases tab.")
+                        .grow(1.0),
+                )
+                .child(status_marker(
+                    k,
+                    if configured {
+                        "Configured"
+                    } else {
+                        "Not configured"
+                    },
+                    if configured {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
+                )),
         );
-    card = card.child(
-        text("Platform release evidence for the releases explorer.")
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
-    );
     card = card.child(
         Field::new()
             .label("ReleaseTracker URL")
-            .suffix("Stored in SQLite. Base URL only; set your ReleaseTracker deployment.")
             .control(
                 TextInput::new(&s.release_tracker_url)
                     .label("ReleaseTracker URL")
@@ -2463,7 +2046,8 @@ fn release_tracker(s: &State, k: &Kit) -> El {
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.release_tracker_url)
                     .build(k)
-                    .key("release-tracker-url"),
+                    .key("release-tracker-url")
+                    .help("Base URL only. No credentials are stored."),
             )
             .build(k),
     );
@@ -2499,14 +2083,7 @@ fn release_tracker(s: &State, k: &Kit) -> El {
             } else {
                 el()
             })
-            .child(el().grow(1.0))
-            .child(
-                text("Explicit save and test.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .min_w(0.0)
-                    .wrap(),
-            ),
+            .child(el().grow(1.0)),
     );
     if let Some(verified) = &s.release_tracker_verified_at {
         card = card.child(
@@ -2533,11 +2110,10 @@ fn local_cache(s: &State, k: &Kit) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(card_title(k, "Local cache"))
-            .child(el().grow(1.0))
+            .child(card_title(k, "Local cache").grow(1.0))
             .child(
                 text(format!(
-                    "{} response{} · {}",
+                    "{} response{}, {}",
                     stats.entries,
                     if stats.entries == 1 { "" } else { "s" },
                     cache_size(stats.bytes)
@@ -2545,13 +2121,6 @@ fn local_cache(s: &State, k: &Kit) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_faint),
             ),
-    );
-    card = card.child(
-        text("Cached Azure DevOps responses. Clearing reloads the selected projects and keeps settings, favourites and credentials.")
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
     );
     card = card.child(
         row()
@@ -2562,6 +2131,7 @@ fn local_cache(s: &State, k: &Kit) -> El {
                     .icon(&icons::DELETE)
                     .disabled(stats.entries == 0 && s.snapshots.is_empty())
                     .on_press(|s: &mut State| s.clear_cached_data())
+                    .help("Reloads the selected projects and keeps organizations, projects, repository selections, settings, favourites and the stored token.")
                     .build(k),
             )
             .child(el().grow(1.0)),
@@ -2601,13 +2171,8 @@ fn rest_connection(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(
-                    text("Azure DevOps · REST API")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(el().grow(1.0))
-                .child(badge(k, status, tone)),
+                .child(card_title(k, "Azure DevOps").grow(1.0))
+                .child(status_marker(k, status, tone)),
         );
 
     let mut methods = segmented(k);
@@ -2624,14 +2189,6 @@ fn rest_connection(s: &State, k: &Kit) -> El {
         ));
     }
     card = card.child(methods);
-
-    card = card.child(
-        text(s.auth_method.token_source())
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
-    );
 
     if s.auth_method == AuthMethod::AzureCli {
         card = cli_connection_actions(s, k, card);
@@ -2656,13 +2213,13 @@ fn cli_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
             .gap(8.0)
             .center_y()
             .flex_wrap()
-            .child(badge(k, "Token: memory only", Tone::Info))
             .child(
-                text("Memory only; never in SQLite or logs.")
+                text("Token kept in memory.")
                     .font(k.ty.small)
-                    .color(k.c.text_faint)
+                    .color(k.c.text_muted)
                     .min_w(0.0)
-                    .wrap(),
+                    .wrap()
+                    .help("Not written to disk or logs."),
             )
             .child(el().grow(1.0))
             .child(if s.env_loading {
@@ -2705,7 +2262,6 @@ fn pat_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
     card = card.child(
         Field::new()
             .label("Personal access token")
-            .suffix("Stored in the OS keychain, never SQLite.")
             .control(
                 TextInput::new(&s.pat)
                     .label("Personal access token")
@@ -2714,7 +2270,8 @@ fn pat_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.pat)
                     .build(k)
-                    .key("settings-pat-input"),
+                    .key("settings-pat-input")
+                    .help("Stored in the OS keychain. Leave blank to keep the saved token."),
             )
             .build(k),
     );
@@ -2746,14 +2303,6 @@ fn pat_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
                 .key("settings-pat-clear"),
         );
     }
-    actions = actions.child(
-        text("Explicit save only.")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .grow(1.0)
-            .min_w(0.0)
-            .wrap(),
-    );
     card = card.child(actions);
 
     card = card.child(
@@ -2762,11 +2311,10 @@ fn pat_connection_actions(s: &State, k: &Kit, mut card: El) -> El {
             .gap(8.0)
             .center_y()
             .flex_wrap()
-            .child(badge(k, "Token: OS keychain", Tone::Info))
             .child(
-                text("No token in SQLite, logs or fixtures.")
+                text("Token stored in the OS keychain.")
                     .font(k.ty.small)
-                    .color(k.c.text_faint)
+                    .color(k.c.text_muted)
                     .min_w(0.0)
                     .wrap(),
             )
