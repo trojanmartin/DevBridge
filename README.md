@@ -2,7 +2,7 @@
 
 A local-first Azure DevOps desktop client for repositories, pull requests, pipelines and platform releases. Built with Rust and [Rune](https://github.com/anomalyco/rune).
 
-![DevBridge dashboard](docs/dashboard-dark.png)
+![DevBridge dashboard](docs/dashboard.png)
 
 DevBridge is a native viewer, not a replacement for Azure DevOps. It reads through the Azure DevOps REST API, caches data in local SQLite, and authenticates with either a short-lived OAuth token from the Azure CLI or a personal access token stored in the OS credential store.
 
@@ -18,29 +18,15 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 - **Platform releases** from ReleaseTracker, including service evidence and Jira issue pairings.
 - **Desktop extras**: command palette, keyboard-first navigation, themes, session restore and in-app updates.
 
-| Pull requests | Diff viewer |
-| --- | --- |
-| ![Pull request inbox](docs/pull-requests-inbox.png) | ![Diff viewer](docs/diff-viewer-comments-1360x860.png) |
+## Main pages
 
-| Repository commits | Branch and tag browsing |
+| Pull requests | Repositories |
 | --- | --- |
-| ![Repository commits](docs/repository-commits-1360x860.png) | ![Branches and tags](docs/repository-branches-1360x860.png) |
+| ![Pull request inbox](docs/pull-requests.png) | ![Repository files](docs/repositories.png) |
 
-| Code search | Image changes |
+| Pipelines | Platform releases |
 | --- | --- |
-| ![Repository code search](docs/repository-code-search-1360x860.png) | ![Image comparison](docs/diff-viewer-image-1360x860.png) |
-
-| Conflicts resolver | Conflicts resolver (compact, light) |
-| --- | --- |
-| ![Merge conflict resolver](docs/pr-conflicts-1360x860.png) | ![Compact light conflict resolver](docs/pr-conflicts-light-1040x680.png) |
-
-| Releases | Links routing |
-| --- | --- |
-| ![Release evidence](docs/releases-detail-dark-1360x860.png) | ![Windows link routing](docs/settings-links-windows-1360x860.png) |
-
-| Pipelines triage | Run detail |
-| --- | --- |
-| ![Pipelines overview](docs/pipelines-overview-1360x860.png) | ![Pipeline run detail](docs/pipelines-run-1040x680.png) |
+| ![Pipelines overview](docs/pipelines.png) | ![Platform releases](docs/releases.png) |
 
 ## Requirements
 
@@ -94,7 +80,6 @@ macOS production package and install:
 
 Sign-in can be changed later in **Settings → Connections**.
 
-![First-run welcome with optional Jira, ReleaseTracker and link routing setup](docs/setup-welcome-1360x860.png)
 
 ## Development
 
