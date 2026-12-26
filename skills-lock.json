@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "deslop-ui": {
+      "commit": "bccaa78faec6bbc4ea8eb2b726323bed6b570739",
+      "computedHash": "6553325893c3019e49206d2d343ff8c6398cae132b87bef7fc6e7b3dc0a76583",
+      "skillPath": "skills/deslop-ui/SKILL.md",
+      "source": "gwevans/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
