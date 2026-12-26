@@ -859,9 +859,18 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
     if copyable_pr_context {
         title_block = title_block.selection_group(true);
     }
+    let heading_icon = (s.screen == Screen::Releases).then_some(&icons::RELEASE_TRACKER);
+    let title_row = match heading_icon {
+        Some(brand) => row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(icon(brand, 14.0).color(k.c.icon_faint)),
+        None => row().w_full().gap(10.0).center_y(),
+    };
     let title_block = title_block
         .child(
-            row().w_full().gap(10.0).center_y().child(copy_text(
+            title_row.child(copy_text(
                 text(heading.title)
                     .key("topbar-title")
                     .font(k.text(ts(15.0, 600.0, 20.0)))

@@ -179,3 +179,20 @@ icon!(
     DIFF,
     r#"<path d="M3 4h18v2H3V4zm0 5h10v2H3V9zm0 5h18v2H3v-2zm0 5h10v2H3v-2z"/>"#
 );
+// Monochrome brand marks for integrations and dependencies.
+icon!(
+    JIRA,
+    r#"<path d="M11.7 2 22 12.3h-7.5l-2.8-2.9V2zM12.3 22 2 11.7h7.5l2.8 2.9V22z"/>"#
+);
+icon!(
+    AZURE_DEVOPS,
+    r#"<path d="M12 2 22 6.4v11.2L12 22 2 17.6V6.4L12 2zm0 3.1L5.1 8.1v7.8L12 18.9l6.9-3V8.1L12 5.1zM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z"/>"#
+);
+icon!(
+    RELEASE_TRACKER,
+    r#"<path d="M12 2 17 8h-3v6h-4V8H7l5-6zM4 18h16v3H4v-3z"/>"#
+);
+icon!(
+    EDGE,
+    r#"<path d="M12 2a10 10 0 1 0 9.95 11.05c-.48.3-2.82 2.05-6.15 2.05-2.8 0-4.7-1.3-5.05-2.95-.1-.5.25-1.05.85-1.05h10.2A10 10 0 0 0 12 2z"/>"#
+);

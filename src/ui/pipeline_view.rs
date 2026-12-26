@@ -5,8 +5,7 @@ use std::collections::HashMap;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner,
-    TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, TextInput,
 };
 
 use super::components::*;
@@ -19,6 +18,67 @@ use crate::state::{PipelineStatusFilter, State, first_error_line};
 
 fn section_label(k: &Kit, label: &str) -> El {
     text(label).font(section(k)).color(k.c.text_faint)
+}
+
+fn loading_bar(k: &Kit, height: f32, grow: f32) -> El {
+    el().h(height)
+        .w(0.0)
+        .grow(grow)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+}
+
+fn loading_line(k: &Kit, height: f32, grow: f32) -> El {
+    row()
+        .w_full()
+        .child(loading_bar(k, height, grow))
+        .child(el().w(0.0).grow(100.0 - grow))
+}
+
+fn run_list_loading(s: &State, k: &Kit) -> El {
+    let mut rows = col()
+        .w_full()
+        .key("pipeline-runs-empty")
+        .label("Loading runs…")
+        .help("Fetching cached runs for the selected projects.");
+    for name_grow in [42.0, 56.0, 34.0, 48.0] {
+        rows = rows.child(
+            row()
+                .w_full()
+                .min_h(58.0)
+                .py(7.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(
+                    el().w(12.0)
+                        .center()
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(k.c.layer_02)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .child(loading_line(k, 10.0, name_grow))
+                        .child(loading_line(k, 8.0, name_grow * 0.66)),
+                )
+                .child(
+                    col()
+                        .w(84.0)
+                        .gap(5.0)
+                        .items_end()
+                        .child(el().h(8.0).w(34.0).radius(k.radius.sm).fill(k.c.layer_02))
+                        .child(el().h(8.0).w(26.0).radius(k.radius.sm).fill(k.c.layer_02)),
+                )
+                .child(el().size(24.0, 24.0).radius(k.radius.sm).fill(k.c.layer_02)),
+        );
+    }
+    if let Some(action) = pipeline_clear_action(s, k) {
+        rows = rows.child(row().w_full().padding(12.0).justify_end().child(action));
+    }
+    rows
 }
 
 /// Plain status for the default completed state; badges are reserved for failures and active runs.
@@ -1551,18 +1611,17 @@ fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compac
     );
 
     if rows.is_empty() {
-        let (title, description) = empty_copy(s);
         let loading = s.sync.in_flight > 0 && !s.pipeline_filter_active();
+        if loading {
+            return list.child(run_list_loading(s, k));
+        }
+        let (title, description) = empty_copy(s);
         return list.child(
             empty_state(
                 k,
                 &icons::PIPELINE,
-                if loading { "Loading runs…" } else { &title },
-                if loading {
-                    "Fetching cached runs for the selected projects."
-                } else {
-                    &description
-                },
+                &title,
+                &description,
                 pipeline_clear_action(s, k),
             )
             .key("pipeline-runs-empty"),
@@ -2121,7 +2180,7 @@ fn inspector_run(
     if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
         let pr_run = run.clone();
         primary_actions = primary_actions.child(
-            Button::new(format!("PR #{pr_id}"))
+            Button::new(format!("Pull request #{pr_id}"))
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::PULL_REQUEST)
                 .control_size(ControlSize::Small)
@@ -2206,16 +2265,14 @@ fn inspector_run(
     );
     if preview_loading {
         body = body.child(
-            row()
-                .gap(6.0)
-                .center_y()
+            col()
+                .w_full()
+                .gap(7.0)
                 .key("pipeline-inspector-loading")
-                .child(Spinner::new().size(12.0).build(k))
-                .child(
-                    text("Loading run summary…")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                ),
+                .label("Loading run summary…")
+                .help("Loading run summary…")
+                .child(loading_line(k, 10.0, 42.0))
+                .child(loading_line(k, 10.0, 68.0)),
         );
     }
     if let Some(detail) = detail {

@@ -1,10 +1,9 @@
 //! One-time post-onboarding welcome: confirm what is monitored and optionally connect Jira and
 //! ReleaseTracker through the same Settings state and explicit save paths.
 
-use rune::{El, ScrollSpec, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, Switch,
-    TextInput,
+    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
 };
 
 use super::components::*;
@@ -151,7 +150,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
 
 fn jira_card(s: &State, k: &Kit) -> El {
     let enabled = s.setup_welcome.configure_jira;
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .key("setup-welcome-jira")
         .gap(10.0)
         .child(
@@ -160,7 +159,7 @@ fn jira_card(s: &State, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(
-                    card_title(k, "Jira")
+                    brand_title(k, &icons::JIRA, "Jira")
                         .help("Show Jira issues from pull request titles and branches, and link or create issues from a pull request.")
                         .grow(1.0),
                 )
@@ -247,7 +246,7 @@ fn jira_card(s: &State, k: &Kit) -> El {
 
 fn release_tracker_card(s: &State, k: &Kit) -> El {
     let enabled = s.setup_welcome.configure_release_tracker;
-    let mut card = padded_card(k)
+    let mut card = section_card(k)
         .key("setup-welcome-release-tracker")
         .gap(10.0)
         .child(
@@ -256,7 +255,7 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(
-                    card_title(k, "ReleaseTracker")
+                    brand_title(k, &icons::RELEASE_TRACKER, "ReleaseTracker")
                         .help("Read-only release evidence for the Releases tab. No credentials are stored.")
                         .grow(1.0),
                 )
@@ -324,9 +323,9 @@ fn links_card(s: &State, k: &Kit) -> El {
             status.finicky_default
         }
     });
-    let mut card = padded_card(k).key("setup-welcome-links").gap(10.0).child(
+    let mut card = section_card(k).key("setup-welcome-links").gap(10.0).child(
         row().w_full().gap(10.0).center_y().child(
-            card_title(k, "Link routing")
+            brand_title(k, &icons::LINK, "Link routing")
                 .help("Open Azure DevOps links clicked in Teams, Slack or email in DevBridge.")
                 .grow(1.0),
         ),
@@ -342,21 +341,30 @@ fn links_card(s: &State, k: &Kit) -> El {
         );
     }
     if s.deep_links.busy || s.deep_links.installing {
+        let status = if enabled {
+            "Updating link routing…".to_string()
+        } else {
+            "Setting up link routing… This can take a few minutes.".to_string()
+        };
         return card.child(
-            row()
+            col()
                 .key("setup-welcome-links-busy")
                 .w_full()
-                .gap(9.0)
-                .center_y()
-                .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
+                .gap(10.0)
+                .label(status.clone())
+                .help(status)
                 .child(
-                    text(if enabled {
-                        "Updating link routing…".to_string()
-                    } else {
-                        "Setting up link routing… This can take a few minutes.".to_string()
-                    })
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+                    el().h(10.0)
+                        .w(0.0)
+                        .grow(46.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02),
+                )
+                .child(
+                    el().h(k.text_size(28.0))
+                        .w(140.0)
+                        .radius(k.radius.md)
+                        .fill(k.c.layer_02),
                 ),
         );
     }
@@ -575,6 +583,25 @@ pub fn tips_modal(k: &Kit) -> El {
     modal_frame(k, "setup-tips-modal", 600.0, content, |s: &mut State| {
         s.dismiss_setup_tips()
     })
+}
+
+/// A welcome section inside the already-bordered modal frame. It keeps the padded-card
+/// geometry and inset fill without drawing a second border.
+fn section_card(k: &Kit) -> El {
+    col()
+        .fill(k.c.bg_base)
+        .radius(k.radius.lg)
+        .padding(16.0)
+        .gap(12.0)
+}
+
+/// A card heading with a subtle leading brand mark.
+fn brand_title(k: &Kit, glyph: &'static rune::Icon, label: &str) -> El {
+    row()
+        .gap(7.0)
+        .center_y()
+        .child(icon(glyph, 14.0).color(k.c.icon_muted))
+        .child(card_title(k, label))
 }
 
 /// A compact key cap for the tips list. The hero variant is larger.

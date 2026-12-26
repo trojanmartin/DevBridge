@@ -95,7 +95,7 @@ impl ServiceRow {
     }
 
     /// A service is only "No Jira" when it has visible PR evidence and none of it carries Jira.
-    /// A service without a PR is represented by the No PR state instead.
+    /// A service without a PR is represented by the No pull request state instead.
     fn no_jira(&self) -> bool {
         self.has_pr() && !self.has_jira()
     }
@@ -1107,7 +1107,11 @@ fn no_pr_state(k: &Kit, node_key: String) -> El {
         .gap(4.0)
         .center_y()
         .child(icon(&icons::WARNING, 11.0).color(k.c.warning.fg))
-        .child(text("No PR").font(k.ty.small_medium).color(k.c.warning.fg))
+        .child(
+            text("No pull request")
+                .font(k.ty.small_medium)
+                .color(k.c.warning.fg),
+        )
         .key(node_key)
         .help("No release pull request references this issue.")
 }
@@ -1287,7 +1291,10 @@ fn service_matrix(
                 s.release_service_filter == filter,
                 move |s: &mut State| s.release_service_filter = filter,
             )
-            .key(format!("release-service-filter-{}", slug(filter.label()))),
+            .key(format!(
+                "release-service-filter-{}",
+                service_filter_slug(filter)
+            )),
         );
     }
 
@@ -2339,6 +2346,16 @@ fn jira_filter_controls(
             s.release_jira_filters_expanded = !s.release_jira_filters_expanded;
         },
     )
+}
+
+fn service_filter_slug(filter: ReleaseServiceFilter) -> &'static str {
+    match filter {
+        ReleaseServiceFilter::All => "all",
+        ReleaseServiceFilter::Changed => "changed",
+        ReleaseServiceFilter::NoJira => "no-jira",
+        ReleaseServiceFilter::NoPr => "no-pr",
+        ReleaseServiceFilter::Warnings => "warnings",
+    }
 }
 
 fn slug(value: &str) -> String {

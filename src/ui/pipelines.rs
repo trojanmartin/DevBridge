@@ -17,6 +17,76 @@ fn section_label(k: &Kit, label: &str) -> El {
     text(label).font(section(k)).color(k.c.text_faint)
 }
 
+fn loading_bar(k: &Kit, height: f32, grow: f32) -> El {
+    el().h(height)
+        .w(0.0)
+        .grow(grow)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+}
+
+fn loading_line(k: &Kit, height: f32, grow: f32) -> El {
+    row()
+        .w_full()
+        .child(loading_bar(k, height, grow))
+        .child(el().w(0.0).grow(100.0 - grow))
+}
+
+fn timeline_loading(k: &Kit) -> El {
+    let mut rows = col()
+        .w_full()
+        .gap(1.0)
+        .label("Loading timeline…")
+        .help("Loading timeline…");
+    for (indent, name_grow, status_grow, duration_w) in [
+        (8.0, 34.0, 22.0, 26.0),
+        (22.0, 46.0, 28.0, 22.0),
+        (22.0, 38.0, 24.0, 30.0),
+        (36.0, 30.0, 18.0, 24.0),
+        (22.0, 42.0, 20.0, 28.0),
+    ] {
+        rows = rows.child(
+            row()
+                .w_full()
+                .padding(7.0)
+                .pl(indent)
+                .gap(8.0)
+                .center_y()
+                .child(el().size(11.0, 11.0).radius(5.5).fill(k.c.layer_02))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(5.0)
+                        .child(loading_line(k, 9.0, name_grow))
+                        .child(loading_line(k, 7.0, status_grow)),
+                )
+                .child(
+                    el().h(8.0)
+                        .w(duration_w)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02),
+                ),
+        );
+    }
+    rows
+}
+
+fn log_loading(k: &Kit) -> El {
+    let mut lines = col()
+        .w_full()
+        .gap(7.0)
+        .padding(12.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .label("Loading log…")
+        .help("Loading log…");
+    for grow in [46.0, 64.0, 32.0, 72.0, 54.0, 38.0] {
+        lines = lines.child(loading_line(k, 8.0, grow));
+    }
+    lines
+}
+
 pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     if s.run_view.is_some() {
         run_detail(s, k, compact)
@@ -85,7 +155,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
         if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
             let pr_run = run.clone();
             actions = actions.child(
-                Button::new(format!("PR #{pr_id}"))
+                Button::new(format!("Pull request #{pr_id}"))
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::PULL_REQUEST)
                     .control_size(ControlSize::Small)
@@ -374,15 +444,14 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
             }),
     );
     let Some(detail) = &view.detail else {
+        if view.loading {
+            return card.child(timeline_loading(k));
+        }
         return card.child(
-            text(if view.loading {
-                "Loading timeline…"
-            } else {
-                "No timeline available."
-            })
-            .font(k.ty.ui)
-            .color(k.c.text_muted)
-            .padding(12.0),
+            text("No timeline available.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .padding(12.0),
         );
     };
     let rows = timeline_display_rows(detail);
@@ -637,17 +706,23 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
                     ),
             )
             .child(
-                text(error_line.unwrap_or_else(|| {
-                    if log.is_some_and(|log| log.loading) {
-                        "Loading the failed task log…".into()
-                    } else {
+                if error_line.is_none() && log.is_some_and(|log| log.loading) {
+                    row()
+                        .w_full()
+                        .key("run-failure-line")
+                        .label("Loading the failed task log…")
+                        .help("Loading the failed task log…")
+                        .child(loading_bar(k, 9.0, 54.0))
+                        .child(el().w(0.0).grow(46.0))
+                } else {
+                    text(error_line.unwrap_or_else(|| {
                         "Open the failed task log to read the first error.".into()
-                    }
-                }))
-                .font(k.ty.mono)
-                .color(tone)
-                .wrap_anywhere()
-                .key("run-failure-line"),
+                    }))
+                    .font(k.ty.mono)
+                    .color(tone)
+                    .wrap_anywhere()
+                    .key("run-failure-line")
+                },
             );
         card = card.child(callout);
     }
@@ -667,12 +742,7 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
         card = card.child(log_search(k, log));
     }
     if log.lines.is_empty() && log.loading {
-        return card.child(
-            text("Loading log…")
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .padding(12.0),
-        );
+        return card.child(log_loading(k));
     }
     if log.searching() && log.matched_lines() == 0 {
         return card.child(

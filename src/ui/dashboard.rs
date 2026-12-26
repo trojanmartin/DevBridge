@@ -672,8 +672,39 @@ fn section_loading(k: &Kit, label: &str, key: &str) -> El {
         .gap(10.0)
         .center_y()
         .key(key)
+        .label(label)
+        .help(label)
         .child(el().size(28.0, 28.0).radius(k.radius.md).fill(k.c.layer_02))
-        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            el().h(10.0)
+                                .w(0.0)
+                                .grow(45.0)
+                                .radius(k.radius.sm)
+                                .fill(k.c.layer_02),
+                        )
+                        .child(el().w(0.0).grow(55.0)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            el().h(10.0)
+                                .w(0.0)
+                                .grow(30.0)
+                                .radius(k.radius.sm)
+                                .fill(k.c.layer_02),
+                        )
+                        .child(el().w(0.0).grow(70.0)),
+                ),
+        )
 }
 
 fn section_empty(k: &Kit, i: &'static rune::Icon, title: &str, hint: &str, key: &str) -> El {

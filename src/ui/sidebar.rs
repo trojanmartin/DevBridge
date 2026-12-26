@@ -230,7 +230,7 @@ fn repositories_header(s: &State, k: &Kit, views: &[crate::state::SidebarProject
         .sticky_top(0.0)
         .fill(k.c.bg_base)
         .child(section_label(k, "Repositories").grow(1.0));
-    if s.sidebar_width >= 232.0 {
+    if s.sidebar_width >= 232.0 && !(s.sync.in_flight > 0 && s.all_snapshots().is_empty()) {
         row = row.child(
             text(visible.to_string())
                 .font(k.ty.small)

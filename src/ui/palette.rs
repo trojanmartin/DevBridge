@@ -539,7 +539,13 @@ fn item_trailing(k: &Kit, item: &PaletteItem) -> Option<El> {
                 ),
         ),
         PaletteItem::Repository(_) => None,
-        PaletteItem::PullRequest(pr) => Some(badge(k, pr_state_label(pr), pr_tone(pr))),
+        PaletteItem::PullRequest(pr) => Some(
+            text(pr_state_label(pr))
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, pr_tone(pr)))
+                .max_w(64.0)
+                .truncate(),
+        ),
         PaletteItem::Pipeline(pipeline) => {
             let folder = pipeline
                 .folder

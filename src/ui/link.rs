@@ -27,8 +27,8 @@ pub fn modal(s: &State, k: &Kit) -> El {
                     .placeholder(
                         "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915",
                     )
-                    .leading_icon(&icons::LINK)
-                    .leading_icon_size(15.0)
+                    .leading_icon(&icons::AZURE_DEVOPS)
+                    .leading_icon_size(14.0)
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.link_form.url)
                     .on_submit(|s: &mut State, tx: &mut Tx| {
