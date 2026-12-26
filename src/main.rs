@@ -3728,7 +3728,7 @@ mod tests {
             .map(|composer| composer.target.clone())
     }
 
-    /// The composer's one-line scope label, e.g. `Lines 3–5 · Program.cs`.
+    /// The composer's one-line scope label, e.g. `Lines 3–5 in Program.cs`.
     fn diff_composer_scope(runtime: &Runtime<State>) -> Option<String> {
         runtime
             .state
@@ -4879,14 +4879,14 @@ mod tests {
             set_policies(
                 &mut runtime,
                 vec![
-                    policy("Build · Catalog CI", "approved", true),
+                    policy("Build: Catalog CI", "approved", true),
                     policy("Required reviewers", "approved", true),
                     policy("Comment requirements", "queued", true),
                 ],
             );
             assert_eq!(
                 element_text(&runtime, &readiness_key).as_deref(),
-                Some("Running · 1 check"),
+                Some("Running 1 check"),
                 "{size:?}"
             );
             assert!(
@@ -4908,7 +4908,7 @@ mod tests {
                 vec![
                     crate::model::Policy {
                         evaluation_id: "eval-catalog-failed".into(),
-                        ..policy("Build · Catalog CI", "rejected", true)
+                        ..policy("Build: Catalog CI", "rejected", true)
                     },
                     policy("Required reviewers", "approved", true),
                     policy("Comment requirements", "approved", true),
@@ -4916,12 +4916,12 @@ mod tests {
             );
             assert_eq!(
                 element_text(&runtime, &readiness_key).as_deref(),
-                Some("Checks failed · 1/3"),
+                Some("Checks failed, 1/3"),
                 "{size:?}"
             );
             assert!(
                 element_label(&runtime, &readiness_key).is_some_and(|label| {
-                    label.contains("1 of 3 checks failed: Build · Catalog CI")
+                    label.contains("1 of 3 checks failed: Build: Catalog CI")
                         && label.contains("2 of 3 passed")
                 }),
                 "{size:?} failed tooltip names the failed check"
@@ -4935,14 +4935,14 @@ mod tests {
             set_policies(
                 &mut runtime,
                 vec![
-                    policy("Build · Catalog CI", "approved", true),
+                    policy("Build: Catalog CI", "approved", true),
                     policy("Required reviewers", "approved", true),
                     policy("Comment requirements", "approved", true),
                 ],
             );
             assert_eq!(
                 element_text(&runtime, &readiness_key).as_deref(),
-                Some("Mergeable · 3/3 checks"),
+                Some("Mergeable, 3/3 checks"),
                 "{size:?}"
             );
             assert!(
@@ -4960,7 +4960,7 @@ mod tests {
             set_policies(
                 &mut runtime,
                 vec![
-                    policy("Build · Catalog CI", "pending", true),
+                    policy("Build: Catalog CI", "pending", true),
                     policy("Required reviewers", "approved", true),
                 ],
             );
@@ -4971,7 +4971,7 @@ mod tests {
             );
             assert!(
                 element_label(&runtime, &readiness_key)
-                    .is_some_and(|label| label.contains("Build · Catalog CI")),
+                    .is_some_and(|label| label.contains("Build: Catalog CI")),
                 "{size:?} pending tooltip names the policy"
             );
 
@@ -5122,17 +5122,17 @@ mod tests {
 
             assert_eq!(
                 element_label(&runtime, "pr-filter-chip-project").as_deref(),
-                Some("Project · Platform"),
+                Some("Project: Platform"),
                 "{size:?}"
             );
             assert_eq!(
                 element_label(&runtime, "pr-filter-chip-repo").as_deref(),
-                Some("Repository · Catalog"),
+                Some("Repository: Catalog"),
                 "{size:?}"
             );
             assert!(
                 element_label(&runtime, "pr-filter-chip-author")
-                    .is_some_and(|label| label.starts_with("Author · ")),
+                    .is_some_and(|label| label.starts_with("Author: ")),
                 "{size:?}"
             );
             assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
@@ -5359,12 +5359,15 @@ mod tests {
                 .find(&format!("pr-row-branches-{}", pr.id))
                 .is_none()
         );
-        let meta = element_text(&runtime, &format!("pr-row-meta-{}", pr.id))
-            .or_else(|| element_text(&runtime, &format!("pr-row-meta-text-{}", pr.id)));
+        let meta = element_text(&runtime, &format!("pr-row-meta-text-{}", pr.id));
+        assert_eq!(
+            meta.as_deref(),
+            Some(pr.repo.as_str()),
+            "compact rows start the meta line with the repository"
+        );
         assert!(
-            meta.as_ref()
-                .is_none_or(|text| text.starts_with(&format!("{} · ", pr.repo))),
-            "compact rows start the meta line with the repository: {meta:?}"
+            element_text(&runtime, &format!("pr-row-meta-time-{}", pr.id)).is_some(),
+            "compact rows keep the relative time separate from the repository"
         );
 
         // Move focus to the page filter: the strip stays visible without hover or focus.
@@ -8942,10 +8945,10 @@ mod tests {
 
             // One chip per selected value, with stable index keys.
             for (key, label) in [
-                ("pr-filter-chip-project", "Project · Platform"),
-                ("pr-filter-chip-project-1", "Project · Web"),
-                ("pr-filter-chip-repo", "Repository · Catalog"),
-                ("pr-filter-chip-repo-1", "Repository · Storefront"),
+                ("pr-filter-chip-project", "Project: Platform"),
+                ("pr-filter-chip-project-1", "Project: Web"),
+                ("pr-filter-chip-repo", "Repository: Catalog"),
+                ("pr-filter-chip-repo-1", "Repository: Storefront"),
             ] {
                 assert_eq!(
                     element_label(&runtime, key).as_deref(),
@@ -11499,7 +11502,7 @@ mod tests {
         ] {
             assert!(runtime.find(key).is_some(), "missing {key}");
         }
-        for label in ["REQUESTED BY", "DURATION", "QUEUED", "RUN ID"] {
+        for label in ["Requested by", "Duration", "Queued", "Run ID"] {
             assert!(has_text(&runtime, label), "missing inspector fact {label}");
         }
         assert!(
@@ -12008,7 +12011,7 @@ mod tests {
         let project_summary = element_text(&runtime, &format!("pipeline-project-count-{platform}"))
             .expect("project summary");
         assert!(
-            project_summary.starts_with("5 pipelines ·"),
+            project_summary.starts_with("5 pipelines,"),
             "project summary leads with pipeline count: {project_summary}"
         );
         assert!(
@@ -12024,7 +12027,7 @@ mod tests {
             element_text(&runtime, &format!("pipeline-tree-folder-count-{services}"))
                 .expect("folder summary");
         assert!(
-            folder_summary.starts_with("3 pipelines ·"),
+            folder_summary.starts_with("3 pipelines,"),
             "{folder_summary}"
         );
 
@@ -12079,14 +12082,14 @@ mod tests {
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref()
-                    == Some("Run failed · Open run to inspect failure")),
+                    == Some("Run failed: Open the run to inspect the failure")),
             "a failed run without loaded detail offers the open-run hint"
         );
         assert!(
             runtime
                 .elements()
                 .iter()
-                .any(|element| element.text.as_deref() == Some("Open run for live progress")),
+                .any(|element| element.text.as_deref() == Some("Open the run for live progress")),
             "a running run without loaded detail shows its progress hint"
         );
         assert!(runtime.find("pipeline-run-cancel-8842").is_some());
@@ -12139,7 +12142,7 @@ mod tests {
         assert!(has_text(&runtime, "Succeeded"));
         assert!(has_text(&runtime, "Failed"));
         assert!(has_text(&runtime, "Skipped"));
-        assert!(!has_text(&runtime, "COMPLETED · FAILED"));
+        assert!(!has_text(&runtime, "COMPLETED"));
         assert!(runtime.find("run-record-6").is_some());
         assert!(runtime.find("run-failure-callout").is_some());
         assert_eq!(
@@ -12332,7 +12335,7 @@ mod tests {
             running.frame(1.0 / 60.0);
         }
         assert!(running.find("pipeline-inspector-progress").is_some());
-        assert!(has_text(&running, "Run pipeline · 0/1 tasks"));
+        assert!(has_text(&running, "Run pipeline: 0/1 tasks"));
         assert!(!has_default_text(&running));
     }
 
@@ -12891,7 +12894,7 @@ mod tests {
             }
             for group in ui::SHORTCUT_GROUPS {
                 assert!(
-                    has_text(&runtime, &group.title.to_uppercase()),
+                    has_text(&runtime, group.title),
                     "missing shortcut group {}",
                     group.title
                 );
@@ -14544,9 +14547,7 @@ mod tests {
                 let whole_header = copy_selection(&mut runtime, &clipboard);
                 for expected in [
                     "feat: PROJ-41851",
-                    "#31915",
                     "Marta Kovač",
-                    "Platform · Catalog",
                     "feat/PROJ-41851",
                     "2/118 viewed",
                 ] {
@@ -14592,7 +14593,7 @@ mod tests {
             runtime.use_clipboard(&clipboard);
 
             for (key, expected) in [
-                ("pr-policy-eval-catalog-ci-name", "Build · Catalog CI"),
+                ("pr-policy-eval-catalog-ci-name", "Build: Catalog CI"),
                 ("pr-reviewer-name-0", "Alex Morgan"),
             ] {
                 scroll_key_into_view(&mut runtime, key, size);
@@ -14635,7 +14636,7 @@ mod tests {
             assert!(
                 runtime
                     .selected_text()
-                    .is_some_and(|text| text.contains("Build · Catalog CI")),
+                    .is_some_and(|text| text.contains("Build: Catalog CI")),
                 "{size:?} policy text stays selected before the action press"
             );
             runtime.state.backend = None;
@@ -15125,7 +15126,7 @@ mod tests {
             .as_ref()
             .and_then(|comments| comments.composer.as_ref())
             .expect("detail reply composer");
-        assert_eq!(composer.scope_label(), "Reply · Pull request thread");
+        assert_eq!(composer.scope_label(), "Reply to Pull request thread");
         assert!(
             runtime.state.shared.drain().is_empty(),
             "opening a reply composer never posts"
@@ -15714,7 +15715,7 @@ mod tests {
                             .iter()
                             .enumerate()
                             .map(|(index, (status, blocking))| crate::model::Policy {
-                                name: "Build · Catalog CI".into(),
+                                name: "Build: Catalog CI".into(),
                                 kind: "Build".into(),
                                 status: (*status).into(),
                                 blocking: *blocking,
@@ -16252,7 +16253,7 @@ mod tests {
                 if let Some(detail) = &mut s.pr_detail {
                     detail.policies = vec![
                         crate::model::Policy {
-                            name: "Build · Platform Release Validation With An Extremely Long Policy Name".into(),
+                            name: "Build: Platform Release Validation With An Extremely Long Policy Name".into(),
                             kind: "Build".into(),
                             status: "rejected".into(),
                             blocking: true,
@@ -20488,8 +20489,8 @@ mod tests {
                     "the tree header no longer carries viewing actions at {size:?}"
                 );
                 assert!(
-                    runtime.find("diff-files-shown").is_some(),
-                    "the tree header keeps the shown count at {size:?}"
+                    runtime.find("diff-files-viewed").is_some(),
+                    "the tree header keeps the viewed progress at {size:?}"
                 );
             }
         }
@@ -21074,7 +21075,7 @@ mod tests {
             "the reply attaches to the newest visible comment"
         );
         assert_eq!(reply.parent_author.as_deref(), Some("Alex Morgan"));
-        assert_eq!(composer.scope_label(), "Reply · Line 86 · Program.cs");
+        assert_eq!(composer.scope_label(), "Reply to Line 86 in Program.cs");
         assert_eq!(composer.placeholder(), "Reply to Alex Morgan");
         assert!(
             runtime.state.shared.drain().is_empty(),
@@ -22591,12 +22592,12 @@ mod tests {
             );
             assert_eq!(
                 element_text(&runtime, "diff-whole-file-split-base-summary").as_deref(),
-                Some("120 lines · 2 removed"),
+                Some("120 lines, 2 removed"),
                 "{size:?}"
             );
             assert_eq!(
                 element_text(&runtime, "diff-whole-file-split-source-summary").as_deref(),
-                Some("120 lines · 5 added"),
+                Some("120 lines, 5 added"),
                 "{size:?}"
             );
 
@@ -22998,7 +22999,7 @@ mod tests {
                 );
                 assert_eq!(
                     diff_composer_scope(&runtime).as_deref(),
-                    Some("Line 3 · Program.cs"),
+                    Some("Line 3 in Program.cs"),
                     "{size:?} wrap {wrap}"
                 );
                 assert!(
@@ -23019,7 +23020,7 @@ mod tests {
                 );
                 assert_eq!(
                     diff_composer_scope(&runtime).as_deref(),
-                    Some("Lines 3–5 · Program.cs"),
+                    Some("Lines 3–5 in Program.cs"),
                     "{size:?} wrap {wrap}: the composer names the multi-row range"
                 );
                 let covered = element_info(&runtime, "diff-whole-file-line-right-5").fill;
@@ -23054,7 +23055,7 @@ mod tests {
                 );
                 assert_eq!(
                     diff_composer_scope(&runtime).as_deref(),
-                    Some("Old line 4 · Program.cs"),
+                    Some("Old line 4 in Program.cs"),
                     "{size:?} wrap {wrap}"
                 );
 
@@ -23322,7 +23323,7 @@ mod tests {
                 );
                 assert_eq!(
                     diff_composer_scope(&runtime).as_deref(),
-                    Some("Lines 84–85 · Program.cs"),
+                    Some("Lines 84–85 in Program.cs"),
                     "{size:?} wrap {wrap}"
                 );
                 assert!(
@@ -23426,7 +23427,7 @@ mod tests {
                 );
                 assert_eq!(
                     diff_composer_scope(&runtime).as_deref(),
-                    Some("Lines 88–89 · Program.cs"),
+                    Some("Lines 88–89 in Program.cs"),
                     "{size:?} wrap {wrap}"
                 );
                 assert!(
@@ -23525,7 +23526,7 @@ mod tests {
                     );
                     assert_eq!(
                         diff_composer_scope(&runtime).as_deref(),
-                        Some("Lines 2–4 · Program.cs"),
+                        Some("Lines 2–4 in Program.cs"),
                         "{theme:?} {size:?} wrap {wrap}"
                     );
                     assert!(
@@ -23600,7 +23601,7 @@ mod tests {
                     );
                     assert_eq!(
                         diff_composer_scope(&runtime).as_deref(),
-                        Some("Old lines 1–3 · Program.cs"),
+                        Some("Old lines 1–3 in Program.cs"),
                         "{theme:?} {size:?} wrap {wrap}"
                     );
 
@@ -23658,7 +23659,7 @@ mod tests {
                     );
                     assert_eq!(
                         diff_composer_scope(&runtime).as_deref(),
-                        Some("Lines 3–5 · Program.cs"),
+                        Some("Lines 3–5 in Program.cs"),
                         "{theme:?} {size:?} wrap {wrap}"
                     );
 
@@ -23700,7 +23701,7 @@ mod tests {
                     );
                     assert_eq!(
                         diff_composer_scope(&runtime).as_deref(),
-                        Some("Old lines 1–3 · Program.cs"),
+                        Some("Old lines 1–3 in Program.cs"),
                         "{theme:?} {size:?} wrap {wrap}"
                     );
 
@@ -23846,7 +23847,7 @@ mod tests {
                 click(&mut runtime, "diff-whole-file-line-right-3");
                 assert_eq!(
                     diff_composer_scope(&runtime).as_deref(),
-                    Some("Line 3 · Program.cs"),
+                    Some("Line 3 in Program.cs"),
                     "{theme:?} {size:?}: the affordance works in either theme"
                 );
                 assert!(
@@ -24982,13 +24983,14 @@ mod tests {
         assert!(runtime.find("settings-recheck-connection").is_some());
         assert!(runtime.find("jira-connection").is_some());
         assert!(runtime.find("jira-save").is_some());
-        assert!(has_text(&runtime, "Token: memory only"));
+        assert!(has_text(&runtime, "Token kept in memory."));
         assert!(
-            has_text(
-                &runtime,
-                "Stored only in the OS keychain (macOS Keychain, Windows Credential Manager or Secret Service), never in SQLite. Leave blank to keep the saved token."
-            ),
-            "the Jira token field names its OS keychain placement"
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.help.as_deref()
+                    == Some("Stored in the OS keychain. Leave blank to keep the saved token.")),
+            "the Jira token field names its OS keychain placement in a tooltip"
         );
         assert!(runtime.find("release-tracker-settings").is_none());
         assert!(runtime.find("jira-platform-components").is_none());
@@ -25045,7 +25047,7 @@ mod tests {
         assert!(runtime.find("settings-open-shortcuts").is_some());
         assert!(runtime.find("release-tracker-settings").is_none());
         assert!(has_text(&runtime, "Memory only"));
-        assert!(has_text(&runtime, "OS keychain · dev.devbridge.jira"));
+        assert!(has_text(&runtime, "OS keychain (dev.devbridge.jira)"));
 
         runtime.pointer_move(600.0, 380.0);
         runtime.wheel(600.0, 380.0, -420.0);
@@ -26015,7 +26017,7 @@ mod tests {
         settle(&mut create);
         click(&mut create, "pr-create-target-value-trigger");
         assert!(
-            has_text(&create, "default branch · protected"),
+            has_text(&create, "default branch, protected"),
             "the new-PR branch picker labels the protected default branch"
         );
         assert!(
@@ -26171,7 +26173,7 @@ mod tests {
             settle(&mut create);
             click(&mut create, "pr-create-source-value-trigger");
             assert!(
-                has_text(&create, "default branch · protected"),
+                has_text(&create, "default branch, protected"),
                 "source picker keeps the default/protected detail at {size:?}"
             );
             let main = keyed_rect(&create, "pr-create-source-option-main")[1];
@@ -26187,7 +26189,7 @@ mod tests {
             );
             press(&mut create, plain_key(rune::Key::Escape));
             click(&mut create, "pr-create-target-value-trigger");
-            assert!(has_text(&create, "default branch · protected"));
+            assert!(has_text(&create, "default branch, protected"));
             let main = keyed_rect(&create, "pr-create-target-option-main")[1];
             let release = keyed_rect(&create, "pr-create-target-option-release/7.2")[1];
             let login = keyed_rect(&create, "pr-create-target-option-feature/login-redirect")[1];
@@ -26204,7 +26206,7 @@ mod tests {
             let mut change = render_sized(fixtures::pr_change_target, size);
             scramble_catalog_branches(&mut change);
             click(&mut change, "pr-change-target-value-trigger");
-            assert!(has_text(&change, "default branch · protected"));
+            assert!(has_text(&change, "default branch, protected"));
             let main = keyed_rect(&change, "pr-change-target-option-main")[1];
             let release = keyed_rect(&change, "pr-change-target-option-release/7.2")[1];
             let login = keyed_rect(&change, "pr-change-target-option-feature/login-redirect")[1];
@@ -27186,7 +27188,7 @@ mod tests {
                 assert!(runtime.state.shared.drain().is_empty());
 
                 click(&mut runtime, "pr-change-target-value-trigger");
-                assert!(has_text(&runtime, "default branch · protected"));
+                assert!(has_text(&runtime, "default branch, protected"));
                 assert!(
                     runtime
                         .elements()
@@ -29761,7 +29763,7 @@ mod tests {
             let mut empty = render_sized(fixtures::dashboard, size);
             empty.update(|state, _| state.selected.clear());
             empty.frame(0.0);
-            assert_topbar(&empty, "Dashboard", &["no projects monitored"]);
+            assert_topbar(&empty, "Dashboard", &["No projects monitored"]);
         }
     }
 
@@ -29771,11 +29773,7 @@ mod tests {
             let mut runtime = render_sized(fixtures::pull_requests, size);
             let total = runtime.state.all_open_prs().len() + runtime.state.all_merged_prs().len();
             let total_label = format!("{total} pull requests");
-            assert_topbar(
-                &runtime,
-                "Pull requests",
-                &[&total_label, "awaiting review"],
-            );
+            assert_topbar(&runtime, "Pull requests", &["#31915", "Catalog"]);
             assert!(
                 runtime.find("pr-back-to-list").is_some(),
                 "an opened PR owns the page and keeps a list back path at {size:?}"
@@ -29861,11 +29859,7 @@ mod tests {
             let runtime = render_sized(fixtures::releases, size);
             let total = runtime.state.releases.releases.len();
             let total_label = format!("{total} releases");
-            assert_topbar(
-                &runtime,
-                "Platform releases",
-                &[&total_label, "stable", "candidate", "warnings"],
-            );
+            assert_topbar(&runtime, "Platform releases", &[&total_label]);
             assert!(runtime.find("screen-releases").is_some());
             assert!(runtime.find("release-list").is_some());
         }
@@ -29884,7 +29878,7 @@ mod tests {
             assert_topbar(
                 &runtime,
                 "Platform releases",
-                &[&version_label, "ReleaseTracker evidence"],
+                &[&version_label, "ReleaseTracker"],
             );
             assert!(runtime.find("screen-release-detail").is_some());
             assert!(runtime.find("release-header").is_some());
@@ -30242,7 +30236,7 @@ mod tests {
             assert!(settings.find("settings-pat-input").is_some());
             assert!(settings.find("settings-pat-save").is_some());
             assert!(settings.find("settings-pat-clear").is_some());
-            assert!(has_text(&settings, "Token: OS keychain"));
+            assert!(has_text(&settings, "Token stored in the OS keychain."));
         }
     }
 
@@ -30870,8 +30864,8 @@ mod tests {
         );
 
         // Each service card has a Jira-issues section and a no-Jira PR section.
-        assert!(has_text(&runtime, "CATALOG API"));
-        assert!(has_text(&runtime, "Fix 2.9.0 · v1.10.2 → v1.10.2"));
+        assert!(has_text(&runtime, "Catalog API"));
+        assert!(has_text(&runtime, "Fix 2.9.0, v1.10.2 → v1.10.2"));
         assert!(runtime.find("release-service-body-0").is_some());
         assert!(runtime.find("release-service-jira-section-0").is_some());
         assert!(runtime.find("release-service-no-jira-section-0").is_some());
@@ -31000,9 +30994,9 @@ mod tests {
             ] {
                 assert!(runtime.find(key).is_some(), "{key} must render at {size:?}");
             }
-            assert!(has_text(&runtime, "CATALOG API"));
-            assert!(has_text(&runtime, "JIRA ISSUES"));
-            assert!(has_text(&runtime, "PULL REQUESTS WITHOUT JIRA ISSUES"));
+            assert!(has_text(&runtime, "Catalog API"));
+            assert!(has_text(&runtime, "Jira issues"));
+            assert!(has_text(&runtime, "Pull requests without Jira issues"));
             assert!(
                 has_text(&runtime, "Active"),
                 "the open PR keeps its release state label"
@@ -31416,7 +31410,10 @@ mod tests {
         assert!(has_text(&runtime, "All 5"));
         assert!(has_text(&runtime, "With 3"));
         assert!(has_text(&runtime, "Without 2"));
-        assert!(has_text(&runtime, "4 of 4 services · 5 pull requests"));
+        assert!(has_text(
+            &runtime,
+            "Showing 4 of 4 services, 5 pull requests"
+        ));
         assert!(
             runtime.find("release-service-jira-2-PROJ-43014").is_none(),
             "the maintenance issue is hidden by default"
@@ -31430,7 +31427,10 @@ mod tests {
         assert!(has_text(&runtime, "All 6"));
         assert!(has_text(&runtime, "With 4"));
         assert!(has_text(&runtime, "Without 2"));
-        assert!(has_text(&runtime, "4 of 4 services · 6 pull requests"));
+        assert!(has_text(
+            &runtime,
+            "Showing 4 of 4 services, 6 pull requests"
+        ));
         assert!(runtime.find("release-service-jira-2-PROJ-43014").is_some());
         assert!(
             runtime
@@ -33682,13 +33682,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} {copied}"
             );
             assert!(
-                copied.contains("Platform / GatewayApi · Alex Morgan"),
+                copied.contains("Platform / GatewayApi by Alex Morgan"),
                 "{size:?}"
             );
-            assert!(
-                copied.contains("**Status:** Active · Mergeable"),
-                "{size:?}"
-            );
+            assert!(copied.contains("**Status:** Active, Mergeable"), "{size:?}");
             assert!(copied.contains("pullrequest/31931"), "{size:?}");
             assert!(
                 !copied.contains("devbridge"),
@@ -33955,7 +33952,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         };
         assert_eq!(
             ui::prs::pr_preset_summary(&preset),
-            "Open · Platform +2 · Catalog +1 · alex@contoso.com · Updated Desc · Project"
+            "Open, Platform +2, Catalog +1, alex@contoso.com, Updated Desc, Project"
         );
     }
 
@@ -34097,7 +34094,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert_eq!(
                 element_info(&runtime, "pr-saved-view-1").help.as_deref(),
-                Some("Merged · Platform · alex@contoso.com · Created Desc · None"),
+                Some("Merged, Platform, alex@contoso.com, Created Desc, None"),
                 "{size:?} chips carry the popover summary as help"
             );
 
@@ -34251,7 +34248,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 s.pr_presets = (0..state::PR_FILTER_PRESET_LIMIT)
                     .map(|index| state::PrFilterPreset {
                         name: format!(
-                            "Environment review {index:02} · every project, repository and author"
+                            "Environment review {index:02}, every project, repository and author"
                         ),
                         view: state::PrView::Open,
                         projects: Vec::new(),
@@ -34361,7 +34358,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     pr.key(),
                     vec![
                         crate::model::Policy {
-                            name: "Build · Gateway".into(),
+                            name: "Build: Gateway".into(),
                             kind: "Build".into(),
                             status: "approved".into(),
                             blocking: true,
@@ -34369,7 +34366,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                             ..crate::model::Policy::default()
                         },
                         crate::model::Policy {
-                            name: "Build · Gateway failures".into(),
+                            name: "Build: Gateway failures".into(),
                             kind: "Build".into(),
                             status: "rejected".into(),
                             blocking: true,
@@ -34950,7 +34947,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 assert!(runtime.find("conflicts-summary").is_some());
                 assert_eq!(
                     element_text(&runtime, "conflicts-summary").as_deref(),
-                    Some("2 unresolved · 1 resolved")
+                    Some("2 unresolved, 1 resolved")
                 );
                 assert!(runtime.find("conflict-region-101-0").is_some(), "{size:?}");
                 assert!(runtime.find("conflict-region-101-1").is_some(), "{size:?}");
@@ -35223,7 +35220,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             settle(&mut resolved);
             assert_eq!(
                 element_text(&resolved, "conflicts-summary").as_deref(),
-                Some("0 unresolved · 3 resolved")
+                Some("0 unresolved, 3 resolved")
             );
             assert_eq!(
                 element_text(&resolved, "pr-tab-conflicts-count").as_deref(),
@@ -35602,7 +35599,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         settle(&mut runtime);
         assert_eq!(
             element_text(&runtime, "conflicts-summary").as_deref(),
-            Some("1 unresolved · 2 resolved")
+            Some("1 unresolved, 2 resolved")
         );
         assert!(
             text_in_keyed_row(&runtime, "Resolved", "conflict-detail-status"),

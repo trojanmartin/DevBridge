@@ -2934,7 +2934,7 @@ impl CommentComposer {
 
     pub fn scope_label(&self) -> String {
         match &self.reply {
-            Some(_) => format!("Reply · {}", self.target.reply_label()),
+            Some(_) => format!("Reply to {}", self.target.reply_label()),
             None => self.target.scope_label(),
         }
     }
@@ -26632,7 +26632,7 @@ impl State {
                         self.release_tracker_status = Some((
                             true,
                             format!(
-                                "Connected · {} release{} found.",
+                                "Connected: {} release{} found.",
                                 count,
                                 if count == 1 { "" } else { "s" }
                             ),
@@ -27719,7 +27719,7 @@ fn probe_pat_environment(org_url: Option<&str>) -> Environment {
     env
 }
 
-/// "Synced 3m ago" / "Syncing 2 projects" / "Offline · cached".
+/// "Synced 3m ago" / "Syncing 2 projects" / "Offline, cached".
 pub fn sync_label(state: &State) -> String {
     if state.sync.in_flight > 0 {
         if state.sync.in_flight == 1 {
@@ -27729,7 +27729,7 @@ pub fn sync_label(state: &State) -> String {
         }
     } else if state.sync.error.is_some() {
         if state.sync.last_synced.is_some() {
-            "Offline · cached".into()
+            "Offline, cached".into()
         } else {
             "Sync failed".into()
         }
@@ -29686,7 +29686,7 @@ mod tests {
             .expect("fixture PR");
         let key = pr.key();
         let cached = vec![Policy {
-            name: "Build · Gateway".into(),
+            name: "Build: Gateway".into(),
             kind: "Build".into(),
             status: "approved".into(),
             blocking: true,
@@ -29750,7 +29750,7 @@ mod tests {
         state.pr_detail = Some(PrDetail {
             key: key.clone(),
             policies: vec![Policy {
-                name: "Build · Gateway".into(),
+                name: "Build: Gateway".into(),
                 status: "approved".into(),
                 blocking: true,
                 ..Policy::default()
@@ -35375,7 +35375,7 @@ stages:
                 .is_some_and(|body| body.contains("latest note"))
         );
         assert!(composer.text.text.is_empty());
-        assert_eq!(composer.scope_label(), "Reply · Line 12 · Foo.cs");
+        assert_eq!(composer.scope_label(), "Reply to Line 12 in Foo.cs");
         assert_eq!(composer.placeholder(), "Reply to Alex Morgan");
         assert!(
             state.shared.drain().is_empty(),
@@ -36649,7 +36649,7 @@ stages:
         );
         let iteration = view.iteration.as_ref().expect("iteration");
         println!(
-            "live PR #{pr_id} “{}” · {} changed files · iteration {} · {} → {}",
+            "live PR #{pr_id} “{}”: {} changed files, iteration {}, {} → {}",
             pr.title,
             view.files.len(),
             iteration.id,
@@ -36693,7 +36693,7 @@ stages:
             "selected file diff had no rendered lines"
         );
         println!(
-            "selected {} · {} diff rows · +{} −{} · {}",
+            "selected {}: {} diff rows, +{} −{}, {}",
             selected_path,
             file.lines.len(),
             file.additions,
@@ -40361,7 +40361,7 @@ stages:
                 end_line: 90,
             }
         );
-        assert_eq!(target.scope_label(), "Lines 86–90 · Foo.cs");
+        assert_eq!(target.scope_label(), "Lines 86–90 in Foo.cs");
 
         assert!(state.extend_diff_line_comment(CommentSide::Right, 80));
         assert_eq!(

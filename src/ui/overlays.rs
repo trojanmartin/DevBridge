@@ -13,7 +13,7 @@ use super::shortcut_label;
 use crate::icons;
 use crate::jira::JiraFollowupTarget;
 use crate::model::{
-    MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url, relative_time,
+    MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url,
 };
 use crate::state::{
     JiraFollowupDraft, JiraFollowupSurface, PrActionKind, Screen, SidebarMenu, State, TriggerForm,
@@ -161,24 +161,20 @@ pub(super) fn modal_header<S: 'static>(
     subtitle: &str,
     close: impl Fn(&mut S) + 'static,
 ) -> El {
-    row()
-        .w_full()
-        .gap(10.0)
-        .items_start()
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(title).font(subpage(k)).color(k.c.text_base))
-                .child(text(subtitle).font(k.ty.small).color(k.c.text_muted)),
-        )
-        .child(
-            IconButton::new(&icons::CLOSE)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Close")
-                .on_press(close)
-                .build(k),
-        )
+    let mut heading = col()
+        .grow(1.0)
+        .gap(2.0)
+        .child(text(title).font(subpage(k)).color(k.c.text_base));
+    if !subtitle.is_empty() {
+        heading = heading.child(text(subtitle).font(k.ty.small).color(k.c.text_muted));
+    }
+    row().w_full().gap(10.0).items_start().child(heading).child(
+        IconButton::new(&icons::CLOSE)
+            .variant(IconButtonVariant::GhostMuted)
+            .help("Close")
+            .on_press(close)
+            .build(k),
+    )
 }
 
 fn org_modal(s: &State, k: &Kit) -> El {
@@ -196,7 +192,7 @@ fn org_modal(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(14.0).child(modal_header(
         k,
         "Add organization",
-        "Connect another Azure DevOps organization and choose projects to monitor.",
+        "Connect an Azure DevOps organization and choose projects to monitor.",
         |s: &mut State| s.close_org_form(),
     ));
 
@@ -204,7 +200,6 @@ fn org_modal(s: &State, k: &Kit) -> El {
         content = content.child(
             Field::new()
                 .label("Organization")
-                .suffix("Type the organization name after https://dev.azure.com/, or replace the whole URL.")
                 .control(
                     TextInput::new(&form.input)
                         .label("Organization")
@@ -212,7 +207,8 @@ fn org_modal(s: &State, k: &Kit) -> El {
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.org_form.input)
                         .on_submit(|s: &mut State, _| s.fetch_org_projects())
-                        .build(k),
+                        .build(k)
+                        .help("Type the organization name after https://dev.azure.com/, or replace the whole URL."),
                 )
                 .build(k),
         );
@@ -275,7 +271,7 @@ fn org_modal(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .child(
                     text(format!(
-                        "{org_name} · {} of {} projects",
+                        "{} of {} projects in {org_name}",
                         visible.len(),
                         form.projects.len()
                     ))
@@ -399,7 +395,7 @@ fn org_modal(s: &State, k: &Kit) -> El {
                 )
                 .child(
                     Button::new("Remove organization")
-                        .variant(ButtonVariant::Danger)
+                        .variant(ButtonVariant::Outline)
                         .on_press({
                             let org = org.clone();
                             move |s: &mut State| s.request_remove_org(&org)
@@ -410,7 +406,7 @@ fn org_modal(s: &State, k: &Kit) -> El {
         );
     }
     content = content.child(
-        text("DevBridge never stores credentials. Azure CLI owns authentication.")
+        text("Sign-in is handled by the Azure CLI.")
             .font(k.ty.small)
             .color(k.c.text_faint),
     );
@@ -550,7 +546,7 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
                 .center_y()
                 .child(Spinner::new().size(12.0).build(k))
                 .child(
-                    text("Reading runtime parameters from the pipeline YAML…")
+                    text("Loading runtime parameters…")
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 ),
@@ -558,7 +554,7 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
     }
     if let Some(error) = &form.parameters_error {
         content = content.child(
-            text(format!("Parameter metadata unavailable: {error}"))
+            text(format!("Could not load parameter metadata: {error}"))
                 .font(k.ty.small)
                 .color(k.c.warning.fg)
                 .wrap(),
@@ -578,12 +574,6 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
                 .child(fields)
                 .scroll_bar(k),
         );
-        content = content.child(
-            text("Runtime parameters are read from the pipeline YAML. Empty values use the pipeline defaults.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .wrap(),
-        );
     }
 
     let label = if form.parameter_fields.is_empty() {
@@ -594,11 +584,11 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
     content.child(
         Field::new()
             .label(label)
-            .suffix("One name=value pair per line. Leave blank to use pipeline defaults.")
+            .suffix("One name=value pair per line. Leave blank for pipeline defaults.")
             .control(
                 TextArea::new(&form.parameters)
                     .label(label)
-                    .placeholder("NAME=value")
+                    .placeholder("name=value")
                     .width(None)
                     .rows(if form.parameter_fields.is_empty() {
                         3
@@ -620,12 +610,12 @@ fn trigger_parameter_field(k: &Kit, index: usize, field: &crate::state::TriggerP
         definition.help.clone().unwrap_or_default()
     } else if definition.values.is_empty() {
         format!(
-            "{} · default {}",
+            "{} (default {})",
             definition.kind,
             definition.default.as_deref().unwrap_or("—")
         )
     } else {
-        format!("{} · choose one", definition.kind)
+        format!("{} (choose one)", definition.kind)
     };
     if definition.kind.eq_ignore_ascii_case("boolean") {
         let checked = field.value.text.trim().eq_ignore_ascii_case("true");
@@ -713,23 +703,11 @@ fn trigger_modal(s: &State, k: &Kit) -> El {
         k,
         "Run pipeline",
         &format!(
-            "{} · {} / {}",
-            form.pipeline_name, form.org_name, form.project
+            "{} in {} ({})",
+            form.pipeline_name, form.project, form.org_name
         ),
         |s: &mut State| s.close_trigger(),
     ));
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(badge(k, "Manual run", Tone::Accent))
-            .child(
-                text(format!("Pipeline {}", form.pipeline_id))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-    );
     content = content.child(
         Field::new()
             .label("Branch")
@@ -766,7 +744,6 @@ fn trigger_modal(s: &State, k: &Kit) -> El {
                     "Queue run"
                 })
                 .variant(ButtonVariant::Submit)
-                .icon(&icons::PLAY)
                 .disabled(form.running)
                 .on_press(|s: &mut State| s.submit_trigger())
                 .build(k),
@@ -777,12 +754,6 @@ fn trigger_modal(s: &State, k: &Kit) -> El {
                     .disabled(form.running)
                     .on_press(|s: &mut State| s.close_trigger())
                     .build(k),
-            )
-            .child(el().grow(1.0))
-            .child(
-                text("Queues through the REST API")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
             ),
     );
     modal_frame(k, "trigger-modal", 540.0, content, |s: &mut State| {
@@ -795,36 +766,19 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
         return el();
     };
     let content = col()
-        .gap(14.0)
+        .gap(6.0)
         .child(
-            row()
-                .gap(12.0)
-                .items_start()
-                .child(icon_tile(
-                    38.0,
-                    &icons::WARNING,
-                    20.0,
-                    k.c.danger.fg,
-                    k.c.danger.fg.alpha(0.12),
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(3.0)
-                        .child(
-                            text("Cancel this run?")
-                                .font(subpage(k))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(format!(
-                                "{} · {} · #{}",
-                                run.pipeline_name, run.project, run.build_number
-                            ))
-                            .font(k.ty.ui)
-                            .color(k.c.text_muted),
-                        ),
-                ),
+            text("Cancel this run?")
+                .font(subpage(k))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(format!(
+                "{} in {} (#{})",
+                run.pipeline_name, run.project, run.build_number
+            ))
+            .font(k.ty.ui)
+            .color(k.c.text_muted),
         )
         .child(
             text("Running jobs and stages will be stopped. This cannot be undone.")
@@ -835,16 +789,16 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .gap(8.0)
+                .pt(8.0)
                 .child(
                     Button::new("Keep running")
-                        .variant(ButtonVariant::Submit)
+                        .variant(ButtonVariant::GhostMuted)
                         .on_press(|s: &mut State| s.confirm_cancel = None)
                         .build(k),
                 )
                 .child(
                     Button::new("Cancel run")
                         .variant(ButtonVariant::Danger)
-                        .icon(&icons::STOP)
                         .on_press(|s: &mut State| s.confirm_cancel_run())
                         .build(k),
                 ),
@@ -859,36 +813,14 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
         return el();
     };
     let content = col()
-        .gap(14.0)
+        .gap(6.0)
         .child(
-            row()
-                .gap(12.0)
-                .items_start()
-                .child(icon_tile(
-                    38.0,
-                    &icons::DELETE,
-                    20.0,
-                    k.c.danger.fg,
-                    k.c.danger.fg.alpha(0.12),
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(3.0)
-                        .child(
-                            text(format!("Remove {}?", org.name))
-                                .font(subpage(k))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("DevBridge will forget this organization.")
-                                .font(k.ty.ui)
-                                .color(k.c.text_muted),
-                        ),
-                ),
+            text(format!("Remove {}?", org.name))
+                .font(subpage(k))
+                .color(k.c.text_base),
         )
         .child(
-            text("Its selected projects, favourites, recents and cached data will be removed from the local database. Azure DevOps itself is not changed.")
+            text("This removes its projects, favourites, recents and cached data from this app. Azure DevOps is not changed.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         )
@@ -896,16 +828,16 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .gap(8.0)
+                .pt(8.0)
                 .child(
                     Button::new("Keep organization")
-                        .variant(ButtonVariant::Submit)
+                        .variant(ButtonVariant::GhostMuted)
                         .on_press(|s: &mut State| s.confirm_remove_org = None)
                         .build(k),
                 )
                 .child(
                     Button::new("Remove organization")
                         .variant(ButtonVariant::Danger)
-                        .icon(&icons::DELETE)
                         .on_press(|s: &mut State| s.confirm_remove_organization())
                         .build(k)
                         .key("confirm-remove-org"),
@@ -926,7 +858,6 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
     };
     let actions = super::prs::row_actions(s, pr);
     let busy = s.vote_busy(pr) || s.merge_busy(pr);
-    let pr_number = format!("#{}", pr.id);
     let mut order = Vec::new();
     let mut rows = col().w_full().gap(1.0);
     if actions.complete {
@@ -1029,7 +960,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
                 disabled,
                 false,
                 copy_key,
-                "Copy the plain Azure DevOps pull-request link",
+                "Copy the plain Azure DevOps pull request link",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_row_menu();
                     s.copy_link(
@@ -1050,7 +981,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
                 disabled,
                 false,
                 web_key,
-                "Copy an Azure DevOps pull-request link that opens in the browser",
+                "Copy an Azure DevOps pull request link that opens in the browser",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_row_menu();
                     s.copy_link(
@@ -1071,7 +1002,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
                 false,
                 false,
                 markdown_key,
-                "Copy this pull request as Markdown for a handoff",
+                "Copy this pull request as Markdown",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     let markdown = crate::pr_markdown::pr_markdown(&target);
                     let html = crate::pr_markdown::pr_markdown_html(&target);
@@ -1122,7 +1053,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
                     .gap(7.0)
                     .center_y()
                     .child(
-                        text(format!("{pr_number} · {}", pr.title))
+                        text(format!("#{} {}", pr.id, pr.title))
                             .font(k.ty.small_medium)
                             .color(k.c.text_faint)
                             .grow(1.0)
@@ -1356,10 +1287,10 @@ fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
             row().w_full().padding(6.0).pb(2.0).child(
                 text(match pr_id {
                     Some(pr_id) => format!(
-                        "{} · #{} · PR #{pr_id}",
+                        "{} #{} (pull request #{pr_id})",
                         run.pipeline_name, run.build_number
                     ),
-                    None => format!("{} · #{}", run.pipeline_name, run.build_number),
+                    None => format!("{} #{}", run.pipeline_name, run.build_number),
                 })
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
@@ -1409,7 +1340,16 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
         header = header.child(Spinner::new().size(12.0).build(k));
     } else if let Some(vote) = my_vote {
         let (label, tone) = super::prs::vote_state_summary(vote, reapprove);
-        header = header.child(badge(k, label, tone).key("pr-action-menu-state"));
+        if vote == 0 && !reapprove {
+            header = header.child(
+                text(label)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key("pr-action-menu-state"),
+            );
+        } else {
+            header = header.child(badge(k, label, tone).key("pr-action-menu-state"));
+        }
     }
 
     let pr_for = pr.clone();
@@ -1427,7 +1367,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 busy,
                 false,
                 "pr-vote-reapprove",
-                "Reapprove the latest changes in Azure DevOps (+10, isReapprove)",
+                "Reapprove the latest changes",
                 {
                     let pr = pr_for.clone();
                     move |s: &mut State| s.vote_from_action_menu(&pr, 10)
@@ -1513,7 +1453,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
             busy,
             false,
             "pr-menu-auto-complete",
-            "Set auto-complete with a merge strategy and optional source-branch deletion",
+            "Set auto-complete with a merge strategy",
             {
                 let pr = pr_for.clone();
                 move |s: &mut State| s.open_pr_auto_complete(&pr)
@@ -1531,7 +1471,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
             busy || !active,
             false,
             "pr-menu-edit",
-            "Edit the pull-request title and description",
+            "Edit the pull request title and description",
             {
                 let pr = pr_for.clone();
                 move |s: &mut State| {
@@ -1554,7 +1494,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
             busy || !active,
             false,
             "pr-menu-reviewers",
-            "Add or remove Azure DevOps reviewers while preserving existing votes",
+            "Add or remove reviewers",
             {
                 let pr = pr_for.clone();
                 move |s: &mut State| s.open_pr_reviewers(&pr)
@@ -1646,7 +1586,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
             false,
             false,
             "pr-copy-markdown",
-            "Copy this pull request as Markdown for a handoff",
+            "Copy this pull request as Markdown",
             {
                 let pr = pr.clone();
                 move |s: &mut State, tx: &mut rune::Tx| {
@@ -1874,7 +1814,7 @@ fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
                 disabled,
                 false,
                 plain_key,
-                "Copy the plain Azure DevOps pull-request link",
+                "Copy the plain Azure DevOps pull request link",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_copy_link_menu();
                     s.copy_link(
@@ -1895,7 +1835,7 @@ fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
                 disabled,
                 false,
                 web_key,
-                "Copy an Azure DevOps pull-request link that opens in the browser",
+                "Copy an Azure DevOps pull request link that opens in the browser",
                 move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_copy_link_menu();
                     s.copy_link(
@@ -2077,16 +2017,10 @@ fn repo_search_scope_menu(s: &State, k: &Kit) -> El {
                 }),
             )
             .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(mode.label())
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(text(detail).font(k.ty.small).color(k.c.text_faint)),
+                text(mode.label())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .grow(1.0),
             )
             .child(if selected {
                 icon_el(&icons::CHECK, 14.0, k.c.icon_accent)
@@ -2448,7 +2382,7 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                 ));
             (
                 repo.name.clone(),
-                format!("{} · {}", repo.org_name, repo.project),
+                format!("{} ({})", repo.project, repo.org_name),
                 format!("sidebar-repo-more-{}", repo.id),
                 300.0,
                 rows,
@@ -2492,7 +2426,7 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                         IconButton::new(&icons::CLOSE)
                             .variant(IconButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
-                            .help("Close actions")
+                            .help("Close")
                             .on_press(|s: &mut State| s.close_sidebar_menu())
                             .build(k)
                             .key("sidebar-menu-close"),
@@ -2577,7 +2511,7 @@ fn merge_strategy_picker(
                     .key(format!("{prefix}-{}", option.slug()))
                     .grow(1.0)
                     .min_w(0.0)
-                    .help(format!("{} — {}", option.label(), option.description())),
+                    .help(format!("{}. {}", option.label(), option.description())),
             );
         }
         grid = grid.child(line);
@@ -2595,9 +2529,9 @@ fn merge_strategy_picker(
 
 fn pr_action_writes(k: &Kit, jira: bool) -> El {
     text(if jira {
-        "Writes: Azure DevOps + Jira"
+        "Updates Azure DevOps and Jira"
     } else {
-        "Writes: Azure DevOps"
+        "Updates Azure DevOps"
     })
     .font(k.ty.small)
     .color(k.c.text_faint)
@@ -2610,21 +2544,16 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     let pr = &action.pr;
     let busy = action.busy;
     let (title, subtitle, confirm_label, danger) = match &action.kind {
-        PrActionKind::Abandon => (
-            "Abandon pull request",
-            "Close this pull request without merging it.",
-            "Abandon pull request",
-            true,
-        ),
+        PrActionKind::Abandon => ("Abandon pull request", "", "Abandon pull request", true),
         PrActionKind::Reactivate => (
             "Reactivate pull request",
-            "Reopen this abandoned pull request as active.",
+            "",
             "Reactivate pull request",
             false,
         ),
         PrActionKind::AutoComplete { .. } => (
             "Set auto-complete",
-            "Runs when policies pass",
+            "Completes automatically when policies pass.",
             "Set auto-complete",
             false,
         ),
@@ -2634,11 +2563,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             } else {
                 "Publish as ready"
             },
-            if *draft {
-                "Draft pull requests cannot be completed until they are published."
-            } else {
-                "Publishing makes this pull request ready for review and completion."
-            },
+            "",
             if *draft {
                 "Convert to draft"
             } else {
@@ -2646,35 +2571,28 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             },
             false,
         ),
-        PrActionKind::Edit { .. } => (
-            "Edit pull request",
-            "Change the pull-request title and description.",
-            "Save changes",
-            false,
-        ),
-        PrActionKind::ChangeTarget { .. } => (
-            "Change target branch",
-            "Retarget this pull request to another branch.",
-            "Change target branch",
-            false,
-        ),
+        PrActionKind::Edit { .. } => ("Edit pull request", "", "Save pull request", false),
+        PrActionKind::ChangeTarget { .. } => {
+            ("Change target branch", "", "Change target branch", false)
+        }
     };
     let header = modal_header(k, title, subtitle, |s: &mut State| s.cancel_pr_action());
     let mut content = col().w_full().gap(10.0);
     let auto_protected = s.source_branch_must_keep(pr);
     if !matches!(action.kind, PrActionKind::AutoComplete { .. }) {
         content = content.child(
-            padded_card(k)
-                .gap(4.0)
+            col()
+                .w_full()
+                .gap(3.0)
                 .child(
-                    text(format!("#{} · {}", pr.id, pr.title))
+                    text(format!("#{} {}", pr.id, pr.title))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .wrap_anywhere(),
                 )
                 .child(
                     text(format!(
-                        "{} → {} · {} / {}",
+                        "{} → {} in {} ({})",
                         pr.source, pr.target, pr.project, pr.repo
                     ))
                     .font(k.ty.small)
@@ -2687,7 +2605,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         content = content.child(compact_modal_note(
             k,
             Tone::Danger,
-            format!("Could not update pull request · {error}"),
+            format!("Could not update pull request: {error}"),
             "pr-action-error",
         ));
     }
@@ -2696,8 +2614,8 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             banner(
                 k,
                 Tone::Danger,
-                "This abandons the pull request",
-                "Azure DevOps closes the pull request without merging. This cannot be undone from DevBridge.",
+                "Closes the pull request without merging",
+                "This cannot be undone from DevBridge.",
                 None,
             )
             .key("pr-abandon-warning"),
@@ -2706,8 +2624,8 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             banner(
                 k,
                 Tone::Info,
-                "This reopens the pull request",
-                "Azure DevOps makes the pull request active again so it can be reviewed and merged. Existing comments, votes and policies are kept.",
+                "Reopens the pull request",
+                "Comments, votes and policies are kept.",
                 None,
             )
             .key("pr-reactivate-info"),
@@ -2743,7 +2661,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 content = content.child(compact_modal_note(
                     k,
                     Tone::Info,
-                    "Protected source · merge commit, keep source",
+                    "Protected source branch: keeps it and uses a merge commit",
                     "pr-auto-protected-note",
                 ));
             }
@@ -2859,12 +2777,8 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                         let is_default = default_branch
                             .as_deref()
                             .is_some_and(|default| branch == default);
-                        let is_protected = s.branch_is_protected(
-                            &pr.org_url,
-                            &pr.project,
-                            &pr.repo,
-                            branch,
-                        );
+                        let is_protected =
+                            s.branch_is_protected(&pr.org_url, &pr.project, &pr.repo, branch);
                         option.detail = branch_status_detail(is_default, is_protected);
                         option
                     })
@@ -2873,27 +2787,28 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .iter()
                     .any(|candidate| candidate == branch.text.trim())
                     .then_some(branch.text.trim());
-                let combo = Combobox::new(
-                    "pr-change-target",
-                    picker,
-                    &options,
-                    |s: &mut State| match &mut s.pr_action.as_mut().expect("action").kind {
-                        PrActionKind::ChangeTarget { picker, .. } => picker.as_mut(),
-                        _ => unreachable!("change target action"),
-                    },
-                )
-                .label("New target branch")
-                .current(current)
-                .placeholder("Select a branch")
-                .search_placeholder("Search cached branches…")
-                .empty_message("No cached branch matches")
-                .width(300.0)
-                .max_height(220.0)
-                .disabled(busy)
-                .on_choose(|s: &mut State, branch: &str, _| {
-                    s.set_change_target_branch(branch);
-                })
-                .build(k, popover_layers);
+                let combo =
+                    Combobox::new(
+                        "pr-change-target",
+                        picker,
+                        &options,
+                        |s: &mut State| match &mut s.pr_action.as_mut().expect("action").kind {
+                            PrActionKind::ChangeTarget { picker, .. } => picker.as_mut(),
+                            _ => unreachable!("change target action"),
+                        },
+                    )
+                    .label("New target branch")
+                    .current(current)
+                    .placeholder("Select a branch")
+                    .search_placeholder("Search cached branches…")
+                    .empty_message("No cached branch matches")
+                    .width(300.0)
+                    .max_height(220.0)
+                    .disabled(busy)
+                    .on_choose(|s: &mut State, branch: &str, _| {
+                        s.set_change_target_branch(branch);
+                    })
+                    .build(k, popover_layers);
                 block = block.child(
                     Field::new()
                         .label("New target branch")
@@ -2932,14 +2847,14 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 k,
                 if *draft { Tone::Warning } else { Tone::Info },
                 if *draft {
-                    "The pull request becomes a draft"
+                    "Moves the pull request to draft"
                 } else {
-                    "The pull request becomes ready for review"
+                    "Marks the pull request ready for review"
                 },
                 if *draft {
-                    "Draft pull requests cannot be completed until they are published."
+                    "Draft pull requests cannot be completed until published."
                 } else {
-                    "Reviewers and policies can evaluate the pull request again."
+                    "Reviewers and policies can evaluate it again."
                 },
                 None,
             )
@@ -2950,14 +2865,10 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 col()
                     .w_full()
                     .gap(5.0)
-                    .child(
-                        text("Title")
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_faint),
-                    )
+                    .child(text("Title").font(k.ty.small_medium).color(k.c.text_faint))
                     .child(
                         TextInput::new(title)
-                            .label("Pull-request title")
+                            .label("Pull request title")
                             .width(None)
                             .disabled(busy)
                             .on_edit(|s: &mut State| {
@@ -2981,7 +2892,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     )
                     .child(
                         TextArea::new(description)
-                            .label("Pull-request description")
+                            .label("Pull request description")
                             .placeholder("Describe the change…")
                             .rows(7)
                             .max_height(200.0)
@@ -3021,7 +2932,6 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 } else {
                     ButtonVariant::Submit
                 })
-                .icon(if danger { &icons::ERROR } else { &icons::CHECK })
                 .disabled(busy)
                 .on_press(|s: &mut State| s.submit_pr_action())
                 .build(k)
@@ -3414,8 +3324,8 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         k,
         "New pull request",
         &format!(
-            "{} · {} / {}",
-            form.repo.name, form.repo.org_name, form.repo.project
+            "{} in {} ({})",
+            form.repo.name, form.repo.project, form.repo.org_name
         ),
         |s: &mut State| s.close_pr_create_form(),
     ));
@@ -3463,7 +3373,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             .label("Title")
             .control(
                 TextInput::new(&form.title)
-                    .label("Pull-request title")
+                    .label("Pull request title")
                     .placeholder("Summarize the change")
                     .width(None)
                     .disabled(busy)
@@ -3478,7 +3388,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             .label("Description")
             .control(
                 TextArea::new(&form.description)
-                    .label("Pull-request description")
+                    .label("Pull request description")
                     .placeholder("Describe the change…")
                     .rows(5)
                     .max_height(150.0)
@@ -3497,7 +3407,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     );
     if let Some(path) = &form.template_hint {
         description_block = description_block.child(
-            text(format!("Template · {path}"))
+            text(format!("Template: {path}"))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .truncate()
@@ -3510,17 +3420,11 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         .child(
             Checkbox::new(form.draft)
                 .label("Create as draft")
-                .description("Draft pull requests cannot be completed until they are published.")
                 .disabled(busy)
                 .on_toggle(|s: &mut State| s.toggle_pr_create_draft())
                 .build(k)
-                .key("pr-create-draft"),
-        )
-        .child(
-            text("Branches are chosen from the cached ref list. Use Type a branch only for a branch Azure DevOps has not returned yet.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .wrap(),
+                .key("pr-create-draft")
+                .help("Draft pull requests cannot be completed until published."),
         );
     fields = fields
         .max_h(470.0)
@@ -3541,7 +3445,6 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     "Create pull request"
                 })
                 .variant(ButtonVariant::Submit)
-                .icon(&icons::PULL_REQUEST)
                 .disabled(busy)
                 .on_press(|s: &mut State| s.submit_pr_create())
                 .build(k)
@@ -3554,12 +3457,6 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .on_press(|s: &mut State| s.close_pr_create_form())
                     .build(k)
                     .key("pr-create-cancel"),
-            )
-            .child(el().grow(1.0))
-            .child(
-                text("Creates through the REST API")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
             ),
     );
     modal_frame(k, "pr-create-modal", 620.0, content, |s: &mut State| {
@@ -3575,21 +3472,22 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
     let mut content = col().w_full().gap(12.0).child(modal_header(
         k,
         "Manage reviewers",
-        "Add or remove Azure DevOps reviewers. Existing reviewer votes are preserved.",
+        "Add or remove reviewers. Existing votes are kept.",
         |s: &mut State| s.close_pr_reviewers(),
     ));
     content = content.child(
-        padded_card(k)
-            .gap(4.0)
+        col()
+            .w_full()
+            .gap(3.0)
             .child(
-                text(format!("#{} · {}", form.pr.id, form.pr.title))
+                text(format!("#{} {}", form.pr.id, form.pr.title))
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
                     .wrap_anywhere(),
             )
             .child(
                 text(format!(
-                    "{} → {} · {} / {}",
+                    "{} → {} in {} ({})",
                     form.pr.source, form.pr.target, form.pr.project, form.pr.repo
                 ))
                 .font(k.ty.small)
@@ -3599,13 +3497,13 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
     );
     if let Some(error) = &form.action_error {
         content = content.child(
-            banner(k, Tone::Danger, "Reviewer update failed", error, None)
+            banner(k, Tone::Danger, "Could not update reviewers", error, None)
                 .key("pr-reviewers-error"),
         );
     }
     if let Some(error) = &form.lookup_error {
         content = content.child(
-            banner(k, Tone::Warning, "Reviewer lookup failed", error, None)
+            banner(k, Tone::Warning, "Could not search reviewers", error, None)
                 .key("pr-reviewers-lookup-error"),
         );
     }
@@ -3650,13 +3548,13 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
     }
     let mut current = col().w_full().gap(2.0).key("pr-reviewers-current");
     current = current.child(
-        text(format!("Reviewers ({})", form.pr.reviewers.len()))
+        text("Reviewers")
             .font(k.ty.small_medium)
             .color(k.c.text_faint),
     );
     if form.pr.reviewers.is_empty() {
         current = current.child(
-            text("No reviewers are assigned.")
+            text("No reviewers assigned.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         );
@@ -3709,7 +3607,13 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                                 .truncate(),
                         ),
                 )
-                .child(badge(k, reviewer.vote_label(), reviewer_tone(reviewer)))
+                .child(if reviewer.vote == 0 {
+                    text(reviewer.vote_label())
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                } else {
+                    badge(k, reviewer.vote_label(), reviewer_tone(reviewer))
+                })
                 .child(if removing {
                     Spinner::new().size(12.0).build(k)
                 } else if busy {
@@ -3781,7 +3685,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                 .key("pr-reviewers-loading")
                 .child(Spinner::new().size(12.0).build(k))
                 .child(
-                    text("Searching Azure DevOps identities…")
+                    text("Searching people…")
                         .font(k.ty.ui)
                         .color(k.c.text_muted),
                 ),
@@ -3859,7 +3763,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
         content = content.child(results);
     } else if !form.query.text.trim().is_empty() && !form.lookup_busy {
         content = content.child(
-            text("No matching identities found.")
+            text("No matching people.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .key("pr-reviewers-empty"),
@@ -3908,37 +3812,20 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
     };
     let busy = s.vote_busy(pr);
     let content = col()
-        .gap(14.0)
+        .gap(6.0)
         .child(
-            row()
-                .gap(12.0)
-                .items_start()
-                .child(
-                    el().size(38.0, 38.0)
-                        .radius(10.0)
-                        .center()
-                        .fill(k.c.danger.fg.alpha(0.12))
-                        .child(icon(&icons::ERROR, 20.0).color(k.c.danger.fg)),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(3.0)
-                        .child(
-                            text("Reject this pull request?")
-                                .font(k.text(ts(18.0, 600.0, 24.0)))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(format!("#{} · {}", pr.id, pr.title))
-                                .font(k.ty.ui)
-                                .color(k.c.text_muted)
-                                .wrap_anywhere(),
-                        ),
-                ),
+            text("Reject this pull request?")
+                .font(subpage(k))
+                .color(k.c.text_base),
         )
         .child(
-            text("Your Azure DevOps vote changes to Rejected. You can approve or vote again later; this dialog is only here to prevent an accidental click.")
+            text(format!("#{} {}", pr.id, pr.title))
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        )
+        .child(
+            text("Your vote changes to Rejected. You can vote again later.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         )
@@ -3946,21 +3833,25 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .gap(8.0)
+                .pt(8.0)
                 .child(
                     Button::new("Keep current vote")
-                        .variant(ButtonVariant::Submit)
+                        .variant(ButtonVariant::GhostMuted)
                         .disabled(busy)
                         .on_press(|s: &mut State| s.cancel_reject())
                         .build(k),
                 )
                 .child(
-                    Button::new(if busy { "Rejecting…" } else { "Reject pull request" })
-                        .variant(ButtonVariant::Danger)
-                        .icon(&icons::ERROR)
-                        .disabled(busy)
-                        .on_press(|s: &mut State| s.confirm_reject_vote())
-                        .build(k)
-                        .key("confirm-reject-pr"),
+                    Button::new(if busy {
+                        "Rejecting…"
+                    } else {
+                        "Reject pull request"
+                    })
+                    .variant(ButtonVariant::Danger)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.confirm_reject_vote())
+                    .build(k)
+                    .key("confirm-reject-pr"),
                 ),
         );
     modal_frame(k, "reject-pr-modal", 500.0, content, |s: &mut State| {
@@ -4009,9 +3900,9 @@ fn jira_followup_section(
     let any_log = draft.has_log_work_for(&keys);
     let selected_count = draft.transition.len() + draft.log_work.len();
     let header_note = if selected_count > 0 {
-        format!("{selected_count} selected · after PR succeeds")
+        format!("{selected_count} selected, runs after the pull request succeeds")
     } else {
-        "Optional · after PR succeeds".to_string()
+        "Runs after the pull request succeeds".to_string()
     };
     let mut block = col()
         .w_full()
@@ -4078,7 +3969,7 @@ fn jira_followup_section(
                             .help(summary),
                     )
                     .child(
-                        text(format!("{issue_type} · {}", jira_followup_status(issue)))
+                        text(format!("{issue_type} ({})", jira_followup_status(issue)))
                             .font(k.ty.small)
                             .color(k.c.text_faint)
                             .truncate(),
@@ -4196,7 +4087,7 @@ fn jira_followup_section(
             .filter(|key| draft.log_work.contains(**key))
             .count();
         let time_label = if log_count > 1 {
-            "Time spent · shared"
+            "Time spent (shared)"
         } else {
             "Time spent"
         };
@@ -4284,11 +4175,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         } else {
             "Complete pull request"
         },
-        if force {
-            "Merges now, bypassing policies"
-        } else {
-            "Merges now · cannot be undone"
-        },
+        "",
         |s: &mut State| s.cancel_merge(),
     );
     let jira_visible = s.jira_followup_visible(pr);
@@ -4306,7 +4193,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         content = content.child(compact_modal_note(
             k,
             Tone::Warning,
-            "No cached source commit · refresh first",
+            "No cached source commit. Refresh first.",
             "merge-no-commit",
         ));
     }
@@ -4314,7 +4201,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         content = content.child(compact_modal_note(
             k,
             Tone::Danger,
-            format!("Could not complete pull request · {error}"),
+            format!("Could not complete pull request: {error}"),
             "merge-error",
         ));
     }
@@ -4322,7 +4209,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         content = content.child(compact_modal_note(
             k,
             Tone::Info,
-            "Protected source · merge commit, keep source",
+            "Protected source branch: keeps it and uses a merge commit",
             "merge-protected-note",
         ));
     }
@@ -4373,7 +4260,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         content = content.child(compact_modal_note(
             k,
             Tone::Warning,
-            "Completes now · cannot be undone",
+            "Merges now. This cannot be undone.",
             "merge-warning",
         ));
     }
@@ -4405,7 +4292,6 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
             } else {
                 ButtonVariant::Submit
             })
-            .icon(&icons::CHECK)
             .disabled(busy || pr.last_merge_source_commit.trim().is_empty())
             .on_press(|s: &mut State| s.confirm_merge())
             .build(k)
@@ -4439,12 +4325,9 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
 }
 
 fn shortcuts_modal(k: &Kit) -> El {
-    let header = modal_header(
-        k,
-        "Keyboard shortcuts",
-        "Navigate and refresh without leaving the keyboard.",
-        |s: &mut State| s.shortcuts_open = false,
-    );
+    let header = modal_header(k, "Keyboard shortcuts", "", |s: &mut State| {
+        s.shortcuts_open = false
+    });
 
     let mut groups = col().w_full().gap(14.0);
     for group in super::SHORTCUT_GROUPS {
@@ -4475,16 +4358,24 @@ fn shortcuts_modal(k: &Kit) -> El {
                 .track(k.c.layer_02),
         )
         .key("shortcuts-list");
-    let hint = text(if cfg!(target_os = "macos") {
-        "⌘ is Command. ⌥↑ and ⌥↓ work even in the page filter; J/K wait until no field has focus."
+    let (hint_text, hint_detail) = if cfg!(target_os = "macos") {
+        (
+            "⌘ is Command. J/K work when no field is focused.",
+            "⌘ is Command. ⌥↑ and ⌥↓ work even in the page filter; J/K wait until no field has focus.",
+        )
     } else {
-        "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus."
-    })
-    .font(k.ty.small)
-    .color(k.c.text_faint)
-    .w_full()
-    .wrap()
-    .key("shortcuts-hint");
+        (
+            "Ctrl is primary. J/K work when no field is focused.",
+            "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus.",
+        )
+    };
+    let hint = text(hint_text)
+        .font(k.ty.small)
+        .color(k.c.text_faint)
+        .w_full()
+        .wrap()
+        .key("shortcuts-hint")
+        .help(hint_detail);
 
     let content = col()
         .w_full()
@@ -4554,12 +4445,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
         UpdatePhase::Error => "Update failed",
         _ => "Update available",
     };
-    let subtitle = match phase {
-        UpdatePhase::Downloading => "DevBridge restarts when the download finishes.",
-        UpdatePhase::Ready => "Restart to finish installing.",
-        UpdatePhase::Error => "Nothing was installed.",
-        _ => "Downloads, verifies and restarts DevBridge.",
-    };
+    let subtitle = "";
     let mut content =
         col()
             .w_full()
@@ -4568,7 +4454,6 @@ fn update_modal(s: &State, k: &Kit) -> El {
                 s.dismiss_update()
             }));
 
-    // One compact row: the version ramp on the left, size and relative publish time on the right.
     let size = s
         .update
         .release
@@ -4576,35 +4461,19 @@ fn update_modal(s: &State, k: &Kit) -> El {
         .and_then(|release| release.download_size())
         .filter(|size| *size > 0)
         .map(|size| format!("{:.1} MB", size as f64 / 1_048_576.0));
-    let published = s
-        .update
-        .release
-        .as_ref()
-        .and_then(|release| release.published_at.as_deref())
-        .map(str::trim)
-        .filter(|published| !published.is_empty())
-        .map(relative_time);
-    let meta = [size, published]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if release_version.is_some() || !meta.is_empty() {
-        let mut version_row = row().w_full().gap(6.0).center_y();
+    if release_version.is_some() || size.is_some() {
+        let mut version_row = row().w_full().gap(8.0).center_y();
         if let Some(version) = &release_version {
-            version_row = version_row
-                .child(
-                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                )
-                .child(text("→").font(k.ty.small).color(k.c.text_faint))
-                .child(badge(k, format!("v{version}"), Tone::Accent));
+            version_row = version_row.child(
+                text(format!("v{version}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
         }
         version_row = version_row.child(el().grow(1.0));
-        if !meta.is_empty() {
+        if let Some(size) = size {
             version_row =
-                version_row.child(text(meta).font(k.ty.small).color(k.c.text_faint).truncate());
+                version_row.child(text(size).font(k.ty.small).color(k.c.text_faint).truncate());
         }
         content = content.child(version_row);
     }
@@ -4640,7 +4509,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
             banner(
                 k,
                 Tone::Danger,
-                "Error",
+                "Nothing was installed",
                 s.update.error.as_deref().unwrap_or("The update failed."),
                 None,
             )
@@ -4655,7 +4524,6 @@ fn update_modal(s: &State, k: &Kit) -> El {
                 .child(
                     Button::new("Update & restart")
                         .variant(ButtonVariant::Submit)
-                        .icon(&icons::ARROW_DOWN)
                         .on_press(|s: &mut State| s.update_and_restart())
                         .build(k)
                         .key("update-download"),
@@ -4678,7 +4546,6 @@ fn update_modal(s: &State, k: &Kit) -> El {
                 .child(
                     Button::new("Restart & install")
                         .variant(ButtonVariant::Submit)
-                        .icon(&icons::CHECK)
                         .on_press(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
                         .build(k)
                         .key("update-install"),
@@ -4695,14 +4562,12 @@ fn update_modal(s: &State, k: &Kit) -> El {
             let retry = if s.update.staged.is_some() {
                 Button::new("Retry install")
                     .variant(ButtonVariant::Submit)
-                    .icon(&icons::REFRESH)
                     .on_press(|s: &mut State, tx: &mut rune::Tx| s.install_update(tx))
                     .build(k)
                     .key("update-retry")
             } else {
                 Button::new("Retry")
                     .variant(ButtonVariant::Submit)
-                    .icon(&icons::REFRESH)
                     .on_press(|s: &mut State| s.retry_update())
                     .build(k)
                     .key("update-retry")
@@ -4754,7 +4619,6 @@ fn update_modal(s: &State, k: &Kit) -> El {
             Button::new("Open release page")
                 .variant(ButtonVariant::GhostFaint)
                 .control_size(ControlSize::Small)
-                .icon(&icons::EXTERNAL)
                 .on_press(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
                 .build(k),
         );
@@ -4800,19 +4664,9 @@ fn whats_new_modal(s: &State, k: &Kit) -> El {
         .child(modal_header(
             k,
             "What's new in DevBridge",
-            &format!("DevBridge was updated to v{version}."),
+            &format!("Updated to v{version}."),
             |s: &mut State| s.dismiss_whats_new(),
         ))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(badge(k, format!("v{version}"), Tone::Accent))
-                .child(el().grow(1.0))
-                .child(text("Release notes").font(k.ty.small).color(k.c.text_faint)),
-        )
-        .child(divider(k))
         .child(
             el().key("whats-new-notes")
                 .w_full()
@@ -4837,16 +4691,14 @@ fn whats_new_modal(s: &State, k: &Kit) -> El {
                 .child(
                     Button::new("Open release page")
                         .variant(ButtonVariant::GhostMuted)
-                        .icon(&icons::EXTERNAL)
                         .on_press(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
                         .build(k)
                         .key("whats-new-release-page"),
                 )
                 .child(el().grow(1.0))
                 .child(
-                    Button::new("Got it")
+                    Button::new("Close")
                         .variant(ButtonVariant::Submit)
-                        .icon(&icons::CHECK)
                         .on_press(|s: &mut State| s.dismiss_whats_new())
                         .build(k)
                         .key("whats-new-close"),

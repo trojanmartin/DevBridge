@@ -1,4 +1,4 @@
-//! First-run setup: Azure CLI or personal access token sign-in, REST connection note, and
+//! First-run setup: Azure CLI or personal access token sign-in, connection note, and
 //! connecting organizations.
 
 use rune::{Cx, El, col, el, icon, row, text};
@@ -68,15 +68,15 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
 
     let (title, subtitle) = match s.setup_step {
         SetupStep::SignIn => (
-            "One calm place for Azure DevOps.",
-            "Repositories, pull requests and pipelines in one calm view.",
+            "Connect Azure DevOps",
+            "Sign in to load your organizations, projects and repositories.",
         ),
         SetupStep::Organization => (
-            "Connect an organization.",
+            "Connect an organization",
             "Choose the projects DevBridge should monitor.",
         ),
         SetupStep::Repositories => (
-            "Choose what to sync.",
+            "Choose repositories",
             "Pick the repositories for each project. You can change this later in Workspace.",
         ),
     };
@@ -98,13 +98,6 @@ pub fn view(s: &State, cx: &Cx<State>, k: &Kit) -> El {
         SetupStep::Repositories => repositories_card(s, k),
     });
     body = body.child(setup_nav(s, k));
-    body = body.child(
-        text("OAuth tokens stay in memory; a personal access token stays in your keychain.")
-            .font(small(k))
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap_anywhere(),
-    );
 
     page.child(
         col()
@@ -264,26 +257,17 @@ fn environment_card(s: &State, k: &Kit) -> El {
             .child(card_title(k, "Sign in to Azure DevOps").grow(1.0))
             .child(if s.env_loading {
                 Spinner::new().size(14.0).color(k.c.icon_muted).build(k)
+            } else if s.ready() {
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(icon(&icons::CHECK, 11.0).color(k.c.success.fg))
+                    .child(text("Ready").font(k.ty.small).color(k.c.text_muted))
             } else {
-                badge(
-                    k,
-                    if s.ready() { "Ready" } else { "Action needed" },
-                    if s.ready() {
-                        Tone::Success
-                    } else {
-                        Tone::Warning
-                    },
-                )
+                badge(k, "Action needed", Tone::Warning)
             }),
     );
 
-    card = card.child(
-        text("Choose how DevBridge signs in. Change it later in Settings.")
-            .font(small(k))
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap_anywhere(),
-    );
     if s.env_loading {
         card = card.child(
             row()
@@ -330,7 +314,7 @@ fn environment_card(s: &State, k: &Kit) -> El {
                 k,
                 AuthMethod::AzureCli,
                 "Azure CLI",
-                "Use your existing `az login` session.",
+                "Use your existing Azure CLI sign-in.",
                 "setup-auth-azure-cli",
             ))
             .child(auth_choice(
@@ -338,15 +322,15 @@ fn environment_card(s: &State, k: &Kit) -> El {
                 k,
                 AuthMethod::Pat,
                 "Personal access token",
-                "Use a token stored in the OS keychain.",
+                "Stored in the OS keychain.",
                 "setup-auth-pat",
             )),
     );
 
     card = card.child(
         text(match s.auth_method {
-            AuthMethod::AzureCli => "REST reads; the CLI only mints an OAuth token.",
-            AuthMethod::Pat => "REST reads; the token stays in the OS keychain.",
+            AuthMethod::AzureCli => "Connected through Azure CLI.",
+            AuthMethod::Pat => "Token stored in the OS keychain.",
         })
         .font(small(k))
         .color(k.c.text_muted)
@@ -402,17 +386,7 @@ fn auth_choice(s: &State, k: &Kit, method: AuthMethod, title: &str, detail: &str
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(3.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                            .child(if selected {
-                                badge(k, "Selected", Tone::Accent)
-                            } else {
-                                el()
-                            }),
-                    )
+                    .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
                     .child(text(detail).font(k.ty.small).color(k.c.text_muted).wrap()),
             ),
     )
@@ -528,7 +502,6 @@ fn pat_auth(s: &State, k: &Kit) -> El {
     card = card.child(
         Field::new()
             .label("Personal access token")
-            .suffix("Stored in the OS keychain, never SQLite.")
             .control(
                 TextInput::new(&s.pat)
                     .label("Personal access token")
@@ -537,7 +510,8 @@ fn pat_auth(s: &State, k: &Kit) -> El {
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.pat)
                     .build(k)
-                    .key("setup-pat-input"),
+                    .key("setup-pat-input")
+                    .help("Stored in the OS keychain."),
             )
             .build(k),
     );
@@ -585,11 +559,7 @@ pub(super) fn pat_guidance(s: &State, k: &Kit) -> El {
     let url = azure_tokens_url(s);
     col()
         .w_full()
-        .gap(3.0)
-        .padding(10.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .gap(4.0)
         .child(
             text("Create a PAT in Azure DevOps → User settings → Personal access tokens.")
                 .font(small(k))
@@ -705,7 +675,6 @@ fn org_card(s: &State, k: &Kit) -> El {
         card = card.child(
             Field::new()
                 .label("Organization")
-                .suffix("Type the organization name after https://dev.azure.com/, or replace the whole URL.")
                 .control(
                     TextInput::new(&form.input)
                         .label("Organization")
@@ -714,7 +683,8 @@ fn org_card(s: &State, k: &Kit) -> El {
                         .on_edit(|s: &mut State| &mut s.org_form.input)
                         .on_submit(|s: &mut State, _| s.fetch_org_projects())
                         .build(k)
-                        .key("org-input"),
+                        .key("org-input")
+                        .help("Enter the organization name after https://dev.azure.com/, or paste the full URL."),
                 )
                 .build(k),
         );
@@ -740,15 +710,22 @@ fn org_card(s: &State, k: &Kit) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text(format!(
-                        "{} · {} of {} projects",
-                        form.org
+                    text({
+                        let name = form
+                            .org
                             .as_ref()
                             .map(|o| o.name.clone())
-                            .unwrap_or_default(),
-                        visible.len(),
-                        form.projects.len()
-                    ))
+                            .unwrap_or_default();
+                        if name.is_empty() {
+                            format!("{} of {} projects", visible.len(), form.projects.len())
+                        } else {
+                            format!(
+                                "{name}: {} of {} projects",
+                                visible.len(),
+                                form.projects.len()
+                            )
+                        }
+                    })
                     .font(k.ty.ui)
                     .color(k.c.text_muted)
                     .grow(1.0),
@@ -866,23 +843,20 @@ fn repositories_card(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .child(card_title(k, "Repositories to sync").grow(1.0))
-                .child(badge(
-                    k,
-                    format!("{chosen} of {total} selected"),
-                    if chosen > 0 {
-                        Tone::Success
-                    } else {
-                        Tone::Warning
-                    },
-                )),
-        )
-        .child(
-            text("Only selected repositories appear in the sidebar, pull requests, pipelines and search. Change this later in Workspace.")
-                .font(small(k))
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap_anywhere(),
+                .child(
+                    card_title(k, "Repositories to sync")
+                        .help("Selected repositories appear in the sidebar, pull requests, pipelines and search. Change this later in Workspace.")
+                        .grow(1.0),
+                )
+                .child(
+                    text(format!("{chosen} of {total} selected"))
+                        .font(k.ty.small)
+                        .color(if chosen == 0 {
+                            k.c.warning.fg
+                        } else {
+                            k.c.text_muted
+                        }),
+                ),
         );
 
     if s.setup_repos_loading {

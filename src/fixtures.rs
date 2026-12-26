@@ -2436,7 +2436,7 @@ pub fn repository_prs(s: &mut State) {
             key: pr.key(),
             policies: vec![
                 evaluated_policy(
-                    "Build · Catalog CI",
+                    "Build: Catalog CI",
                     "rejected",
                     "Build",
                     "eval-catalog-ci",
@@ -2537,7 +2537,7 @@ pub fn pull_requests(s: &mut State) {
             key: pr.key(),
             policies: vec![
                 evaluated_policy(
-                    "Build · Catalog CI",
+                    "Build: Catalog CI",
                     "rejected",
                     "Build",
                     "eval-catalog-ci",
@@ -2570,7 +2570,7 @@ pub fn pull_requests_inbox(s: &mut State) {
     for pr in rows {
         let policies: Vec<Policy> = match pr.id {
             31_931 => vec![
-                evaluated_policy("Build · Gateway", "approved", "Build", "eval-gateway", None),
+                evaluated_policy("Build: Gateway", "approved", "Build", "eval-gateway", None),
                 evaluated_policy(
                     "Required reviewers",
                     "approved",
@@ -2582,7 +2582,7 @@ pub fn pull_requests_inbox(s: &mut State) {
             ],
             31_915 => vec![
                 evaluated_policy(
-                    "Build · Catalog CI",
+                    "Build: Catalog CI",
                     "rejected",
                     "Build",
                     "eval-catalog-ci",
@@ -2592,7 +2592,7 @@ pub fn pull_requests_inbox(s: &mut State) {
                 policy("Comment requirements", "approved", "Comment requirements"),
             ],
             1_207 => vec![
-                policy("Build · Mobile CI", "approved", "Build"),
+                policy("Build: Mobile CI", "approved", "Build"),
                 policy("Required reviewers", "queued", "Required reviewers"),
             ],
             _ => continue,
@@ -2643,7 +2643,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             group: PrGroup::Repository,
         },
         PrFilterPreset {
-            name: "All open · by project".into(),
+            name: "All open by project".into(),
             view: PrView::Open,
             projects: Vec::new(),
             repos: Vec::new(),

@@ -605,13 +605,13 @@ struct TopbarHeading {
     context: String,
 }
 
-fn topbar_heading(s: &State, compact: bool) -> TopbarHeading {
+fn topbar_heading(s: &State) -> TopbarHeading {
     match s.screen {
         Screen::Repositories => {
             if let Some(repo) = s.selected_repo_ref() {
                 let mut context = format!("{} / {}", repo.org_name, repo.project);
                 if let Some(pr) = s.selected_pr_ref() {
-                    context.push_str(&format!(" · #{}", pr.id));
+                    context = format!("{}, pull request #{}", context, pr.id);
                 }
                 return TopbarHeading {
                     title: repo.name.clone(),
@@ -625,15 +625,14 @@ fn topbar_heading(s: &State, compact: bool) -> TopbarHeading {
                 .map(|snapshot| snapshot.repos.len())
                 .sum();
             let context = if projects.is_empty() {
-                format!("no repositories yet · {}", s.scoped_label())
+                format!("No repositories in {}", s.scoped_label())
             } else {
                 format!(
-                    "{} repositor{} · {} project{} · {}",
+                    "{} repositor{} in {} project{}",
                     repos,
                     if repos == 1 { "y" } else { "ies" },
                     projects.len(),
                     if projects.len() == 1 { "" } else { "s" },
-                    s.scoped_label()
                 )
             };
             TopbarHeading {
@@ -650,102 +649,70 @@ fn topbar_heading(s: &State, compact: bool) -> TopbarHeading {
             {
                 return TopbarHeading {
                     title: run.pipeline_name.clone(),
-                    context: format!("{} / {} · #{}", run.org_name, run.project, run.build_number),
+                    context: format!(
+                        "{} / {}, build #{}",
+                        run.org_name, run.project, run.build_number
+                    ),
                 };
             }
             if s.run_view.is_some() {
                 return TopbarHeading {
                     title: "Run".into(),
-                    context: "loading run detail".into(),
+                    context: "Loading run detail".into(),
                 };
             }
             let pipelines = s.all_pipelines();
-            let projects: std::collections::HashSet<(&str, &str)> = pipelines
-                .iter()
-                .map(|pipeline| (pipeline.org_url.as_str(), pipeline.project.as_str()))
-                .collect();
             let (running, failed) = pipeline_run_counts(s);
+            let mut context = format!("{} pipelines", pipelines.len());
+            if running > 0 {
+                context.push_str(&format!(", {running} running"));
+            }
+            if failed > 0 {
+                context.push_str(&format!(", {failed} failed"));
+            }
             TopbarHeading {
                 title: "Pipelines".into(),
-                context: format!(
-                    "{} pipelines · {} project{} · {} running · {} failed",
-                    pipelines.len(),
-                    projects.len(),
-                    if projects.len() == 1 { "" } else { "s" },
-                    running,
-                    failed
-                ),
+                context,
             }
         }
         Screen::PullRequests => {
             let (open, merged) = s.all_prs();
             let history_only = s.pr_inbox_history_rows_for_view();
             let me = s.env.user.as_ref();
-            let projects: std::collections::HashSet<(&str, &str)> = open
-                .iter()
-                .chain(merged.iter())
-                .chain(history_only.iter())
-                .map(|pr| (pr.org_url.as_str(), pr.project.as_str()))
-                .collect();
             let awaiting = open.iter().filter(|pr| pr.awaiting_my_review(me)).count();
-            let selected = s.selected_pr_ref().map(|pr| {
+            let context = if let Some(pr) = s.selected_pr_ref() {
                 format!(
-                    "#{} · {} · {} / {} · ",
+                    "#{} in {}, {} / {}",
                     pr.id, pr.repo, pr.org_name, pr.project
                 )
-            });
+            } else {
+                format!(
+                    "{} pull requests, {} awaiting review",
+                    open.len() + merged.len() + history_only.len(),
+                    awaiting
+                )
+            };
             TopbarHeading {
                 title: "Pull requests".into(),
-                context: format!(
-                    "{}{} pull requests · {} project{} · {} awaiting review",
-                    selected.unwrap_or_default(),
-                    open.len() + merged.len() + history_only.len(),
-                    projects.len(),
-                    if projects.len() == 1 { "" } else { "s" },
-                    awaiting
-                ),
+                context,
             }
         }
         Screen::Releases => {
             if let Some(version) = &s.selected_release {
                 return TopbarHeading {
                     title: "Platform releases".into(),
-                    context: format!("v{version} · ReleaseTracker evidence"),
+                    context: format!("v{version} from ReleaseTracker"),
                 };
             }
             let releases = &s.releases.releases;
             let context = if releases.is_empty() {
-                "release evidence from ReleaseTracker".to_string()
+                "No releases from ReleaseTracker".into()
             } else {
-                let stable = releases
-                    .iter()
-                    .filter(|release| release.is_stable())
-                    .count();
-                let candidates = releases.len() - stable;
-                let warnings = releases
-                    .iter()
-                    .filter(|release| {
-                        release
-                            .warning
-                            .as_deref()
-                            .is_some_and(|warning| !releases::is_rc_warning(warning))
-                    })
-                    .count();
-                if compact {
-                    format!(
-                        "{} releases · {stable} stable · {candidates} candidate · {warnings} warnings",
-                        releases.len()
-                    )
-                } else {
-                    let changed: usize = releases
-                        .iter()
-                        .map(|release| release.changed_services())
-                        .sum();
-                    format!(
-                        "{} releases · {stable} stable · {candidates} candidate · {changed} changed service entries · {warnings} warnings",
-                        releases.len()
-                    )
-                }
+                format!(
+                    "{} release{}",
+                    releases.len(),
+                    if releases.len() == 1 { "" } else { "s" }
+                )
             };
             TopbarHeading {
                 title: "Platform releases".into(),
@@ -755,9 +722,9 @@ fn topbar_heading(s: &State, compact: bool) -> TopbarHeading {
         Screen::Dashboard => {
             let projects = s.sidebar_projects();
             let context = if projects.is_empty() {
-                "no projects monitored".into()
+                "No projects monitored".into()
             } else {
-                "Active releases · favourites · my pull requests".into()
+                "Active releases, favourites and my pull requests".into()
             };
             TopbarHeading {
                 title: "Dashboard".into(),
@@ -790,10 +757,13 @@ fn pipeline_run_counts(s: &State) -> (usize, usize) {
 
 fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
     let trailing_inset = cx.chrome_insets().trailing;
+    // Keep the topbar quiet while a normal sync is settled; only surface actionable state such
+    // as an error, offline mode or a setup problem.
     let sync_text = sync_label(s);
+    let show_sync_status = s.sync.error.is_some() || s.env_loading || !s.ready();
     // The topbar is the only page-level header: its title names the page or persistent detail
-    // context, while the breadcrumb carries the section and compact summary counts.
-    let heading = topbar_heading(s, compact);
+    // context, while the breadcrumb carries the section and a short context phrase.
+    let heading = topbar_heading(s);
     let refresh_disabled = if s.screen == Screen::Releases {
         s.releases.loading
     } else {
@@ -809,7 +779,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
     if s.sync.in_flight > 0 {
         rights = rights.child(Spinner::new().size(12.0).color(k.c.icon_accent).build(k));
     }
-    if !repository_view {
+    if !repository_view && show_sync_status {
         rights = rights.child(
             text(sync_text.clone())
                 .font(k.ty.small)
@@ -830,9 +800,12 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
                 .control_size(ControlSize::Small)
                 .disabled(refresh_disabled)
                 .help(if s.diff_view_open() {
-                    "Reload comments and the selected file (⌘R)"
+                    format!(
+                        "Reload comments and the selected file ({})",
+                        shortcut_label("mod+r")
+                    )
                 } else {
-                    "Refresh data (⌘R)"
+                    format!("Refresh data ({})", shortcut_label("mod+r"))
                 })
                 .on_press(|s: &mut State| s.refresh_current())
                 .build(k)
@@ -901,11 +874,10 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .gap(8.0)
                 .child(copy_text(
                     text(crumb).font(k.ty.small).color(k.c.text_faint),
                 ))
-                .child(copy_text(text("·").font(k.ty.small).color(k.c.text_faint)))
                 .child(copy_text(
                     text(heading.context.clone())
                         .key("topbar-context")
@@ -922,7 +894,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
     if repo.is_some() {
         repository_actions = repository_actions
             .child(
-                Button::new("New PR")
+                Button::new("New pull request")
                     .variant(ButtonVariant::Submit)
                     .icon(&icons::PLUS)
                     .control_size(ControlSize::Small)
@@ -1091,11 +1063,7 @@ fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
     }
     let pull_requests = s.screen == Screen::PullRequests;
     let placeholder = if pull_requests {
-        if width < 240.0 {
-            "Filter loaded PRs…"
-        } else {
-            "Filter loaded PRs · #number, author…"
-        }
+        "Filter pull requests…"
     } else if width < 240.0 {
         "Filter…"
     } else {
@@ -1103,13 +1071,13 @@ fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
     };
     let help = if pull_requests {
         format!(
-            "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a PR number like #123 · {} focuses this field · {} opens the command palette",
+            "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a number like #123. Press {} to focus this field. Press {} to open the command palette.",
             shortcut_label("mod+f"),
             shortcut_label("mod+k")
         )
     } else {
         format!(
-            "Filter this page · {} focuses this field · {} opens the command palette",
+            "Filter this page. Press {} to focus this field. Press {} to open the command palette.",
             shortcut_label("mod+f"),
             shortcut_label("mod+k")
         )
@@ -1301,12 +1269,12 @@ pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "Image comparison",
         shortcuts: &[
-            ("1", "PR image comparison: side by side"),
-            ("2", "PR image comparison: side by side"),
-            ("3", "PR image comparison: split wipe"),
-            ("=", "PR image comparison: zoom in"),
-            ("-", "PR image comparison: zoom out"),
-            ("0", "PR image comparison: fit"),
+            ("1", "Pull request image comparison: side by side"),
+            ("2", "Pull request image comparison: side by side"),
+            ("3", "Pull request image comparison: split wipe"),
+            ("=", "Pull request image comparison: zoom in"),
+            ("-", "Pull request image comparison: zoom out"),
+            ("0", "Pull request image comparison: fit"),
         ],
     },
 ];

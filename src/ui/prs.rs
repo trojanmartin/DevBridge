@@ -218,7 +218,7 @@ fn pr_sort_direction_button(s: &State, k: &Kit) -> El {
         .control_size(ControlSize::Small)
         .label(format!("Sort direction: {}", s.pr_sort_direction.label()))
         .help(format!(
-            "{} order · click to sort {next}",
+            "{} order. Click to sort {next}.",
             s.pr_sort_direction.label()
         ))
         .on_press(|s: &mut State| s.toggle_pr_sort_direction())
@@ -228,6 +228,15 @@ fn pr_sort_direction_button(s: &State, k: &Kit) -> El {
 
 fn pr_group_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_group_filter
+}
+
+/// A status label without a filled badge, so color carries the state and selection/copy still
+/// works where the surrounding text is selectable.
+fn status_text(k: &Kit, label: &str, tone: Tone, copyable: bool) -> El {
+    let el = text(label.to_string())
+        .font(k.ty.small_medium)
+        .color(tone_fg(k, tone));
+    if copyable { selectable_text(k, el) } else { el }
 }
 
 fn pr_count_label(count: usize) -> String {
@@ -488,12 +497,12 @@ fn author_filter_options(
             let (label, detail) = if me {
                 (
                     "Me".to_string(),
-                    format!("{name} · {}", pr_count_label(count)),
+                    format!("{name}, {}", pr_count_label(count)),
                 )
             } else if name.eq_ignore_ascii_case(&unique) {
                 (name, pr_count_label(count))
             } else {
-                (name, format!("{} · {unique}", pr_count_label(count)))
+                (name, format!("{}, {unique}", pr_count_label(count)))
             };
             ComboboxOption {
                 id: unique,
@@ -600,11 +609,7 @@ fn pr_following_chip(s: &State, k: &Kit) -> El {
 /// add a permanent labelled field of their own, and opens the presets popover in place.
 fn pr_views_trigger(s: &State, k: &Kit) -> El {
     let active = s.pr_presets_open;
-    let label = if s.pr_presets.is_empty() {
-        "Views".to_string()
-    } else {
-        format!("Views {}", s.pr_presets.len())
-    };
+    let label = "Views";
     let fg = if active {
         k.c.text_accent
     } else {
@@ -738,7 +743,7 @@ pub(crate) fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String
         .unwrap_or_else(|| preset.sort.default_direction());
     parts.push(format!("{} {}", preset.sort.label(), direction.short()));
     parts.push(preset.group.label().to_string());
-    parts.join(" · ")
+    parts.join(", ")
 }
 
 /// Summarise a multi-value filter compactly: the first value, then `+N` for the rest.
@@ -757,7 +762,7 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
     let mut rows = col().w_full().gap(2.0);
     if s.pr_presets.is_empty() {
         rows = rows.child(
-            text("No saved views yet. Set the filters you want, name the view, then save it.")
+            text("No saved views yet.")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .wrap()
@@ -1114,7 +1119,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         summary = summary.child(badge(k, format!("{unread_updated} updated"), Tone::Warning));
     }
     if unread_new == 0 && unread_updated == 0 {
-        summary = summary.child(badge(k, "All read", Tone::Success));
+        summary =
+            summary.child(status_text(k, "All read", Tone::Muted, false).key("pr-unread-all-read"));
     }
     summary = summary.child(el().grow(1.0));
     if unread_new > 0 || unread_updated > 0 {
@@ -1333,7 +1339,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             trailing.push(pr_filter_chip(
                 k,
                 pr_filter_chip_key("pr-filter-chip-project", index),
-                format!("Project · {label}"),
+                format!("Project: {label}"),
                 format!("Remove project filter {value}"),
                 move |s: &mut State| s.set_pr_project_selection(remaining.clone()),
             ));
@@ -1356,7 +1362,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             trailing.push(pr_filter_chip(
                 k,
                 pr_filter_chip_key("pr-filter-chip-repo", index),
-                format!("Repository · {label}"),
+                format!("Repository: {label}"),
                 format!("Remove repository filter {value}"),
                 move |s: &mut State| s.set_pr_repo_selection(remaining.clone()),
             ));
@@ -1379,7 +1385,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             trailing.push(pr_filter_chip(
                 k,
                 pr_filter_chip_key("pr-filter-chip-author", index),
-                format!("Author · {label}"),
+                format!("Author: {label}"),
                 format!("Remove author filter {value}"),
                 move |s: &mut State| s.set_pr_author_selection(remaining.clone()),
             ));
@@ -1471,14 +1477,14 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     PrView::Merged => "No recently merged pull requests",
                     PrView::Mine => "You haven't created any pull requests here",
                     PrView::Review => "Nothing is waiting for your review",
-                    PrView::Updated => "No recent pull-request activity",
+                    PrView::Updated => "No recent pull request activity",
                 }
             };
             page = page.child(padded_card(k).child(empty_state(
                 k,
                 &icons::PULL_REQUEST,
                 title,
-                "Try another view, project, repository or author.",
+                "Try another view or filter.",
                 None,
             )));
         }
@@ -1502,29 +1508,29 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .sticky_top(0.0)
         .fill(k.c.bg_base)
         .child(
-            text("PULL REQUEST")
-                .font(section(k))
+            text("Pull request")
+                .font(k.ty.small_medium)
                 .color(k.c.text_faint)
                 .grow(1.0),
         );
     if !compact {
         header = header
             .child(
-                text("REVIEW")
-                    .font(section(k))
+                text("Review")
+                    .font(k.ty.small_medium)
                     .color(k.c.text_faint)
                     .w(PR_REVIEW_COLUMN_W),
             )
             .child(
-                text("STATUS")
-                    .font(section(k))
+                text("Status")
+                    .font(k.ty.small_medium)
                     .color(k.c.text_faint)
                     .w(PR_READINESS_COLUMN_W),
             )
             .child(el().w(pr_row_actions_w(k, false)))
             .child(
-                text("UPDATED")
-                    .font(section(k))
+                text("Updated")
+                    .font(k.ty.small_medium)
                     .color(k.c.text_faint)
                     .w(PR_UPDATED_COLUMN_W),
             );
@@ -1536,25 +1542,11 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         PrGroup::Repository => format!("{}|{}|{}", pr.org_url, pr.project, pr.repo),
         PrGroup::None => String::new(),
     };
-    let mut group_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for pr in &prs {
-        if s.pr_group != PrGroup::None {
-            *group_counts.entry(group_key(pr)).or_default() += 1;
-        }
-    }
     let mut current_group: Option<String> = None;
     for pr in &prs {
         let key = group_key(pr);
         if s.pr_group != PrGroup::None && current_group.as_deref() != Some(key.as_str()) {
-            list = list.child(pr_group_header(
-                k,
-                pr,
-                s.pr_group,
-                group_counts.get(&key).copied().unwrap_or(0),
-                &key,
-                compact,
-            ));
+            list = list.child(pr_group_header(k, pr, s.pr_group, &key, compact));
             current_group = Some(key);
         }
         list = list.child(pr_row(
@@ -1598,7 +1590,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                                 .on_press(|s: &mut State| s.close_pr())
                                 .build(k)
                                 .key("pr-back-to-list")
-                                .help("Return to the pull-request list"),
+                                .help("Return to the pull request list"),
                         )
                         .child(el().grow(1.0)),
                 )
@@ -1609,14 +1601,12 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             row()
                 .key("pr-keyboard-hint")
                 .w_full()
-                .gap(6.0)
+                .gap(14.0)
                 .center_y()
                 .child(icon(&icons::KEYBOARD, 12.0).color(k.c.text_faint))
-                .child(
-                    text("J/K move · Enter open · A approve")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                ),
+                .child(text("J/K move").font(k.ty.small).color(k.c.text_faint))
+                .child(text("Enter open").font(k.ty.small).color(k.c.text_faint))
+                .child(text("A approve").font(k.ty.small).color(k.c.text_faint)),
         )
     }
 }
@@ -1628,18 +1618,11 @@ pub(crate) fn activity_tone(kind: PrActivityKind) -> Tone {
     }
 }
 
-fn pr_group_header(
-    k: &Kit,
-    pr: &PullRequest,
-    mode: PrGroup,
-    count: usize,
-    group_key: &str,
-    compact: bool,
-) -> El {
+fn pr_group_header(k: &Kit, pr: &PullRequest, mode: PrGroup, group_key: &str, compact: bool) -> El {
     let (title, subtitle, title_key) = match mode {
         PrGroup::Repository => (
             pr.repo.as_str(),
-            format!("{} · {}", pr.project, pr.org_name),
+            format!("{} in {}", pr.project, pr.org_name),
             format!("pr-repo-group-{group_key}"),
         ),
         PrGroup::Project | PrGroup::None => (
@@ -1679,7 +1662,6 @@ fn pr_group_header(
         );
     }
     header
-        .child(badge(k, count.to_string(), Tone::Accent).key(format!("pr-group-count-{group_key}")))
 }
 
 struct ReviewProgress {
@@ -1730,16 +1712,16 @@ fn review_progress(pr: &PullRequest) -> ReviewProgress {
     };
     if !required_pending.is_empty() {
         help.push_str(&format!(
-            " · waiting on required {}",
+            "; waiting on required {}",
             human_names(&required_pending)
         ));
     }
     if !rejected.is_empty() {
-        help.push_str(&format!(" · rejected by {}", human_names(&rejected)));
+        help.push_str(&format!("; rejected by {}", human_names(&rejected)));
     }
     if !reapprove.is_empty() {
         help.push_str(&format!(
-            " · reapprove requested from {}",
+            "; reapproval requested from {}",
             human_names(&reapprove)
         ));
     }
@@ -1747,8 +1729,8 @@ fn review_progress(pr: &PullRequest) -> ReviewProgress {
 }
 
 pub(super) struct Readiness {
-    /// The full structured summary, e.g. `Mergeable · 3/3 checks`, `Checks failed · 1/3` or
-    /// `Running · 2 checks`. The Updated column never repeats the state this already names.
+    /// The full structured summary, e.g. `Mergeable, 3/3 checks`, `Checks failed, 1/3` or
+    /// `Running 2 checks`. The Updated column never repeats the state this already names.
     pub(super) label: String,
     pub(super) tone: Tone,
     pub(super) help: String,
@@ -1858,7 +1840,7 @@ pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
         let blocking: Vec<&Policy> = policies.iter().filter(|policy| policy.blocking).collect();
         if !failed.is_empty() {
             return readiness(
-                format!("Checks failed · {}/{total}", failed.len()),
+                format!("Checks failed, {}/{total}", failed.len()),
                 Tone::Danger,
                 format!(
                     "{} of {total} checks failed: {}. {passed} of {total} passed.",
@@ -1873,7 +1855,7 @@ pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
             let count = running.len();
             return readiness(
                 format!(
-                    "Running · {count} {}",
+                    "Running {count} {}",
                     if count == 1 { "check" } else { "checks" }
                 ),
                 Tone::Warning,
@@ -1889,7 +1871,7 @@ pub(super) fn pr_readiness(s: &State, pr: &PullRequest) -> Readiness {
         if blocking.iter().all(|policy| policy.passed()) {
             if pr.is_mergeable() {
                 return readiness(
-                    format!("Mergeable · {passed}/{total} checks"),
+                    format!("Mergeable, {passed}/{total} checks"),
                     Tone::Success,
                     format!(
                         "Mergeable: {passed} of {total} cached checks passed, and no blocking policy is waiting."
@@ -2005,7 +1987,7 @@ fn reviewer_chip(k: &Kit, pr: &PullRequest, reviewer: &Reviewer, index: usize, s
         (&icons::CLOCK, "pending")
     };
     let help = format!(
-        "{} · {}{}{}",
+        "{}: {}{}{}",
         reviewer.name,
         reviewer.state_label(),
         if reapprove {
@@ -2014,7 +1996,7 @@ fn reviewer_chip(k: &Kit, pr: &PullRequest, reviewer: &Reviewer, index: usize, s
             ""
         },
         if reviewer.required {
-            " · Required reviewer"
+            ". Required reviewer"
         } else {
             ""
         }
@@ -2166,7 +2148,9 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     }
     if history_only {
         title_row = title_row.child(
-            badge(k, "Older", Tone::Info)
+            text("Older")
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
                 .key(format!("pr-history-badge-{}", pr.id))
                 .help("Loaded from older completed pull requests"),
         );
@@ -2178,26 +2162,25 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .help("You follow this pull request"),
         );
     }
-    title_row = title_row
-        .child(text("·").font(k.ty.ui_medium).color(k.c.text_faint))
-        .child({
-            let title = text(pr.title.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .key(format!("pr-row-title-{}", pr.id))
-                .help_when_truncated(pr.title.clone());
-            if compact {
-                title.max_lines(2)
-            } else {
-                title.truncate()
-            }
-        });
+    title_row = title_row.child({
+        let title = text(pr.title.clone())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .grow(1.0)
+            .min_w(0.0)
+            .key(format!("pr-row-title-{}", pr.id))
+            .help_when_truncated(pr.title.clone());
+        if compact {
+            title.max_lines(2)
+        } else {
+            title.truncate()
+        }
+    });
 
     let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row);
 
     if compact {
+        let time = relative_time(pr.activity_time());
         let mut meta = row()
             .key(format!("pr-row-meta-{}", pr.id))
             .w_full()
@@ -2205,25 +2188,21 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             .gap(5.0)
             .center_y()
             .child(
-                text(format!(
-                    "{} · {}",
-                    pr.repo,
-                    relative_time(pr.activity_time())
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .help(format!(
-                    "{} · {} · updated {}",
-                    pr.project,
-                    pr.repo,
-                    relative_time(pr.activity_time())
-                ))
-                .key(format!("pr-row-meta-text-{}", pr.id)),
+                text(pr.repo.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .help(format!("{} in {}. Updated {}.", pr.project, pr.repo, time))
+                    .key(format!("pr-row-meta-text-{}", pr.id)),
             )
-            .child(text("·").font(k.ty.small).color(k.c.text_faint))
+            .child(
+                text(time)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key(format!("pr-row-meta-time-{}", pr.id)),
+            )
             .child(
                 text(review.label.clone())
                     .font(k.ty.small_medium)
@@ -2232,7 +2211,6 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                     .label(review.help.clone())
                     .help(review.help.clone()),
             )
-            .child(text("·").font(k.ty.small).color(k.c.text_faint))
             .child(
                 text(readiness.label.clone())
                     .font(k.ty.small)
@@ -2257,12 +2235,12 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     } else {
         info = info
             .child(
-                text(format!("{} · by {}", pr.repo, pr.author))
+                text(format!("{} by {}", pr.repo, pr.author))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .truncate()
                     .key(format!("pr-row-meta-text-{}", pr.id))
-                    .help(format!("{} · by {}", pr.repo, pr.author)),
+                    .help(format!("{} by {}", pr.repo, pr.author)),
             )
             .child(
                 row()
@@ -2392,9 +2370,9 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         let key = format!("pr-row-approve-{}", pr.id);
         let reapprove = s.current_user_reapprove(pr);
         let approve_help = if reapprove {
-            "Reapprove the latest changes in Azure DevOps (+10, isReapprove)"
+            "Reapprove the latest changes in Azure DevOps"
         } else {
-            "Approve this pull request (+10)"
+            "Approve this pull request"
         };
         if s.vote_busy(pr) {
             Some(
@@ -2577,7 +2555,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     k.interactive(row)
         .on_press(move |s: &mut State| s.activate_pr(&pr_for_press))
         .key(key)
-        .label(format!("#{} · {}", pr.id, pr.title))
+        .label(format!("#{} {}", pr.id, pr.title))
         .focusable(true)
         .focus_selected(cursor || selected)
         .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
@@ -2619,7 +2597,7 @@ pub(crate) fn conflicts_shell(s: &State, k: &Kit, compact: bool) -> El {
         shell = shell.child(pr_back_row(
             k,
             "pr-back-to-list",
-            "Return to the pull-request list",
+            "Return to the pull request list",
         ));
     }
     shell
@@ -2643,7 +2621,7 @@ pub(crate) fn diff_shell(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>
         shell = shell.child(pr_back_row(
             k,
             "pr-back-to-list",
-            "Return to the pull-request list",
+            "Return to the pull request list",
         ));
     }
     shell
@@ -2680,13 +2658,6 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     // labels plain on the Diff tab and copyable everywhere else.
     let copyable = s.pr_tab.normalized() != PrTab::Diff;
     let copy_text = |el: El| if copyable { selectable_text(k, el) } else { el };
-    let chip = |label: &str, tone: Tone| {
-        if copyable {
-            selectable_badge(k, label, tone)
-        } else {
-            badge(k, label, tone)
-        }
-    };
     let mut card = padded_card(k).w_full().gap(5.0).key("pr-shell-header");
     if copyable {
         card = card.selection_group(true);
@@ -2695,14 +2666,17 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     let mut identity = row()
         .key("pr-shell-identity")
         .w_full()
-        .gap(6.0)
+        .gap(10.0)
         .center_y()
         .min_h(24.0)
         .flex_wrap();
-    identity = identity
-        .child(chip(detail_state_label(pr), detail_state_tone(pr)))
-        .child(pr_number(k, pr, copyable));
-    if let Some(merge) = merge_badge(k, pr, copyable) {
+    identity = identity.child(status_text(
+        k,
+        detail_state_label(pr),
+        detail_state_tone(pr),
+        copyable,
+    ));
+    if let Some(merge) = merge_status(k, pr, copyable) {
         identity = identity.child(merge);
     }
     if s.is_pr_followed(pr) {
@@ -2749,7 +2723,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     let mut meta = row()
         .key("pr-shell-meta")
         .w_full()
-        .gap(7.0)
+        .gap(12.0)
         .center_y()
         .min_h(20.0);
     meta = meta
@@ -2766,14 +2740,6 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
                 .max_w(if compact { 110.0 } else { 220.0 })
                 .truncate()
                 .key("pr-shell-author"),
-        ))
-        .child(copy_text(
-            text(format!("{} · {}", pr.project, pr.repo))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .max_w(if compact { 150.0 } else { 260.0 })
-                .truncate()
-                .key("pr-shell-repo"),
         ))
         .child(copy_text(
             text(branch_label.clone())
@@ -2797,7 +2763,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     let mut status = row()
         .key("pr-status-actions")
         .w_full()
-        .gap(8.0)
+        .gap(10.0)
         .center_y()
         .min_h(28.0)
         .flex_wrap();
@@ -2813,7 +2779,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
 /// non-neutral vote. It only reads cached detail and never starts work.
 fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El {
     let mut summary = row()
-        .gap(6.0)
+        .gap(10.0)
         .center_y()
         .flex_wrap()
         .key("pr-status-summary");
@@ -2859,21 +2825,16 @@ fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El 
             Tone::Muted
         };
         let label = if failed > 0 {
-            format!("{passed}/{total} checks · {failed} failed")
+            format!("{passed}/{total} checks, {failed} failed")
         } else if running > 0 {
-            format!("{passed}/{total} checks · {running} pending")
+            format!("{passed}/{total} checks, {running} pending")
         } else {
             format!("{passed}/{total} checks")
         };
-        let checks_summary = if copyable {
-            selectable_badge(k, &label, tone)
-        } else {
-            badge(k, &label, tone)
-        };
         summary = summary.child(
-            checks_summary
+            status_text(k, &label, tone, copyable)
                 .key("pr-checks-summary")
-                .help("Build and policy checks cached for this pull request"),
+                .help("Build and policy checks for this pull request"),
         );
     }
     if let Some(stats) = s.diff_stats_for(pr).filter(|stats| stats.files > 0) {
@@ -2892,12 +2853,7 @@ fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El 
     }
     if let Some(vote) = s.current_user_vote(pr).filter(|vote| *vote != 0) {
         let (label, tone) = vote_state_summary(vote, s.current_user_reapprove(pr));
-        let vote = if copyable {
-            selectable_badge(k, label, tone)
-        } else {
-            badge(k, label, tone)
-        };
-        let vote = vote.key("pr-vote-state");
+        let vote = status_text(k, label, tone, copyable).key("pr-vote-state");
         summary = summary.child(if s.current_user_reapprove(pr) {
             vote.help("Azure DevOps requires you to reapprove the latest changes")
         } else {
@@ -2975,9 +2931,9 @@ fn approve_review_action(s: &State, k: &Kit, pr: &PullRequest, reapprove: bool) 
     .icon(&icons::CHECK)
     .control_size(ControlSize::Small)
     .help(if reapprove {
-        "Reapprove the latest changes in Azure DevOps (+10, isReapprove)"
+        "Reapprove the latest changes in Azure DevOps"
     } else {
-        "Casts an Approve vote in Azure DevOps (+10)"
+        "Approve this pull request in Azure DevOps"
     })
     .disabled(busy)
     .on_press({
@@ -3070,7 +3026,7 @@ fn reject_review_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .variant(ButtonVariant::Outline)
         .label_with(move |style, _| text("Reject").font(style).color(danger))
         .control_size(ControlSize::Small)
-        .help("Reject this pull request in Azure DevOps (−10), with confirmation")
+        .help("Reject this pull request in Azure DevOps. You will confirm first.")
         .disabled(busy)
         .on_press({
             let pr = pr.clone();
@@ -3095,7 +3051,7 @@ fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     .copied(s.copy_copied(key))
     .icon(&icons::LINK)
     .control_size(ControlSize::Small)
-    .help("Copy the plain Azure DevOps pull-request link")
+    .help("Copy the plain Azure DevOps pull request link")
     .disabled(disabled);
     let button = if compact {
         button.icon_variant(IconButtonVariant::GhostMuted)
@@ -3177,7 +3133,7 @@ fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
     .icon(&icons::LINK)
     .icon_variant(IconButtonVariant::GhostMuted)
     .control_size(ControlSize::Small)
-    .help("Copy the Azure DevOps pull-request link")
+    .help("Copy the Azure DevOps pull request link")
     .disabled(disabled)
     .build(k)
     .focusable(false)
@@ -3288,28 +3244,20 @@ fn auto_complete_state(k: &Kit, pr: &PullRequest, copyable: bool) -> El {
             let strategy = MergeStrategy::from_api_value(&auto.merge_strategy)
                 .map(MergeStrategy::label)
                 .unwrap_or(auto.merge_strategy.as_str());
-            format!(
-                "Auto-complete set by {}{}{}",
-                auto.set_by,
-                if strategy.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {strategy}")
-                },
-                if auto.delete_source_branch {
-                    " · deletes the source branch"
-                } else {
-                    ""
-                }
-            )
+            let mut help = format!("Auto-complete set by {}", auto.set_by);
+            if !strategy.is_empty() {
+                help.push_str(&format!(" using the {strategy} strategy"));
+            }
+            if auto.delete_source_branch {
+                help.push_str(". Deletes the source branch");
+            }
+            help.push('.');
+            help
         },
     );
-    let state = if copyable {
-        selectable_badge(k, "Auto-complete", Tone::Info)
-    } else {
-        badge(k, "Auto-complete", Tone::Info)
-    };
-    state.key("pr-auto-complete-state").help(help)
+    status_text(k, "Auto-complete", Tone::Info, copyable)
+        .key("pr-auto-complete-state")
+        .help(help)
 }
 
 fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
@@ -3359,7 +3307,7 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 "Overview".to_string(),
                 None,
                 "pr-tab-overview",
-                "Open the pull-request overview",
+                "Open the pull request overview",
             ),
             PrTab::Diff => (
                 "Diff viewer".to_string(),
@@ -3377,13 +3325,13 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 "Commits".to_string(),
                 commits_count,
                 "pr-tab-commits",
-                "Pull-request commit history",
+                "Pull request commit history",
             ),
             PrTab::Updates => (
                 "Updates".to_string(),
                 updates_count,
                 "pr-tab-updates",
-                "Pull-request update history",
+                "Pull request update history",
             ),
             PrTab::Comments => continue,
         };
@@ -3413,7 +3361,6 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
 
 fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
     let state = s.pr_commits.as_ref().filter(|state| state.key == pr.key());
-    let count = state.map_or(0, |state| state.commits.len());
     let mut card = padded_card(k)
         .w_full()
         .gap(10.0)
@@ -3426,15 +3373,6 @@ fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .center_y()
                 .gap(7.0)
                 .child(section_label(k, "Commits"))
-                .child(
-                    text(count.to_string())
-                        .font(k.ty.small_medium)
-                        .color(if count > 0 {
-                            k.c.icon_accent
-                        } else {
-                            k.c.text_faint
-                        }),
-                )
                 .child(if state.is_some_and(|state| state.loading) {
                     Spinner::new().size(11.0).build(k)
                 } else {
@@ -3445,7 +3383,7 @@ fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     IconButton::new(&icons::REFRESH)
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .help("Reload pull-request commits")
+                        .help("Reload pull request commits")
                         .on_press(|s: &mut State| s.reload_pr_commits())
                         .build(k)
                         .key("pr-commits-reload"),
@@ -3540,7 +3478,6 @@ fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
 
 fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
     let state = s.pr_updates.as_ref().filter(|state| state.key == pr.key());
-    let count = state.map_or(0, |state| state.iterations.len());
     let mut card = padded_card(k)
         .w_full()
         .gap(10.0)
@@ -3553,15 +3490,6 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .center_y()
                 .gap(7.0)
                 .child(section_label(k, "Updates"))
-                .child(
-                    text(count.to_string())
-                        .font(k.ty.small_medium)
-                        .color(if count > 0 {
-                            k.c.icon_accent
-                        } else {
-                            k.c.text_faint
-                        }),
-                )
                 .child(if state.is_some_and(|state| state.loading) {
                     Spinner::new().size(11.0).build(k)
                 } else {
@@ -3572,7 +3500,7 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     IconButton::new(&icons::REFRESH)
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .help("Reload pull-request update history")
+                        .help("Reload pull request update history")
                         .on_press(|s: &mut State| s.reload_pr_updates())
                         .build(k)
                         .key("pr-updates-reload"),
@@ -3618,10 +3546,9 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .key("pr-updates-empty"),
         );
     }
-    let latest = state.iterations.iter().map(|iteration| iteration.id).max();
     let mut list = col().w_full().gap(1.0);
     for iteration in state.iterations.iter().rev() {
-        let mut title = row()
+        let title = row()
             .w_full()
             .key(format!("pr-update-{}", iteration.id))
             .gap(8.0)
@@ -3649,9 +3576,6 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     .font(k.ty.mono)
                     .color(k.c.text_faint),
             );
-        if Some(iteration.id) == latest {
-            title = title.child(badge(k, "Latest", Tone::Accent));
-        }
         list = list.child(title);
     }
     card.child(list)
@@ -3803,7 +3727,6 @@ fn pr_comments_section(
         .flat_map(|(_, threads)| threads)
         .filter(|thread| !thread.is_file_level())
         .count();
-    let visible_count = general_threads.len() + file_count;
     let loading = comments.is_some_and(|comments| comments.loading);
     let error = comments.and_then(|comments| comments.error.as_deref());
     let mut section = col().w_full().min_w(0.0).gap(8.0).key("pr-comments");
@@ -3813,17 +3736,7 @@ fn pr_comments_section(
         .center_y()
         .gap(7.0)
         .selection_group(true)
-        .child(selectable_section_label(k, "Comments"))
-        .child(selectable_text(
-            k,
-            text(visible_count.to_string())
-                .font(k.ty.small_medium)
-                .color(if visible_count > 0 {
-                    k.c.icon_accent
-                } else {
-                    k.c.text_faint
-                }),
-        ));
+        .child(selectable_section_label(k, "Comments"));
     if loading {
         header = header.child(Spinner::new().size(11.0).build(k));
     }
@@ -3840,12 +3753,12 @@ fn pr_comments_section(
     header = header.child(el().grow(1.0));
     if system_count > 0 {
         let toggle_label = if show_system {
-            "Hide system".to_string()
+            "Hide system"
         } else {
-            format!("Show system ({system_count})")
+            "Show system"
         };
         header = header.child(
-            text_action(k, &toggle_label, k.c.text_muted, |s: &mut State| {
+            text_action(k, toggle_label, k.c.text_muted, |s: &mut State| {
                 s.toggle_pr_comments_system()
             })
             .key("pr-comments-toggle-system")
@@ -3873,7 +3786,7 @@ fn pr_comments_section(
         IconButton::new(&icons::REFRESH)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .help("Reload pull-request comments")
+            .help("Reload pull request comments")
             .on_press(|s: &mut State| s.reload_pr_comments())
             .build(k)
             .key("pr-comments-reload"),
@@ -3971,7 +3884,7 @@ fn pr_comments_section(
                     text(if system_count > 0 && !show_system {
                         "No comments to show. Automatic activity is hidden."
                     } else {
-                        "No pull-request comments yet."
+                        "No pull request comments yet."
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted)
@@ -3980,19 +3893,17 @@ fn pr_comments_section(
             }
         }
     } else {
-        section = section.child(
-            pr_comment_group_header(k, "Pull request", general_threads.len())
-                .key("pr-comments-group-general"),
-        );
+        section = section
+            .child(pr_comment_group_header(k, "Pull request").key("pr-comments-group-general"));
         for thread in &general_threads {
             section = section.child(pr_thread_card(k, pr, comments, thread, links));
         }
     }
 
     if !file_groups.is_empty() {
-        section = section.child(divider(k)).child(
-            pr_comment_group_header(k, "File comments", file_count).key("pr-comments-group-files"),
-        );
+        section = section
+            .child(divider(k))
+            .child(pr_comment_group_header(k, "File comments").key("pr-comments-group-files"));
         for (path, threads) in file_groups {
             section = section.child(
                 row()
@@ -4012,12 +3923,6 @@ fn pr_comments_section(
                             .min_w(0.0)
                             .truncate()
                             .help(path.to_string()),
-                    ))
-                    .child(selectable_text(
-                        k,
-                        text(threads.len().to_string())
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
                     )),
             );
             for thread in threads {
@@ -4080,12 +3985,7 @@ pub(crate) fn pr_thread_filter_control(
     for (index, filter) in PrThreadFilter::ALL.into_iter().enumerate() {
         let press = on_select.clone();
         let label = if compact {
-            match filter {
-                PrThreadFilter::All => "All",
-                PrThreadFilter::Unresolved => "Open",
-                PrThreadFilter::Mine => "Mine",
-            }
-            .to_string()
+            filter.label().to_string()
         } else {
             format!("{} {}", filter.label(), counts[index])
         };
@@ -4098,7 +3998,7 @@ pub(crate) fn pr_thread_filter_control(
                 move |s: &mut State| press(s, filter),
             )
             .help(format!(
-                "{} · {} {}",
+                "{}: {} {}",
                 filter.label(),
                 counts[index],
                 if counts[index] == 1 {
@@ -4120,7 +4020,7 @@ fn counts_for_other_filters(counts: [usize; 3], active: PrThreadFilter) -> usize
     counts[0].saturating_sub(counts[index])
 }
 
-fn pr_comment_group_header(k: &Kit, label: &str, count: usize) -> El {
+fn pr_comment_group_header(k: &Kit, label: &str) -> El {
     row()
         .w_full()
         .gap(6.0)
@@ -4128,12 +4028,6 @@ fn pr_comment_group_header(k: &Kit, label: &str, count: usize) -> El {
         .pt(2.0)
         .selection_group(true)
         .child(selectable_section_label(k, label))
-        .child(selectable_text(
-            k,
-            text(count.to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        ))
 }
 
 fn pr_thread_card(
@@ -4153,15 +4047,6 @@ fn pr_thread_card(
         .min_w(0.0)
         .padding(10.0)
         .gap(7.0)
-        .radius(k.radius.sm)
-        .border(
-            1.0,
-            if thread.is_active() {
-                k.c.border_muted
-            } else {
-                k.c.border_muted.alpha(0.55)
-            },
-        )
         .key(format!("pr-comment-thread-{}", thread.id))
         .selection_group(true);
 
@@ -4376,8 +4261,7 @@ fn pr_thread_card(
                             .build(k)
                             .key(format!("pr-comment-cancel-{}-{}", thread.id, comment.id)),
                     )
-                    .child(el().grow(1.0))
-                    .child(text("Markdown").font(k.ty.small).color(k.c.text_faint));
+                    .child(el().grow(1.0));
                 edit = edit.child(controls);
                 if let Some(error) = &editor.error {
                     edit = edit.child(
@@ -4485,8 +4369,8 @@ fn comment_time(comment: &PrThreadComment) -> (String, Option<String>) {
     let Some(raw) = comment.published_date() else {
         return ("—".into(), None);
     };
-    let full =
-        crate::model::parse_time(raw).map(|time| time.format("%b %-d, %Y · %H:%M UTC").to_string());
+    let full = crate::model::parse_time(raw)
+        .map(|time| time.format("%b %-d, %Y at %H:%M UTC").to_string());
     (relative_time(raw), full)
 }
 
@@ -4541,7 +4425,7 @@ fn pr_thread_scope(k: &Kit, thread: &PrThread) -> Option<El> {
         return None;
     };
     let help = match thread.path() {
-        Some(path) => format!("{label} · {path}"),
+        Some(path) => format!("{label} in {path}"),
         None => label.clone(),
     };
     Some(selectable_text(
@@ -4630,10 +4514,6 @@ pub(super) fn thread_collapsed_summary(
                 .truncate(),
         ))
         .child(selectable_text(k, time_el))
-        .child(selectable_text(
-            k,
-            text("·").font(k.ty.small).color(k.c.text_faint),
-        ))
         .child(selectable_text(
             k,
             text(format!(
@@ -4734,7 +4614,7 @@ fn pr_thread_overflow_menu(k: &Kit, pr: &PullRequest, thread: &PrThread) -> El {
                 s.open_thread_in_diff(&pr, thread_id);
             })
             .key(format!("pr-thread-menu-jump-{}", thread.id))
-            .help("Open the referenced file in the pull-request diff"),
+            .help("Open the referenced file in the pull request diff"),
         );
     }
     menu
@@ -4844,7 +4724,6 @@ fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
         .gap(6.0)
         .radius(k.radius.sm)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
         .child(
             row()
                 .w_full()
@@ -4853,7 +4732,7 @@ fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
                 .child(
                     text(scope_label.clone())
                         .font(k.ty.small_medium)
-                        .color(k.c.icon_accent)
+                        .color(k.c.text_muted)
                         .truncate()
                         .help(scope_label),
                 )
@@ -4981,13 +4860,6 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
             .selection_group(true)
             .child(selectable_section_label(k, "Description"))
             .child(el().grow(1.0))
-            .child(selectable_text(
-                k,
-                text("Markdown")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .pr(2.0),
-            ))
             .child(collapse_toggle(
                 k,
                 s.pr_description_open,
@@ -5165,16 +5037,18 @@ fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .filter(|detail| detail.key == pr.key())
         .map(|detail| detail.policies.as_slice())
         .unwrap_or(&[]);
-    let total = policies.len();
-    let passed = policies.iter().filter(|policy| policy.passed()).count();
     let failed = policies.iter().filter(|policy| policy.failed()).count();
-    let pending = total.saturating_sub(passed + failed);
-    let mut header_row = row().w_full().min_w(0.0).center_y().child(
-        selectable_section_label(k, "Checks & policies")
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-    );
+    let mut header_row = row()
+        .key("pr-checks-summary-detail")
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .child(
+            selectable_section_label(k, "Checks & policies")
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
     if failed > 0 && pr.is_active() && policies.iter().any(|policy| policy.can_rerun()) {
         let failed_busy = policies
             .iter()
@@ -5207,26 +5081,7 @@ fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
             _ => el(),
         },
     );
-    let mut header = col().w_full().min_w(0.0).gap(2.0).child(header_row);
-    if total > 0 {
-        let mut parts = vec![
-            format!("{total} {}", if total == 1 { "check" } else { "checks" }),
-            format!("{passed} passed"),
-        ];
-        if failed > 0 {
-            parts.push(format!("{failed} failed"));
-        }
-        parts.push(format!("{pending} pending"));
-        header = header.child(selectable_text(
-            k,
-            text(parts.join(" · "))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap()
-                .key("pr-checks-summary-detail"),
-        ));
-    }
+    let header = col().w_full().min_w(0.0).gap(2.0).child(header_row);
     panel = panel.child(header);
     match s.pr_detail.as_ref().filter(|detail| detail.key == pr.key()) {
         Some(detail) if detail.loading && detail.policies.is_empty() => {
@@ -5344,7 +5199,7 @@ fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
                             ))
                             .child(actions.key(format!("pr-{policy_row_key}-actions")))
                             .child(
-                                selectable_badge(
+                                status_text(
                                     k,
                                     if policy.failed() {
                                         "Rejected"
@@ -5356,6 +5211,7 @@ fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
                                         "Not run"
                                     },
                                     tone,
+                                    true,
                                 )
                                 .key(format!("pr-{policy_row_key}-status")),
                             ),
@@ -5422,19 +5278,7 @@ fn detail_state_tone(pr: &PullRequest) -> Tone {
     }
 }
 
-fn pr_number(k: &Kit, pr: &PullRequest, copyable: bool) -> El {
-    let number = text(format!("#{}", pr.id))
-        .font(k.ty.mono)
-        .color(k.c.text_faint)
-        .key("pr-shell-number");
-    if copyable {
-        selectable_text(k, number)
-    } else {
-        number
-    }
-}
-
-fn merge_badge(k: &Kit, pr: &PullRequest, copyable: bool) -> Option<El> {
+fn merge_status(k: &Kit, pr: &PullRequest, copyable: bool) -> Option<El> {
     pr.is_active().then(|| {
         let label = pr.merge_label();
         let tone = match label {
@@ -5444,11 +5288,7 @@ fn merge_badge(k: &Kit, pr: &PullRequest, copyable: bool) -> Option<El> {
             "Merge status pending" => Tone::Info,
             _ => Tone::Muted,
         };
-        if copyable {
-            selectable_badge(k, label, tone)
-        } else {
-            badge(k, label, tone)
-        }
+        status_text(k, label, tone, copyable)
     })
 }
 
@@ -5506,16 +5346,7 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .gap(7.0)
         .center_y()
         .child(icon_el(&icons::LINK, 13.0, k.c.icon_muted))
-        .child(selectable_text(k, card_title(k, "Linked Jira issues")))
-        .child(selectable_badge(
-            k,
-            keys.len().to_string(),
-            if keys.is_empty() {
-                Tone::Muted
-            } else {
-                Tone::Info
-            },
-        ));
+        .child(selectable_text(k, card_title(k, "Linked Jira issues")));
     if loading {
         header = header.child(Spinner::new().size(11.0).build(k));
     }
@@ -5636,7 +5467,7 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
             selectable_banner(
                 k,
                 Tone::Danger,
-                "Could not update the pull-request title",
+                "Could not update the pull request title",
                 error,
                 None,
             )
@@ -5645,7 +5476,8 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     }
     if let Some(notice) = &s.jira_link_notice {
         card = card.child(
-            selectable_banner(k, Tone::Success, "Jira", notice, None).key("jira-link-success"),
+            selectable_banner(k, Tone::Success, "Jira updated", notice, None)
+                .key("jira-link-success"),
         );
     }
 
@@ -5663,7 +5495,7 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
                 ))
                 .child(selectable_text(
                     k,
-                    text("Link an existing issue above, create one, or add an issue key to the pull-request title or source branch.")
+                    text("Link an issue above, create one, or add its key to the pull request title or branch.")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .wrap_anywhere(),
@@ -5741,7 +5573,6 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
         TextInput::new(&link.query)
             .label("Search Jira issues")
             .placeholder("Search by key or summary")
-            .description("Searches as you type. Press Enter to search now.")
             .width(None)
             .disabled(busy)
             .on_edit(|s: &mut State| {
@@ -5793,14 +5624,13 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
                 .padding(8.0)
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
                 .key(format!("jira-link-result-{}", issue_key))
                 .child(
                     row()
                         .w_full()
                         .gap(6.0)
                         .center_y()
-                        .child(badge(k, issue_key.clone(), tone))
+                        .child(status_text(k, &issue_key, tone, false))
                         .child(
                             text(summary.clone())
                                 .font(k.ty.ui)
@@ -5814,13 +5644,18 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
                             if busy && link.busy_key.as_deref() == Some(issue_key.as_str()) {
                                 Spinner::new().size(12.0).build(k)
                             } else if already {
-                                badge(k, "Linked", Tone::Muted)
+                                text("Linked")
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted)
                                     .key(format!("jira-link-linked-{}", issue_key))
                             } else {
-                                let link_badge = badge(k, "Link", Tone::Accent);
+                                let link_action =
+                                    text("Link").font(k.ty.small_medium).color(k.c.text_accent);
                                 match &title_preview {
-                                    Some(title) => link_badge.help(format!("PR title: {title}")),
-                                    None => link_badge,
+                                    Some(title) => {
+                                        link_action.help(format!("Pull request title: {title}"))
+                                    }
+                                    None => link_action,
                                 }
                             },
                         ),
@@ -5835,9 +5670,8 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
                         )
-                        .child(text("·").font(k.ty.small).color(k.c.text_faint))
                         .child(
-                            badge(k, jira_status_label(issue), jira_tone(issue))
+                            status_text(k, &jira_status_label(issue), jira_tone(issue), false)
                                 .key(format!("jira-link-status-{}", issue.key)),
                         ),
                 );
@@ -5848,7 +5682,7 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
                     .on_press(move |s: &mut State| s.select_jira_link_result(&issue));
                 if let Some(title) = title_preview {
                     item = item.help(format!(
-                        "Link {issue_key} and update the PR title to: {title}"
+                        "Link {issue_key} and update the pull request title to: {title}"
                     ));
                 }
             } else if already {
@@ -5886,7 +5720,7 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
     } else {
         block = block.child(selectable_text(
             k,
-            text("Searches as you type · Enter searches now.")
+            text("Searches as you type. Press Enter to search now.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .wrap_anywhere()
@@ -5951,7 +5785,11 @@ pub(super) fn jira_create_modal(s: &State, k: &Kit, layers: &mut Vec<El>) -> El 
                 .gap(6.0)
                 .center_y()
                 .key("jira-create-project")
-                .child(badge(k, form.project.clone(), Tone::Info)),
+                .child(
+                    text(form.project.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                ),
         );
     }
     fields = fields.child(
@@ -6120,7 +5958,7 @@ pub(super) fn jira_create_modal(s: &State, k: &Kit, layers: &mut Vec<El>) -> El 
         .as_ref()
         .map(|user| user.display_name.trim())
         .filter(|name| !name.is_empty())
-        .map(|name| format!("Assigned to you · {name}"))
+        .map(|name| format!("Assigned to you ({name})"))
         .unwrap_or_else(|| "Assigned to you".into());
     actions = actions.child(el().grow(1.0)).child(
         text(assignee)
@@ -6247,7 +6085,7 @@ fn jira_create_epic_select(
             } else {
                 epic.summary.clone()
             },
-            detail: format!("{} · {}", epic.key, epic.status),
+            detail: format!("{} ({})", epic.key, epic.status),
             disabled: false,
         })
         .collect();
@@ -6496,7 +6334,11 @@ pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El
                 .help(format!("Open {key} in Jira")),
             );
         } else {
-            line = line.child(badge(k, key, Tone::Info));
+            line = line.child(
+                text(key.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_accent),
+            );
         }
     }
 
@@ -6542,6 +6384,29 @@ fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
     } else {
         Tone::Muted
     };
+    let mut name_col = col().grow(1.0).min_w(0.0).gap(0.0).child(selectable_text(
+        k,
+        text(reviewer.name.clone())
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .w_full()
+            .min_w(0.0)
+            .truncate()
+            .help(reviewer.name.clone())
+            .key(format!("pr-reviewer-name-{index}")),
+    ));
+    if reviewer.required {
+        name_col = name_col.child(selectable_text(
+            k,
+            text("Required reviewer")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .key(format!("pr-reviewer-role-{index}")),
+        ));
+    }
     row()
         .w_full()
         .min_w(0.0)
@@ -6555,59 +6420,39 @@ fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
             22.0,
             tone,
         ))
+        .child(name_col)
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(0.0)
-                .child(selectable_text(
-                    k,
-                    text(reviewer.name.clone())
-                        .font(k.ty.ui)
-                        .color(k.c.text_base)
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .help(reviewer.name.clone())
-                        .key(format!("pr-reviewer-name-{index}")),
-                ))
-                .child(selectable_text(
-                    k,
-                    text(if reviewer.required {
-                        "Required reviewer"
-                    } else {
-                        "Reviewer"
-                    })
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .min_w(0.0)
-                    .truncate()
-                    .key(format!("pr-reviewer-role-{index}")),
-                )),
-        )
-        .child(
-            selectable_badge(k, reviewer.state_label(), tone)
+            status_text(k, reviewer.state_label(), tone, true)
                 .key(format!("pr-reviewer-vote-{index}"))
                 .help(if reapprove {
                     format!(
-                        "{} · approved, reapproval required after newer changes",
+                        "{}: approved, reapproval required after newer changes",
                         reviewer.name
                     )
                 } else {
-                    format!("{} · {}", reviewer.name, reviewer.vote_label())
+                    format!("{}: {}", reviewer.name, reviewer.vote_label())
                 }),
         )
 }
 
 fn jira_badge(s: &State, k: &Kit, key: &str) -> El {
     match s.jira_issues.get(key) {
-        Some(issue) => selectable_badge(
-            k,
-            format!("{key} · {}", jira_status_label(issue)),
-            jira_tone(issue),
-        ),
-        None => selectable_badge(k, key, Tone::Info),
+        Some(issue) => row()
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(key.to_string())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_accent),
+            )
+            .child(
+                text(jira_status_label(issue))
+                    .font(k.ty.small)
+                    .color(tone_fg(k, jira_tone(issue))),
+            ),
+        None => text(key.to_string())
+            .font(k.ty.small_medium)
+            .color(k.c.text_accent),
     }
 }
 
@@ -6702,13 +6547,7 @@ fn jira_priority(issue: &JiraIssue) -> (String, Tone, Option<&'static rune::Icon
 fn jira_priority_badge(k: &Kit, issue: &JiraIssue, key: &str) -> El {
     let (label, tone, icon) = jira_priority(issue);
     let fg = tone_fg(k, tone);
-    let mut badge_el = row()
-        .h(20.0)
-        .px(7.0)
-        .gap(4.0)
-        .center_y()
-        .radius(k.radius.sm + 2.0)
-        .fill(fg.alpha(0.13));
+    let mut badge_el = row().h(20.0).gap(4.0).center_y();
     match icon {
         Some(icon) => badge_el = badge_el.child(icon_el(icon, 11.0, fg)),
         None => badge_el = badge_el.child(dot(k, tone, 5.0)),
@@ -6741,13 +6580,10 @@ fn jira_link_chip(
 ) -> El {
     let label = label.into();
     let base = row()
-        .h(20.0)
+        .h(INLINE_TARGET)
         .max_w(JIRA_CHIP_LABEL_MAX_W + 24.0)
-        .px(7.0)
+        .px(4.0)
         .center_y()
-        .radius(k.radius.sm + 2.0)
-        .fill(k.c.bg_accent.alpha(0.08))
-        .border(1.0, k.c.border_muted)
         .child(
             text(label)
                 .font(k.ty.small_medium)
@@ -6805,7 +6641,6 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
                 .gap(4.0)
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
                 .key(format!("jira-issue-loading-{key}"))
                 .child(
                     row()
@@ -6813,7 +6648,7 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
                         .gap(8.0)
                         .center_y()
                         .child(Spinner::new().size(12.0).build(k))
-                        .child(selectable_badge(k, key, Tone::Info))
+                        .child(status_text(k, key, Tone::Info, true))
                         .child(selectable_text(
                             k,
                             text("Loading Jira issue…")
@@ -6839,14 +6674,13 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
             .gap(4.0)
             .radius(k.radius.md)
             .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
             .key(format!("jira-issue-{key}"))
             .child(
                 row()
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(selectable_badge(k, key, Tone::Info))
+                    .child(status_text(k, key, Tone::Info, true))
                     .child(selectable_text(
                         k,
                         text(if s.jira_token.is_some() {
@@ -6886,13 +6720,13 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         issue.summary.clone()
     };
 
-    // Identity: key badge (tone by status category), issue type and the issue actions.
+    // Identity: key, issue type and the issue actions.
     let mut header = row()
         .w_full()
         .min_w(0.0)
         .gap(5.0)
         .center_y()
-        .child(selectable_badge(k, key, tone).key(format!("jira-issue-key-{key}")));
+        .child(status_text(k, key, tone, true).key(format!("jira-issue-key-{key}")));
     if !issue.issue_type.trim().is_empty() {
         header = header.child(selectable_text(
             k,
@@ -6918,7 +6752,7 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
     let help = if url.is_empty() {
         summary.clone()
     } else {
-        format!("Open {key} in Jira · {summary}")
+        format!("Open {key} in Jira: {summary}")
     };
     let mut summary_el = text(summary.clone())
         .font(k.ty.ui)
@@ -6950,7 +6784,7 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         .center_y()
         .flex_wrap()
         .child(
-            selectable_badge(k, jira_status_label(issue), tone)
+            status_text(k, &jira_status_label(issue), tone, true)
                 .key(format!("jira-issue-status-{key}")),
         )
         .child(jira_priority_badge(k, issue, key));
@@ -6984,18 +6818,13 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         ));
     let updated = relative_time(&issue.updated);
     if !issue.updated.trim().is_empty() && updated != "—" {
-        meta = meta
-            .child(selectable_text(
-                k,
-                text("·").font(k.ty.small).color(k.c.text_faint),
-            ))
-            .child(selectable_text(
-                k,
-                text(format!("Updated {updated}"))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .key(format!("jira-issue-updated-{key}")),
-            ));
+        meta = meta.child(selectable_text(
+            k,
+            text(format!("Updated {updated}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key(format!("jira-issue-updated-{key}")),
+        ));
     }
 
     // Linked context: epic, components and every fix version, each as an explicit local action.
@@ -7028,7 +6857,13 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
             }
             None => {
                 epic_row = epic_row.child(
-                    selectable_badge(k, epic, Tone::Info).key(format!("jira-issue-epic-{key}")),
+                    selectable_text(
+                        k,
+                        text(epic.to_string())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_accent),
+                    )
+                    .key(format!("jira-issue-epic-{key}")),
                 );
             }
         }
@@ -7068,8 +6903,13 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
                 }
                 None => {
                     row_el = row_el.child(
-                        selectable_badge(k, *component, Tone::Muted)
-                            .key(format!("jira-issue-component-{key}-{index}")),
+                        selectable_text(
+                            k,
+                            text((*component).to_string())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .key(format!("jira-issue-component-{key}-{index}")),
                     );
                 }
             }
@@ -7110,8 +6950,13 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
                 }
                 None => {
                     row_el = row_el.child(
-                        selectable_badge(k, *version, Tone::Muted)
-                            .key(format!("jira-fix-version-{key}-{index}")),
+                        selectable_text(
+                            k,
+                            text((*version).to_string())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .key(format!("jira-fix-version-{key}-{index}")),
                     );
                 }
             }
@@ -7169,7 +7014,6 @@ fn jira_issue_row(s: &State, k: &Kit, pr: &PullRequest, key: &str, compact: bool
         .gap(6.0)
         .radius(k.radius.md)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
         .child(header)
         .child(summary_el)
         .child(badges)
@@ -7218,7 +7062,6 @@ fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -
         .pt(6.0)
         .gap(2.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
         .key(format!("jira-issue-actions-{key}"));
     if let Some(url) = url.filter(|url| !url.is_empty()) {
         let url = url.to_string();
@@ -7260,7 +7103,7 @@ fn jira_issue_actions(k: &Kit, pr: &PullRequest, key: &str, url: Option<&str>) -
             s.unlink_jira_issue(&unlink_pr, &unlink_key);
         })
         .key(format!("jira-issue-menu-unlink-{key}"))
-        .help("Unlink this issue and update the pull-request title")
+        .help("Unlink this issue and update the pull request title")
         .focusable(true)
         .press_on_return(),
     )

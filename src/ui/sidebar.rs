@@ -17,7 +17,7 @@ use super::components::*;
 use super::open_favorite;
 use super::shortcut_label;
 use crate::icons;
-use crate::model::{Project, Repo, relative_time};
+use crate::model::{Project, Repo};
 use crate::state::{
     SIDEBAR_RAIL_WIDTH, SIDEBAR_SPLITTER_WIDTH, Screen, SidebarMenu, SidebarSplitDrag, State,
     sidebar_repo_list_key,
@@ -81,7 +81,7 @@ fn filter_field(s: &State, k: &Kit) -> El {
     let placeholder = if s.sidebar_width < 300.0 {
         "Filter…"
     } else {
-        "Filter repos…"
+        "Filter repositories…"
     };
     let mut field = row()
         .shrink()
@@ -94,7 +94,7 @@ fn filter_field(s: &State, k: &Kit) -> El {
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_base)
         .cursor(Cursor::Text)
-        .help("Filter the repositories selected for sync without changing the Workspace scope · / focuses this field")
+        .help("Filter the repositories selected for sync without changing the Workspace scope. Press / to focus this field")
         .on_press(|_: &mut State, tx: &mut Tx| tx.focus("sidebar-repo-filter", false));
     // The traffic-light inset eats most of a 200-point sidebar; drop the glyph before the field
     // becomes too narrow to read.
@@ -117,20 +117,12 @@ fn filter_field(s: &State, k: &Kit) -> El {
 
 fn primary_nav(s: &State, k: &Kit) -> El {
     let mut nav = col().w_full().px(10.0).gap(2.0).pt(6.0).pb(8.0);
-    for (i, screen) in [
+    for screen in [
         Screen::Dashboard,
         Screen::PullRequests,
         Screen::Pipelines,
         Screen::Releases,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let shortcut = if cfg!(target_os = "macos") {
-            ["⌘1", "⌘2", "⌘3", "⌘4"][i]
-        } else {
-            ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4"][i]
-        };
+    ] {
         let glyph = match screen {
             Screen::Dashboard => &icons::DASHBOARD,
             Screen::PullRequests => &icons::PULL_REQUEST,
@@ -143,7 +135,7 @@ fn primary_nav(s: &State, k: &Kit) -> El {
             glyph,
             screen.title(),
             s.screen == screen,
-            Some(shortcut),
+            None,
             None,
             move |s: &mut State| s.set_screen(screen),
         ));
@@ -286,7 +278,7 @@ fn repositories_empty(s: &State, k: &Kit) -> El {
     } else if s.sidebar_pinned_only {
         (
             if s.sidebar_pinned_pipelines().is_empty() {
-                "No pinned repositories yet. Star a repository to pin it here."
+                "No pinned repositories yet. Pin a repository to see it here."
             } else {
                 "No pinned repositories. Pinned pipelines are below."
             }
@@ -392,24 +384,22 @@ fn project_item(
     let collapsed = view.collapsed;
     let snapshot = s.snapshot(&project.org_url, &project.name);
     let project_help = match (snapshot, snapshot.and_then(|snap| snap.errors.first())) {
-        (Some(snap), Some(error)) => {
-            format!(
-                "Last synced {} · {}",
-                relative_time(&snap.fetched_at),
-                error
-            )
-        }
-        (Some(snap), None) => format!("Last synced {}", relative_time(&snap.fetched_at)),
+        (Some(_), Some(error)) => format!("Sync failed: {error}"),
+        (Some(_), None) => String::new(),
         (None, _) => "Not synced yet".into(),
     };
+    let mut help = format!("{} / {} project", project.org_name, project.name);
+    if !project_help.is_empty() {
+        help.push_str(". ");
+        help.push_str(&project_help);
+    }
+    help.push_str(&format!(
+        ". {} repositor{} selected",
+        view.repos.len(),
+        if view.repos.len() == 1 { "y" } else { "ies" }
+    ));
     let block = ProjectBlock {
-        help: format!(
-            "{} · {} · {} · {} repositories",
-            project.org_name,
-            project.name,
-            project_help,
-            view.repos.len()
-        ),
+        help,
         id: project.id.clone(),
         key: key.clone(),
         name: project.name.clone(),
@@ -424,7 +414,7 @@ fn project_item(
     let body = if collapsed {
         None
     } else if view.repos.is_empty() {
-        Some(empty_repos(k, snapshot.is_some()))
+        snapshot.map(|_| empty_repos(k))
     } else {
         let list_key = sidebar_repo_list_key(&key);
         let repos = s
@@ -440,28 +430,23 @@ fn project_item(
             .map(|repo| repo_item(s, kit, repo))
             .collect();
         Some(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .ml(16.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-                .child(
-                    // One list per project is what keeps a repository drag inside its project,
-                    // matching the persisted per-project order. The row keyboard path is the
-                    // sidebar's own walk (see `project_list`).
-                    SortableList::new(list_key)
-                        .gap(0.0)
-                        .scroll_viewport_key(SIDEBAR_SCROLL_KEY)
-                        .keyboard_mode(SortableKeyboardMode::Disabled)
-                        .state(&repos, move |s: &mut State| {
-                            s.sidebar_repo_sort.entry(access_key.clone()).or_default()
-                        })
-                        .on_move(move |s: &mut State, mv: SortableMove| {
-                            s.move_sidebar_repo_to(&move_key, &mv.item_id, mv.to_index);
-                        })
-                        .items(items)
-                        .build(k),
-                ),
+            col().w_full().min_w(0.0).ml(16.0).child(
+                // One list per project is what keeps a repository drag inside its project,
+                // matching the persisted per-project order. The row keyboard path is the
+                // sidebar's own walk (see `project_list`).
+                SortableList::new(list_key)
+                    .gap(0.0)
+                    .scroll_viewport_key(SIDEBAR_SCROLL_KEY)
+                    .keyboard_mode(SortableKeyboardMode::Disabled)
+                    .state(&repos, move |s: &mut State| {
+                        s.sidebar_repo_sort.entry(access_key.clone()).or_default()
+                    })
+                    .on_move(move |s: &mut State, mv: SortableMove| {
+                        s.move_sidebar_repo_to(&move_key, &mv.item_id, mv.to_index);
+                    })
+                    .items(items)
+                    .build(k),
+            ),
         )
     };
 
@@ -476,17 +461,13 @@ fn project_item(
     })
 }
 
-fn empty_repos(k: &Kit, synced: bool) -> El {
+fn empty_repos(k: &Kit) -> El {
     row().w_full().pl(24.0).pr(8.0).py(3.0).child(
-        text(if synced {
-            "No repositories selected"
-        } else {
-            "Not synced yet"
-        })
-        .font(k.ty.small)
-        .color(k.c.text_faint)
-        .grow(1.0)
-        .wrap(),
+        text("No repositories selected")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .grow(1.0)
+            .wrap(),
     )
 }
 
@@ -599,8 +580,8 @@ fn repo_item(s: &State, kit: &Rc<Kit>, repo: &Repo) -> SortableItem {
     let open_prs = s.sidebar_open_pr_count(repo);
     let latest = snapshot.and_then(|snapshot| snapshot.latest_run_for_repo(&repo.name));
     let help = match latest {
-        Some(run) => format!("{} · {}", run.pipeline_name, run_label(run)),
-        None => format!("{} · {} · no runs", repo.project, repo.default_branch),
+        Some(run) => format!("{}, latest run {}", run.pipeline_name, run_label(run)),
+        None => format!("{}, branch {}, no runs", repo.project, repo.default_branch),
     };
     let selected = s.screen == Screen::Repositories
         && s.selected_repo
@@ -677,13 +658,12 @@ fn repo_row_el(k: &Kit, data: &RepoRow, grip: El) -> El {
                     .gap(3.0)
                     .center_y()
                     .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
                     .hover_fill(k.c.hover)
-                    .child(icon(&icons::PULL_REQUEST, 10.0).color(k.c.icon_accent))
+                    .child(icon(&icons::PULL_REQUEST, 10.0).color(k.c.icon_muted))
                     .child(
                         text(count.to_string())
                             .font(k.ty.small)
-                            .color(k.c.text_accent),
+                            .color(k.c.text_muted),
                     ),
             )
             .key(format!("sidebar-repo-prs-{}", data.id))
@@ -857,8 +837,7 @@ fn workspace_summary(s: &State, k: &Kit) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .grow(1.0)
-                .truncate()
-                .help(format!("Current scope: {}", s.scoped_label())),
+                .truncate(),
         )
         .child(
             icon(
@@ -954,9 +933,12 @@ fn footer(s: &State, k: &Kit) -> El {
                         .color(k.c.warning.fg)
                         .grow(1.0),
                 )
-                .child(text_action(k, "Fix", k.c.text_accent, |s: &mut State| {
-                    s.set_screen(Screen::Setup)
-                })),
+                .child(text_action(
+                    k,
+                    "Open setup",
+                    k.c.text_accent,
+                    |s: &mut State| s.set_screen(Screen::Setup),
+                )),
         );
     }
     footer
@@ -1196,18 +1178,11 @@ pub(crate) fn workspace_popover(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    col()
+                    text("Workspace")
+                        .font(subpage(k))
+                        .color(k.c.text_base)
                         .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(text("Workspace").font(subpage(k)).color(k.c.text_base))
-                        .child(
-                            text("Choose what syncs and the Repositories scope.")
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .w_full()
-                                .truncate(),
-                        ),
+                        .help("Choose what syncs and the Repositories scope"),
                 )
                 .child(
                     IconButton::new(&icons::PLUS)
@@ -1447,7 +1422,7 @@ fn workspace_tree(s: &State, k: &Kit) -> El {
                                 })
                                 .grow(1.0)
                                 .truncate()
-                                .help(format!("{} · {}", project.org_name, project.name)),
+                                .help(format!("{} / {}", project.org_name, project.name)),
                         )
                         .child(
                             text(if synced {
@@ -1729,7 +1704,7 @@ pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
                 .h(28.0)
                 .px(6.0)
                 .center_y()
-                .child(section_label(k, "Synced").grow(1.0))
+                .child(section_label(k, "Repositories").grow(1.0))
                 .child(
                     text(visible.to_string())
                         .font(k.ty.small)

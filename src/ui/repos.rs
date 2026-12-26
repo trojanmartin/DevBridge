@@ -12,7 +12,7 @@ use super::find as find_ui;
 use super::prs::activity_tone;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
-    BranchStats, CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES,
+    CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES,
     RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode, RepoCodeSearchState,
     RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind,
 };
@@ -46,24 +46,20 @@ pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mu
         None if repo_count == 0 && s.sync.in_flight > 0 => {
             page.child(loading_state(k, "Loading repositories from Azure DevOps…"))
         }
-        None if projects.is_empty() => page.child(
-            padded_card(k).w_full().child(empty_state(
-                k,
-                &icons::REPO,
-                "No repositories yet",
-                "Connect an organization from the sidebar to load repositories, pull requests and pipelines.",
-                None,
-            )),
-        ),
-        None => page.child(
-            padded_card(k).w_full().child(empty_state(
-                k,
-                &icons::REPO,
-                "No repository selected",
-                "Repositories live in the left menu. Choose one to browse its files on any branch or tag.",
-                None,
-            )),
-        ),
+        None if projects.is_empty() => page.child(padded_card(k).w_full().child(empty_state(
+            k,
+            &icons::REPO,
+            "No repositories yet",
+            "Connect an organization from the sidebar to load its repositories.",
+            None,
+        ))),
+        None => page.child(padded_card(k).w_full().child(empty_state(
+            k,
+            &icons::REPO,
+            "No repository selected",
+            "Choose a repository in the sidebar to browse its files on any branch or tag.",
+            None,
+        ))),
     }
 }
 
@@ -282,7 +278,7 @@ fn repo_files_toolbar(
             Some(scope),
             field,
             "repo-code-search-input",
-            "Search file contents at the current ref · Names searches file names instead"
+            "Search file contents at the current ref. Switch to Names to search file names."
                 .to_string(),
             true,
         ));
@@ -319,7 +315,7 @@ fn repo_files_toolbar(
             Some(scope),
             field,
             "repo-explorer-search",
-            "Filter the file tree by name · Code searches file contents instead".to_string(),
+            "Filter the file tree by name. Switch to Code to search file contents.".to_string(),
             true,
         ));
         bar = bar.child(group);
@@ -418,7 +414,7 @@ fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool) -> El {
     k.interactive(button)
         .key("repo-search-scope")
         .label(format!("Search scope: {label}"))
-        .help(format!("Search scope: {label} · {detail}"))
+        .help(format!("Search scope: {label}. {detail}."))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
@@ -510,8 +506,8 @@ fn repo_ref_trigger(
                     .truncate(),
             ),
     };
-    if is_default || is_protected {
-        trigger = trigger.child(branch_badges(k, is_default, is_protected));
+    if let Some(meta) = branch_meta(k, is_default, is_protected) {
+        trigger = trigger.child(meta);
     }
     trigger = trigger.child(
         icon(
@@ -526,7 +522,12 @@ fn repo_ref_trigger(
     );
     let help = reference.map_or_else(
         || "Choose a branch or tag".to_string(),
-        |reference| format!("{} · choose another branch or tag", reference.label()),
+        |reference| {
+            format!(
+                "Currently {}. Choose another branch or tag.",
+                reference.label()
+            )
+        },
     );
     k.interactive(trigger).key(key).help(help).on_press(toggle)
 }
@@ -663,7 +664,7 @@ fn repo_ref_picker(
             .saturating_sub(rows.len());
         if !rows.is_empty() {
             any = true;
-            body = body.child(ref_group_header(k, "Branches", rows.len()));
+            body = body.child(ref_group_header(k, "Branches"));
             for branch in rows {
                 let is_default = branch == repo.default_branch;
                 let is_protected =
@@ -681,7 +682,7 @@ fn repo_ref_picker(
             }
             if remaining > 0 {
                 body = body.child(
-                    text(format!("{remaining} more · keep typing to narrow"))
+                    text(format!("{remaining} more. Keep typing to narrow."))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .padding(6.0),
@@ -726,7 +727,7 @@ fn repo_ref_picker(
             .saturating_sub(rows.len());
         if !rows.is_empty() {
             any = true;
-            body = body.child(ref_group_header(k, "Tags", rows.len()));
+            body = body.child(ref_group_header(k, "Tags"));
             for tag in rows {
                 body = body.child(explorer_ref_row(
                     k,
@@ -741,7 +742,7 @@ fn repo_ref_picker(
             }
             if remaining > 0 {
                 body = body.child(
-                    text(format!("{remaining} more · keep typing to narrow"))
+                    text(format!("{remaining} more. Keep typing to narrow."))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .padding(6.0),
@@ -814,19 +815,40 @@ fn repo_ref_picker(
         )
 }
 
-fn ref_group_header(k: &Kit, label: &str, count: usize) -> El {
+fn ref_group_header(k: &Kit, label: &str) -> El {
     row()
         .w_full()
         .h(22.0)
         .px(6.0)
         .center_y()
         .child(section_label(k, label))
-        .child(el().grow(1.0))
-        .child(
-            text(count.to_string())
+}
+
+/// Quiet plain-text branch state labels: default and protected branches stay readable without
+/// turning metadata into filled badges.
+fn branch_meta(k: &Kit, is_default: bool, is_protected: bool) -> Option<El> {
+    if !is_default && !is_protected {
+        return None;
+    }
+    let mut meta = row().gap(10.0).center_y();
+    if is_default {
+        let mut label = text("default").font(k.ty.small).color(k.c.text_faint);
+        label = if is_protected {
+            label.help("Default branch, protected by branch policies")
+        } else {
+            label.help("Repository default branch")
+        };
+        meta = meta.child(label);
+    }
+    if is_protected {
+        meta = meta.child(
+            text("protected")
                 .font(k.ty.small)
-                .color(k.c.text_faint),
-        )
+                .color(k.c.text_muted)
+                .help("Protected by enabled Azure DevOps branch policies"),
+        );
+    }
+    Some(meta)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -881,7 +903,7 @@ fn explorer_ref_row(
             )
             .child(
                 text(name.to_string())
-                    .font(if selected { k.ty.ui_medium } else { k.ty.ui })
+                    .font(k.ty.ui)
                     .color(if selected {
                         k.c.text_base
                     } else {
@@ -890,11 +912,7 @@ fn explorer_ref_row(
                     .grow(1.0)
                     .truncate(),
             )
-            .child(if is_default || is_protected {
-                branch_badges(k, is_default, is_protected)
-            } else {
-                el()
-            }),
+            .child(branch_meta(k, is_default, is_protected).unwrap_or_else(el)),
     )
     .key(key)
     .help(format!(
@@ -930,14 +948,11 @@ fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
                     .key("repo-explorer-search-progress")
                     .child(Spinner::new().size(11.0).build(k))
                     .child(
-                        text(format!(
-                            "Searching unopened folders… {} requested",
-                            explorer.search_requests()
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .truncate(),
+                        text("Searching unopened folders…")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .grow(1.0)
+                            .truncate(),
                     ),
             );
         } else if explorer.search_capped() {
@@ -970,7 +985,7 @@ fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
         compact_notice(
             k,
             "No branches or tags",
-            "This repository has no branch or tag to browse yet.",
+            "No branch or tag exists to browse yet.",
         )
     } else if root.is_none() || root.is_some_and(|root| root.loading && root.entries.is_empty()) {
         row()
@@ -1012,12 +1027,12 @@ fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
             .child(compact_notice(
                 k,
                 "This folder is empty",
-                "There are no files at the selected ref.",
+                "No files at the selected ref.",
             ))
     } else if !query.is_empty() && tree.rows.is_empty() && !explorer.search_is_searching() {
         let detail = if explorer.search_capped() {
             format!(
-                "Searched {} folders before the budget was reached. Some folders were not searched.",
+                "Searched {} folders before the limit. Some folders were not searched.",
                 explorer.search_requests()
             )
         } else if explorer.search_requests() > 0 {
@@ -1138,7 +1153,7 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                 .child(icon(&icons::INFO, 11.0).color(k.c.info.fg))
                 .child(
                     text(
-                        "Azure DevOps code search indexes branches. This tag may return no matches.",
+                        "Azure DevOps indexes branches for code search. This tag may return no matches.",
                     )
                     .font(k.ty.small)
                     .color(k.c.text_faint)
@@ -1222,7 +1237,7 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                 k,
                 "Search code",
                 &format!(
-                    "Type at least {CODE_SEARCH_MIN_QUERY_CHARS} characters to search this repository's contents at the selected branch or tag."
+                    "Type at least {CODE_SEARCH_MIN_QUERY_CHARS} characters to search file contents at the selected branch or tag."
                 ),
             )),
         );
@@ -1349,8 +1364,10 @@ fn explorer_code_result_row(
     let directory = item.directory();
     let count_label = if item.matches == 0 {
         None
+    } else if item.matches == 1 {
+        Some("1 match".to_string())
     } else {
-        Some(format!("{}×", item.matches))
+        Some(format!("{} matches", item.matches))
     };
     let mut title = row().w_full().gap(6.0).center_y().child(
         text(name)
@@ -1362,7 +1379,7 @@ fn explorer_code_result_row(
             .help(help.clone()),
     );
     if let Some(label) = count_label {
-        title = title.child(badge(k, label, Tone::Muted));
+        title = title.child(text(label).font(k.ty.small).color(k.c.text_faint));
     }
     let row_el = row()
         .w_full()
@@ -1373,7 +1390,7 @@ fn explorer_code_result_row(
         .gap(6.0)
         .center_y()
         .radius(k.radius.sm)
-        .child(file_badge(k, &item.path))
+        .child(icon(&icons::FILE, 13.0).color(k.c.icon_faint))
         .child(
             col().grow(1.0).min_w(0.0).gap(1.0).child(title).child(
                 row()
@@ -1492,7 +1509,7 @@ fn explorer_tree_row(k: &Kit, repo: &Repo, item: &ExplorerRow, selected: bool) -
             k.c.icon_faint
         }));
     } else {
-        line = line.child(file_badge(k, &item.path));
+        line = line.child(icon(&icons::FILE, 13.0).color(k.c.icon_faint));
     }
     line = line.child(
         text(item.name.clone())
@@ -1578,11 +1595,11 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         .min_h(36.0)
         .px(12.0)
         .py(6.0)
-        .gap(7.0)
+        .gap(10.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .key("repo-readme")
-        .child(section_label(k, "README"))
+        .child(section_label(k, "Readme"))
         .child(
             text(branch.to_string())
                 .font(k.ty.small)
@@ -1592,7 +1609,14 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
                 .help(branch.to_string()),
         );
     if let Some(readme) = readme {
-        header = header.child(badge(k, readme.path.clone(), Tone::Muted));
+        header = header.child(
+            text(readme.path.clone())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .max_w(180.0)
+                .truncate()
+                .help(readme.path.clone()),
+        );
     }
     if loading {
         header = header.child(Spinner::new().size(11.0).build(k));
@@ -1601,7 +1625,7 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         IconButton::new(&icons::REFRESH)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .help("Reload the repository README")
+            .help("Reload the repository readme")
             .on_press(|s: &mut State| s.reload_repo_readme())
             .build(k)
             .key("repo-readme-refresh"),
@@ -1616,7 +1640,7 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
             .padding(16.0)
             .child(Spinner::new().size(13.0).build(k))
             .child(
-                text("Finding the README at the default branch…")
+                text("Loading the readme…")
                     .font(k.ty.ui)
                     .color(k.c.text_muted),
             )
@@ -1625,7 +1649,7 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
             banner(
                 k,
                 Tone::Warning,
-                "README could not be loaded",
+                "Could not load the readme",
                 error,
                 Some(
                     Button::new("Retry")
@@ -1645,8 +1669,8 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
                 banner(
                     k,
                     Tone::Info,
-                    "README preview truncated",
-                    "Only the first part of a very large README is rendered.",
+                    "Readme preview truncated",
+                    "Only the first part of a very large readme is shown.",
                     None,
                 )
                 .key("repo-readme-truncated"),
@@ -1668,15 +1692,15 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
     } else if found_none {
         compact_notice(
             k,
-            "No README found",
-            "Add README.md (or a README variant) at the default branch to see it here.",
+            "No readme found",
+            "Add a README.md at the default branch to show it here.",
         )
         .key("repo-readme-empty")
     } else {
         compact_notice(
             k,
-            "No README loaded",
-            "Reload to read the repository README at the default branch.",
+            "No readme loaded",
+            "Reload to read the readme at the default branch.",
         )
         .key("repo-readme-empty")
     };
@@ -1686,7 +1710,6 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
         .child(header)
         .child(
             col()
@@ -1727,15 +1750,6 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
                 .truncate()
                 .help(selected.to_string()),
         );
-    if !is_folder {
-        header = header.child(if is_image {
-            diff::image_format_label(selected)
-                .map(|label| badge(k, label, Tone::Info))
-                .unwrap_or_else(|| file_badge(k, selected))
-        } else {
-            file_badge(k, selected)
-        });
-    }
     let content = explorer.content(selected);
     let size = entry.and_then(|entry| entry.size);
     let mut meta = row().gap(8.0).center_y();
@@ -1771,11 +1785,11 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
     }
     header = header.child(meta);
     header = header.child(
-        text_action(k, "README", k.c.text_muted, |s: &mut State| {
+        text_action(k, "Show readme", k.c.text_muted, |s: &mut State| {
             s.show_repo_readme_preview()
         })
         .key("repo-readme-open")
-        .help("Show the repository README at the default branch")
+        .help("Show the repository readme at the default branch")
         .focusable(true)
         .press_on_return()
         .focus_fill(k.c.hover)
@@ -1814,7 +1828,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         compact_notice(
             k,
             "Folder selected",
-            "Choose a file below it to preview its contents.",
+            "Choose a file in this folder to preview it.",
         )
     } else if is_image {
         if explorer.image_loading {
@@ -1842,7 +1856,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
             compact_notice(
                 k,
                 "Image not loaded",
-                "Select this file again to load its bounded preview.",
+                "Select this file again to load the preview.",
             )
             .key("repo-explorer-image-empty")
         }
@@ -1883,7 +1897,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         compact_notice(
             k,
             "File not loaded",
-            "Select this file again to load its bounded preview.",
+            "Select this file again to load the preview.",
         )
     };
 
@@ -1900,7 +1914,6 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .w_full()
         .h_full()
         .min_h(0.0)
-        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
         .child(header)
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
 }
@@ -1941,11 +1954,11 @@ fn explorer_preview_error(
                 .key(retry_key),
         )
         .child(
-            text_action(k, "Show README", k.c.text_accent, |s: &mut State| {
+            text_action(k, "Show readme", k.c.text_accent, |s: &mut State| {
                 s.show_repo_readme_preview();
             })
             .key("repo-explorer-error-readme")
-            .help("Leave the file selection and show the repository README")
+            .help("Leave the file selection and show the repository readme")
             .focusable(true)
             .press_on_return()
             .focus_fill(k.c.hover)
@@ -1998,10 +2011,7 @@ fn explorer_image_body(
         .max_h(620.0)
         .min_h(0.0)
         .gap(6.0)
-        .padding(10.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted);
+        .padding(10.0);
     if let Some([width, height]) = image.image.size() {
         let natural = [width as f32, height as f32];
         let viewport = {
@@ -2023,7 +2033,7 @@ fn explorer_image_body(
             _ => Cursor::Default,
         };
         let description = format!(
-            "{name} · {width}×{height} · {}",
+            "{name}, {width} by {height} pixels, {}",
             diff::human_size(image.bytes)
         );
         let picture = el()
@@ -2091,7 +2101,7 @@ fn explorer_image_body(
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .key("repo-explorer-image-zoom")
-                        .help("Scale of the image's natural size; Fit returns to the capped fit"),
+                        .help("Zoom level. Fit returns to the default fit."),
                     )
                     .key("repo-explorer-image-meta"),
             )
@@ -2502,7 +2512,7 @@ fn repo_commits_toolbar(
                 .build(k)
                 .key("repo-commits-search"),
             "repo-commits-search",
-            "Filter the loaded commits by message or author".to_string(),
+            "Filter commits by message or author".to_string(),
             true,
         ));
     if state.loading {
@@ -2531,6 +2541,8 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
                 .py(6.0)
                 .gap(7.0)
                 .center_y()
+                .key("repo-commits-count")
+                .help(format!("{} commits loaded", state.commits.len()))
                 .child(section_label(
                     k,
                     if state.path_filter.is_some() {
@@ -2539,13 +2551,7 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
                         "History"
                     },
                 ))
-                .child(el().grow(1.0))
-                .child(
-                    text(format!("{} loaded", state.commits.len()))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .key("repo-commits-count"),
-                ),
+                .child(el().grow(1.0)),
         );
     let body = if state.commits.is_empty() {
         if let Some(error) = state.error.as_deref() {
@@ -2582,7 +2588,7 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
                 } else {
                     "No commits"
                 },
-                "This ref has no commits in the bounded history. Try another branch or tag.",
+                "This ref has no commits. Try another branch or tag.",
             )
             .key("repo-commits-empty")
         }
@@ -2590,7 +2596,7 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
         compact_notice(
             k,
             "No commits match this filter",
-            "Clear the filter or reopen the commit list.",
+            "Clear the filter to see all commits.",
         )
         .key("repo-commits-filter-empty")
     } else {
@@ -2604,14 +2610,14 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
             footer = footer.child(banner(
                 k,
                 Tone::Warning,
-                "Older commits failed",
+                "Could not load older commits",
                 error,
                 None,
             ));
         }
         if state.exhausted {
             footer = footer.child(
-                text("End of the loaded history.")
+                text("End of history.")
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .key("repo-commits-end"),
@@ -2628,12 +2634,12 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
             );
         } else if !state.loading {
             footer = footer.child(
-                text_action(k, "Load older", k.c.text_accent, {
+                text_action(k, "Load older commits", k.c.text_accent, {
                     let repo = repo.clone();
                     move |s: &mut State| s.load_repo_commits(&repo, true)
                 })
                 .key("repo-commits-load-older")
-                .help("Load the next bounded page")
+                .help("Load more commits")
                 .focusable(true)
                 .press_on_return()
                 .focus_fill(k.c.hover)
@@ -2711,7 +2717,7 @@ fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>)
                     .child(
                         row()
                             .w_full()
-                            .gap(5.0)
+                            .gap(7.0)
                             .center_y()
                             .child(
                                 text(if commit.author_name.is_empty() {
@@ -2724,7 +2730,6 @@ fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>)
                                 .max_w(150.0)
                                 .truncate(),
                             )
-                            .child(text("·").font(k.ty.small).color(k.c.text_faint))
                             .child(
                                 text(relative_time(when))
                                     .font(k.ty.small)
@@ -2872,7 +2877,7 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
             compact_notice(
                 k,
                 "Commit unavailable",
-                "The commit detail has not loaded yet.",
+                "Select a commit to load its details.",
             )
             .key("repo-commit-detail-empty"),
         );
@@ -2912,32 +2917,35 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
         commit.authored.as_str()
     };
     let author = if commit.author_email.trim().is_empty() {
-        format!(
-            "{} · {}",
-            author_label(&commit.author_name),
-            relative_time(authored)
-        )
+        author_label(&commit.author_name)
     } else {
         format!(
-            "{} <{}> · {}",
+            "{} <{}>",
             author_label(&commit.author_name),
-            commit.author_email,
-            relative_time(authored)
+            commit.author_email
         )
     };
     content = content.child(
         row()
             .w_full()
-            .gap(7.0)
+            .gap(8.0)
             .center_y()
+            .key("repo-commit-author")
             .child(
                 text(author)
                     .font(k.ty.small)
                     .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .truncate()
                     .help(authored.to_string()),
             )
-            .key("repo-commit-author"),
+            .child(
+                text(relative_time(authored))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .help(authored.to_string()),
+            ),
     );
     if !commit.parents.is_empty() {
         let mut parents = row().w_full().gap(6.0).center_y().flex_wrap();
@@ -2952,8 +2960,6 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
                         .h(22.0)
                         .px(7.0)
                         .radius(k.radius.sm)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_muted)
                         .center()
                         .child(text(short).font(k.ty.mono).color(k.c.text_muted)),
                 )
@@ -2972,16 +2978,8 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(section_label(
-                k,
-                &format!("Changed files ({})", detail.changes.len()),
-            ))
-            .child(el().grow(1.0))
-            .child(
-                text("select a file to preview it")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
+            .child(section_label(k, "Changed files"))
+            .child(el().grow(1.0)),
     );
     if detail.changes.is_empty() {
         content = content.child(compact_notice(
@@ -3048,7 +3046,7 @@ fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
         .child(if change.is_folder {
             icon(&icons::FOLDER, 12.0).color(k.c.icon_faint)
         } else {
-            file_badge(k, &change.path)
+            icon(&icons::FILE, 12.0).color(k.c.icon_faint)
         })
         .child(
             text(change.path.clone())
@@ -3058,7 +3056,11 @@ fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
                 .truncate()
                 .help(change.path.clone()),
         )
-        .child(badge(k, label, change_tone(label)));
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, change_tone(label))),
+        );
     if let Some(original) = change.original_path.as_deref()
         && original != change.path
     {
@@ -3253,7 +3255,7 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
                 .build(k)
                 .key("repo-branches-search"),
             "repo-branches-search",
-            "Filter the loaded branches or tags by name".to_string(),
+            "Filter branches and tags by name".to_string(),
             true,
         ));
     if loading {
@@ -3285,11 +3287,12 @@ fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Opt
                 .center_y()
                 .child(icon(&icons::INFO, 11.0).color(k.c.text_faint))
                 .child(
-                    text("Ahead/behind is unavailable for this repository. Branches still browse, copy and open.")
+                    text("Ahead/behind unavailable for this repository.")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .wrap(),
                 )
+                .help("Branches still browse, copy and open.")
                 .key("repo-branches-stats-unavailable"),
         );
     } else if state.stats_remaining() > 0 && !state.loading {
@@ -3299,7 +3302,7 @@ fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Opt
                 move |s: &mut State| s.load_more_repo_branch_stats(&repo)
             })
             .key("repo-branches-load-more")
-            .help("Fetch ahead/behind for the next bounded batch of branches")
+            .help("Load ahead/behind for more branches")
             .focusable(true)
             .press_on_return()
             .focus_fill(k.c.hover)
@@ -3414,24 +3417,12 @@ fn branch_retry(k: &Kit, repo: &Repo) -> El {
         .key("repo-branches-retry")
 }
 
-fn branch_stats_label(stats: Option<&BranchStats>, failed: bool) -> (String, Tone) {
-    match stats {
-        Some(stats) => (
-            format!("{} ahead · {} behind", stats.ahead, stats.behind),
-            Tone::Muted,
-        ),
-        None if failed => ("ahead/behind unavailable".to_string(), Tone::Muted),
-        None => ("— ahead · — behind".to_string(), Tone::Muted),
-    }
-}
-
 fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) -> El {
     let stats = state.stats.get(name);
     let failed = state.stats_failed.contains(name);
     let is_default =
         name == &repo.default_branch || stats.is_some_and(|stats| stats.is_base_version);
     let is_protected = s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, name);
-    let (stats_label, stats_tone) = branch_stats_label(stats, failed);
     let author = stats
         .map(|stats| stats.author.clone())
         .filter(|author| !author.trim().is_empty());
@@ -3439,31 +3430,52 @@ fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: 
         .map(|stats| stats.authored.clone())
         .filter(|authored| !authored.trim().is_empty());
     let commit = stats.map(|stats| stats.commit.clone()).unwrap_or_default();
-    let mut meta = row().w_full().gap(5.0).center_y().child(
-        text(stats_label)
-            .font(k.ty.small)
-            .color(tone_fg(k, stats_tone))
-            .key(format!("repo-branch-stats-{name}")),
-    );
-    if !commit.is_empty() {
+    let mut meta = row().w_full().gap(8.0).center_y();
+    if let Some(stats) = stats {
         meta = meta
-            .child(text("·").font(k.ty.small).color(k.c.text_faint))
-            .child(text(commit).font(k.ty.mono).color(k.c.text_faint));
-    }
-    if let Some(author) = author {
-        meta = meta
-            .child(text("·").font(k.ty.small).color(k.c.text_faint))
             .child(
-                text(author)
+                text(format!("{} ahead", stats.ahead))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
-                    .max_w(140.0)
-                    .truncate(),
+                    .key(format!("repo-branch-stats-{name}")),
+            )
+            .child(
+                text(format!("{} behind", stats.behind))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
             );
+    } else if failed {
+        meta = meta.child(
+            text("ahead/behind unavailable")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key(format!("repo-branch-stats-{name}")),
+        );
+    } else {
+        meta = meta
+            .child(
+                text("— ahead")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key(format!("repo-branch-stats-{name}")),
+            )
+            .child(text("— behind").font(k.ty.small).color(k.c.text_faint));
+    }
+    if !commit.is_empty() {
+        meta = meta.child(text(commit).font(k.ty.mono).color(k.c.text_faint));
+    }
+    if let Some(author) = author {
+        meta = meta.child(
+            text(author)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_w(140.0)
+                .truncate(),
+        );
     }
     if let Some(authored) = authored {
         meta = meta.child(
-            text(format!("· {}", relative_time(&authored)))
+            text(relative_time(&authored))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .help(authored),
@@ -3484,8 +3496,8 @@ fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: 
                 .truncate()
                 .help(name.clone()),
         ));
-    if is_default || is_protected {
-        title = title.child(branch_badges(k, is_default, is_protected));
+    if let Some(meta) = branch_meta(k, is_default, is_protected) {
+        title = title.child(meta);
     }
     let content = row()
         .w_full()
@@ -3500,7 +3512,7 @@ fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: 
     let browse_name = name.clone();
     k.interactive(content)
         .key(format!("repo-branch-{name}"))
-        .help(format!("Branch {name} · press to browse its files"))
+        .help(format!("Browse files at branch {name}"))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
@@ -3541,7 +3553,10 @@ fn tag_row(s: &State, k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesS
                                 .help(tag.name.clone()),
                         ))
                         .child(if is_default {
-                            badge(k, "default", Tone::Muted)
+                            text("default")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .help("Default branch")
                         } else {
                             el()
                         }),
@@ -3563,7 +3578,7 @@ fn tag_row(s: &State, k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesS
     let browse_tag = tag.name.clone();
     k.interactive(content)
         .key(format!("repo-tag-{}", tag.name))
-        .help(format!("Tag {} · press to browse its files", tag.name))
+        .help(format!("Browse files at tag {}", tag.name))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
@@ -3688,16 +3703,16 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: Rep
     };
     let meta = match status {
         RepoPrStatus::Merged => format!(
-            "{} · merged {}",
-            pr.author,
-            relative_time(pr.activity_time())
+            "Merged {} by {}",
+            relative_time(pr.activity_time()),
+            pr.author
         ),
         RepoPrStatus::Abandoned => format!(
-            "{} · abandoned {}",
-            pr.author,
-            relative_time(pr.activity_time())
+            "Abandoned {} by {}",
+            relative_time(pr.activity_time()),
+            pr.author
         ),
-        RepoPrStatus::Open => format!("{} · opened {}", pr.author, relative_time(&pr.created)),
+        RepoPrStatus::Open => format!("Opened {} by {}", relative_time(&pr.created), pr.author),
     };
     let mut title = row().w_full().gap(6.0).center_y().child(status_icon).child(
         text(pr.title.clone())
@@ -3719,14 +3734,6 @@ fn repo_pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, status: Rep
         .padding(8.0)
         .gap(1.0)
         .radius(k.radius.sm)
-        .border(
-            1.0,
-            if selected {
-                k.c.border_active.alpha(0.45)
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
         .fill(if selected {
             selection_fill(k)
         } else {
@@ -3861,7 +3868,7 @@ fn repo_pr_workspace(s: &State, k: &Kit, repo: &Repo, compact: bool, layers: &mu
             k,
             &icons::PULL_REQUEST,
             "Select a pull request",
-            "Choose an open, merged or abandoned pull request to see its branches, reviewers, checks and Jira context.",
+            "Choose a pull request to see its branches, reviewers, checks and Jira issues.",
             None,
         )),
     };
@@ -3954,22 +3961,12 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         .map(|status| (*status, s.repo_pr_rows_for_view(repo, *status)))
         .collect();
     let visible = sections.iter().any(|(_, rows)| !rows.is_empty());
-    let count_info = s.repo_pr_filter_count(repo, s.repo_pr_filter);
     let mut card = padded_card(k).w_full().gap(8.0).key("repo-pr-list");
     let mut header = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(card_title(k, "Repository pull requests").grow(1.0))
-        .child(badge(
-            k,
-            if count_info.complete {
-                count_info.count.to_string()
-            } else {
-                format!("{}+", count_info.count)
-            },
-            Tone::Accent,
-        ));
+        .child(card_title(k, "Repository pull requests").grow(1.0));
     if !compact && s.selected_pr.is_some() {
         // The topbar toggle stays the persistent control; this header button makes the queue
         // directly dismissible from its own pane in PR detail and the wide diff.
@@ -4010,7 +4007,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         })
         .key("repo-pr-sort")
         .help(format!(
-            "Sorted by {} · click to sort by {}",
+            "Sorted by {}. Click to sort by {}.",
             s.repo_pr_sort.label(),
             s.repo_pr_sort.toggle().label()
         )),
@@ -4028,7 +4025,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             s.repo_pr_sort_direction.label()
         ))
         .help(format!(
-            "{} order · click to sort {}",
+            "{} order. Click to sort {}.",
             s.repo_pr_sort_direction.label(),
             if s.repo_pr_sort_direction.is_desc() {
                 "ascending"
@@ -4064,7 +4061,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         })
         .or(open_error);
 
-    if visible || first_page_loading || open_loading {
+    let content = if visible || first_page_loading || open_loading {
         let mut list = focus_list(
             col().w_full().gap(8.0).key("repo-pr-queue"),
             "Repository pull requests",
@@ -4091,42 +4088,33 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         if let Some(footer) = repo_pr_history_footer(s, k) {
             list = list.child(footer);
         }
-        card = card.child(
-            col()
-                .w_full()
-                .max_h(if compact { 560.0 } else { 720.0 })
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(18.0)
-                .child(list)
-                .scroll_bar(k),
-        );
+        col()
+            .w_full()
+            .max_h(if compact { 560.0 } else { 720.0 })
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(18.0)
+            .child(list)
+            .scroll_bar(k)
     } else {
         let filtered = !s.repo_pr_search.text.trim().is_empty();
-        let mut empty = col()
-            .w_full()
-            .padding(12.0)
-            .gap(6.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(icon(&icons::PULL_REQUEST, 14.0).color(k.c.icon_faint))
-                    .child(
-                        text(if filtered {
-                            "No pull requests match this filter.".to_string()
-                        } else {
-                            repo_pr_empty_text(s, repo)
-                        })
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .wrap(),
-                    ),
-            );
+        let mut empty = col().w_full().padding(4.0).gap(6.0).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::PULL_REQUEST, 14.0).color(k.c.icon_faint))
+                .child(
+                    text(if filtered {
+                        "No pull requests match this filter.".to_string()
+                    } else {
+                        repo_pr_empty_text(s, repo)
+                    })
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        );
         if filtered {
             empty = empty.child(
                 text_action(k, "Clear filters", k.c.text_accent, |s: &mut State| {
@@ -4168,14 +4156,15 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                 .key("repo-pr-clear-filters"),
             );
         }
-        card = card.child(empty);
-    }
+        empty
+    };
 
-    card = card.child(divider(k)).child(
-        text("j/k or Alt+↑/↓ to move between pull requests")
-            .font(k.ty.small)
-            .color(k.c.text_faint)
-            .key("repo-pr-list-hint"),
+    card = card.child(
+        col()
+            .w_full()
+            .key("repo-pr-list-hint")
+            .help("Use j/k or Alt+↑/↓ to move between pull requests")
+            .child(content),
     );
     // The queue applies each page/local term independently across a row's fields, so highlight
     // the terms rather than only the full phrase (which may span two fields).
@@ -4222,8 +4211,7 @@ fn repo_pr_empty_text(s: &State, repo: &Repo) -> String {
             if repo_pr_history_exhausted(s) && repo_pr_open_exhausted(s, repo) {
                 "No pull requests for this repository.".into()
             } else {
-                "No pull requests loaded yet. Use the load actions below to page the full queue."
-                    .into()
+                "No pull requests loaded yet. Use the load actions below to see more.".into()
             }
         }
     }
@@ -4294,7 +4282,7 @@ fn repo_pr_history_load_action(s: &State, k: &Kit) -> El {
         .variant(ButtonVariant::Outline)
         .icon(&icons::CLOCK)
         .control_size(ControlSize::Small)
-        .help("Load the next page of repository pull-request history")
+        .help("Load more pull requests from this repository's history")
         .on_press(|s: &mut State| s.load_older_repo_prs())
         .build(k)
         .key("repo-pr-history-load")
@@ -4309,7 +4297,7 @@ fn repo_pr_open_load_action(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
             .variant(ButtonVariant::Outline)
             .icon(&icons::CLOCK)
             .control_size(ControlSize::Small)
-            .help("Page this repository's remaining active pull requests")
+            .help("Load more open pull requests for this repository")
             .on_press(|s: &mut State| s.load_more_repo_open_prs())
             .build(k)
             .key("repo-pr-open-load"),
@@ -4338,8 +4326,7 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
         .w_full()
         .h(38.0)
         .gap(8.0)
-        .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
+        .center_y();
     if loading {
         footer = footer.child(Spinner::new().size(12.0).build(k)).child(
             text(format!(
@@ -4383,7 +4370,7 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
                 .variant(ButtonVariant::GhostMuted)
                 .icon(&icons::CLOCK)
                 .control_size(ControlSize::Small)
-                .help("Load the next bounded page of repository pull-request history")
+                .help("Load more pull requests from this repository's history")
                 .on_press(|s: &mut State| s.load_older_repo_prs())
                 .build(k)
                 .key("repo-pr-history-load"),
@@ -4409,8 +4396,7 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
         .w_full()
         .h(38.0)
         .gap(8.0)
-        .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
+        .center_y();
     if loading {
         footer = footer.child(Spinner::new().size(12.0).build(k)).child(
             text("Loading more open pull requests…")
@@ -4449,7 +4435,7 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
                 .variant(ButtonVariant::GhostMuted)
                 .icon(&icons::CLOCK)
                 .control_size(ControlSize::Small)
-                .help("Page this repository's remaining active pull requests")
+                .help("Load more open pull requests for this repository")
                 .on_press(|s: &mut State| s.load_more_repo_open_prs())
                 .build(k)
                 .key("repo-pr-open-load"),
@@ -4464,12 +4450,7 @@ fn pr_section(s: &State, k: &Kit, status: RepoPrStatus, prs: &[&PullRequest]) ->
         row()
             .w_full()
             .center_y()
-            .child(section_label(k, repo_pr_section_label(status)).grow(1.0))
-            .child(
-                text(prs.len().to_string())
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
+            .child(section_label(k, repo_pr_section_label(status)).grow(1.0)),
     );
     for pr in prs {
         let pr = (*pr).clone();

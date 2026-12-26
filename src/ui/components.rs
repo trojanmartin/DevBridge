@@ -5,7 +5,7 @@ use rune::{
     el, icon, rich, row, text,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
-use rune_kit::{Button, ButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, Kit};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -82,7 +82,7 @@ pub fn headline(k: &Kit) -> TextStyle {
 }
 
 pub fn section(k: &Kit) -> TextStyle {
-    k.text(ts(10.5, 600.0, 14.0))
+    k.text(ts(11.5, 500.0, 15.0))
 }
 
 /// The title over a sub-page's content (a repository's pull requests, a pipeline run), and modals.
@@ -151,9 +151,7 @@ pub fn padded_card(k: &Kit) -> El {
 }
 
 pub fn section_label(k: &Kit, label: &str) -> El {
-    text(label.to_uppercase())
-        .font(section(k))
-        .color(k.c.text_faint)
+    text(label).font(section(k)).color(k.c.text_faint)
 }
 
 /// Stable ids of the app's additions to Rune's selectable-text context menu.
@@ -244,20 +242,33 @@ pub fn dot(k: &Kit, tone: Tone, size: f32) -> El {
 }
 
 pub fn badge(k: &Kit, label: impl AsRef<str>, tone: Tone) -> El {
-    badge_label(k, label, tone, false)
+    let fg = tone_fg(k, tone);
+    row()
+        .h(20.0)
+        .px(7.0)
+        .gap(5.0)
+        .center()
+        .radius(k.radius.sm + 2.0)
+        .fill(fg.alpha(0.13))
+        .child(text(label.as_ref()).font(k.ty.small_medium).color(fg))
 }
 
-/// Badges shared by every branch picker: default branch and policy-protected branch.
+/// Badges shared by every branch picker: the default branch is plain metadata; policy protection
+/// is marked because it constrains where changes can go.
 pub fn branch_badges(k: &Kit, is_default: bool, is_protected: bool) -> El {
-    let mut badges = row().gap(4.0).center_y();
+    let mut badges = row().gap(6.0).center_y();
     if is_default {
-        let mut badge_el = badge(k, "default", Tone::Muted);
-        if is_protected {
-            badge_el = badge_el.help("Default branch and protected by branch policies");
+        let help = if is_protected {
+            "Default branch and protected by branch policies"
         } else {
-            badge_el = badge_el.help("Repository default branch");
-        }
-        badges = badges.child(badge_el);
+            "Repository default branch"
+        };
+        badges = badges.child(
+            text("default")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .help(help),
+        );
     }
     if is_protected {
         badges = badges.child(
@@ -271,33 +282,11 @@ pub fn branch_badges(k: &Kit, is_default: bool, is_protected: bool) -> El {
 /// Secondary detail text for one branch option in a combobox.
 pub fn branch_status_detail(is_default: bool, is_protected: bool) -> String {
     match (is_default, is_protected) {
-        (true, true) => "default branch · protected".into(),
+        (true, true) => "default branch, protected".into(),
         (true, false) => "default branch".into(),
         (false, true) => "protected".into(),
         (false, false) => String::new(),
     }
-}
-
-/// A [`badge`] whose label is selectable and copyable. Use it for status, merge and vote badges
-/// in read-only detail text; the fixed badge height keeps selection from moving the row.
-pub fn selectable_badge(k: &Kit, label: impl AsRef<str>, tone: Tone) -> El {
-    badge_label(k, label, tone, true)
-}
-
-fn badge_label(k: &Kit, label: impl AsRef<str>, tone: Tone, selectable: bool) -> El {
-    let fg = tone_fg(k, tone);
-    let mut label_el = text(label.as_ref()).font(k.ty.small_medium).color(fg);
-    if selectable {
-        label_el = selectable_text(k, label_el);
-    }
-    row()
-        .h(20.0)
-        .px(7.0)
-        .gap(5.0)
-        .center()
-        .radius(k.radius.sm + 2.0)
-        .fill(fg.alpha(0.13))
-        .child(label_el)
 }
 
 pub fn avatar(k: &Kit, initials: impl AsRef<str>, size: f32, tone: Tone) -> El {
@@ -417,10 +406,12 @@ pub fn project_option<S: 'static>(
     let name = project.name.clone();
     let visibility = if project.visibility.is_empty() {
         String::new()
+    } else if project.visibility.eq_ignore_ascii_case("private") {
+        "Private".into()
+    } else if project.visibility.eq_ignore_ascii_case("public") {
+        "Public".into()
     } else {
-        let mut chars = project.visibility.chars();
-        let first = chars.next().unwrap_or_default();
-        first.to_uppercase().collect::<String>() + chars.as_str()
+        project.visibility.clone()
     };
     let description = if project.description.is_empty() {
         visibility.clone()
@@ -864,14 +855,36 @@ pub fn empty_state(
 }
 
 pub fn loading_state(k: &Kit, label: &str) -> El {
-    card(k).child(
-        row()
-            .w_full()
-            .padding(20.0)
-            .gap(12.0)
-            .center_y()
-            .child(Spinner::new().size(16.0).color(k.c.icon_accent).build(k))
-            .child(text(label).font(k.ty.ui).color(k.c.text_muted)),
+    card(k).label(label).help(label).child(
+        row().w_full().padding(20.0).gap(12.0).center_y().child(
+            col()
+                .grow(1.0)
+                .gap(7.0)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            el().h(10.0)
+                                .w(0.0)
+                                .grow(42.0)
+                                .radius(k.radius.sm)
+                                .fill(k.c.layer_02),
+                        )
+                        .child(el().w(0.0).grow(58.0)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            el().h(10.0)
+                                .w(0.0)
+                                .grow(68.0)
+                                .radius(k.radius.sm)
+                                .fill(k.c.layer_02),
+                        )
+                        .child(el().w(0.0).grow(32.0)),
+                ),
+        ),
     )
 }
 
@@ -1216,7 +1229,7 @@ impl SourceCommentRows {
             .press_on_down()
             .key(format!("diff-whole-file-line-{}-{line}", self.side_name()))
             .help(format!(
-                "Comment on line {line} · Shift-click another line to extend"
+                "Comment on line {line}. Shift-click another line to extend"
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if let Some(view) = s.diff_view.as_mut()
@@ -1572,13 +1585,38 @@ pub fn mention_results(k: &Kit, mention: &MentionState, surface: MentionSurface)
             .child(
                 row()
                     .w_full()
-                    .gap(6.0)
+                    .gap(7.0)
+                    .padding(3.0)
                     .center_y()
-                    .child(Spinner::new().size(11.0).build(k))
+                    .child(el().size(16.0, 16.0).radius(8.0).fill(k.c.layer_02))
                     .child(
-                        text("Searching people…")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
+                        col()
+                            .grow(1.0)
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .child(
+                                        el().h(8.0)
+                                            .w(0.0)
+                                            .grow(44.0)
+                                            .radius(k.radius.sm)
+                                            .fill(k.c.layer_02),
+                                    )
+                                    .child(el().w(0.0).grow(56.0)),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .child(
+                                        el().h(8.0)
+                                            .w(0.0)
+                                            .grow(30.0)
+                                            .radius(k.radius.sm)
+                                            .fill(k.c.layer_02),
+                                    )
+                                    .child(el().w(0.0).grow(70.0)),
+                            ),
                     ),
             )
             .key("pr-mention-results");

@@ -8,10 +8,14 @@ use rune_kit::{
 };
 
 use super::components::*;
-use super::pipeline_view::timeline_status;
+use super::pipeline_view::{run_status_marker, timeline_status};
 use crate::icons;
 use crate::model::{PipelineRun, RunDetail, TimelineRecord, relative_time};
 use crate::state::{RunDetailTab, RunLog, RunView, State, first_error_line};
+
+fn section_label(k: &Kit, label: &str) -> El {
+    text(label).font(section(k)).color(k.c.text_faint)
+}
 
 pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     if s.run_view.is_some() {
@@ -32,7 +36,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
     }
     let mut status = row().gap(8.0).center_y();
     if let Some(run) = run {
-        status = status.child(badge(k, run_label(run), run_tone(run)));
+        status = status.child(run_status_marker(k, run));
         if run.running() && view.error.is_none() {
             status = status.child(live_indicator(k));
         }
@@ -94,7 +98,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             );
         }
         actions = actions.child(
-            Button::new("Open")
+            Button::new("Open in Azure DevOps")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::EXTERNAL)
                 .control_size(ControlSize::Small)
@@ -213,11 +217,7 @@ fn live_indicator(k: &Kit) -> El {
         .gap(5.0)
         .center_y()
         .child(Spinner::new().size(10.0).color(k.c.info.fg).build(k))
-        .child(
-            text("Live · auto-refreshing")
-                .font(k.ty.small)
-                .color(k.c.info.fg),
-        )
+        .child(text("Auto-refreshing").font(k.ty.small).color(k.c.info.fg))
 }
 
 fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
@@ -247,7 +247,7 @@ fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
                 .child(item("Branch", run.source_branch.clone()))
                 .child(item("Requested by", run.requested_by.clone()))
                 .child(item("Queued", relative_time(&run.queue_time)))
-                .child(item("Run id", run.id.to_string())),
+                .child(item("Run ID", run.id.to_string())),
         )
         .child(super::pipeline_view::run_parameters_block(
             k,
@@ -279,25 +279,14 @@ fn stage_stepper(k: &Kit, detail: &RunDetail) -> Option<El> {
             steps = steps.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(k.c.icon_faint));
         }
         let (label, tone) = timeline_status(stage);
-        let short = match label {
-            "Succeeded" => "✓",
-            "Failed" => "✗",
-            "Skipped" => "skipped",
-            "Running" => "running",
-            "Queued" => "queued",
-            _ => label,
+        let detail_text = match label {
+            "Succeeded" | "Failed" => None,
+            _ => Some(label),
         };
         let mut chip = row()
-            .h(28.0)
-            .px(9.0)
+            .h(26.0)
             .gap(5.0)
             .center_y()
-            .radius(k.radius.md)
-            .fill(tone_fg(k, tone).alpha(if tone == Tone::Muted { 0.06 } else { 0.10 }))
-            .border(
-                1.0,
-                tone_fg(k, tone).alpha(if tone == Tone::Muted { 0.18 } else { 0.26 }),
-            )
             .child(
                 icon(
                     match tone {
@@ -314,12 +303,14 @@ fn stage_stepper(k: &Kit, detail: &RunDetail) -> Option<El> {
                 text(stage.name.clone())
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
-            )
-            .child(
-                text(short.to_string())
+            );
+        if let Some(detail_text) = detail_text {
+            chip = chip.child(
+                text(detail_text.to_string())
                     .font(k.ty.small_medium)
                     .color(tone_fg(k, tone)),
             );
+        }
         let duration = stage.duration();
         if !duration.is_empty() {
             chip = chip.child(text(duration).font(k.ty.small).color(k.c.text_faint));
@@ -463,11 +454,6 @@ fn timeline_row(
     let failed = tone == Tone::Danger;
     let is_stage = is_stage || record.kind.eq_ignore_ascii_case("stage");
     let indent = 8.0 + depth as f32 * 14.0;
-    let branch_color = if failed {
-        k.c.danger.fg.alpha(0.55)
-    } else {
-        k.c.border_muted
-    };
     let mut node = row()
         .w_full()
         .padding(7.0)
@@ -475,10 +461,6 @@ fn timeline_row(
         .gap(8.0)
         .center_y()
         .radius(k.radius.sm)
-        .border_sides(
-            [0.0, 0.0, 0.0, if depth > 0 { 2.0 } else { 0.0 }],
-            branch_color,
-        )
         .fill(if selected {
             selection_fill(k)
         } else if failed {
@@ -630,7 +612,6 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
             .gap(2.0)
             .radius(k.radius.md)
             .fill(tone.alpha(0.09))
-            .border(1.0, tone.alpha(0.22))
             .child(
                 row()
                     .w_full()
@@ -638,7 +619,7 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
                     .center_y()
                     .child(icon(&icons::ERROR, 13.0).color(tone))
                     .child(
-                        text(format!("Failed task · {}", record.name))
+                        text(format!("Failed task: {}", record.name))
                             .font(k.ty.small_medium)
                             .color(k.c.text_base)
                             .grow(1.0)
@@ -673,7 +654,7 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
 
     let Some(log) = log else {
         return card.child(
-            text("No failed task log to show. Click a task in the timeline to load its log lines.")
+            text("No failed task log to show. Select a task in the timeline to read its log.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .padding(12.0),

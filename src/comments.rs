@@ -380,7 +380,7 @@ impl ThreadTarget {
     pub fn scope_label(&self) -> String {
         match self {
             ThreadTarget::General => "Pull request comment".into(),
-            ThreadTarget::File { path } => format!("File · {}", file_label(path)),
+            ThreadTarget::File { path } => format!("File: {}", file_label(path)),
             ThreadTarget::Line {
                 path,
                 side,
@@ -394,7 +394,7 @@ impl ThreadTarget {
                     (CommentSide::Right, true) => format!("Lines {line}–{end}"),
                     (CommentSide::Left, true) => format!("Old lines {line}–{end}"),
                 };
-                format!("{scope} · {}", file_label(path))
+                format!("{scope} in {}", file_label(path))
             }
         }
     }
@@ -1288,7 +1288,7 @@ mod tests {
                 end_line: 7
             }
             .scope_label(),
-            "Old line 7 · Foo.cs"
+            "Old line 7 in Foo.cs"
         );
         assert_eq!(ThreadTarget::General.scope_label(), "Pull request comment");
     }
@@ -1357,8 +1357,8 @@ mod tests {
             line: 42,
             end_line: 47,
         };
-        assert_eq!(range.scope_label(), "Lines 42–47 · Program.cs");
-        assert_eq!(range.reply_label(), "Lines 42–47 · Program.cs");
+        assert_eq!(range.scope_label(), "Lines 42–47 in Program.cs");
+        assert_eq!(range.reply_label(), "Lines 42–47 in Program.cs");
         assert_eq!(range.placeholder(), "Comment on lines 42–47");
         assert_eq!(
             ThreadTarget::Line {
@@ -1368,7 +1368,7 @@ mod tests {
                 end_line: 9,
             }
             .scope_label(),
-            "Old lines 7–9 · Foo.cs"
+            "Old lines 7–9 in Foo.cs"
         );
         assert_eq!(
             ThreadTarget::Line {
@@ -1378,7 +1378,7 @@ mod tests {
                 end_line: 7,
             }
             .scope_label(),
-            "Line 7 · Foo.cs"
+            "Line 7 in Foo.cs"
         );
     }
 

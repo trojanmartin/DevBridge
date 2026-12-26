@@ -17,18 +17,22 @@ const CONNECTIONS_HEIGHT: f32 = 336.0;
 
 pub fn modal(s: &State, k: &Kit) -> El {
     let welcome = &s.setup_welcome;
+    let summary = format!(
+        "{} project{}, {} repositor{}",
+        welcome.projects,
+        if welcome.projects == 1 { "" } else { "s" },
+        welcome.repositories,
+        if welcome.repositories == 1 {
+            "y"
+        } else {
+            "ies"
+        }
+    );
     let mut content = col().w_full().gap(14.0).child(
         row()
             .w_full()
             .gap(12.0)
             .items_start()
-            .child(icon_tile(
-                38.0,
-                &icons::CHECK,
-                19.0,
-                k.c.success.fg,
-                k.c.success.fg.alpha(0.12),
-            ))
             .child(
                 col()
                     .grow(1.0)
@@ -40,7 +44,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
                             .color(k.c.text_base),
                     )
                     .child(
-                        text("Monitoring is set up. Connect Jira, ReleaseTracker or link routing now, or skip and do it later in Settings.")
+                        text("Connect Jira, ReleaseTracker or link routing now, or skip and finish later in Settings.")
                             .font(k.ty.small)
                             .color(k.c.text_muted)
                             .w_full()
@@ -65,33 +69,12 @@ pub fn modal(s: &State, k: &Kit) -> El {
             .center_y()
             .flex_wrap()
             .child(
-                text("Ready to explore")
+                text("Summary")
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
                     .grow(1.0),
             )
-            .child(badge(
-                k,
-                format!(
-                    "{} project{}",
-                    welcome.projects,
-                    if welcome.projects == 1 { "" } else { "s" }
-                ),
-                Tone::Accent,
-            ))
-            .child(badge(
-                k,
-                format!(
-                    "{} repositor{}",
-                    welcome.repositories,
-                    if welcome.repositories == 1 {
-                        "y"
-                    } else {
-                        "ies"
-                    }
-                ),
-                Tone::Success,
-            )),
+            .child(text(summary).font(k.ty.small).color(k.c.text_muted)),
     );
 
     let connections_body = col()
@@ -152,13 +135,6 @@ pub fn modal(s: &State, k: &Kit) -> El {
             )
             .child(el().grow(1.0))
             .child(
-                text("Nothing is saved until you continue.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .min_w(0.0)
-                    .wrap(),
-            )
-            .child(
                 Button::new("Save & open DevBridge")
                     .variant(ButtonVariant::Submit)
                     .icon(&icons::CHECK)
@@ -184,24 +160,9 @@ fn jira_card(s: &State, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .center_y()
-                                .child(card_title(k, "Jira"))
-                                .child(badge(k, "Optional", Tone::Muted)),
-                        )
-                        .child(
-                            text("Show PROJ-1234 issues from PR titles and branches, and link or create issues from a pull request.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
+                    card_title(k, "Jira")
+                        .help("Show Jira issues from pull request titles and branches, and link or create issues from a pull request.")
+                        .grow(1.0),
                 )
                 .child(
                     Switch::new(enabled)
@@ -217,13 +178,6 @@ fn jira_card(s: &State, k: &Kit) -> El {
         );
 
     if !enabled {
-        card = card.child(
-            text("Off · Jira makes no requests and no values are saved.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap_anywhere(),
-        );
         return card;
     }
 
@@ -238,7 +192,8 @@ fn jira_card(s: &State, k: &Kit) -> El {
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.base_url)
                         .build(k)
-                        .key("setup-welcome-jira-url"),
+                        .key("setup-welcome-jira-url")
+                        .help("Use an HTTPS URL, for example https://company.atlassian.net."),
                 )
                 .build(k),
         )
@@ -259,7 +214,6 @@ fn jira_card(s: &State, k: &Kit) -> El {
         .child(
             Field::new()
                 .label("Jira project keys")
-                .suffix("Optional comma-separated keys such as PROJ, ABC.")
                 .control(
                     TextInput::new(&s.jira.projects)
                         .label("Jira project keys")
@@ -267,14 +221,14 @@ fn jira_card(s: &State, k: &Kit) -> El {
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.projects)
                         .build(k)
-                        .key("setup-welcome-jira-projects"),
+                        .key("setup-welcome-jira-projects")
+                        .help("Optional comma-separated project keys, for example PROJ, ABC."),
                 )
                 .build(k),
         )
         .child(
             Field::new()
                 .label("Jira API token")
-                .suffix("Stored only in the OS keychain, never in SQLite. Leave blank to keep a saved token.")
                 .control(
                     TextInput::new(&s.jira.token)
                         .label("Jira API token")
@@ -283,7 +237,8 @@ fn jira_card(s: &State, k: &Kit) -> El {
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.token)
                         .build(k)
-                        .key("setup-welcome-jira-token"),
+                        .key("setup-welcome-jira-token")
+                        .help("Stored in the OS keychain. Leave blank to keep a saved token."),
                 )
                 .build(k),
         );
@@ -301,24 +256,9 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .center_y()
-                                .child(card_title(k, "ReleaseTracker"))
-                                .child(badge(k, "Optional", Tone::Muted)),
-                        )
-                        .child(
-                            text("Platform release evidence for the Releases explorer.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
+                    card_title(k, "ReleaseTracker")
+                        .help("Read-only release evidence for the Releases tab. No credentials are stored.")
+                        .grow(1.0),
                 )
                 .child(
                     Switch::new(enabled)
@@ -335,13 +275,6 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
         );
 
     if !enabled {
-        card = card.child(
-            text("Off · ReleaseTracker is read-only and makes no requests.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap_anywhere(),
-        );
         return card;
     }
 
@@ -349,7 +282,6 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
         .child(
             Field::new()
                 .label("ReleaseTracker URL")
-                .suffix("Base URL only; no credentials are stored.")
                 .control(
                     TextInput::new(&s.release_tracker_url)
                         .label("ReleaseTracker URL")
@@ -357,14 +289,14 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.release_tracker_url)
                         .build(k)
-                        .key("setup-welcome-release-url"),
+                        .key("setup-welcome-release-url")
+                        .help("Base URL only. No credentials are stored."),
                 )
                 .build(k),
         )
         .child(
             Field::new()
                 .label("Jira Platform components")
-                .suffix("Comma-separated Jira component names used by the release Jira gap.")
                 .control(
                     TextInput::new(&s.jira.platform_components)
                         .label("Jira Platform components")
@@ -372,7 +304,8 @@ fn release_tracker_card(s: &State, k: &Kit) -> El {
                         .width(None)
                         .on_edit(|s: &mut State| &mut s.jira.platform_components)
                         .build(k)
-                        .key("setup-welcome-release-components"),
+                        .key("setup-welcome-release-components")
+                        .help("Comma-separated Jira component names used by the release Jira tab."),
                 )
                 .build(k),
         );
@@ -391,40 +324,13 @@ fn links_card(s: &State, k: &Kit) -> El {
             status.finicky_default
         }
     });
-    let mut card = padded_card(k)
-        .key("setup-welcome-links")
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .center_y()
-                                .child(card_title(k, "Link routing"))
-                                .child(badge(k, "Optional", Tone::Muted)),
-                        )
-                        .child(
-                            text("Open Azure DevOps links clicked in Teams, Slack or email in DevBridge.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
-                .child(badge(
-                    k,
-                    if enabled { "On" } else { "Off" },
-                    if enabled { Tone::Success } else { Tone::Muted },
-                )),
-        );
+    let mut card = padded_card(k).key("setup-welcome-links").gap(10.0).child(
+        row().w_full().gap(10.0).center_y().child(
+            card_title(k, "Link routing")
+                .help("Open Azure DevOps links clicked in Teams, Slack or email in DevBridge.")
+                .grow(1.0),
+        ),
+    );
 
     if !supported {
         return card.child(
@@ -445,9 +351,9 @@ fn links_card(s: &State, k: &Kit) -> El {
                 .child(Spinner::new().size(14.0).color(k.c.icon_accent).build(k))
                 .child(
                     text(if enabled {
-                        format!("{router} is being configured…")
+                        "Updating link routing…".to_string()
                     } else {
-                        format!("Installing and configuring {router}… This can take a few minutes.")
+                        "Setting up link routing… This can take a few minutes.".to_string()
                     })
                     .font(k.ty.small)
                     .color(k.c.text_muted),
@@ -464,11 +370,9 @@ fn links_card(s: &State, k: &Kit) -> El {
     if enabled {
         card = card.child(
             text(if is_default {
-                format!("{router} is the default browser. Azure DevOps links now open here.")
+                "Links now open in DevBridge.".to_string()
             } else {
-                format!(
-                    "{router} is configured. Make it the default browser to start routing links."
-                )
+                format!("Set {router} as the default browser to start routing links.")
             })
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -495,20 +399,21 @@ fn links_card(s: &State, k: &Kit) -> El {
     } else {
         card = card
             .child(
-                text(if cfg!(windows) {
-                    "DevBridge downloads the self-contained Browser Picker, adds the DevBridge browser and Azure DevOps link rule, and sets your previous browser as the fallback."
-                } else {
-                    "DevBridge installs Finicky, writes its managed config, and sends Azure DevOps links here while every other link keeps its browser."
-                })
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap_anywhere(),
+                text("Azure DevOps links open in DevBridge. Other links keep their browser.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap_anywhere(),
             )
             .child(
                 Button::new("Set up link routing")
-                    .variant(ButtonVariant::Submit)
+                    .variant(ButtonVariant::Outline)
                     .icon(&icons::CHECK)
+                    .help(if cfg!(windows) {
+                        "Installs portable Browser Picker, adds DevBridge and the Azure DevOps rule, and sets your previous browser as the fallback."
+                    } else {
+                        "Installs Finicky, writes its managed config, and sends Azure DevOps links here while other links keep their browser."
+                    })
                     .on_press(|s: &mut State| s.enable_deep_links())
                     .build(k)
                     .key("setup-welcome-links-enable"),
@@ -527,8 +432,8 @@ pub fn tips_modal(k: &Kit) -> El {
         .items_center()
         .padding(14.0)
         .radius(k.radius.lg)
-        .fill(k.c.bg_accent.alpha(0.1))
-        .border(1.0, k.c.border_active.alpha(0.35))
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
         .child(shortcut_cap(k, &super::shortcut_label("mod+k"), true))
         .child(
             col()
@@ -622,31 +527,12 @@ pub fn tips_modal(k: &Kit) -> El {
             row()
                 .w_full()
                 .gap(12.0)
-                .items_start()
-                .child(icon_tile(
-                    38.0,
-                    &icons::KEYBOARD,
-                    19.0,
-                    k.c.icon_accent,
-                    k.c.bg_accent.alpha(0.12),
-                ))
+                .items_center()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("A few shortcuts to get started")
-                                .font(subpage(k))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("You're all set. These make the daily loop faster.")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
+                    text("Keyboard shortcuts")
+                        .font(subpage(k))
+                        .color(k.c.text_base)
+                        .grow(1.0),
                 )
                 .child(
                     IconButton::new(&icons::CLOSE)
@@ -691,21 +577,14 @@ pub fn tips_modal(k: &Kit) -> El {
     })
 }
 
-/// A compact key cap for the tips list. The hero variant is larger and uses the accent tint.
+/// A compact key cap for the tips list. The hero variant is larger.
 fn shortcut_cap(k: &Kit, label: &str, hero: bool) -> El {
     row()
         .py(if hero { 8.0 } else { 4.0 })
         .px(if hero { 14.0 } else { 8.0 })
         .radius(if hero { k.radius.lg } else { k.radius.md })
         .fill(k.c.layer_02)
-        .border(
-            1.0,
-            if hero {
-                k.c.border_active.alpha(0.45)
-            } else {
-                k.c.border_muted
-            },
-        )
+        .border(1.0, k.c.border_muted)
         .child(
             text(label.to_string())
                 .font(if hero {
@@ -713,7 +592,7 @@ fn shortcut_cap(k: &Kit, label: &str, hero: bool) -> El {
                 } else {
                     k.ty.mono
                 })
-                .color(if hero { k.c.text_accent } else { k.c.text_base }),
+                .color(k.c.text_base),
         )
 }
 

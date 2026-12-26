@@ -155,7 +155,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
     };
     let mut index = 0;
     for section in &sections {
-        list = list.child(section_row(k, section.label(), section.items.len()));
+        list = list.child(section_row(k, section.label()));
         for item in &section.items {
             list = list.child(item_row(k, item, index, index == selected_index));
             index += 1;
@@ -264,10 +264,13 @@ pub fn modal(s: &State, k: &Kit) -> El {
                 .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
                 .child(
-                    text("↑↓ Navigate · ↵ Open · Esc Close")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0),
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .grow(1.0)
+                        .child(text("↑↓ Navigate").font(k.ty.small).color(k.c.text_faint))
+                        .child(text("↵ Open").font(k.ty.small).color(k.c.text_faint))
+                        .child(text("Esc Close").font(k.ty.small).color(k.c.text_faint)),
                 )
                 .child(text(footer_label).font(k.ty.small).color(k.c.text_faint)),
         );
@@ -473,15 +476,27 @@ fn item_title(item: &PaletteItem) -> &str {
     }
 }
 
-fn item_meta(item: &PaletteItem) -> String {
+fn command_meta(command: PaletteCommand) -> Option<&'static str> {
+    match command {
+        PaletteCommand::RefreshAll
+        | PaletteCommand::AddOrganization
+        | PaletteCommand::OpenAdoLink => Some(command.description()),
+        _ => None,
+    }
+}
+
+fn item_meta(item: &PaletteItem) -> Option<String> {
     match item {
-        PaletteItem::Command(command) => command.description().to_string(),
-        PaletteItem::Repository(repo) => format!("{} · {}", repo.project, repo.org_name),
+        PaletteItem::Command(command) => command_meta(*command).map(String::from),
+        PaletteItem::Repository(repo) => Some(format!("{} in {}", repo.project, repo.org_name)),
+        PaletteItem::PullRequest(pr) if pr.author.trim().is_empty() => {
+            Some(format!("{} in {}", pr.repo, pr.project))
+        }
         PaletteItem::PullRequest(pr) => {
-            format!("{} · {} · {}", pr.repo, pr.project, pr.author)
+            Some(format!("{} in {} by {}", pr.repo, pr.project, pr.author))
         }
         PaletteItem::Pipeline(pipeline) => {
-            format!("{} · {}", pipeline.project, pipeline.org_name)
+            Some(format!("{} in {}", pipeline.project, pipeline.org_name))
         }
     }
 }
@@ -553,18 +568,13 @@ fn row_key(item: &PaletteItem, index: usize) -> String {
     }
 }
 
-fn section_row(k: &Kit, label: &str, count: usize) -> El {
+fn section_row(k: &Kit, label: &str) -> El {
     row()
         .w_full()
         .h(SECTION_HEIGHT)
         .px(12.0)
         .center_y()
         .child(section_label(k, label).grow(1.0))
-        .child(
-            text(count.to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        )
 }
 
 fn item_row(k: &Kit, item: &PaletteItem, index: usize, selected: bool) -> El {
@@ -572,7 +582,27 @@ fn item_row(k: &Kit, item: &PaletteItem, index: usize, selected: bool) -> El {
     let press = item.clone();
     let title = item_title(item).to_string();
     let meta = item_meta(item);
+    let help = meta.clone().unwrap_or_else(|| title.clone());
     let trailing = item_trailing(k, item);
+    let mut details = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(title.clone())
+            .font(k.ty.ui)
+            .color(if selected {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .truncate()
+            .help(title),
+    );
+    if let Some(meta) = &meta {
+        details = details.child(
+            text(meta.clone())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate(),
+        );
+    }
     let mut content = row()
         .w_full()
         .h(ROW_HEIGHT)
@@ -600,35 +630,13 @@ fn item_row(k: &Kit, item: &PaletteItem, index: usize, selected: bool) -> El {
                 k.c.layer_02
             },
         ))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(title.clone())
-                        .font(if selected { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if selected {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .truncate()
-                        .help(title),
-                )
-                .child(
-                    text(meta.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .truncate(),
-                ),
-        );
+        .child(details);
     if let Some(trailing) = trailing {
         content = content.child(trailing);
     }
     k.interactive(content)
         .key(key)
-        .help(meta)
+        .help(help)
         .on_press(move |s: &mut State, tx: &mut Tx| s.execute_palette_item(&press, tx))
 }
 
