@@ -1142,9 +1142,31 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     // The opened PR owns the page. Tabs, unread summary and list controls belong to the inbox
     // surface and must not sit above the detail shell.
     if selected.is_none() {
+        let search_width = if compact { 210.0 } else { 260.0 };
+        let search_help = format!(
+            "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a number like #123. Press {} to focus this field. Press {} to open the command palette.",
+            super::shortcut_label("mod+f"),
+            super::shortcut_label("mod+k")
+        );
+        let toolbar = row()
+            .key("pr-inbox-toolbar")
+            .w_full()
+            .gap(if compact { 10.0 } else { 12.0 })
+            .center_y()
+            .flex_wrap()
+            .child(super::page_search_field(
+                s,
+                k,
+                search_width,
+                "Filter pull requests…",
+                search_help,
+            ))
+            .child(pr_views_trigger(s, k))
+            .child(pr_following_chip(s, k));
         let mut header = col()
             .w_full()
             .gap(8.0)
+            .child(toolbar)
             .child(pr_view_tabs(s, k, compact, &counts));
         if s.show_unread_markers {
             header = header.child(summary);
@@ -1400,13 +1422,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
 
         let has_saved_views = !s.pr_presets.is_empty();
         if compact {
-            // At the minimum width the filter controls need two rows anyway, so the Following chip
-            // joins the Sort/Group row instead of taking a row of its own. Saved views get the
-            // one dedicated row below it, which is the only extra row they ever add.
-            if !has_saved_views {
-                filters = filters.child(pr_views_trigger(s, k).mt(22.0));
-            }
-            filters = filters.child(pr_following_chip(s, k).mt(22.0));
+            // At the minimum width the filter controls need two rows anyway, so chips join the
+            // trailing filters instead of taking a row of their own.
             for chip in trailing {
                 filters = filters.child(chip.mt(22.0));
             }
@@ -1425,14 +1442,12 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 .gap(12.0)
                 .center_y()
                 .flex_wrap();
-            if !has_saved_views {
-                chip_row = chip_row.child(pr_views_trigger(s, k));
-            }
-            chip_row = chip_row.child(pr_following_chip(s, k));
             for chip in trailing {
                 chip_row = chip_row.child(chip);
             }
-            page = page.child(chip_row);
+            if active {
+                page = page.child(chip_row);
+            }
         }
     }
 
@@ -1573,28 +1588,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         } else {
             detail_wide(s, k, pr, layers)
         };
-        page.child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(
-                            Button::new("All pull requests")
-                                .variant(ButtonVariant::GhostMuted)
-                                .icon(&icons::CHEVRON_LEFT)
-                                .control_size(ControlSize::Small)
-                                .on_press(|s: &mut State| s.close_pr())
-                                .build(k)
-                                .key("pr-back-to-list")
-                                .help("Return to the pull request list"),
-                        )
-                        .child(el().grow(1.0)),
-                )
-                .child(detail),
-        )
+        page.child(detail)
     } else {
         page.child(list).child(
             row()
@@ -2587,20 +2581,12 @@ pub(crate) fn conflicts_shell(s: &State, k: &Kit, compact: bool) -> El {
     else {
         return el();
     };
-    let mut shell = col()
+    col()
         .key("pr-shell-conflicts")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0);
-    if s.screen == Screen::PullRequests {
-        shell = shell.child(pr_back_row(
-            k,
-            "pr-back-to-list",
-            "Return to the pull request list",
-        ));
-    }
-    shell
+        .gap(8.0)
         .child(pr_shell_header(s, k, pr, compact))
         .child(pr_tabs(s, k, pr))
         .child(super::conflicts::page(s, k, compact))
@@ -2611,40 +2597,15 @@ pub(crate) fn diff_shell(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>
         return el();
     };
     let pr = &view.pr;
-    let mut shell = col()
+    col()
         .key("pr-shell-diff")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0);
-    if s.screen == Screen::PullRequests {
-        shell = shell.child(pr_back_row(
-            k,
-            "pr-back-to-list",
-            "Return to the pull request list",
-        ));
-    }
-    shell
+        .gap(8.0)
         .child(pr_shell_header(s, k, pr, compact))
         .child(pr_tabs(s, k, pr))
         .child(super::diff::page(s, k, compact, layers))
-}
-
-fn pr_back_row(k: &Kit, key: &str, help: &str) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .child(
-            Button::new("All pull requests")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CHEVRON_LEFT)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.close_pr())
-                .build(k)
-                .key(key)
-                .help(help),
-        )
-        .child(el().grow(1.0))
 }
 
 /// The one shared pull-request header. Every tab renders the same four rows so switching tabs
@@ -2691,7 +2652,6 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .child(review_details_action(k, pr))
         .child(copy_link_action(s, k, pr, true))
         .child(open_ado_action(k, pr, true))
-        .child(refresh_action(s, k, pr, true))
         .child(
             IconButton::new(&icons::CHEVRON_DOWN)
                 .variant(IconButtonVariant::GhostMuted)
@@ -3209,34 +3169,6 @@ fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .key("pr-open-ado")
 }
 
-fn refresh_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
-    if compact {
-        return IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reload this pull request (⌘R)")
-            .disabled(s.backend.is_none())
-            .on_press({
-                let pr = pr.clone();
-                move |s: &mut State| s.reload_pr(&pr)
-            })
-            .build(k)
-            .key("pr-refresh");
-    }
-    Button::new("Refresh")
-        .variant(ButtonVariant::GhostMuted)
-        .icon(&icons::REFRESH)
-        .control_size(ControlSize::Small)
-        .help("Reload this pull request (⌘R)")
-        .disabled(s.backend.is_none())
-        .on_press({
-            let pr = pr.clone();
-            move |s: &mut State| s.reload_pr(&pr)
-        })
-        .build(k)
-        .key("pr-refresh")
-}
-
 fn copy_branch_action(k: &Kit, pr: &PullRequest) -> El {
     text_action_tx(k, "Copy", k.c.text_faint, {
         let branch = pr.source.clone();
@@ -3394,16 +3326,7 @@ fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 } else {
                     el()
                 })
-                .child(el().grow(1.0))
-                .child(
-                    IconButton::new(&icons::REFRESH)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help("Reload pull request commits")
-                        .on_press(|s: &mut State| s.reload_pr_commits())
-                        .build(k)
-                        .key("pr-commits-reload"),
-                ),
+                .child(el().grow(1.0)),
         );
     let Some(state) = state else {
         return card.child(
@@ -3511,16 +3434,7 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 } else {
                     el()
                 })
-                .child(el().grow(1.0))
-                .child(
-                    IconButton::new(&icons::REFRESH)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help("Reload pull request update history")
-                        .on_press(|s: &mut State| s.reload_pr_updates())
-                        .build(k)
-                        .key("pr-updates-reload"),
-                ),
+                .child(el().grow(1.0)),
         );
     let Some(state) = state else {
         return card.child(
@@ -4516,15 +4430,6 @@ fn pr_comments_section(
                 .key("pr-comments-new"),
         );
     }
-    header = header.child(
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reload pull request comments")
-            .on_press(|s: &mut State| s.reload_pr_comments())
-            .build(k)
-            .key("pr-comments-reload"),
-    );
     section = section.child(header);
 
     let Some(comments) = comments else {

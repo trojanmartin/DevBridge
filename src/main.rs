@@ -2724,7 +2724,9 @@ mod tests {
                     || runtime.find("repo-commits").is_some()
                     || runtime.find("repo-branches").is_some()
                     || runtime.find("pr-shell-header").is_some()
+                    || runtime.find("repo-workspace-tabs").is_some()
                     || runtime.find("screen-run").is_some()
+                    || runtime.find("pipeline-detail").is_some()
                     || runtime.find("settings-search").is_some()
                     || runtime.find("org-input").is_some()
                     || runtime.find("setup").is_some(),
@@ -4310,28 +4312,8 @@ mod tests {
             cx >= x && cx <= x + w && cy >= y && cy <= y + h
         })
     }
-    /// Whether any text equal to `text` sits outside the keyed row. Page-level context must live
-    /// only in the topbar; this catches a subtitle left behind in a removed content heading.
-    fn text_outside_keyed_row(runtime: &Runtime<State>, text: &str, row_key: &str) -> bool {
-        let elements = runtime.elements();
-        let Some(row) = elements
-            .iter()
-            .find(|element| element.key.as_deref() == Some(row_key))
-        else {
-            return true;
-        };
-        let [x, y, w, h] = row.rect;
-        elements.iter().any(|element| {
-            if element.text.as_deref() != Some(text) {
-                return false;
-            }
-            let cx = element.rect[0] + element.rect[2] / 2.0;
-            let cy = element.rect[1] + element.rect[3] / 2.0;
-            !(cx >= x && cx <= x + w && cy >= y && cy <= y + h)
-        })
-    }
     /// Assert the topbar identity and that its full context is not repeated in page content.
-    fn assert_topbar(runtime: &Runtime<State>, title: &str, context_parts: &[&str]) -> String {
+    fn assert_topbar(runtime: &Runtime<State>, title: &str, crumbs: &[(&str, &str)]) {
         assert!(
             runtime.find("topbar").is_some(),
             "the shell renders its single topbar"
@@ -4341,18 +4323,17 @@ mod tests {
             Some(title),
             "unexpected topbar title"
         );
-        let context = element_text(runtime, "topbar-context").expect("topbar context");
-        for part in context_parts {
-            assert!(
-                context.contains(part),
-                "topbar context should contain {part:?}: {context}"
+        assert!(
+            runtime.find("topbar-context").is_none(),
+            "the old concatenated context line is gone"
+        );
+        for (key, label) in crumbs {
+            assert_eq!(
+                element_text(runtime, key).as_deref(),
+                Some(*label),
+                "unexpected breadcrumb segment {key}"
             );
         }
-        assert!(
-            !text_outside_keyed_row(runtime, &context, "topbar"),
-            "the page context should not be repeated in content: {context}"
-        );
-        context
     }
     fn assert_repository_identity_in_topbar(runtime: &Runtime<State>) {
         let repo = runtime
@@ -4364,34 +4345,70 @@ mod tests {
             Some(repo.name.as_str()),
             "the topbar title is the repository name"
         );
-        let context = element_text(runtime, "topbar-context").expect("topbar context");
         assert!(
-            context.contains(&repo.org_name) && context.contains(&repo.project),
-            "the breadcrumb keeps organization and project context: {context}"
+            runtime.find("repo-mode-switch").is_none(),
+            "the old centered topbar mode switch is gone"
+        );
+        assert!(
+            runtime.find("repo-workspace-tabs").is_some(),
+            "the flat repository workspace tab row is present"
         );
         assert!(
             runtime.find("repo-detail-tabs").is_none(),
-            "the old repository tab row is gone in every mode"
+            "the old repository tab row is gone"
         );
-        if runtime.state.selected_pr.is_some() {
-            assert!(
-                runtime.find("repo-mode-switch").is_none(),
-                "the PR shell replaces the repository mode switch"
+        if let Some(pr) = runtime.state.selected_pr_ref() {
+            assert_eq!(
+                element_text(runtime, "crumb-repositories").as_deref(),
+                Some("Repositories")
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-project").as_deref(),
+                Some(repo.project.as_str())
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-repo-pull-requests").as_deref(),
+                Some("Pull requests")
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-pr").as_deref(),
+                Some(format!("#{}", pr.id).as_str())
             );
             assert!(
                 runtime.find("repo-pr-back-to-list").is_none()
                     && runtime.find("repo-pr-queue-toggle").is_none(),
-                "the topbar no longer carries PR queue navigation or layout controls"
+                "the repository workspace carries no duplicate PR back or queue controls"
             );
             assert!(
                 runtime.find("repo-pr-list").is_some()
                     || runtime.find("repo-pr-queue-rail").is_some(),
                 "the queue is either open or has a left-edge rail to reopen it"
             );
+        } else if runtime.state.repo_mode == state::RepoMode::PullRequests {
+            assert_eq!(
+                element_text(runtime, "crumb-repositories").as_deref(),
+                Some("Repositories")
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-project").as_deref(),
+                Some(repo.project.as_str())
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-repo-pull-requests-current").as_deref(),
+                Some("Pull requests")
+            );
         } else {
-            assert!(
-                runtime.find("repo-mode-switch").is_some(),
-                "the topbar carries the Files/Pull requests switch"
+            assert_eq!(
+                element_text(runtime, "crumb-repositories").as_deref(),
+                Some("Repositories")
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-project").as_deref(),
+                Some(repo.project.as_str())
+            );
+            assert_eq!(
+                element_text(runtime, "crumb-repo").as_deref(),
+                Some(repo.name.as_str())
             );
         }
     }
@@ -4449,7 +4466,7 @@ mod tests {
             "Back works while the file search field owns focus"
         );
 
-        for mode in state::RepoMode::ALL {
+        for mode in state::RepoTab::ALL {
             assert!(
                 ui::SHORTCUTS
                     .iter()
@@ -4463,7 +4480,7 @@ mod tests {
                 .any(|(chord, _)| *chord == "mod+shift+o"),
             "the removed Overview chord is not advertised"
         );
-        for view in state::RepoFilesView::ALL {
+        for view in state::RepoTab::ALL {
             assert!(
                 ui::SHORTCUTS
                     .iter()
@@ -6864,8 +6881,8 @@ mod tests {
         assert_eq!(runtime.state.selected_release.as_deref(), Some("2.9.0"));
         assert_eq!(
             runtime.presented_focus_key(),
-            Some("release-back"),
-            "opening a release should focus its first action"
+            Some("tab-Services"),
+            "opening a release should focus its first section tab"
         );
 
         runtime.update(|state, _| state.set_screen(Screen::Dashboard));
@@ -6924,7 +6941,8 @@ mod tests {
             Some("input"),
             "opening a repository focuses the Browse search field"
         );
-        assert!(runtime.find("repo-mode-switch").is_some());
+        assert!(runtime.find("repo-mode-switch").is_none());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
 
         click(&mut runtime, "repo-mode-prs");
         assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
@@ -7134,14 +7152,15 @@ mod tests {
             }
             assert!(runtime.state.selected_pr.is_none());
             assert!(
-                runtime.find("search").is_some(),
-                "closing the pull request restores the repository PR filter at {size:?}"
+                runtime.find("search").is_none(),
+                "the repository workspace keeps its own queue filter at {size:?}"
             );
+            assert!(runtime.find("repo-pr-search").is_some());
 
             let inbox = render_sized(fixtures::pull_requests_inbox, size);
             assert!(
                 inbox.find("search").is_some(),
-                "the global PR inbox keeps its page filter at {size:?}"
+                "the global PR inbox keeps its content page filter at {size:?}"
             );
         }
     }
@@ -7158,15 +7177,17 @@ mod tests {
 
         let settings = render(fixtures::settings);
         assert!(settings.state.settings_open);
-        assert!(settings.find("search").is_none());
         assert!(settings.find("settings-search").is_some());
 
-        // The wide pipeline definition still shows the run list next to the detail.
+        // Pipeline definitions and wide overviews keep page search only on the overview.
         let definition = render(fixtures::pipelines_detail);
         assert!(definition.find("pipeline-detail").is_some());
-        assert!(definition.find("search").is_some());
+        assert!(definition.find("search").is_none());
 
-        // The repository landing state has no list for the page filter to narrow.
+        let overview = render(fixtures::pipelines_overview);
+        assert!(overview.find("search").is_some());
+
+        // The repository landing state has no page-wide filter either.
         let mut landing = render(fixtures::dashboard);
         landing.update(|state, _| {
             state.selected_repo = None;
@@ -10770,7 +10791,7 @@ mod tests {
         click(&mut runtime, "pipeline-open-run");
         assert!(runtime.find("screen-run").is_some());
 
-        click(&mut runtime, "run-back");
+        click(&mut runtime, "nav-back");
         assert!(runtime.state.run_view.is_none());
         assert!(runtime.find("pipeline-runs").is_some());
 
@@ -11177,15 +11198,20 @@ mod tests {
         click(&mut runtime, "pipeline-open-run");
         assert!(runtime.state.run_view.is_some());
         assert!(runtime.find("screen-run").is_some());
-        click(&mut runtime, "run-back");
+        click(&mut runtime, "nav-back");
         assert!(runtime.state.run_view.is_none());
         assert!(runtime.find("screen-pipeline-inspector").is_some());
-        click(&mut runtime, "pipeline-inspector-back");
+        click(&mut runtime, "nav-back");
         assert!(runtime.find("pipeline-runs").is_some());
         assert!(
             runtime.find("pipeline-run-selected").is_some(),
             "returning from a run keeps its selected highlight"
         );
+        click(&mut runtime, "pipeline-compact-tree-toggle");
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-tree").is_some());
 
         let catalog_leaf = format!(
             "pipeline-tree-pipeline-{}",
@@ -11194,7 +11220,7 @@ mod tests {
         click(&mut runtime, &catalog_leaf);
         assert!(runtime.find("pipeline-detail").is_some());
         assert!(runtime.find("pipeline-runs").is_none());
-        click(&mut runtime, "pipeline-detail-back");
+        click(&mut runtime, "nav-back");
         assert!(runtime.find("pipeline-runs").is_some());
 
         let mut wide = render(fixtures::pipelines_overview);
@@ -11220,7 +11246,7 @@ mod tests {
                 .is_some_and(|view| view.key.ends_with("|3120")),
             "Open run in the inspector opens run detail"
         );
-        click(&mut wide, "run-back");
+        click(&mut wide, "nav-back");
         assert!(wide.find("pipeline-inspector").is_some());
         assert!(wide.find("pipeline-run-selected").is_some());
 
@@ -11446,8 +11472,8 @@ mod tests {
         assert!(runtime.find("pipeline-detail").is_some());
         assert_eq!(
             runtime.presented_focus_key(),
-            Some("pipeline-detail-back"),
-            "focus lands on a control the compact detail actually shows"
+            Some("pipeline-run"),
+            "focus lands on the definition's primary action"
         );
     }
     #[test]
@@ -12163,7 +12189,9 @@ mod tests {
                     detail.run.pr_id = Some(pr_id);
                 }
             });
-            runtime.frame(1.0 / 60.0);
+            for _ in 0..20 {
+                runtime.frame(1.0 / 60.0);
+            }
         }
 
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -12664,7 +12692,7 @@ mod tests {
 
         click(&mut runtime, "pipeline-tree-pinned-101");
         assert!(runtime.find("pipeline-detail").is_some());
-        click(&mut runtime, "pipeline-detail-back");
+        click(&mut runtime, "nav-back");
         assert!(runtime.find("pipeline-runs").is_some());
 
         let no_run = runtime
@@ -13069,7 +13097,7 @@ mod tests {
         assert!(runtime.state.run_view.is_none());
         click(&mut runtime, "pipeline-open-run");
         assert!(runtime.find("screen-run").is_some());
-        click(&mut runtime, "run-back");
+        click(&mut runtime, "nav-back");
         for _ in 0..4 {
             runtime.frame(1.0 / 60.0);
         }
@@ -15174,7 +15202,7 @@ mod tests {
                     "{theme} {size:?} header copy skips control labels: {whole_header:?}"
                 );
 
-                let topbar = drag_select_text(&mut runtime, "topbar-context", "topbar-context");
+                let topbar = drag_select_text(&mut runtime, "crumb-pr", "crumb-pr");
                 assert!(
                     topbar.contains("#31915"),
                     "{theme} {size:?} the PR breadcrumb is selectable: {topbar:?}"
@@ -15354,8 +15382,8 @@ mod tests {
             "Increase Contrast lifts the topbar border"
         );
         assert_ne!(
-            element_info(&base, "topbar-context").text_color,
-            element_info(&high, "topbar-context").text_color,
+            element_info(&base, "crumb-dashboard").text_color,
+            element_info(&high, "crumb-dashboard").text_color,
             "Increase Contrast lifts faint secondary text"
         );
 
@@ -16146,8 +16174,11 @@ mod tests {
                     "pr-reject",
                     "pr-checks-summary",
                     "pr-open-ado",
-                    "pr-refresh",
                 ] {
+                    assert!(
+                        runtime.find("pr-refresh").is_none(),
+                        "{size:?} the topbar refresh replaces the header refresh"
+                    );
                     assert!(
                         runtime.find(key).is_some(),
                         "shared header keeps {key} on Diff at {size:?}"
@@ -16173,7 +16204,6 @@ mod tests {
                         "pr-checks-summary",
                         "pr-viewed-summary",
                         "pr-open-ado",
-                        "pr-refresh",
                     ] {
                         assert!(
                             runtime.find(key).is_some(),
@@ -17189,10 +17219,10 @@ mod tests {
             .iter()
             .filter(|pr| runtime.state.pr_awaiting_my_review(pr))
             .count();
-        let context = element_text(&runtime, "topbar-context").expect("topbar context");
+        let tab_label = element_label(&runtime, "tab-Awaiting my review").expect("review view tab");
         assert!(
-            context.contains(&format!("{before} awaiting review")),
-            "unresolved group count: {context}"
+            tab_label.contains(&format!("{before}")),
+            "unresolved group count: {tab_label}"
         );
 
         runtime.update(|s, _| {
@@ -17221,10 +17251,10 @@ mod tests {
             .filter(|pr| runtime.state.pr_awaiting_my_review(pr))
             .count();
         assert_eq!(after, before + 1);
-        let context = element_text(&runtime, "topbar-context").expect("topbar context");
+        let tab_label = element_label(&runtime, "tab-Awaiting my review").expect("review view tab");
         assert!(
-            context.contains(&format!("{after} awaiting review")),
-            "resolved group updates count: {context}"
+            tab_label.contains(&format!("{after}")),
+            "resolved group updates count: {tab_label}"
         );
     }
 
@@ -17318,15 +17348,14 @@ mod tests {
             let identity = keyed_rect(&runtime, "pr-shell-identity");
             let copy = keyed_rect(&runtime, "pr-copy-link");
             let open = keyed_rect(&runtime, "pr-open-ado");
-            let refresh = keyed_rect(&runtime, "pr-refresh");
             let menu = keyed_rect(&runtime, "pr-action-menu");
             let approve = keyed_rect(&runtime, "pr-approve");
             let reject = keyed_rect(&runtime, "pr-reject");
             let center_y = |rect: [f32; 4]| rect[1] + rect[3] * 0.5;
-            for key in [open, refresh, menu] {
+            for key in [open, menu] {
                 assert!(
                     (center_y(key) - center_y(copy)).abs() < 1.5,
-                    "{size:?} copy/open/refresh/menu share one identity row: {key:?} vs {copy:?}"
+                    "{size:?} copy/open/menu share one identity row: {key:?} vs {copy:?}"
                 );
                 assert!(
                     key[0] + key[2] <= header[0] + header[2]
@@ -18483,6 +18512,7 @@ mod tests {
                 "pr-detail-toggle",
                 "pr-viewed-progress",
                 "pr-browse-files",
+                "pr-refresh",
             ] {
                 assert!(
                     runtime.find(removed).is_none(),
@@ -18494,7 +18524,6 @@ mod tests {
                 "pr-shell-updated",
                 "pr-copy-link",
                 "pr-open-ado",
-                "pr-refresh",
                 "pr-review-actions",
                 "pr-approve",
                 "pr-action-menu",
@@ -20969,8 +20998,8 @@ mod tests {
         assert!(runtime.find("diff-view").is_some());
         assert!(runtime.find("diff-workspace").is_some());
         assert!(
-            runtime.find("pr-back-to-list").is_some(),
-            "the diff tab keeps the All pull requests back row"
+            runtime.find("pr-back-to-list").is_none(),
+            "the diff tab keeps no duplicate in-page back row"
         );
         assert!(
             runtime.find("diff-viewer-overlay").is_none(),
@@ -20984,9 +21013,14 @@ mod tests {
             element_text(&runtime, "topbar-title").as_deref(),
             Some("Pull requests")
         );
-        let context = element_text(&runtime, "topbar-context").expect("topbar context");
-        assert!(context.contains("#31915"), "{context}");
-        assert!(context.contains("contoso / Platform"), "{context}");
+        assert_eq!(
+            element_text(&runtime, "crumb-pr").as_deref(),
+            Some("#31915")
+        );
+        assert_eq!(
+            element_text(&runtime, "crumb-project").as_deref(),
+            Some("Platform")
+        );
         assert_eq!(
             runtime.presented_focus_key(),
             Some("diff-view"),
@@ -24982,7 +25016,7 @@ mod tests {
                 runtime.find("diff-file-search").is_none(),
                 "{size:?} the changed-file field is hidden in Source mode"
             );
-            assert!(runtime.find("diff-source-refresh").is_some(), "{size:?}");
+            assert!(runtime.find("diff-source-refresh").is_none(), "{size:?}");
             assert!(
                 runtime
                     .find("diff-source-changed-/src/Catalog.Api/Program.cs")
@@ -25074,7 +25108,7 @@ mod tests {
         click(&mut runtime, "diff-list-source");
         let view = runtime.state.diff_view.as_ref().expect("diff open");
         assert_eq!(view.list_mode, crate::state::DiffListMode::Source);
-        assert!(runtime.find("diff-source-refresh").is_some());
+        assert!(runtime.find("diff-source-refresh").is_none());
         assert!(
             runtime
                 .find("diff-source-changed-/src/Catalog.Api/Program.cs")
@@ -28451,13 +28485,32 @@ mod tests {
             element_text(&runtime, "topbar-title").as_deref(),
             Some("Catalog")
         );
+        assert_eq!(
+            element_text(&runtime, "crumb-repositories").as_deref(),
+            Some("Repositories")
+        );
+        assert_eq!(
+            element_text(&runtime, "crumb-project").as_deref(),
+            Some("Platform")
+        );
+        assert_eq!(
+            element_text(&runtime, "crumb-repo-pull-requests").as_deref(),
+            Some("Pull requests")
+        );
+        assert_eq!(
+            element_text(&runtime, "crumb-pr").as_deref(),
+            Some("#31915")
+        );
         assert!(
-            runtime
+            !runtime
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref() == Some("Code")),
-            "a repository diff keeps the Code breadcrumb"
+            "the old wrong Code breadcrumb is gone"
         );
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        assert_eq!(runtime.state.repo_tab(), state::RepoTab::PullRequests);
         click(&mut runtime, "pr-tab-overview");
         assert!(!runtime.state.diff_view_open());
         assert_eq!(runtime.state.screen, Screen::Repositories);
@@ -28699,10 +28752,11 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.selected_pr.is_some());
         assert!(runtime.find("pr-detail").is_some());
-        assert!(
-            runtime.find("repo-detail-tabs").is_none(),
-            "the removed tab row stays gone while a PR is open"
+        assert_eq!(
+            element_text(&runtime, "crumb-repo-pull-requests").as_deref(),
+            Some("Pull requests")
         );
+        assert!(runtime.find("repo-workspace-tabs").is_some());
         assert!(
             runtime.find("repo-pr-back-to-list").is_none()
                 && runtime.find("repo-pr-queue-toggle").is_none(),
@@ -28722,20 +28776,18 @@ mod tests {
         assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
         assert!(runtime.find("repo-pr-list").is_some());
 
-        click(&mut runtime, "repo-mode-files");
+        click(&mut runtime, "repo-files-view-browse");
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         assert!(runtime.find("repo-explorer").is_some());
-        assert!(
-            runtime.find("repo-mode-switch").is_some(),
-            "the Files mode keeps the topbar switch"
-        );
+        assert!(runtime.find("repo-mode-switch").is_none());
+        assert_eq!(runtime.state.repo_tab(), state::RepoTab::Browse);
         settle(&mut runtime);
 
-        click(&mut runtime, "repo-actions-menu-toggle");
-        settle(&mut runtime);
-        click(&mut runtime, "repo-menu-back");
+        // The topbar/breadcrumb root returns to the repository list.
+        click(&mut runtime, "crumb-repositories");
         settle(&mut runtime);
         assert!(runtime.state.selected_repo.is_none());
+        assert!(runtime.find("repo-workspace-tabs").is_none());
     }
     #[test]
     fn repository_pr_mode_auto_opens_first_visible_pr_and_respects_empty_queue() {
@@ -28789,92 +28841,63 @@ mod tests {
         assert!(empty.find("repo-pr-clear-filters").is_some());
     }
     #[test]
-    fn repository_topbar_mode_switch_is_compact_and_removes_the_tab_row() {
+    fn repository_workspace_tabs_are_one_flat_row_and_replace_the_topbar_switch() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let compact = size.0 <= 1040.0;
             let mut runtime = render_sized(fixtures::repository_files, size);
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
             assert!(runtime.find("repo-explorer").is_some());
-            assert!(runtime.find("repo-explorer-ref-toggle").is_some());
-            assert!(runtime.find("repo-explorer-search").is_some());
-            assert!(
-                runtime.find("repo-detail-tabs").is_none(),
-                "the old repository tab row is gone at {size:?}"
-            );
-
+            assert!(runtime.find("repo-mode-switch").is_none());
+            assert!(runtime.find("repo-detail-tabs").is_none());
+            assert!(runtime.find("topbar-search").is_none());
+            assert!(runtime.find("search").is_none());
             let topbar = keyed_rect(&runtime, "topbar");
-            let switch = keyed_rect(&runtime, "repo-mode-switch");
-            let topbar_center = topbar[0] + topbar[2] / 2.0;
-            let switch_center = switch[0] + switch[2] / 2.0;
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
+            let card = keyed_rect(&runtime, "repo-explorer");
             assert!(
-                (switch_center - topbar_center).abs() <= 1.0,
-                "the repository mode switch is centred at {size:?}: {switch_center} vs {topbar_center}"
+                strip[1] >= topbar[1] + topbar[3] - 1.0 && strip[1] + strip[3] <= card[1] + 1.0,
+                "the one flat tab row sits in content above the workspace card at {size:?}: {strip:?} vs {card:?}"
             );
-            let files = keyed_rect(&runtime, "repo-mode-files");
-            let pull_requests = keyed_rect(&runtime, "repo-mode-prs");
-            assert!(
-                files[0] < pull_requests[0],
-                "the topbar has exactly Files and Pull requests at {size:?}"
-            );
-            assert!(
-                runtime.find("repo-mode-overview").is_none()
-                    && runtime.find("repo-mode-commits").is_none()
-                    && runtime.find("repo-mode-branches").is_none(),
-                "Overview is gone and Commits/Branches are Files sub-views, not topbar modes at {size:?}"
-            );
-            let title = keyed_rect(&runtime, "topbar-title");
-            assert!(
-                title[0] + title[2] <= switch[0] + 1.0,
-                "title and centred switch keep separate space at {size:?}"
-            );
-            if compact {
+            for key in [
+                "repo-files-view-browse",
+                "repo-files-view-history",
+                "repo-files-view-refs",
+                "repo-mode-prs",
+            ] {
+                let rect = keyed_rect(&runtime, key);
                 assert!(
-                    switch[2] < 110.0,
-                    "the two-mode switch is icon-only/compact at {size:?}: {switch:?}"
-                );
-                assert!(
-                    !text_in_keyed_row(&runtime, "Files", "repo-mode-files"),
-                    "compact segments do not spend room on labels at {size:?}"
-                );
-            } else {
-                assert!(
-                    switch[2] > 130.0,
-                    "the wide mode switch keeps readable labels at {size:?}: {switch:?}"
-                );
-                assert!(
-                    text_in_keyed_row(&runtime, "Files", "repo-mode-files"),
-                    "the wide segments label every mode at {size:?}"
+                    rect[0] >= strip[0] - 1.0
+                        && rect[0] + rect[2] <= strip[0] + strip[2] + 1.0
+                        && (rect[1] - strip[1]).abs() <= 4.0,
+                    "{key} sits on the one repository tab row at {size:?}"
                 );
             }
             for key in [
                 "topbar-title",
-                "repo-mode-switch",
-                "repo-mode-files",
-                "repo-mode-prs",
+                "topbar-refresh",
                 "repo-new-pr",
                 "repo-actions-menu-toggle",
             ] {
                 let rect = keyed_rect(&runtime, key);
                 assert!(
-                    rect[0] >= 0.0 && rect[0] + rect[2] <= size.0,
-                    "{key} overflows the window at {size:?}: {rect:?}"
-                );
-                assert!(
-                    rect[1] >= topbar[1] - 1.0 && rect[1] + rect[3] <= topbar[1] + topbar[3] + 1.0,
-                    "{key} leaves the topbar at {size:?}: {rect:?}"
+                    rect[0] >= 0.0
+                        && rect[0] + rect[2] <= size.0
+                        && rect[1] >= topbar[1] - 1.0
+                        && rect[1] + rect[3] <= topbar[1] + topbar[3] + 1.0,
+                    "{key} stays inside the topbar at {size:?}"
                 );
             }
 
-            click(&mut runtime, "repo-mode-files");
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
-            assert!(runtime.find("repo-explorer").is_some());
-            assert!(runtime.find("repo-explorer-ref-toggle").is_some());
-            assert!(runtime.find("repo-explorer-search").is_some());
-            assert!(
-                runtime.find("search").is_none(),
-                "Files hides the page filter in favor of its tree and in-file search at {size:?}"
-            );
-            assert!(runtime.find("repo-detail-tabs").is_none());
+            click(&mut runtime, "repo-files-view-history");
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
+            assert_eq!(runtime.state.repo_tab(), state::RepoTab::History);
+            assert!(runtime.find("repo-commits").is_some());
+            assert!(runtime.find("repo-workspace-tabs").is_some());
+
+            click(&mut runtime, "repo-files-view-refs");
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Refs);
+            assert!(runtime.find("repo-branches").is_some());
+            assert!(runtime.find("repo-workspace-tabs").is_some());
 
             click(&mut runtime, "repo-mode-prs");
             assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
@@ -28883,8 +28906,13 @@ mod tests {
                 "switching to Pull requests opens the first repository PR at {size:?}"
             );
             assert!(runtime.find("pr-detail").is_some());
-            assert!(runtime.find("repo-detail-tabs").is_none());
-            if compact {
+            assert!(runtime.find("repo-workspace-tabs").is_some());
+            assert_eq!(
+                element_text(&runtime, "topbar-title").as_deref(),
+                Some("Catalog"),
+                "the topbar title stays the repository while a PR is open at {size:?}"
+            );
+            if size.0 <= 1040.0 {
                 assert!(runtime.find("repo-pr-list").is_none());
                 assert!(runtime.find("repo-pr-queue-rail").is_some());
             } else {
@@ -28892,13 +28920,13 @@ mod tests {
             }
             press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(runtime.state.selected_pr.is_none());
-            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
             assert!(runtime.find("repo-pr-list").is_some());
-            assert!(runtime.find("repo-mode-switch").is_some());
+            assert!(runtime.find("repo-workspace-tabs").is_some());
 
-            click(&mut runtime, "repo-mode-files");
+            click(&mut runtime, "repo-files-view-browse");
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
-            assert!(runtime.find("repo-detail-tabs").is_none());
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+            assert!(runtime.find("repo-explorer").is_some());
         }
     }
     #[test]
@@ -28948,12 +28976,12 @@ mod tests {
                     "{name} renders its {key} card at {size:?}"
                 );
                 assert!(
-                    runtime.find("repo-files-views").is_some(),
-                    "{name} keeps the Files sub-switch at {size:?}"
+                    runtime.find("repo-workspace-tabs").is_some(),
+                    "{name} shows the flat repository tab row at {size:?}"
                 );
                 assert!(
-                    runtime.find("repo-mode-switch").is_some(),
-                    "{name} keeps the three-mode topbar switch at {size:?}"
+                    runtime.find("repo-mode-switch").is_none(),
+                    "{name} has no centered topbar mode switch at {size:?}"
                 );
                 let card = keyed_rect(&runtime, key);
                 assert!(
@@ -28970,37 +28998,39 @@ mod tests {
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
             for key in [
-                "repo-files-views",
+                "repo-workspace-tabs",
                 "repo-files-view-browse",
                 "repo-files-view-history",
                 "repo-files-view-refs",
+                "repo-mode-prs",
             ] {
                 assert!(
                     runtime.find(key).is_some(),
-                    "the Files sub-switch renders {key} at {size:?}"
+                    "the flat workspace tabs render {key} at {size:?}"
                 );
             }
             let browse_card = keyed_rect(&runtime, "repo-explorer");
-            let switch = keyed_rect(&runtime, "repo-files-views");
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
             let browse = keyed_rect(&runtime, "repo-files-view-browse");
             let history = keyed_rect(&runtime, "repo-files-view-history");
             let refs = keyed_rect(&runtime, "repo-files-view-refs");
+            let prs = keyed_rect(&runtime, "repo-mode-prs");
             assert!(
-                browse[0] < history[0] && history[0] < refs[0],
-                "the sub-switch reads Browse, History, Refs at {size:?}"
+                browse[0] < history[0] && history[0] < refs[0] && refs[0] < prs[0],
+                "the tab row reads Browse, History, Refs, Pull requests at {size:?}"
             );
             assert!(
-                switch[0] >= browse_card[0] - 1.0
-                    && switch[0] + switch[2] <= browse_card[0] + browse_card[2] + 1.0
-                    && switch[1] >= browse_card[1] - 1.0,
-                "the sub-switch sits inside the Files card at {size:?}: {switch:?} vs {browse_card:?}"
+                strip[0] >= browse_card[0] - 16.0
+                    && strip[0] + strip[2] <= browse_card[0] + browse_card[2] + 16.0
+                    && strip[1] + strip[3] <= browse_card[1] + 1.0,
+                "the tab row sits above the workspace card at {size:?}: {strip:?} vs {browse_card:?}"
             );
 
             click(&mut runtime, "repo-files-view-history");
             assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
             assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
             assert!(runtime.find("repo-commits").is_some());
-            assert!(runtime.find("repo-files-views").is_some());
+            assert!(runtime.find("repo-workspace-tabs").is_some());
             assert!(runtime.find("repo-explorer").is_none());
             let history_card = keyed_rect(&runtime, "repo-commits");
             assert!(
@@ -29126,7 +29156,7 @@ mod tests {
                 state::RepoFilesView::History,
                 "the commits scene opens Files → History at {size:?}"
             );
-            assert!(runtime.find("repo-detail-tabs").is_none());
+            assert!(runtime.find("repo-workspace-tabs").is_some());
             for key in [
                 "repo-commits",
                 "repo-commits-toolbar",
@@ -29134,7 +29164,6 @@ mod tests {
                 "repo-commits-search",
                 "repo-commits-list",
                 "repo-commit-detail",
-                "repo-commits-refresh",
             ] {
                 assert!(
                     runtime.find(key).is_some(),
@@ -29142,16 +29171,19 @@ mod tests {
                 );
             }
             assert!(
+                runtime.find("repo-commits-refresh").is_none(),
+                "the topbar refresh replaces the in-page History refresh at {size:?}"
+            );
+            assert!(runtime.find("topbar-refresh").is_some(), "{size:?}");
+            assert!(
                 runtime.find("search").is_none(),
                 "commits mode hides the page filter at {size:?}"
             );
-            let switch = keyed_rect(&runtime, "repo-files-views");
-            let refresh = keyed_rect(&runtime, "repo-commits-refresh");
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
             let toolbar = keyed_rect(&runtime, "repo-commits-toolbar");
             assert!(
-                (refresh[1] - switch[1]).abs() <= 4.0
-                    && refresh[1] + refresh[3] <= toolbar[1] + 1.0,
-                "History refresh lives on the sub-view row above the search at {size:?}: {refresh:?} vs {switch:?}/{toolbar:?}"
+                strip[1] + strip[3] <= toolbar[1] + 1.0,
+                "the flat workspace tabs sit above the History toolbar at {size:?}: {strip:?} vs {toolbar:?}"
             );
             assert!(
                 runtime.find("repo-commits-end").is_some(),
@@ -29340,14 +29372,14 @@ mod tests {
                 "More actions",
                 "repo-refs-more"
             ));
-            let switch = keyed_rect(&runtime, "repo-files-views");
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
             let more = keyed_rect(&runtime, "repo-refs-more");
             let toolbar = keyed_rect(&runtime, "repo-branches-toolbar");
             assert!(
                 more[1] >= toolbar[1] - 1.0
                     && more[1] + more[3] <= toolbar[1] + toolbar[3] + 1.0
-                    && more[1] > switch[1] + switch[3] - 1.0,
-                "Refs More actions sits in the toolbar below the sub-view row at {size:?}: {more:?} vs {switch:?}/{toolbar:?}"
+                    && more[1] > strip[1] + strip[3] - 1.0,
+                "Refs More actions sits in the toolbar below the workspace tab row at {size:?}: {more:?} vs {strip:?}/{toolbar:?}"
             );
             click(&mut runtime, "repo-refs-more");
             for _ in 0..3 {
@@ -29362,15 +29394,16 @@ mod tests {
                     && menu[1] + menu[3] <= size.1,
                 "Refs More actions menu fits the window at {size:?}: {menu:?}"
             );
-            for key in ["repo-branch-new", "repo-tag-new", "repo-branches-refresh"] {
+            for key in ["repo-branch-new", "repo-tag-new"] {
                 assert!(
                     runtime.find(key).is_some(),
                     "{key} is in the menu at {size:?}"
                 );
             }
+            assert!(runtime.find("repo-branches-refresh").is_none());
             assert!(
-                has_text(&runtime, "Refresh refs"),
-                "Refresh refs is named in the menu at {size:?}"
+                !has_text(&runtime, "Refresh refs"),
+                "the topbar owns the one refresh action at {size:?}"
             );
             press(&mut runtime, plain_key(rune::Key::Escape));
             for _ in 0..3 {
@@ -29450,18 +29483,18 @@ mod tests {
         assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
     }
     #[test]
-    fn repository_centred_topbar_keeps_actions_at_the_widest_sidebar() {
+    fn repository_topbar_actions_fit_at_the_widest_sidebar() {
         let mut runtime = render_sized(fixtures::repositories, (1040.0, 680.0));
         runtime.update(|state, _| state.set_sidebar_width(state::SIDEBAR_WIDTH_MAX));
         for _ in 0..30 {
             runtime.frame(1.0 / 60.0);
         }
         assert!(runtime.find("search").is_none());
+        assert!(runtime.find("repo-mode-switch").is_none());
         for key in [
             "topbar-title",
-            "repo-mode-switch",
-            "repo-mode-files",
-            "repo-mode-prs",
+            "topbar-breadcrumb",
+            "topbar-refresh",
             "repo-new-pr",
             "repo-actions-menu-toggle",
         ] {
@@ -29471,20 +29504,20 @@ mod tests {
                 "{key} overflows at the widest sidebar: {rect:?}"
             );
         }
-        let switch = keyed_rect(&runtime, "repo-mode-switch");
         let title = keyed_rect(&runtime, "topbar-title");
+        let actions = keyed_rect(&runtime, "repo-new-pr");
         assert!(
-            title[0] + title[2] <= switch[0] + 1.0,
-            "the centred switch and title stay separate at the widest sidebar"
+            title[0] + title[2] <= actions[0] + 1.0,
+            "the title and right actions stay separate at the widest sidebar"
         );
     }
     #[test]
-    fn repository_overflow_holds_favourite_azure_devops_and_refresh() {
+    fn repository_overflow_holds_favourite_and_azure_devops() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repositories, size);
             assert!(
-                runtime.find("topbar-refresh").is_none(),
-                "the standalone topbar refresh moves into the overflow at {size:?}"
+                runtime.find("topbar-refresh").is_some(),
+                "one topbar refresh stays visible on the repository workspace at {size:?}"
             );
             assert!(runtime.find("repo-open-ado").is_none());
             assert!(runtime.find("repo-new-pr").is_some());
@@ -29508,17 +29541,14 @@ mod tests {
                     && menu[1] + menu[3] <= size.1,
                 "the overflow stays inside the window at {size:?}: {menu:?}"
             );
-            for key in [
-                "repo-menu-back",
-                "repo-menu-favorite",
-                "repo-menu-ado",
-                "repo-menu-refresh",
-            ] {
+            for key in ["repo-menu-favorite", "repo-menu-ado"] {
                 assert!(
                     runtime.find(key).is_some(),
                     "the repository overflow exposes {key} at {size:?}"
                 );
             }
+            assert!(runtime.find("repo-menu-back").is_none());
+            assert!(runtime.find("repo-menu-refresh").is_none());
 
             click(&mut runtime, "repo-menu-favorite");
             assert_eq!(
@@ -30559,22 +30589,16 @@ mod tests {
                 runtime.find("repo-explorer-count").is_none(),
                 "the search row no longer duplicates the visible item count at {size:?}"
             );
-            let switch = keyed_rect(&runtime, "repo-files-views");
-            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
+            assert!(runtime.find("repo-explorer-refresh").is_none());
+            assert!(runtime.find("repo-files-views").is_none());
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
             assert!(
-                refresh[0] >= card[0]
-                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
-                    && refresh[1] >= card[1] - 1.0
-                    && refresh[1] + refresh[3] <= tree[1],
-                "Browse refresh stays above the tree at {size:?}: {refresh:?} vs {tree:?}"
-            );
-            assert!(
-                (refresh[1] - switch[1]).abs() <= 4.0,
-                "Browse refresh shares the sub-view row at {size:?}: {refresh:?} vs {switch:?}"
+                strip[1] + strip[3] <= card[1] + 1.0,
+                "the flat workspace tabs sit above the Files card at {size:?}: {strip:?} vs {card:?}"
             );
             assert!(
                 runtime.find("repo-detail-tabs").is_none(),
-                "the picker no longer lives in a repository tab row at {size:?}"
+                "the old repository tab row stays gone at {size:?}"
             );
 
             click(&mut runtime, "repo-explorer-ref-toggle");
@@ -30588,7 +30612,7 @@ mod tests {
         let long_branch = "feature/proj-41851-catalog-pricing-and-availability-rewrite";
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             // Names scope: the shared source bar keeps the ref and search inside the card with no
-            // wrapped row. The item count and refresh are gone from this row.
+            // wrapped row. The item count and in-page refresh are gone from this row.
             let mut runtime = render_sized(fixtures::repository_files, size);
             let repo = runtime.state.selected_repo_ref().expect("repo").clone();
             runtime.update(|state, _| {
@@ -30631,13 +30655,12 @@ mod tests {
                 runtime.find("repo-explorer-count").is_none(),
                 "the search row has no item count at {size:?}"
             );
-            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
+            assert!(runtime.find("repo-explorer-refresh").is_none());
+            assert!(runtime.find("topbar-refresh").is_some());
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
             assert!(
-                refresh[0] >= card[0] - 1.0
-                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
-                    && refresh[1] >= card[1] - 1.0
-                    && refresh[1] + refresh[3] <= bar[1] + 1.0,
-                "refresh stays on the control row above the source bar at {size:?}: {refresh:?} vs {bar:?}"
+                strip[1] + strip[3] <= card[1] + 1.0,
+                "the workspace tab row stays above the Files card with a long branch at {size:?}"
             );
 
             // Code scope: the same source bar carries the code search without its old count.
@@ -30672,14 +30695,7 @@ mod tests {
                 runtime.find("repo-code-count").is_none(),
                 "the code search row has no result count at {size:?}"
             );
-            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
-            assert!(
-                refresh[0] >= card[0] - 1.0
-                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
-                    && refresh[1] >= card[1] - 1.0
-                    && refresh[1] + refresh[3] <= bar[1] + 1.0,
-                "refresh stays on the control row above the source bar at {size:?}: {refresh:?} vs {bar:?}"
-            );
+            assert!(runtime.find("repo-explorer-refresh").is_none());
         }
     }
     #[test]
@@ -30715,14 +30731,8 @@ mod tests {
                 runtime.find("repo-code-count").is_none(),
                 "the search row no longer duplicates the code result count at {size:?}"
             );
-            let refresh = keyed_rect(&runtime, "repo-explorer-refresh");
-            assert!(
-                refresh[0] >= card[0] - 1.0
-                    && refresh[0] + refresh[2] <= card[0] + card[2] + 1.0
-                    && refresh[1] >= card[1] - 1.0
-                    && refresh[1] + refresh[3] <= results[1] + 1.0,
-                "refresh stays above the code results at {size:?}: {refresh:?} vs {results:?}"
-            );
+            assert!(runtime.find("repo-explorer-refresh").is_none());
+            assert!(runtime.find("topbar-refresh").is_some());
             assert!(
                 results[0] >= card[0] - 1.0 && results[0] + results[2] <= card[0] + card[2] + 1.0,
                 "the results pane fits the card at {size:?}: {results:?} vs {card:?}"
@@ -31317,11 +31327,16 @@ mod tests {
         );
         assert!(
             runtime.find("repo-detail-tabs").is_none(),
-            "an opened PR uses its own shell tabs, not a repository tab row"
+            "the old repository tab panel is gone"
         );
         assert!(runtime.find("repo-tab-prs").is_none());
         assert!(runtime.find("repo-tab-files").is_none());
         assert!(runtime.find("repo-mode-switch").is_none());
+        assert!(
+            runtime.find("repo-workspace-tabs").is_some(),
+            "the persistent flat workspace tab row stays visible above an open repository PR"
+        );
+        assert_eq!(runtime.state.repo_tab(), state::RepoTab::PullRequests);
         assert!(
             runtime.find("repo-pr-back-to-list").is_none()
                 && runtime.find("repo-pr-queue-toggle").is_none(),
@@ -31442,7 +31457,8 @@ mod tests {
         let runtime = render(fixtures::repository_files);
         assert_eq!(runtime.state.screen, Screen::Repositories);
         assert!(runtime.find("repo-detail-tabs").is_none());
-        assert!(runtime.find("repo-mode-switch").is_some());
+        assert!(runtime.find("repo-mode-switch").is_none());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         assert!(runtime.find("repo-explorer").is_some());
         assert!(
@@ -31458,7 +31474,7 @@ mod tests {
             assert_topbar(
                 &runtime,
                 "Dashboard",
-                &["Needs attention", "your work", "favourites"],
+                &[("crumb-dashboard", "All projects")],
             );
             assert!(runtime.find("dashboard-focus").is_some());
             assert!(runtime.find("dashboard-needs-attention").is_some());
@@ -31466,49 +31482,68 @@ mod tests {
             assert!(runtime.find("dashboard-your-work").is_some());
             assert!(runtime.find("dashboard-favourites").is_some());
             assert!(runtime.find("dashboard-my-prs").is_some());
+            assert!(runtime.find("dashboard-search-toolbar").is_some());
+            assert!(runtime.find("search").is_some());
 
             let mut empty = render_sized(fixtures::dashboard, size);
             empty.update(|state, _| state.selected.clear());
             empty.frame(0.0);
-            assert_topbar(&empty, "Dashboard", &["No projects monitored"]);
+            assert_topbar(&empty, "Dashboard", &[("crumb-dashboard", "All projects")]);
         }
     }
     #[test]
     fn pull_request_inbox_and_detail_use_the_topbar_as_their_page_heading() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests, size);
-            let total = runtime.state.all_open_prs().len() + runtime.state.all_merged_prs().len();
-            let total_label = format!("{total} pull requests");
-            assert_topbar(&runtime, "Pull requests", &["#31915", "Catalog"]);
+            assert_topbar(
+                &runtime,
+                "Pull requests",
+                &[
+                    ("crumb-repo", "Catalog"),
+                    ("crumb-project", "Platform"),
+                    ("crumb-pr", "#31915"),
+                ],
+            );
             assert!(
-                runtime.find("pr-back-to-list").is_some(),
-                "an opened PR owns the page and keeps a list back path at {size:?}"
+                runtime.find("pr-back-to-list").is_none(),
+                "the duplicate in-page back row is gone at {size:?}"
             );
             assert!(
                 runtime.find("pr-inbox-list").is_none(),
                 "the inbox list yields to the opened PR at {size:?}"
             );
             assert!(runtime.find("pr-detail").is_some());
+            assert!(runtime.find("search").is_none());
 
             runtime.update(|state, _| state.close_pr());
             runtime.frame(0.0);
             assert!(runtime.find("pr-detail").is_none());
             assert!(runtime.find("pr-inbox-list").is_some());
-            assert_topbar(&runtime, "Pull requests", &[&total_label]);
+            assert!(runtime.find("search").is_some());
+            assert_topbar(
+                &runtime,
+                "Pull requests",
+                &[
+                    ("crumb-scope", "All projects"),
+                    ("crumb-pr-inbox", "All pull requests"),
+                ],
+            );
         }
     }
     #[test]
     fn pipelines_overview_and_selected_pipeline_keep_one_page_heading() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::pipelines_overview, size);
-            let total = runtime.state.all_pipelines().len();
-            let total_label = format!("{total} pipelines");
-            assert_topbar(&runtime, "Pipelines", &[&total_label, "running", "failed"]);
+            assert_topbar(&runtime, "Pipelines", &[("crumb-scope", "All projects")]);
             assert!(runtime.find("pipeline-runs").is_some());
+            assert!(runtime.find("pipeline-filter").is_some());
+            assert!(runtime.find("search").is_some());
 
             let runtime = render_sized(fixtures::pipelines_detail, size);
-            assert_topbar(&runtime, "Pipelines", &[&total_label, "running", "failed"]);
+            assert_topbar(&runtime, "Pipelines", &[("crumb-pipeline", "Catalog CI")]);
             assert!(runtime.find("pipeline-detail").is_some());
+            assert!(runtime.find("pipeline-detail-back").is_none());
+            assert!(runtime.find("search").is_none());
         }
     }
     #[test]
@@ -31522,48 +31557,51 @@ mod tests {
                 .and_then(|view| view.detail.as_ref())
                 .map(|detail| &detail.run)
                 .expect("fixture run");
-            let build_label = format!("#{}", run.build_number);
+            let build_label = format!("Build #{}", run.build_number);
             assert_topbar(
                 &runtime,
-                &run.pipeline_name,
-                &[&run.org_name, &run.project, &build_label],
+                "Pipelines",
+                &[
+                    ("crumb-pipeline", run.pipeline_name.as_str()),
+                    ("crumb-run", build_label.as_str()),
+                ],
             );
             assert!(runtime.find("screen-run").is_some());
+            assert!(runtime.find("run-title").is_some());
+            assert!(runtime.find("run-back").is_none());
             assert!(runtime.find("run-again").is_some());
         }
     }
     #[test]
-    fn repository_list_moves_its_counts_into_the_topbar() {
+    fn repository_list_keeps_its_scope_breadcrumb() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_files, size);
-            runtime.update(|state, _| state.close_repo_detail());
+            runtime.update(|state, _| state.open_repositories_scoped(None, None));
             runtime.frame(0.0);
             assert!(runtime.state.selected_repo.is_none());
             assert!(runtime.find("repo-detail-tabs").is_none());
             assert!(runtime.find("repo-mode-switch").is_none());
-            let projects = runtime.state.scoped_projects().len();
-            let repos: usize = runtime
-                .state
-                .scoped_projects()
-                .iter()
-                .filter_map(|project| runtime.state.snapshot(&project.org_url, &project.name))
-                .map(|snapshot| snapshot.repos.len())
-                .sum();
-            let projects_label = format!("{projects} projects");
-            let repos_label = format!("{repos} repositories");
-            assert_topbar(&runtime, "Repositories", &[&repos_label, &projects_label]);
+            assert_topbar(
+                &runtime,
+                "Repositories",
+                &[("crumb-repositories-index", "All repositories")],
+            );
             assert!(runtime.find("screen-repositories").is_some());
         }
     }
     #[test]
-    fn platform_releases_list_uses_the_topbar_summary() {
+    fn platform_releases_list_uses_the_release_tracker_breadcrumb() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::releases, size);
-            let total = runtime.state.releases.releases.len();
-            let total_label = format!("{total} releases");
-            assert_topbar(&runtime, "Platform releases", &[&total_label]);
+            assert_topbar(
+                &runtime,
+                "Platform releases",
+                &[("crumb-release-tracker", "ReleaseTracker")],
+            );
             assert!(runtime.find("screen-releases").is_some());
             assert!(runtime.find("release-list").is_some());
+            assert!(runtime.find("release-list-toolbar").is_some());
+            assert!(runtime.find("search").is_some());
         }
     }
     #[test]
@@ -31579,10 +31617,15 @@ mod tests {
             assert_topbar(
                 &runtime,
                 "Platform releases",
-                &[&version_label, "ReleaseTracker"],
+                &[
+                    ("crumb-release-tracker", "ReleaseTracker"),
+                    ("crumb-release-version", version_label.as_str()),
+                ],
             );
             assert!(runtime.find("screen-release-detail").is_some());
             assert!(runtime.find("release-header").is_some());
+            assert!(runtime.find("release-back").is_none());
+            assert!(runtime.find("release-refresh").is_none());
         }
     }
     #[test]
@@ -32982,12 +33025,9 @@ mod tests {
     #[test]
     fn release_detail_actions_fit_the_minimum_window() {
         let runtime = render_sized(fixtures::releases_detail, (1040.0, 680.0));
-        for key in [
-            "release-back",
-            "release-refresh",
-            "release-header",
-            "release-detail-tabs",
-        ] {
+        assert!(runtime.find("release-back").is_none());
+        assert!(runtime.find("release-refresh").is_none());
+        for key in ["release-header", "release-detail-tabs", "release-manifest"] {
             let rect = runtime
                 .presented(key)
                 .unwrap_or_else(|| panic!("{key} at 1040×680"))
@@ -33010,12 +33050,7 @@ mod tests {
                 header[3] <= 130.0,
                 "release header should stay compact at {size:?}: {header:?}"
             );
-            for key in [
-                "release-back",
-                "release-refresh",
-                "release-manifest",
-                "release-commit",
-            ] {
+            for key in ["release-manifest", "release-commit"] {
                 let rect = runtime
                     .presented(key)
                     .unwrap_or_else(|| panic!("{key} at {size:?}"))
@@ -33763,7 +33798,8 @@ mod tests {
             Some("Catalog")
         );
         assert!(runtime.find("repo-detail-tabs").is_none());
-        assert!(runtime.find("repo-mode-switch").is_some());
+        assert!(runtime.find("repo-mode-switch").is_none());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
     }
     #[test]
     fn deep_link_unsynced_repositories_open_in_the_browser() {
@@ -36485,9 +36521,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "an opened PR must not show inbox tabs, summary or filters at {size:?}"
             );
             assert!(
-                detail.find("pr-back-to-list").is_some(),
-                "the detail keeps the explicit way back to the inbox at {size:?}"
+                detail.find("pr-back-to-list").is_none(),
+                "the detail has no duplicate in-page back control at {size:?}"
             );
+            assert!(detail.find("crumb-pr").is_some(), "{size:?}");
+            assert!(detail.find("nav-back").is_some(), "{size:?}");
         }
     }
 
@@ -36782,7 +36820,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             });
             settle(&mut runtime);
             assert!(runtime.find("conflicts-empty").is_some(), "{size:?}");
-            assert!(runtime.find("conflicts-refresh").is_some());
+            assert!(runtime.find("conflicts-refresh").is_none());
+            assert!(runtime.find("topbar-refresh").is_some());
             assert!(runtime.state.shared.drain().is_empty());
 
             let mut resolved = render_sized(fixtures::pr_conflicts, size);
@@ -37881,8 +37920,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     && apply[1] + apply[3] <= 680.5,
                 "apply stays inside the compact window: {apply:?}"
             );
+            assert!(runtime.find("conflicts-refresh").is_none());
             for key in [
-                "conflicts-refresh",
                 "conflicts-open-ado",
                 "pr-tab-conflicts",
                 "conflict-use-target-101",
@@ -39437,14 +39476,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 assert!(runtime.state.repo_create_form.is_none(), "{size:?}");
                 assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
             }
-            let mut refresh = render_sized(fixtures::repository_branches, size);
-            click(&mut refresh, "repo-refs-more");
-            click(&mut refresh, "repo-branches-refresh");
-            assert!(refresh.find("repo-refs-menu-card").is_none(), "{size:?}");
-            assert!(refresh.find("repo-branches").is_some(), "{size:?}");
-            assert!(refresh.state.repo_create_form.is_none(), "{size:?}");
-            assert!(refresh.state.repo_delete_form.is_none(), "{size:?}");
-            assert!(refresh.state.shared.drain().is_empty(), "{size:?}");
+            let refresh = render_sized(fixtures::repository_branches, size);
+            assert!(refresh.find("repo-branches-refresh").is_none(), "{size:?}");
+            assert!(refresh.find("topbar-refresh").is_some(), "{size:?}");
 
             click(&mut runtime, "repo-branch-browse-feature/catalog-cache");
             assert!(runtime.find("repo-explorer").is_some(), "{size:?}");
@@ -39462,6 +39496,416 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(history.find("repo-commit-menu-card").is_none(), "{size:?}");
             assert!(history.state.repo_create_form.is_none(), "{size:?}");
             assert!(history.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn topbar_breadcrumbs_and_title_links_navigate_and_history_returns() {
+        // Global PR: title and project crumb leave detail without touching the inbox.
+        let mut runtime = render(fixtures::pull_requests);
+        let pr_key = runtime.state.selected_pr.clone().expect("selected PR");
+        click(&mut runtime, "topbar-title");
+        assert_eq!(runtime.state.screen, Screen::PullRequests);
+        assert!(runtime.state.selected_pr.is_none());
+        assert!(runtime.find("pr-inbox-list").is_some());
+        click(&mut runtime, "nav-back");
+        assert_eq!(runtime.state.selected_pr.as_deref(), Some(pr_key.as_str()));
+        assert!(runtime.find("pr-detail").is_some());
+        click(&mut runtime, "crumb-project");
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        assert!(runtime.state.selected_repo.is_none());
+        assert_eq!(runtime.state.scope_project.as_deref(), Some("Platform"));
+        assert!(runtime.find("screen-repositories").is_some());
+        click(&mut runtime, "nav-back");
+        assert_eq!(runtime.state.screen, Screen::PullRequests);
+        assert_eq!(runtime.state.selected_pr.as_deref(), Some(pr_key.as_str()));
+        assert!(runtime.find("pr-detail").is_some());
+
+        // Repository PR: the breadcrumb returns to the queue, Back restores the PR and diff,
+        // and the repository title returns to Browse.
+        let mut runtime = render(fixtures::repository_prs_detail);
+        let pr_key = runtime.state.selected_pr.clone().expect("selected repo PR");
+        let repo_key = runtime.state.selected_repo.clone().expect("selected repo");
+        let repo_name = runtime
+            .state
+            .selected_repo_ref()
+            .expect("selected repo")
+            .name
+            .clone();
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        click(&mut runtime, "crumb-repo-pull-requests");
+        assert!(runtime.state.selected_pr.is_none());
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+        assert!(runtime.find("repo-pr-list").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        click(&mut runtime, "nav-back");
+        assert_eq!(runtime.state.selected_pr.as_deref(), Some(pr_key.as_str()));
+        assert!(runtime.find("pr-detail").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        click(&mut runtime, "pr-tab-diff");
+        assert!(runtime.state.diff_view_open());
+        assert!(runtime.find("diff-workspace").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        click(&mut runtime, "crumb-repo-pull-requests");
+        assert!(runtime.state.selected_pr.is_none());
+        assert!(runtime.state.diff_view.is_none());
+        assert!(runtime.find("repo-pr-list").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        click(&mut runtime, "nav-back");
+        assert!(runtime.state.diff_view_open());
+        assert!(runtime.find("diff-workspace").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        click(&mut runtime, "topbar-title");
+        assert_eq!(
+            runtime.state.selected_repo.as_deref(),
+            Some(repo_key.as_str())
+        );
+        assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+        assert!(runtime.state.selected_pr.is_none());
+        assert!(runtime.state.diff_view.is_none());
+        assert!(runtime.find("repo-explorer").is_some());
+        assert!(runtime.find("repo-workspace-tabs").is_some());
+        assert_eq!(
+            element_text(&runtime, "crumb-repo").as_deref(),
+            Some(repo_name.as_str())
+        );
+        click(&mut runtime, "nav-back");
+        assert!(runtime.state.diff_view_open());
+        assert!(runtime.find("diff-workspace").is_some());
+
+        // Pipeline run identity links to its definition and then the overview.
+        let mut runtime = render(fixtures::pipelines);
+        assert!(runtime.state.run_view.is_some());
+        click(&mut runtime, "crumb-pipeline");
+        assert!(runtime.state.run_view.is_none());
+        assert!(runtime.state.pipeline_detail_open);
+        assert!(runtime.find("pipeline-detail").is_some());
+        click(&mut runtime, "nav-back");
+        assert!(runtime.state.run_view.is_some());
+        assert!(runtime.find("screen-run").is_some());
+        click(&mut runtime, "topbar-title");
+        assert!(runtime.state.run_view.is_none());
+        assert!(!runtime.state.pipeline_detail_open);
+        assert!(!runtime.state.pipeline_inspector_open);
+        assert!(runtime.find("pipeline-runs").is_some());
+        click(&mut runtime, "nav-back");
+        assert!(runtime.state.run_view.is_some());
+        assert!(runtime.find("screen-run").is_some());
+
+        // Definition title returns to the overview.
+        let mut runtime = render(fixtures::pipelines_detail);
+        click(&mut runtime, "topbar-title");
+        assert!(runtime.state.run_view.is_none());
+        assert!(!runtime.state.pipeline_detail_open);
+        assert!(runtime.find("pipeline-runs").is_some());
+        click(&mut runtime, "nav-back");
+        assert!(runtime.state.pipeline_detail_open);
+        assert!(runtime.find("pipeline-detail").is_some());
+
+        // Release detail keeps section tabs in history and links back to the list.
+        let mut runtime = render(fixtures::releases_detail);
+        assert_eq!(runtime.state.selected_release.as_deref(), Some("2.9.0"));
+        click(&mut runtime, "tab-Jira");
+        assert_eq!(
+            runtime.state.release_detail_tab,
+            state::ReleaseDetailTab::Jira
+        );
+        click(&mut runtime, "nav-back");
+        assert_eq!(
+            runtime.state.release_detail_tab,
+            state::ReleaseDetailTab::Services
+        );
+        click(&mut runtime, "nav-forward");
+        assert_eq!(
+            runtime.state.release_detail_tab,
+            state::ReleaseDetailTab::Jira
+        );
+        click(&mut runtime, "crumb-release-tracker");
+        assert!(runtime.state.selected_release.is_none());
+        assert!(runtime.find("release-list").is_some());
+        click(&mut runtime, "nav-back");
+        assert_eq!(runtime.state.selected_release.as_deref(), Some("2.9.0"));
+        assert_eq!(
+            runtime.state.release_detail_tab,
+            state::ReleaseDetailTab::Jira
+        );
+        assert!(runtime.find("release-detail-tabs").is_some());
+        click(&mut runtime, "topbar-title");
+        assert!(runtime.state.selected_release.is_none());
+        assert!(runtime.find("release-list").is_some());
+        click(&mut runtime, "nav-back");
+        assert_eq!(runtime.state.selected_release.as_deref(), Some("2.9.0"));
+        assert!(runtime.find("release-detail-tabs").is_some());
+    }
+
+    #[test]
+    fn repository_workspace_tabs_persist_over_diff_and_conflicts() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_diff, size);
+            assert_eq!(runtime.state.screen, Screen::Repositories);
+            assert!(runtime.state.diff_view_open(), "{size:?}");
+            assert_eq!(runtime.state.repo_tab(), state::RepoTab::PullRequests);
+            assert!(
+                runtime.find("repo-workspace-tabs").is_some(),
+                "the flat repository tab row stays visible over the diff at {size:?}"
+            );
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
+            let diff = keyed_rect(&runtime, "diff-workspace");
+            assert!(
+                strip[1] + strip[3] <= diff[1] + 1.0,
+                "the workspace tab row stays above the diff at {size:?}: {strip:?} vs {diff:?}"
+            );
+            click(&mut runtime, "repo-files-view-history");
+            assert_eq!(runtime.state.repo_tab(), state::RepoTab::History);
+            assert!(runtime.state.diff_view.is_none(), "{size:?}");
+            assert!(runtime.state.selected_pr.is_none(), "{size:?}");
+            assert!(runtime.find("repo-commits").is_some(), "{size:?}");
+            assert!(runtime.find("repo-workspace-tabs").is_some(), "{size:?}");
+            click(&mut runtime, "nav-back");
+            assert!(runtime.state.diff_view_open(), "{size:?}");
+            assert_eq!(runtime.state.repo_tab(), state::RepoTab::PullRequests);
+            assert!(runtime.find("diff-workspace").is_some(), "{size:?}");
+            assert!(runtime.find("repo-workspace-tabs").is_some(), "{size:?}");
+
+            let mut state = conflicts_state();
+            state.screen = Screen::Repositories;
+            let repo_key = state
+                .snapshots
+                .values()
+                .flat_map(|snapshot| snapshot.repos.iter())
+                .find(|repo| repo.name == "Catalog")
+                .map(|repo| repo.key())
+                .expect("Catalog repo");
+            state.selected_repo = Some(repo_key);
+            state.repo_mode = state::RepoMode::PullRequests;
+            let runtime = render_state(state, size);
+            assert!(runtime.find("screen-conflicts").is_some(), "{size:?}");
+            assert_eq!(runtime.state.repo_tab(), state::RepoTab::PullRequests);
+            assert!(
+                runtime.find("repo-workspace-tabs").is_some(),
+                "the flat repository tab row stays visible over conflicts at {size:?}"
+            );
+            let strip = keyed_rect(&runtime, "repo-workspace-tabs");
+            let conflicts = keyed_rect(&runtime, "conflicts-workspace");
+            assert!(
+                strip[1] + strip[3] <= conflicts[1] + 1.0,
+                "the workspace tab row stays above conflicts at {size:?}: {strip:?} vs {conflicts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_search_and_sidebar_filter_shortcuts_respect_available_surface() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::dashboard, size);
+            runtime.update(|_, tx| tx.focus("nav-Pull requests", false));
+            runtime.frame(0.0);
+            press(&mut runtime, plain_key(rune::Key::Text("/".into())));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("search"),
+                "slash focuses the in-content page search when it exists at {size:?}"
+            );
+            assert!(runtime.state.search.focused, "{size:?}");
+            runtime.update(|_, tx| tx.focus("nav-Pull requests", false));
+            runtime.frame(0.0);
+            press(&mut runtime, command_key('f'));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("search"),
+                "mod+f keeps focusing the same page search at {size:?}"
+            );
+
+            let mut repository = render_sized(fixtures::repository_files, size);
+            assert!(repository.find("search").is_none(), "{size:?}");
+            repository.update(|_, tx| tx.focus("nav-Repositories", false));
+            repository.frame(0.0);
+            press(&mut repository, plain_key(rune::Key::Text("/".into())));
+            assert_eq!(
+                repository.presented_focus_key(),
+                Some("sidebar-repo-filter"),
+                "slash falls back to the sidebar filter when no page search exists at {size:?}"
+            );
+            assert!(repository.state.sidebar_filter.focused, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn modal_scrim_covers_shell_blocks_background_navigation_and_escape_only_closes_modal() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            let screen = runtime.state.screen;
+            let selected_pr = runtime.state.selected_pr.clone();
+            let pr_tab = runtime.state.pr_tab;
+            assert!(runtime.state.diff_view_open());
+            runtime.update(|state, _| state.open_settings());
+            settle(&mut runtime);
+            assert!(runtime.find("settings-modal").is_some(), "{size:?}");
+            let scrim = keyed_rect(&runtime, "settings-modal-scrim");
+            assert!(
+                scrim[0] <= 0.5
+                    && scrim[1] <= 0.5
+                    && scrim[0] + scrim[2] >= size.0 - 0.5
+                    && scrim[1] + scrim[3] >= size.1 - 0.5,
+                "the scrim covers the full shell at {size:?}: {scrim:?}"
+            );
+            let (x, y) = runtime.find("nav-Dashboard").expect("background nav row");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.state.screen, screen,
+                "the scrim blocks background navigation at {size:?}"
+            );
+            assert_eq!(
+                runtime.state.selected_pr, selected_pr,
+                "the open PR stays selected behind the modal at {size:?}"
+            );
+            assert!(
+                runtime.state.diff_view_open(),
+                "the diff stays open behind the modal at {size:?}"
+            );
+            if runtime.state.settings_open {
+                press(&mut runtime, plain_key(rune::Key::Escape));
+            }
+            assert!(!runtime.state.settings_open, "{size:?}");
+            assert!(runtime.find("settings-modal").is_none(), "{size:?}");
+            assert!(runtime.state.diff_view_open(), "{size:?}");
+            assert_eq!(runtime.state.selected_pr, selected_pr, "{size:?}");
+            assert_eq!(runtime.state.pr_tab, pr_tab, "{size:?}");
+
+            runtime.update(|state, _| state.open_settings());
+            settle(&mut runtime);
+            press(&mut runtime, command_key('1'));
+            assert_eq!(
+                runtime.state.screen, screen,
+                "global navigation shortcuts stay blocked while the modal is open at {size:?}"
+            );
+            assert!(runtime.state.settings_open, "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(!runtime.state.settings_open, "{size:?}");
+            assert!(runtime.state.diff_view_open(), "{size:?}");
+            assert_eq!(runtime.state.selected_pr, selected_pr, "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} modal interaction starts no work"
+            );
+        }
+    }
+
+    #[test]
+    fn redesigned_navigation_scenes_render_in_both_sizes_and_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for (name, scene) in [
+                    ("dashboard", fixtures::dashboard as fn(&mut State)),
+                    ("pull-requests-inbox", fixtures::pull_requests_inbox),
+                    ("pr-detail", fixtures::pr_detail),
+                    ("repository-files", fixtures::repository_files),
+                    ("repository-commits", fixtures::repository_commits),
+                    ("repository-branches", fixtures::repository_branches),
+                    ("repository-prs", fixtures::repository_prs_detail),
+                    ("repository-diff", fixtures::repository_diff),
+                    ("pr-conflicts", fixtures::pr_conflicts),
+                    ("pipelines-overview", fixtures::pipelines_overview),
+                    ("pipelines-run", fixtures::pipelines),
+                    ("pipelines-detail", fixtures::pipelines_detail),
+                    ("releases", fixtures::releases),
+                    ("releases-detail", fixtures::releases_detail),
+                    ("settings", fixtures::settings),
+                ] {
+                    let runtime = render_sized_theme(scene, size, theme);
+                    for key in [
+                        "topbar",
+                        "topbar-title",
+                        "topbar-breadcrumb",
+                        "topbar-refresh",
+                    ] {
+                        assert!(
+                            runtime.find(key).is_some(),
+                            "{name} {theme:?} {size:?} renders {key}"
+                        );
+                    }
+                    let topbar = keyed_rect(&runtime, "topbar");
+                    assert!(
+                        topbar[0] >= -0.5
+                            && topbar[1] >= -0.5
+                            && topbar[0] + topbar[2] <= size.0 + 1.0
+                            && topbar[1] + topbar[3] <= size.1 + 1.0,
+                        "{name} {theme:?} {size:?} topbar fits: {topbar:?}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{name} {theme:?} {size:?} rendering starts no work"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_chrome_keeps_one_topbar_refresh_and_no_duplicate_page_controls() {
+        for (name, scene, removed) in [
+            (
+                "pr detail",
+                fixtures::pr_detail as fn(&mut State),
+                &["pr-back-to-list", "pr-refresh"][..],
+            ),
+            (
+                "diff",
+                fixtures::diff_viewer,
+                &["pr-back-to-list", "diff-source-refresh"][..],
+            ),
+            (
+                "conflicts",
+                fixtures::pr_conflicts,
+                &["pr-back-to-list", "conflicts-refresh"][..],
+            ),
+            (
+                "repository files",
+                fixtures::repository_files,
+                &[
+                    "repo-mode-switch",
+                    "repo-detail-tabs",
+                    "repo-explorer-refresh",
+                    "repo-menu-back",
+                    "repo-menu-refresh",
+                ][..],
+            ),
+            (
+                "repository history",
+                fixtures::repository_commits,
+                &["repo-mode-switch", "repo-commits-refresh"][..],
+            ),
+            (
+                "repository refs",
+                fixtures::repository_branches,
+                &["repo-mode-switch", "repo-branches-refresh"][..],
+            ),
+            (
+                "pipeline detail",
+                fixtures::pipelines_detail,
+                &["pipeline-detail-back", "pipeline-inspector-back"][..],
+            ),
+            ("pipeline run", fixtures::pipelines, &["run-back"][..]),
+            (
+                "release detail",
+                fixtures::releases_detail,
+                &["release-back", "release-refresh"][..],
+            ),
+        ] {
+            let runtime = render(scene);
+            for key in removed {
+                assert!(
+                    runtime.find(key).is_none(),
+                    "{name} keeps removed control {key} out of the page"
+                );
+            }
+            assert!(
+                runtime.find("topbar-refresh").is_some(),
+                "{name} carries the one topbar refresh"
+            );
         }
     }
 }

@@ -275,24 +275,25 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
         })
         .collect();
     let mut page = col().key("screen-releases").gap(18.0);
+    let search_help = format!(
+        "Filter releases by version, Helm version, warning, Jira release item or fix version. Press {} to focus this field. Press {} to open the command palette.",
+        super::shortcut_label("mod+f"),
+        super::shortcut_label("mod+k")
+    );
     let mut heading = row()
+        .key("release-list-toolbar")
         .w_full()
         .center_y()
         .gap(10.0)
+        .flex_wrap()
+        .child(super::page_search_field(
+            s,
+            k,
+            if compact { 220.0 } else { 280.0 },
+            "Filter releases…",
+            search_help,
+        ))
         .child(el().grow(1.0))
-        .child(
-            Button::new(if s.releases.loading {
-                "Refreshing…"
-            } else {
-                "Refresh"
-            })
-            .variant(ButtonVariant::GhostMuted)
-            .icon(&icons::REFRESH)
-            .control_size(ControlSize::Small)
-            .disabled(s.releases.loading)
-            .on_press(|s: &mut State| s.refresh_releases())
-            .build(k),
-        )
         .child(
             Button::new("Settings")
                 .variant(ButtonVariant::GhostMuted)
@@ -563,15 +564,29 @@ fn jira_reference_cell(k: &Kit, reference: Option<&ReleaseJiraReference>, compac
 }
 
 fn detail_tabs(s: &State, k: &Kit) -> El {
-    let mut tabs = segmented(k).key("release-detail-tabs");
+    let mut tabs = page_tab_strip(k)
+        .key("release-detail-tabs")
+        .role("tablist")
+        .label("Release sections");
     for tab in ReleaseDetailTab::ALL {
-        tabs = tabs.child(pill_tab(
-            k,
-            tab.label(),
-            None,
-            s.release_detail_tab == tab,
-            move |s: &mut State| s.release_detail_tab = tab,
-        ));
+        tabs = tabs.child(
+            page_tab(
+                k,
+                tab.label(),
+                None,
+                s.release_detail_tab == tab,
+                format!("tab-{}", tab.label()),
+                move |s: &mut State| s.set_release_detail_tab(tab),
+            )
+            .help(match tab {
+                ReleaseDetailTab::Services => {
+                    "Show release services, pull requests and Jira evidence"
+                }
+                ReleaseDetailTab::Jira => {
+                    "Show Jira items with their fix versions and paired pull requests"
+                }
+            }),
+        );
     }
     tabs
 }
@@ -666,26 +681,6 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
                 .color(k.c.text_muted),
         );
     }
-    title_row = title_row
-        .child(
-            Button::new("Back to releases")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CHEVRON_LEFT)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.close_release())
-                .build(k)
-                .key("release-back"),
-        )
-        .child(
-            Button::new("Refresh release")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::REFRESH)
-                .control_size(ControlSize::Small)
-                .disabled(view.is_some_and(|view| view.loading))
-                .on_press(|s: &mut State| s.reload_release_detail())
-                .build(k)
-                .key("release-refresh"),
-        );
     header = header.child(title_row);
 
     let mut meta = row().w_full().gap(12.0).center_y().flex_wrap().child(
@@ -808,6 +803,9 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
     }
     page = page.child(header);
 
+    // Keep the section tabs stable while the selected release loads or retries, so the page
+    // structure and keyboard focus target do not jump as detail arrives.
+    page = page.child(detail_tabs(s, k));
     match view {
         Some(view) if view.detail.is_some() => {
             let detail = view.detail.as_ref().expect("checked above");
@@ -832,7 +830,6 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
                 page = page.child(loading_state(k, "Refreshing release details…"));
             }
             let rows = build_service_rows(detail, &evidence);
-            page = page.child(detail_tabs(s, k));
             page = page.child(match s.release_detail_tab {
                 ReleaseDetailTab::Services => service_matrix(
                     s,
@@ -977,6 +974,7 @@ fn filter_group(k: &Kit, label: &str, children: impl IntoIterator<Item = El>) ->
 fn filter_toolbar(
     k: &Kit,
     key: &str,
+    search: El,
     active_chips: Vec<El>,
     rows: Vec<Vec<El>>,
     expanded: bool,
@@ -993,7 +991,7 @@ fn filter_toolbar(
         .radius(k.radius.md)
         .fill(k.c.layer_02)
         .key(key);
-    let mut head = row().w_full().gap(6.0).flex_wrap().center_y();
+    let mut head = row().w_full().gap(6.0).flex_wrap().center_y().child(search);
     if !expanded {
         if active_chips.is_empty() {
             if !has_clear {
@@ -1380,9 +1378,21 @@ fn service_matrix(
         })
         .key("release-service-clear-filter")
     });
+    let search_help = format!(
+        "Filter services, pull requests and Jira issues in this release. Press {} to focus this field. Press {} to open the command palette.",
+        super::shortcut_label("mod+f"),
+        super::shortcut_label("mod+k")
+    );
     panel = panel.child(filter_toolbar(
         k,
         "release-service-filters",
+        super::page_search_field(
+            s,
+            k,
+            if compact { 210.0 } else { 260.0 },
+            "Filter release evidence…",
+            search_help,
+        ),
         active_chips,
         rows,
         s.release_service_filters_expanded,
@@ -2333,9 +2343,21 @@ fn jira_filter_controls(
         })
         .key("release-jira-clear-filters")
     });
+    let search_help = format!(
+        "Filter Jira items and paired pull requests in this release. Press {} to focus this field. Press {} to open the command palette.",
+        super::shortcut_label("mod+f"),
+        super::shortcut_label("mod+k")
+    );
     filter_toolbar(
         k,
         "release-jira-filters",
+        super::page_search_field(
+            s,
+            k,
+            if compact { 210.0 } else { 260.0 },
+            "Filter Jira items…",
+            search_help,
+        ),
         active_chips,
         rows,
         s.release_jira_filters_expanded,

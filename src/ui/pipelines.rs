@@ -110,54 +110,92 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
     if !compact {
         page = page.grow(1.0).min_h(0.0);
     }
-    let mut status = row().gap(8.0).center_y();
-    if let Some(run) = run {
-        status = status.child(run_status_marker(k, run));
-        if run.running() && view.error.is_none() {
-            status = status.child(live_indicator(k));
-        }
-    }
-    let controls = row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(
-            IconButton::new(&icons::CHEVRON_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Back to pipelines")
-                .on_press(|s: &mut State| s.close_run())
-                .build(k)
-                .key("run-back"),
-        )
-        .child(status)
-        .child(el().grow(1.0));
 
-    let mut actions = row().w_full().justify_end().gap(8.0).center_y().flex_wrap();
+    let mut title_row = row()
+        .key("run-title-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .min_h(24.0);
+    if let Some(run) = run {
+        title_row = title_row
+            .child(
+                text(run.pipeline_name.clone())
+                    .key("run-title")
+                    .font(subpage(k))
+                    .color(k.c.text_base)
+                    .truncate()
+                    .help(run.pipeline_name.clone()),
+            )
+            .child(
+                text(format!("#{}", run.build_number))
+                    .key("run-build-number")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .help(format!("Build #{}", run.build_number)),
+            )
+            .child(run_status_marker(k, run));
+        if run.running() && view.error.is_none() {
+            title_row = title_row.child(live_indicator(k));
+        }
+    } else {
+        title_row = title_row.child(
+            text("Run")
+                .key("run-title")
+                .font(subpage(k))
+                .color(k.c.text_base),
+        );
+    }
+
+    let context = run.map(|run| {
+        format!(
+            "{} / {} / {} / queued {}",
+            run.org_name,
+            run.project,
+            run.source_branch,
+            relative_time(&run.queue_time)
+        )
+    });
+    let mut heading = col()
+        .key("run-header")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(title_row);
+    heading = heading.child(match context {
+        Some(context) => text(context.clone())
+            .key("run-context")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .truncate()
+            .help(context),
+        None => text(if view.loading {
+            "Loading run detail"
+        } else {
+            "Run detail unavailable"
+        })
+        .font(k.ty.small)
+        .color(k.c.text_faint),
+    });
+
+    let mut actions = row().gap(8.0).center_y().flex_wrap();
     if view.loading {
         actions = actions.child(Spinner::new().size(14.0).build(k));
     }
     if let Some(run) = run {
-        actions = actions
-            .child(
-                Button::new("Refresh")
-                    .variant(ButtonVariant::GhostMuted)
-                    .icon(&icons::REFRESH)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| s.reload_run())
-                    .build(k),
-            )
-            .child(
-                Button::new("Run again")
-                    .variant(ButtonVariant::Outline)
-                    .icon(&icons::PLAY)
-                    .control_size(ControlSize::Small)
-                    .on_press({
-                        let run = run.clone();
-                        move |s: &mut State| s.rerun_run(&run)
-                    })
-                    .build(k)
-                    .key("run-again"),
-            );
+        actions = actions.child(
+            Button::new("Run again")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLAY)
+                .control_size(ControlSize::Small)
+                .on_press({
+                    let run = run.clone();
+                    move |s: &mut State| s.rerun_run(&run)
+                })
+                .build(k)
+                .key("run-again"),
+        );
         if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
             let pr_run = run.clone();
             actions = actions.child(
@@ -201,8 +239,15 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             );
         }
     }
-
-    page = page.child(col().w_full().gap(10.0).child(controls).child(actions));
+    page = page.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .center_y()
+            .child(heading)
+            .child(actions),
+    );
 
     if let Some(error) = &view.error {
         page = page.child(banner(
@@ -228,11 +273,14 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 None,
             ));
         }
-        page = page.child(meta_strip(k, s.show_system_run_parameters, &detail.run));
+        page = page.child(meta_strip(k, s.show_system_run_parameters, &detail.run).key("run-meta"));
     }
 
     let (attention, attention_help) = evidence_attention(detail);
-    let mut tabs = segmented_compact(k).key("run-detail-tabs").gap(2.0);
+    let mut tabs = page_tab_strip(k)
+        .key("run-detail-tabs")
+        .role("tablist")
+        .label("Run sections");
     for tab in RunDetailTab::ALL {
         let label = if tab == RunDetailTab::Evidence && attention > 0 {
             format!("{} ({attention})", tab.label())
@@ -240,19 +288,20 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             tab.label().to_string()
         };
         tabs = tabs.child(
-            segment_button(
+            page_tab(
                 k,
                 label,
+                None,
                 s.run_detail_tab == tab,
                 format!("run-detail-tab-{}", tab.slug()),
                 move |s: &mut State| s.set_run_detail_tab(tab),
             )
             .help(match tab {
-                RunDetailTab::Timeline => "Show the run timeline".to_string(),
+                RunDetailTab::Timeline => "Show the run timeline",
                 RunDetailTab::Evidence => attention_help
-                    .clone()
-                    .unwrap_or_else(|| "Show approvals, tests and artifacts".to_string()),
-                RunDetailTab::Log => "Show the selected task log".to_string(),
+                    .as_deref()
+                    .unwrap_or("Show approvals, tests and artifacts"),
+                RunDetailTab::Log => "Show the selected task log",
             }),
         );
     }

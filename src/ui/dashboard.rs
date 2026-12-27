@@ -15,7 +15,7 @@ use crate::state::{DASHBOARD_PR_LIMIT, DashboardChecks, PrAttention, PrView, Scr
 /// the full screen when more rows exist.
 const RELEASE_LIMIT: usize = 4;
 
-pub fn view(s: &State, k: &Kit, _compact: bool) -> El {
+pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     let projects = s.selected_projects();
 
     if projects.is_empty() {
@@ -38,6 +38,21 @@ pub fn view(s: &State, k: &Kit, _compact: bool) -> El {
 
     let query = s.search.text.trim();
     let mut page = col().key("screen-dashboard").gap(18.0);
+
+    let search_help = format!(
+        "Filter dashboard pull requests, releases and favourites. Press {} to focus this field. Press {} to open the command palette.",
+        super::shortcut_label("mod+f"),
+        super::shortcut_label("mod+k")
+    );
+    page = page.child(row().key("dashboard-search-toolbar").w_full().child(
+        super::page_search_field(
+            s,
+            k,
+            if compact { 220.0 } else { 280.0 },
+            "Filter dashboard…",
+            search_help,
+        ),
+    ));
 
     if let Some(error) = &s.sync.error {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));

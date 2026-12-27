@@ -34,13 +34,13 @@ use crate::release_tracker::{
 use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, ConflictBlobState, ConflictDraft, DashboardChecks,
     DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode,
-    DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments, PrCommitsState,
-    PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInlineImageState, PrSort, PrTab,
-    PrUpdatesState, PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState,
-    RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState,
-    RepoTagState, ReviewerGroupEntry, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup,
-    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
-    WelcomeState, group_members_key,
+    DiffStats, DiffView, FocusTarget, MergeForm, OrgForm, PipelineParameter, PrComments,
+    PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInlineImageState,
+    PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState, ReleaseJiraGapState,
+    ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack,
+    RepoReadmeState, RepoTagState, ReviewerGroupEntry, RunLog, RunView, Screen, SettingsCategory,
+    SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter,
+    UpdatePhase, WelcomeState, group_members_key,
 };
 use crate::updater;
 
@@ -892,6 +892,28 @@ fn base_env() -> crate::model::Environment {
         default_project: Some("Platform".into()),
         checked_at: ago(1),
         error: None,
+    }
+}
+
+/// Close the selected pull request directly for deterministic scene setup without touching
+/// navigation history.
+fn close_pr_fixture(s: &mut State) {
+    if let Some(key) = s.selected_pr.take() {
+        s.pr_cursor = Some(key);
+    }
+    s.selected_pr = None;
+    s.pr_detail = None;
+    s.pr_comments = None;
+    s.pr_tab = PrTab::Overview;
+    s.pr_commits = None;
+    s.pr_updates = None;
+    s.pr_conflicts = None;
+    s.diff_view = None;
+    s.pr_review_sheet = None;
+    if s.screen == Screen::Repositories {
+        s.request_focus(FocusTarget::RepoPrQueue);
+    } else if s.screen == Screen::PullRequests {
+        s.request_focus(FocusTarget::PrList);
     }
 }
 
@@ -3008,7 +3030,7 @@ pub fn repository_prs_history(s: &mut State) {
         ..RepoPrHistory::default()
     };
     // The history scene is a queue view; a selected PR would hide the queue at compact widths.
-    s.close_pr();
+    close_pr_fixture(s);
 }
 
 /// Repository-scoped diff workspace with the queue column visible. Used for the wide and compact
@@ -3062,7 +3084,7 @@ pub fn pull_requests(s: &mut State) {
 /// running markers and the inline retry without any network work.
 pub fn pull_requests_inbox(s: &mut State) {
     pull_requests(s);
-    s.close_pr();
+    close_pr_fixture(s);
     let rows: Vec<PullRequest> = s.all_open_prs().into_iter().cloned().collect();
     for pr in rows {
         let policies: Vec<Policy> = match pr.id {
@@ -5508,7 +5530,7 @@ pub fn palette_empty(s: &mut State) {
 /// The Azure DevOps link form, pre-filled with a cached pull request URL.
 pub fn ado_link(s: &mut State) {
     pull_requests(s);
-    s.close_pr();
+    close_pr_fixture(s);
     s.link_form = AdoLinkForm {
         open: true,
         url: rune::TextEdit::new(

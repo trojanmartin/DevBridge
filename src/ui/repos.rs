@@ -21,7 +21,7 @@ use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
     PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoCommitMenu, RepoFilesView,
-    RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoWriteKind, State,
+    RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoTab, RepoWriteKind, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -76,9 +76,41 @@ fn detail(
         RepoMode::Files => repo_files_card(s, k, repo, compact, viewport_height),
         RepoMode::PullRequests => repo_pr_workspace(s, k, repo, compact, layers),
     };
-    // The topbar owns the repository identity, mode switch and actions. There is deliberately no
-    // second repository header row here; an opened PR keeps its own persistent shell tabs.
-    col().w_full().gap(12.0).child(content)
+    // The flat tab row is the repository workspace's one navigation surface. It stays measured
+    // at the top of every tab, including while a repository PR is open.
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(repo_workspace_tabs(s, k))
+        .child(content)
+}
+
+/// The one flat repository workspace tab strip shared by Browse, History, Refs and Pull
+/// requests. It also stays rendered above the full-height diff and conflicts workspaces.
+pub(crate) fn repo_workspace_tabs(s: &State, k: &Kit) -> El {
+    let current = s.repo_tab();
+    let mut tabs = page_tab_strip(k)
+        .key("repo-workspace-tabs")
+        .role("tablist")
+        .label("Repository workspace");
+    for tab in RepoTab::ALL {
+        tabs = tabs.child(
+            page_tab(
+                k,
+                tab.label(),
+                None,
+                current == tab,
+                tab.key(),
+                move |s: &mut State| s.set_repo_tab(tab),
+            )
+            .help(format!(
+                "{} ({})",
+                tab.help(),
+                super::shortcut_label(tab.shortcut())
+            )),
+        );
+    }
+    tabs
 }
 
 /// The Files workspace fills the window below the topbar. The extra points cover the Browse/
@@ -89,9 +121,8 @@ fn repo_files_height(viewport_height: f32) -> f32 {
     (viewport_height - CHROME_ABOVE_AND_BELOW).clamp(240.0, 760.0)
 }
 
-/// The Files workspace. One card routes to the existing Browse/History/Refs renderers; its first
-/// row is the quiet sub-switch, never a second full-width tab strip. Each sub-view keeps its own
-/// card key so the tree, commit list and ref table stay addressable.
+/// The Files workspace. One card routes to the existing Browse/History/Refs renderers. Each
+/// sub-view keeps its own card key so the tree, commit list and ref table stay addressable.
 fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
     let view = s.repo_files_view;
     let key = match view {
@@ -104,69 +135,7 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
         RepoFilesView::History => repo_history(s, k, repo, compact, viewport_height),
         RepoFilesView::Refs => repo_refs(s, k, repo, compact, viewport_height),
     };
-    let refresh = match view {
-        RepoFilesView::Browse => {
-            let refresh_repo = repo.clone();
-            Some(
-                IconButton::new(&icons::REFRESH)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help("Reload the repository tree")
-                    .on_press(move |s: &mut State| s.refresh_repo_explorer(&refresh_repo))
-                    .build(k)
-                    .key("repo-explorer-refresh"),
-            )
-        }
-        RepoFilesView::History => {
-            let refresh_repo = repo.clone();
-            Some(
-                IconButton::new(&icons::REFRESH)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help("Reload this commit history")
-                    .on_press(move |s: &mut State| s.refresh_repo_commits(&refresh_repo))
-                    .build(k)
-                    .key("repo-commits-refresh"),
-            )
-        }
-        RepoFilesView::Refs => None,
-    };
-    padded_card(k)
-        .w_full()
-        .gap(10.0)
-        .key(key)
-        .child(files_view_switch(k, view, refresh))
-        .child(body)
-}
-
-/// The Files sub-navigation. It reuses the shared segmented control, sits at the top-left of the
-/// card, and is never a fourth topbar mode. The active sub-view's refresh action lives on this row;
-/// the search row below is reserved for the ref picker and search. Stable keys stay at both sizes.
-fn files_view_switch(k: &Kit, view: RepoFilesView, refresh: Option<El>) -> El {
-    let mut group = segmented_compact(k).key("repo-files-views");
-    for option in RepoFilesView::ALL {
-        group = group.child(
-            segment_button(
-                k,
-                option.label(),
-                view == option,
-                option.key(),
-                move |s: &mut State| {
-                    s.set_repo_files_view(option);
-                },
-            )
-            .help(format!(
-                "{} ({})",
-                option.help(),
-                super::shortcut_label(option.shortcut())
-            )),
-        );
-    }
-    let mut line = row().w_full().center_y().child(group).child(el().grow(1.0));
-    if let Some(refresh) = refresh {
-        line = line.child(refresh);
-    }
-    line
+    padded_card(k).w_full().gap(10.0).key(key).child(body)
 }
 
 /// The Browse body: the ref picker, the one search field, the file tree (or code results) and the
@@ -1682,15 +1651,6 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
             .no_focus_ring(),
         );
     }
-    header = header.child(
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help("Reload the repository readme")
-            .on_press(|s: &mut State| s.reload_repo_readme())
-            .build(k)
-            .key("repo-readme-refresh"),
-    );
 
     let body = if readme_state.is_none() || (loading && readme.is_none()) {
         row()
@@ -1889,19 +1849,6 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
             .press_on_return()
             .focus_fill(k.c.hover)
             .no_focus_ring(),
-        );
-        header = header.child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload this file")
-                .on_press({
-                    let repo = repo.clone();
-                    let path = selected.to_string();
-                    move |s: &mut State| s.reload_repo_explorer_file(&repo, &path)
-                })
-                .build(k)
-                .key("repo-explorer-file-refresh"),
         );
     }
 
@@ -4078,11 +4025,9 @@ fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
             ),
     )
     .key("repo-pr-queue-rail")
-    .help(if compact {
-        format!("Back to the repository pull-request queue ({count} shown)")
-    } else {
-        format!("Show the pull-request queue ({count} shown)")
-    })
+    .help(format!(
+        "Show the repository pull-request queue ({count} shown)"
+    ))
     .on_press(move |s: &mut State| {
         if compact {
             s.close_pr();
@@ -4204,7 +4149,11 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         .map(|status| (*status, s.repo_pr_rows_for_view(repo, *status)))
         .collect();
     let visible = sections.iter().any(|(_, rows)| !rows.is_empty());
-    let mut card = padded_card(k).w_full().gap(8.0).key("repo-pr-list");
+    let mut card = padded_card(k)
+        .padding(12.0)
+        .w_full()
+        .gap(7.0)
+        .key("repo-pr-list");
     let mut header = row()
         .w_full()
         .gap(6.0)

@@ -167,17 +167,7 @@ fn toolbar(k: &Kit, state: &PrConflictsState, pr: &PullRequest, compact: bool) -
                 })
                 .help("Unresolved and resolved conflict counts for this pull request"),
         )
-        .child(el().grow(1.0))
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload merge conflicts")
-                .disabled(state.loading)
-                .on_press(|s: &mut State| s.reload_pr_conflicts())
-                .build(k)
-                .key("conflicts-refresh"),
-        );
+        .child(el().grow(1.0));
     if state.loading {
         bar = bar.child(Spinner::new().size(12.0).build(k));
     }

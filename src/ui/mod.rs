@@ -21,14 +21,14 @@ mod setup;
 mod sidebar;
 mod welcome;
 
-use rune::{Chord, Color, Cursor, Cx, El, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Chord, Cursor, Cx, El, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner,
 };
 
 use crate::icons;
 use crate::model::Favorite;
-use crate::state::{DiffView, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label};
+use crate::state::{DiffView, PrTab, RepoFilesView, RepoMode, RepoTab, Screen, State, sync_label};
 use components::*;
 #[cfg(test)]
 pub(crate) use components::{LOOK_UP_MENU_ID, TRANSLATE_MENU_ID};
@@ -217,7 +217,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 // handler while a focusable tree row owns focus.
                 if let rune::Key::Text(text) = &ev.key {
                     if text == "/" {
-                        tx.focus("sidebar-repo-filter", false);
+                        if page_search_available(s) {
+                            tx.focus("search", false);
+                        } else {
+                            tx.focus("sidebar-repo-filter", false);
+                        }
                         return true;
                     }
                     if !text.is_empty() {
@@ -451,13 +455,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.go_forward();
             return true;
         }
-        if !pr_nav_blocked(s)
-            && s.screen == Screen::Repositories
-            && s.selected_repo.is_some()
-            && s.selected_pr.is_none()
-        {
-            // ⌘⇧F/K/B open the Files sub-views; ⌘⇧O/P switch the topbar mode. The sub-view keys
-            // never change the topbar mode on their own, so the sheet can name all three.
+        if !pr_nav_blocked(s) && s.screen == Screen::Repositories && s.selected_repo.is_some() {
+            // ⌘⇧F/K/B open the repository workspace tabs; ⌘⇧P opens Pull requests. They route
+            // through the same flat tab row and history as a pointer press.
             for (chord, view) in [
                 (&REPO_FILES, RepoFilesView::Browse),
                 (&REPO_COMMITS, RepoFilesView::History),
@@ -485,7 +485,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             let target = find::target(s).expect("find target checked above");
             find::open(s, target, tx);
             true
-        } else if !pr_nav_blocked(s) && topbar_search_available(s) && SEARCH.matches_tx(ev, tx) {
+        } else if !pr_nav_blocked(s) && page_search_available(s) && SEARCH.matches_tx(ev, tx) {
             tx.focus("search", false);
             true
         } else if !pr_nav_blocked(s) && !s.diff_view_open() && PR_PREV.matches_tx(ev, tx) {
@@ -546,30 +546,60 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
     // The diff workspace owns the full content height: its tree, code viewport and comments
     // scroll independently, so it must not sit inside the page scroller as well.
     if s.diff_view_open() && matches!(s.screen, Screen::PullRequests | Screen::Repositories) {
+        let body = if s.screen == Screen::Repositories {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(repos::repo_workspace_tabs(s, k))
+                .child(
+                    repos::diff_workspace(s, k, compact, layers)
+                        .grow(1.0)
+                        .min_h(0.0),
+                )
+        } else {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(prs::diff_shell(s, k, compact, layers))
+        };
         return col()
             .key("screen-diff")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .padding(24.0)
-            .child(if s.screen == Screen::Repositories {
-                repos::diff_workspace(s, k, compact, layers)
-            } else {
-                prs::diff_shell(s, k, compact, layers)
-            });
+            .child(body);
     }
     if s.conflicts_view_open() && matches!(s.screen, Screen::PullRequests | Screen::Repositories) {
+        let body = if s.screen == Screen::Repositories {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(repos::repo_workspace_tabs(s, k))
+                .child(
+                    repos::conflicts_workspace(s, k, compact)
+                        .grow(1.0)
+                        .min_h(0.0),
+                )
+        } else {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(prs::conflicts_shell(s, k, compact))
+        };
         return col()
             .key("screen-conflicts")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .padding(24.0)
-            .child(if s.screen == Screen::Repositories {
-                repos::conflicts_workspace(s, k, compact)
-            } else {
-                prs::conflicts_shell(s, k, compact)
-            });
+            .child(body);
     }
     // Pipelines overview and wide run detail own the full content height: their panes scroll
     // internally rather than sitting inside a page scroller. Compact run detail keeps the page
@@ -600,172 +630,438 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
         .scroll_bar(k)
 }
 
-/// The shell's single page-level header. Screens no longer repeat this block in their content;
-/// they start with filters, tabs, actions or cards instead.
-struct TopbarHeading {
-    title: String,
-    context: String,
+/// The shell's stable page title: the section or open repository, never a detail object.
+fn topbar_title(s: &State) -> String {
+    match s.screen {
+        Screen::Repositories => s
+            .selected_repo_ref()
+            .map(|repo| repo.name.clone())
+            .unwrap_or_else(|| "Repositories".into()),
+        Screen::PullRequests => "Pull requests".into(),
+        Screen::Pipelines => "Pipelines".into(),
+        Screen::Releases => "Platform releases".into(),
+        Screen::Dashboard => "Dashboard".into(),
+        Screen::Setup => s.screen.title().into(),
+    }
 }
 
-fn topbar_heading(s: &State) -> TopbarHeading {
+/// Root destination for a clickable topbar title on a detail or sub-page.
+#[derive(Clone, Debug)]
+enum TitleAction {
+    ClosePr,
+    RepositoryBrowse(String),
+    PipelinesOverview,
+    CloseRelease,
+}
+
+fn topbar_title_action(s: &State) -> Option<(TitleAction, String)> {
     match s.screen {
         Screen::Repositories => {
-            if let Some(repo) = s.selected_repo_ref() {
-                let mut context = format!("{} / {}", repo.org_name, repo.project);
-                if let Some(pr) = s.selected_pr_ref() {
-                    context = format!("{}, pull request #{}", context, pr.id);
-                }
-                return TopbarHeading {
-                    title: repo.name.clone(),
-                    context,
-                };
-            }
-            let projects = s.scoped_projects();
-            let repos: usize = projects
-                .iter()
-                .filter_map(|project| s.snapshot(&project.org_url, &project.name))
-                .map(|snapshot| snapshot.repos.len())
-                .sum();
-            let context = if projects.is_empty() {
-                format!("No repositories in {}", s.scoped_label())
-            } else {
-                format!(
-                    "{} repositor{} in {} project{}",
-                    repos,
-                    if repos == 1 { "y" } else { "ies" },
-                    projects.len(),
-                    if projects.len() == 1 { "" } else { "s" },
+            let repo = s.selected_repo_ref()?;
+            let on_root = s.repo_mode == RepoMode::Files
+                && s.repo_files_view == RepoFilesView::Browse
+                && s.selected_pr.is_none();
+            (!on_root).then(|| {
+                (
+                    TitleAction::RepositoryBrowse(repo.key()),
+                    format!("Open {} Browse", repo.name),
                 )
-            };
-            TopbarHeading {
-                title: "Repositories".into(),
-                context,
-            }
+            })
         }
-        Screen::Pipelines => {
-            if let Some(run) = s
-                .run_view
-                .as_ref()
-                .and_then(|view| view.detail.as_ref())
-                .map(|detail| &detail.run)
-            {
-                return TopbarHeading {
-                    title: run.pipeline_name.clone(),
-                    context: format!(
-                        "{} / {}, build #{}",
-                        run.org_name, run.project, run.build_number
+        Screen::PullRequests => s
+            .selected_pr
+            .is_some()
+            .then(|| (TitleAction::ClosePr, "Open the pull requests inbox".into())),
+        Screen::Pipelines => (s.run_view.is_some()
+            || s.pipeline_detail_open
+            || s.pipeline_inspector_open)
+            .then(|| {
+                (
+                    TitleAction::PipelinesOverview,
+                    "Open the pipelines overview".into(),
+                )
+            }),
+        Screen::Releases => s.selected_release.is_some().then(|| {
+            (
+                TitleAction::CloseRelease,
+                "Open the platform releases list".into(),
+            )
+        }),
+        Screen::Dashboard | Screen::Setup => None,
+    }
+}
+
+fn apply_title_action(s: &mut State, action: TitleAction) {
+    match action {
+        TitleAction::ClosePr => s.close_pr(),
+        TitleAction::RepositoryBrowse(key) => {
+            s.open_repository_workspace(&key, RepoTab::Browse);
+        }
+        TitleAction::PipelinesOverview => s.show_pipelines_overview(),
+        TitleAction::CloseRelease => s.close_release(),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CrumbAction {
+    RepositoriesRoot,
+    RepositoriesProject { org_url: String, project: String },
+    RepositoryBrowse { key: String },
+    RepoPullRequests,
+    CloseRelease,
+    PipelineDefinition { key: String },
+}
+
+struct Crumb {
+    label: String,
+    key: String,
+    action: Option<CrumbAction>,
+    help: String,
+    selectable: bool,
+}
+
+impl Crumb {
+    fn current(label: impl Into<String>, key: impl Into<String>) -> Self {
+        let label = label.into();
+        Self {
+            help: label.clone(),
+            label,
+            key: key.into(),
+            action: None,
+            selectable: false,
+        }
+    }
+
+    fn link(
+        label: impl Into<String>,
+        key: impl Into<String>,
+        action: CrumbAction,
+        help: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            key: key.into(),
+            action: Some(action),
+            help: help.into(),
+            selectable: false,
+        }
+    }
+}
+
+fn org_display_name(s: &State, org_url: &str) -> String {
+    s.orgs
+        .iter()
+        .find(|org| org.url == org_url)
+        .map(|org| org.name.clone())
+        .unwrap_or_else(|| org_url.to_string())
+}
+
+fn topbar_crumbs(s: &State) -> Vec<Crumb> {
+    match s.screen {
+        Screen::Dashboard => vec![Crumb::current("All projects", "crumb-dashboard")],
+        Screen::Repositories => {
+            if let Some(repo) = s.selected_repo_ref() {
+                let mut crumbs = vec![
+                    Crumb::link(
+                        "Repositories",
+                        "crumb-repositories",
+                        CrumbAction::RepositoriesRoot,
+                        "Open all repositories",
                     ),
-                };
-            }
-            if s.run_view.is_some() {
-                return TopbarHeading {
-                    title: "Run".into(),
-                    context: "Loading run detail".into(),
-                };
-            }
-            let pipelines = s.all_pipelines();
-            let (running, failed) = pipeline_run_counts(s);
-            let mut context = format!("{} pipelines", pipelines.len());
-            if running > 0 {
-                context.push_str(&format!(", {running} running"));
-            }
-            if failed > 0 {
-                context.push_str(&format!(", {failed} failed"));
-            }
-            TopbarHeading {
-                title: "Pipelines".into(),
-                context,
+                    Crumb::link(
+                        repo.project.clone(),
+                        "crumb-project",
+                        CrumbAction::RepositoriesProject {
+                            org_url: repo.org_url.clone(),
+                            project: repo.project.clone(),
+                        },
+                        format!("Open the {} project's repositories", repo.project),
+                    ),
+                ];
+                if s.repo_mode == RepoMode::PullRequests {
+                    if let Some(pr) = s.selected_pr_ref() {
+                        crumbs.push(Crumb::link(
+                            "Pull requests",
+                            "crumb-repo-pull-requests",
+                            CrumbAction::RepoPullRequests,
+                            "Open the repository pull requests",
+                        ));
+                        let mut current = Crumb::current(format!("#{}", pr.id), "crumb-pr");
+                        current.selectable = true;
+                        crumbs.push(current);
+                    } else {
+                        crumbs.push(Crumb::current(
+                            "Pull requests",
+                            "crumb-repo-pull-requests-current",
+                        ));
+                    }
+                } else {
+                    crumbs.push(Crumb::current(repo.name.clone(), "crumb-repo"));
+                }
+                crumbs
+            } else if let (Some(org_url), Some(project)) =
+                (s.scope_org.as_deref(), s.scope_project.as_deref())
+            {
+                let org = org_display_name(s, org_url);
+                let project_own = s
+                    .projects
+                    .iter()
+                    .any(|candidate| candidate.org_url == org_url && candidate.name == project);
+                let mut crumbs = vec![
+                    Crumb::link(
+                        "All repositories",
+                        "crumb-repositories-index",
+                        CrumbAction::RepositoriesRoot,
+                        "Open every repository",
+                    ),
+                    Crumb::current(org, "crumb-org"),
+                ];
+                if project_own {
+                    crumbs.push(Crumb::current(project, "crumb-project"));
+                }
+                crumbs
+            } else if let Some(org_url) = s.scope_org.as_deref() {
+                vec![
+                    Crumb::link(
+                        "All repositories",
+                        "crumb-repositories-index",
+                        CrumbAction::RepositoriesRoot,
+                        "Open every repository",
+                    ),
+                    Crumb::current(org_display_name(s, org_url), "crumb-org"),
+                ]
+            } else {
+                vec![Crumb::current(
+                    "All repositories",
+                    "crumb-repositories-index",
+                )]
             }
         }
         Screen::PullRequests => {
-            let (open, merged) = s.all_prs();
-            let history_only = s.pr_inbox_history_rows_for_view();
-            let awaiting = open.iter().filter(|pr| s.pr_awaiting_my_review(pr)).count();
-            let context = if let Some(pr) = s.selected_pr_ref() {
-                format!(
-                    "#{} in {}, {} / {}",
-                    pr.id, pr.repo, pr.org_name, pr.project
-                )
+            if let Some(pr) = s.selected_pr_ref() {
+                let mut crumbs = Vec::new();
+                if let Some(repo) = s.repo_for_pr(pr) {
+                    crumbs.push(Crumb::link(
+                        repo.name.clone(),
+                        "crumb-repo",
+                        CrumbAction::RepositoryBrowse { key: repo.key() },
+                        format!("Open the {} repository", repo.name),
+                    ));
+                }
+                crumbs.push(Crumb::link(
+                    pr.project.clone(),
+                    "crumb-project",
+                    CrumbAction::RepositoriesProject {
+                        org_url: pr.org_url.clone(),
+                        project: pr.project.clone(),
+                    },
+                    format!("Open the {} project's repositories", pr.project),
+                ));
+                let mut current = Crumb::current(format!("#{}", pr.id), "crumb-pr");
+                current.selectable = true;
+                crumbs.push(current);
+                crumbs
+            } else if let Some(repo) = s.selected_repo_ref() {
+                vec![
+                    Crumb::link(
+                        repo.name.clone(),
+                        "crumb-repo",
+                        CrumbAction::RepositoryBrowse { key: repo.key() },
+                        format!("Open the {} repository", repo.name),
+                    ),
+                    Crumb::link(
+                        repo.project.clone(),
+                        "crumb-project",
+                        CrumbAction::RepositoriesProject {
+                            org_url: repo.org_url.clone(),
+                            project: repo.project.clone(),
+                        },
+                        format!("Open the {} project's repositories", repo.project),
+                    ),
+                    Crumb::current("All pull requests", "crumb-pr-inbox"),
+                ]
+            } else if let (Some(org_url), Some(project)) =
+                (s.scope_org.as_deref(), s.scope_project.as_deref())
+            {
+                vec![
+                    Crumb::link(
+                        project.to_string(),
+                        "crumb-project",
+                        CrumbAction::RepositoriesProject {
+                            org_url: org_url.to_string(),
+                            project: project.to_string(),
+                        },
+                        format!("Open the {project} project's repositories"),
+                    ),
+                    Crumb::current("All pull requests", "crumb-pr-inbox"),
+                ]
             } else {
-                format!(
-                    "{} pull requests, {} awaiting review",
-                    open.len() + merged.len() + history_only.len(),
-                    awaiting
-                )
-            };
-            TopbarHeading {
-                title: "Pull requests".into(),
-                context,
+                vec![
+                    Crumb::current("All projects", "crumb-scope"),
+                    Crumb::current("All pull requests", "crumb-pr-inbox"),
+                ]
+            }
+        }
+        Screen::Pipelines => {
+            if let Some(key) = s.run_view.as_ref().map(|view| view.key.as_str()) {
+                let run = s
+                    .run_view
+                    .as_ref()
+                    .and_then(|view| view.detail.as_ref())
+                    .map(|detail| detail.run.clone())
+                    .or_else(|| {
+                        s.all_snapshots()
+                            .into_iter()
+                            .flat_map(|snapshot| snapshot.runs.iter())
+                            .find(|run| run.key() == key)
+                            .cloned()
+                    });
+                if let Some(run) = run {
+                    return vec![
+                        Crumb::link(
+                            run.pipeline_name.clone(),
+                            "crumb-pipeline",
+                            CrumbAction::PipelineDefinition {
+                                key: format!("{}|{}|{}", run.org_url, run.project, run.pipeline_id),
+                            },
+                            format!("Open the {} pipeline definition", run.pipeline_name),
+                        ),
+                        Crumb::current(format!("Build #{}", run.build_number), "crumb-run"),
+                    ];
+                }
+                return vec![Crumb::current("Run", "crumb-run")];
+            }
+            if s.pipeline_inspector_open
+                && let Some(key) = s.selected_pipeline_run.as_deref()
+                && let Some(run) = s
+                    .all_snapshots()
+                    .into_iter()
+                    .flat_map(|snapshot| snapshot.runs.iter())
+                    .find(|run| run.key() == key)
+            {
+                return vec![
+                    Crumb::link(
+                        run.pipeline_name.clone(),
+                        "crumb-pipeline",
+                        CrumbAction::PipelineDefinition {
+                            key: format!("{}|{}|{}", run.org_url, run.project, run.pipeline_id),
+                        },
+                        format!("Open the {} pipeline definition", run.pipeline_name),
+                    ),
+                    Crumb::current(format!("Build #{}", run.build_number), "crumb-run"),
+                ];
+            }
+            if s.pipeline_detail_open
+                && let Some(pipeline) = s.selected_pipeline.as_deref().and_then(|key| {
+                    s.all_pipelines()
+                        .into_iter()
+                        .find(|pipeline| pipeline.key() == key)
+                })
+            {
+                return vec![Crumb::current(pipeline.name.clone(), "crumb-pipeline")];
+            }
+            let (org, project) = (s.scope_org.as_deref(), s.scope_project.as_deref());
+            match (org, project) {
+                (_, Some(project)) => vec![Crumb::current(project, "crumb-scope")],
+                (Some(org), None) => {
+                    vec![Crumb::current(org_display_name(s, org), "crumb-scope")]
+                }
+                (None, None) => vec![Crumb::current("All projects", "crumb-scope")],
             }
         }
         Screen::Releases => {
-            if let Some(version) = &s.selected_release {
-                return TopbarHeading {
-                    title: "Platform releases".into(),
-                    context: format!("v{version} from ReleaseTracker"),
-                };
-            }
-            let releases = &s.releases.releases;
-            let context = if releases.is_empty() {
-                "No releases from ReleaseTracker".into()
+            if let Some(version) = s.selected_release.as_deref() {
+                vec![
+                    Crumb::link(
+                        "ReleaseTracker",
+                        "crumb-release-tracker",
+                        CrumbAction::CloseRelease,
+                        "Open the platform releases list",
+                    ),
+                    Crumb::current(format!("v{version}"), "crumb-release-version"),
+                ]
             } else {
-                format!(
-                    "{} release{}",
-                    releases.len(),
-                    if releases.len() == 1 { "" } else { "s" }
-                )
-            };
-            TopbarHeading {
-                title: "Platform releases".into(),
-                context,
+                vec![Crumb::current("ReleaseTracker", "crumb-release-tracker")]
             }
         }
-        Screen::Dashboard => {
-            let projects = s.sidebar_projects();
-            let context = if projects.is_empty() {
-                "No projects monitored".into()
-            } else {
-                "Needs attention, your work and favourites".into()
-            };
-            TopbarHeading {
-                title: "Dashboard".into(),
-                context,
-            }
-        }
-        Screen::Setup => TopbarHeading {
-            title: s.screen.title().into(),
-            context: s.scoped_label().to_string(),
-        },
+        Screen::Setup => vec![Crumb::current(s.scoped_label(), "crumb-setup")],
     }
 }
 
-fn pipeline_run_counts(s: &State) -> (usize, usize) {
-    let mut running = 0;
-    let mut failed = 0;
-    for run in s
-        .all_snapshots()
-        .into_iter()
-        .flat_map(|snapshot| snapshot.runs.iter())
-    {
-        if !s.repo_allowed(&run.org_url, &run.project, &run.repo) {
-            continue;
+fn apply_crumb_action(s: &mut State, action: CrumbAction) {
+    match action {
+        CrumbAction::RepositoriesRoot => s.open_repositories_scoped(None, None),
+        CrumbAction::RepositoriesProject { org_url, project } => {
+            s.open_repositories_scoped(Some(org_url), Some(project));
         }
-        running += usize::from(run.running());
-        failed += usize::from(run.failed());
+        CrumbAction::RepositoryBrowse { key } => {
+            s.open_repository_workspace(&key, RepoTab::Browse);
+        }
+        CrumbAction::RepoPullRequests => s.open_repo_pr_queue(),
+        CrumbAction::CloseRelease => s.close_release(),
+        CrumbAction::PipelineDefinition { key } => s.open_pipeline_by_key(&key),
     }
-    (running, failed)
 }
 
-fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
+fn breadcrumb_link(k: &Kit, label: String, key: String, help: String, action: CrumbAction) -> El {
+    let press_action = action.clone();
+    let key_action = action;
+    k.interactive(text(label).key(key).font(k.ty.small).color(k.c.text_muted))
+        .focusable(true)
+        .role("link")
+        .help(help)
+        .on_press(move |s: &mut State| apply_crumb_action(s, press_action.clone()))
+        .on_key(move |s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
+                apply_crumb_action(s, key_action.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+}
+
+fn topbar_breadcrumb(s: &State, k: &Kit, selectable_pr: bool) -> El {
+    let mut row = row()
+        .key("topbar-breadcrumb")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y();
+    for (index, crumb) in topbar_crumbs(s).into_iter().enumerate() {
+        if index > 0 {
+            row = row.child(icon(&icons::CHEVRON_RIGHT, 9.0).color(k.c.icon_faint.alpha(0.75)));
+        }
+        let item = if let Some(action) = crumb.action {
+            breadcrumb_link(k, crumb.label, crumb.key, crumb.help, action)
+        } else {
+            let label = text(crumb.label)
+                .key(crumb.key)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .help(crumb.help);
+            if selectable_pr && crumb.selectable {
+                selectable_text(k, label)
+            } else {
+                label
+            }
+        };
+        row = row.child(item);
+    }
+    row
+}
+
+fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, _compact: bool) -> El {
     let trailing_inset = cx.chrome_insets().trailing;
     // Keep the topbar quiet while a normal sync is settled; only surface actionable state such
     // as an error, offline mode or a setup problem.
     let sync_text = sync_label(s);
     let show_sync_status = s.sync.error.is_some() || s.env_loading || !s.ready();
-    // The topbar is the only page-level header: its title names the page or persistent detail
-    // context, while the breadcrumb carries the section and a short context phrase.
-    let heading = topbar_heading(s);
-    let refresh_disabled = if s.screen == Screen::Releases {
+    let refresh_disabled = if s.selected_pr.is_some() {
+        s.backend.is_none()
+    } else if s.screen == Screen::Releases {
         s.releases.loading
     } else {
         s.sync.in_flight > 0 || !s.ready()
@@ -773,14 +1069,12 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
     let repo = (s.screen == Screen::Repositories)
         .then(|| s.selected_repo_ref().cloned())
         .flatten();
-    let repository_view = repo.is_some();
-    let centered_mode_switch = repo.is_some() && s.selected_pr.is_none();
 
     let mut rights = row().gap(6.0).center_y();
     if s.sync.in_flight > 0 {
         rights = rights.child(Spinner::new().size(12.0).color(k.c.icon_accent).build(k));
     }
-    if !repository_view && show_sync_status {
+    if show_sync_status {
         rights = rights.child(
             text(sync_text.clone())
                 .font(k.ty.small)
@@ -789,34 +1083,28 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
                 } else {
                     k.c.text_faint
                 })
-                .max_w(300.0)
+                .max_w(260.0)
                 .truncate()
                 .help(sync_text),
         );
     }
-    if !repository_view {
-        rights = rights.child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .disabled(refresh_disabled)
-                .help(if s.diff_view_open() {
-                    format!(
-                        "Reload comments and the selected file ({})",
-                        shortcut_label("mod+r")
-                    )
-                } else {
-                    format!("Refresh data ({})", shortcut_label("mod+r"))
-                })
-                .on_press(|s: &mut State| s.refresh_current())
-                .build(k)
-                .key("topbar-refresh"),
-        );
-    }
-
-    let search_width = if compact { 210.0 } else { 250.0 };
-    let search = topbar_search(s, k, search_width);
-    let crumb = screen_crumb(s.screen);
+    rights = rights.child(
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .disabled(refresh_disabled)
+            .help(if s.diff_view_open() {
+                format!(
+                    "Reload comments and the selected file ({})",
+                    shortcut_label("mod+r")
+                )
+            } else {
+                format!("Refresh the current view ({})", shortcut_label("mod+r"))
+            })
+            .on_press(|s: &mut State| s.refresh_current())
+            .build(k)
+            .key("topbar-refresh"),
+    );
 
     let history = row()
         .gap(2.0)
@@ -842,20 +1130,39 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
                 .key("nav-forward"),
         );
 
-    // While a pull request is open the topbar keeps only navigation history and repository
-    // context. Queue visibility and back-to-queue live on the PR workspace's left edge instead.
-
     // The breadcrumb names the open pull request, so it joins the copyable detail text. Keep the
     // diff workspace out of it: the source/code panes already own Cmd+A there, and a second
     // selectable group would make select-all without a prior click ambiguous.
     let copyable_pr_context = s.selected_pr_ref().is_some() && s.pr_tab.normalized() != PrTab::Diff;
-    let copy_text = |el: El| {
-        if copyable_pr_context {
-            selectable_text(k, el)
-        } else {
-            el
-        }
-    };
+    let heading = topbar_title(s);
+    let mut title_el = text(heading.clone())
+        .key("topbar-title")
+        .font(k.text(ts(15.0, 600.0, 20.0)))
+        .color(k.c.text_base)
+        .truncate();
+    if copyable_pr_context {
+        title_el = selectable_text(k, title_el);
+    }
+    if let Some((action, help)) = topbar_title_action(s) {
+        let press_action = action.clone();
+        title_el = k
+            .interactive(title_el)
+            .focusable(true)
+            .role("link")
+            .label(heading)
+            .help(help)
+            .on_press(move |s: &mut State| apply_title_action(s, press_action.clone()))
+            .on_key(move |s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| {
+                if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
+                    apply_title_action(s, action.clone());
+                    true
+                } else {
+                    false
+                }
+            })
+            .focus_fill(k.c.hover)
+            .no_focus_ring();
+    }
     let mut title_block = col().gap(0.0).grow(1.0).min_w(0.0);
     if copyable_pr_context {
         title_block = title_block.selection_group(true);
@@ -867,38 +1174,11 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
             .gap(8.0)
             .center_y()
             .child(icon(brand, 14.0).color(k.c.icon_faint)),
-        None => row().w_full().gap(10.0).center_y(),
+        None => row().w_full().gap(9.0).center_y(),
     };
     let title_block = title_block
-        .child(
-            title_row.child(copy_text(
-                text(heading.title)
-                    .key("topbar-title")
-                    .font(k.text(ts(15.0, 600.0, 20.0)))
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(copy_text(
-                    text(crumb).font(k.ty.small).color(k.c.text_faint),
-                ))
-                .child(copy_text(
-                    text(heading.context.clone())
-                        .key("topbar-context")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .help(heading.context),
-                )),
-        );
+        .child(title_row.child(title_el))
+        .child(topbar_breadcrumb(s, k, copyable_pr_context));
 
     let mut repository_actions = row().gap(6.0).center_y();
     if repo.is_some() {
@@ -921,14 +1201,14 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
                 IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .help("Repository actions: favourite, Azure DevOps and refresh")
+                    .help("Repository actions: favourite and Azure DevOps")
                     .on_press(|s: &mut State| s.toggle_repo_actions_menu())
                     .build(k)
                     .key("repo-actions-menu-toggle"),
             );
     }
 
-    let bar = row()
+    row()
         .key("topbar")
         .w_full()
         .h(TITLEBAR_HEIGHT)
@@ -938,188 +1218,70 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
         .gap(10.0)
         .center_y()
         .window_drag()
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
-    if centered_mode_switch {
-        // Equal-width side columns keep the switch exactly centred while the title block and the
-        // search/actions keep their usable space. Both sides shrink rather than overlap the switch.
-        let left = row()
-            .w(0.0)
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(10.0)
-            .center_y()
-            .child(history)
-            .child(title_block);
-        let mut right = row()
-            .w(0.0)
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .child(el().grow(1.0));
-        if topbar_search_available(s) {
-            right = right.child(
-                el().w(0.0)
-                    .grow(10.0)
-                    .min_w(110.0)
-                    .max_w(search_width)
-                    .child(search),
-            );
-        }
-        let right = right.child(rights).child(repository_actions);
-        bar.child(left)
-            .child(repo_mode_switch(s, k, compact))
-            .child(right)
-    } else {
-        let mut bar = bar.child(history).child(title_block);
-        if topbar_search_available(s) {
-            bar = bar.child(el().w(search_width).child(search));
-        }
-        bar.child(rights).child(repository_actions)
-    }
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(history)
+        .child(title_block)
+        .child(rights)
+        .child(repository_actions)
 }
 
-fn repo_mode_icon(mode: RepoMode) -> &'static rune::Icon {
-    match mode {
-        RepoMode::Files => &icons::FOLDER,
-        RepoMode::PullRequests => &icons::PULL_REQUEST,
-    }
-}
-
-/// The compact segmented Files / Pull requests switch. At the minimum window size it collapses
-/// to icon-only segments so the repository name and actions keep their room.
-fn repo_mode_switch(s: &State, k: &Kit, compact: bool) -> El {
-    let mut group = segmented_compact(k).key("repo-mode-switch");
-    for mode in RepoMode::ALL {
-        let selected = s.repo_mode == mode;
-        let mut segment = row()
-            .h(24.0)
-            .px(if compact { 6.0 } else { 9.0 })
-            .gap(5.0)
-            .center()
-            .radius(k.radius.sm + 2.0)
-            .fill(if selected {
-                k.c.bg_base
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if selected {
-                    k.c.border_base
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .child(icon(repo_mode_icon(mode), 13.0).color(if selected {
-                k.c.icon_accent
-            } else {
-                k.c.icon_faint
-            }));
-        if !compact {
-            segment = segment.child(text(mode.label()).font(k.ty.small_medium).color(
-                if selected {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                },
-            ));
-        }
-        group = group.child(
-            k.interactive(segment)
-                .key(mode.key())
-                .label(mode.label())
-                .help(format!(
-                    "{} ({})",
-                    mode.help(),
-                    shortcut_label(mode.shortcut())
-                ))
-                .on_press(move |s: &mut State| s.set_repo_mode(mode))
-                .focusable(true)
-                .focus_fill(k.c.hover)
-                .no_focus_ring(),
-        );
-    }
-    group
-}
-
-/// Whether the topbar currently renders a search field. The repository Files browser and the
-/// diff workspace own their own file/tree filters and in-file find, so they hide the shared
-/// field, as do an open pull request, an open pipeline run (its own log search) and Settings.
-fn topbar_search_available(s: &State) -> bool {
+/// Whether the current content surface mounts the shared page filter. Filters live inside each
+/// screen's toolbar now, so a modal, diff workspace, detail page, or repository workspace with
+/// its own file/PR filters never mounts a second field.
+pub(crate) fn page_search_available(s: &State) -> bool {
     if s.screen == Screen::Setup || s.settings_open || s.diff_view.is_some() {
         return false;
     }
-    if s.selected_pr.is_some() {
-        return false;
+    match s.screen {
+        Screen::Dashboard => true,
+        Screen::PullRequests => s.selected_pr.is_none(),
+        Screen::Pipelines => {
+            s.run_view.is_none() && !s.pipeline_detail_open && !s.pipeline_inspector_open
+        }
+        Screen::Releases => {
+            s.selected_release.is_none()
+                || (s
+                    .release_detail
+                    .as_ref()
+                    .and_then(|detail| detail.detail.as_ref())
+                    .is_some()
+                    && (s.release_detail_tab == crate::state::ReleaseDetailTab::Services
+                        || s.jira_token.is_some()))
+        }
+        Screen::Repositories | Screen::Setup => false,
     }
-    if s.screen == Screen::Repositories
-        && (s.selected_repo.is_none() || s.repo_mode == RepoMode::Files)
-    {
-        return false;
-    }
-    if s.screen == Screen::Pipelines && s.run_view.is_some() {
-        return false;
-    }
-    true
 }
 
-/// The shared page filter. While a diff is open neither this field nor the shared `search`
-/// binding is mounted: the diff browser owns `diff-file-search` / `diff-source-search`, so one
-/// `TextEdit` always has exactly one editable input.
-fn topbar_search(s: &State, k: &Kit, width: f32) -> El {
-    if s.diff_view.is_some() {
-        return el();
-    }
-    let pull_requests = s.screen == Screen::PullRequests;
-    let placeholder = if pull_requests {
-        "Filter pull requests…"
-    } else if width < 240.0 {
-        "Filter…"
-    } else {
-        "Filter this page…"
-    };
-    let help = if pull_requests {
-        format!(
-            "Filters the pull requests already loaded on this page by title, author, repository, project, source branch, target branch or a number like #123. Press {} to focus this field. Press {} to open the command palette.",
-            shortcut_label("mod+f"),
-            shortcut_label("mod+k")
-        )
-    } else {
-        format!(
-            "Filter this page. Press {} to focus this field. Press {} to open the command palette.",
-            shortcut_label("mod+f"),
-            shortcut_label("mod+k")
-        )
-    };
-    search_frame(
-        k,
-        width,
-        help,
-        rune::text_input(&s.search, k.ty.ui)
-            .key("search")
-            .label("Filter this page")
-            .single_line()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .color(k.c.text_base)
-            .placeholder(placeholder, k.c.text_faint)
-            .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
-                if focused {
-                    s.disarm_pr_inbox_auto_load();
-                }
-            })
-            .on_edit(|s: &mut State| {
+/// The one shared in-content page filter used by Dashboard, the PR inbox, Pipelines overview
+/// and Releases. It keeps the `search` key, edit state and `mod+f`/`/` focus behavior from the old
+/// topbar field while sitting in the content toolbar it filters.
+pub(crate) fn page_search_field(
+    s: &State,
+    k: &Kit,
+    width: f32,
+    placeholder: &str,
+    help: String,
+) -> El {
+    let field = rune::text_input(&s.search, k.ty.ui)
+        .key("search")
+        .label("Filter this page")
+        .single_line()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .color(k.c.text_base)
+        .placeholder(placeholder, k.c.text_faint)
+        .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+            if focused {
                 s.disarm_pr_inbox_auto_load();
-                &mut s.search
-            }),
-    )
-}
-
-fn search_frame(k: &Kit, width: f32, help: String, field: El) -> El {
+            }
+        })
+        .on_edit(|s: &mut State| {
+            s.disarm_pr_inbox_auto_load();
+            &mut s.search
+        });
     row()
-        .w_full()
+        .w(width)
         .max_w(width)
         .h(30.0)
         .px(9.0)
@@ -1134,6 +1296,7 @@ fn search_frame(k: &Kit, width: f32, help: String, field: El) -> El {
         .child(icon(&icons::SEARCH, 14.0).color(k.c.icon_faint))
         .child(field)
 }
+
 fn activate_sidebar_row(s: &mut State, key: &str) -> bool {
     if let Some(id) = key.strip_prefix("sidebar-project-toggle-") {
         if s.sidebar_filter_active() {
@@ -1200,7 +1363,10 @@ pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 "mod+f",
                 "Find in the open file, or focus the page search when no file viewer is showing",
             ),
-            ("/", "Focus the sidebar repository filter"),
+            (
+                "/",
+                "Focus the page search, or the sidebar repository filter when the page has none",
+            ),
             ("mod+r", "Refresh"),
             ("mod+b", "Collapse or expand the sidebar"),
             ("mod+shift+l", "Cycle theme"),
@@ -1860,11 +2026,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         toggle_sidebar_from_shortcut(s, tx);
         return true;
     }
-    if HELP.matches_tx(ev, tx) {
+    if !pr_nav_blocked(s) && HELP.matches_tx(ev, tx) {
         s.shortcuts_open = !s.shortcuts_open;
         return true;
     }
-    if SETTINGS.matches_tx(ev, tx) {
+    if !pr_nav_blocked(s) && SETTINGS.matches_tx(ev, tx) {
         s.open_settings();
         return true;
     }
@@ -1917,18 +2083,20 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if !pr_nav_blocked(s) && topbar_search_available(s) && SEARCH.matches_tx(ev, tx) {
+    if !pr_nav_blocked(s) && page_search_available(s) && SEARCH.matches_tx(ev, tx) {
         tx.focus("search", false);
         return true;
     }
 
-    if !pr_nav_blocked(s)
-        && !s.sidebar_collapsed
-        && ev.mods == rune::Mods::default()
-        && SIDEBAR_FILTER.matches_tx(ev, tx)
-    {
-        tx.focus("sidebar-repo-filter", false);
-        return true;
+    if !pr_nav_blocked(s) && ev.mods == rune::Mods::default() && SIDEBAR_FILTER.matches_tx(ev, tx) {
+        if page_search_available(s) {
+            tx.focus("search", false);
+            return true;
+        }
+        if !s.sidebar_collapsed {
+            tx.focus("sidebar-repo-filter", false);
+            return true;
+        }
     }
 
     if s.screen == Screen::Pipelines && ev.mods == rune::Mods::default() {
@@ -2219,7 +2387,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    if s.screen == Screen::Repositories && s.selected_repo.is_some() && s.selected_pr.is_none() {
+    if s.screen == Screen::Repositories && s.selected_repo.is_some() {
         for (chord, view) in [
             (&REPO_FILES, RepoFilesView::Browse),
             (&REPO_COMMITS, RepoFilesView::History),
