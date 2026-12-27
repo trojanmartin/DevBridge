@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, CopyButton,
     IconButton, IconButtonVariant, Kit, Placement, ScrollBar, Spinner, TextArea, TextInput,
@@ -2688,6 +2688,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     }
     identity = identity
         .child(el().grow(1.0))
+        .child(review_details_action(k, pr))
         .child(copy_link_action(s, k, pr, true))
         .child(open_ado_action(k, pr, true))
         .child(refresh_action(s, k, pr, true))
@@ -3176,6 +3177,19 @@ fn absorb_if_disabled(button: El, disabled: bool) -> El {
     }
 }
 
+fn review_details_action(k: &Kit, pr: &PullRequest) -> El {
+    Button::new("Review details")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Reviewer group members, Jira follow-up and pull request images")
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.open_pr_review_sheet(&pr)
+        })
+        .build(k)
+        .key("pr-review-details")
+}
+
 fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
     if !compact {
         return open_in_ado_button(k, pr);
@@ -3629,211 +3643,696 @@ fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool) -> El {
     }
 }
 
-/// Bounded inline previews for the Markdown images referenced by one pull-request description or
-/// comment body. Ready images come from Rune's image cache and open the attachment externally at
-/// full size on press; loading and failure states stay neutral and never start work in render.
-/// Non-Azure-DevOps or otherwise unsupported image URLs skip authenticated fetching and offer an
-/// external open action instead. Returns the preview element and how many image slots were used.
-fn pr_inline_images_block(
+/// Bounded image previews and review context live in one right-side sheet so the Overview stays
+/// focused on prose and comments. The sheet only reads cached reviewer groups, Jira issues, image
+/// state and follow-up targets; it never starts a read or write from render.
+pub(super) fn pr_review_sheet(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let mut sections: Vec<El> = vec![pr_review_reviewers_section(s, k, pr)];
+    if let Some(jira) = pr_review_jira_section(s, k, pr) {
+        sections.push(jira);
+    }
+    if let Some(images) = pr_review_images_section(s, k, pr) {
+        sections.push(images);
+    }
+    let mut body = col().w_full().gap(14.0).key("pr-review-sheet-body");
+    for (index, section) in sections.into_iter().enumerate() {
+        if index > 0 {
+            body = body.child(divider(k));
+        }
+        body = body.child(section);
+    }
+    let header = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            text("Review details")
+                .font(subpage(k))
+                .color(k.c.text_base)
+                .grow(1.0),
+        )
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Close review details")
+                .help("Close review details")
+                .on_press(|s: &mut State| s.close_pr_review_sheet())
+                .build(k)
+                .key("pr-review-sheet-close"),
+        );
+    let scroll = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(body);
+    let content = col()
+        .w_full()
+        .h_full()
+        .gap(12.0)
+        .child(header)
+        .child(scroll.scroll_bar(k));
+    super::overlays::sheet_frame(
+        k,
+        "pr-review-sheet-modal",
+        "pr-review-sheet",
+        "Review details",
+        520.0,
+        content,
+        |s: &mut State| s.close_pr_review_sheet(),
+    )
+}
+
+fn pr_review_reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let section = col()
+        .w_full()
+        .gap(8.0)
+        .key("pr-review-reviewers")
+        .child(text("Reviewers").font(k.ty.ui_medium).color(k.c.text_base));
+    if pr.reviewers.is_empty() {
+        return section.child(
+            text("No reviewers assigned.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        );
+    }
+    let mut list = col().w_full().gap(10.0);
+    for (index, reviewer) in pr.reviewers.iter().enumerate() {
+        list = list.child(pr_review_reviewer_row(s, k, pr, reviewer, index));
+    }
+    section.child(list)
+}
+
+fn reviewer_row_tone(reviewer: &Reviewer) -> Tone {
+    if reviewer.requires_reapproval() {
+        Tone::Warning
+    } else if reviewer.approved() {
+        Tone::Success
+    } else if reviewer.rejected() {
+        Tone::Danger
+    } else if reviewer.vote == -5 {
+        Tone::Warning
+    } else {
+        Tone::Muted
+    }
+}
+
+fn pr_review_reviewer_row(
     s: &State,
     k: &Kit,
     pr: &PullRequest,
-    body: &str,
-    key_prefix: &str,
-    limit: usize,
-) -> (Option<El>, usize) {
-    let images = crate::pr_media::extract_markdown_images(body, limit);
-    let used = images.len();
-    if images.is_empty() {
-        return (None, 0);
+    reviewer: &Reviewer,
+    index: usize,
+) -> El {
+    let reapprove = reviewer.requires_reapproval();
+    let tone = reviewer_row_tone(reviewer);
+    let mut details = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(reviewer.name.clone())
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .w_full()
+            .min_w(0.0)
+            .wrap_anywhere()
+            .key(format!("pr-review-sheet-reviewer-name-{index}")),
+    );
+    let role = if reviewer.is_container {
+        Some(if reviewer.required {
+            "Required group"
+        } else {
+            "Group"
+        })
+    } else if reviewer.required {
+        Some("Required reviewer")
+    } else {
+        None
+    };
+    if let Some(role) = role {
+        details = details.child(
+            text(role)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .key(format!("pr-review-sheet-reviewer-role-{index}")),
+        );
     }
-    let mut block = col()
+    if reviewer.is_container {
+        details = details.child(pr_review_group_members(s, k, pr, reviewer, index));
+    }
+    let vote = status_text(k, reviewer.state_label(), tone, true)
+        .key(format!("pr-review-sheet-reviewer-vote-{index}"))
+        .help(if reapprove {
+            format!(
+                "{}: approved, reapproval required after newer changes",
+                reviewer.name
+            )
+        } else {
+            format!("{}: {}", reviewer.name, reviewer.vote_label())
+        });
+    row()
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
-        .key(format!("{key_prefix}-images"));
-    for (index, image) in images.into_iter().enumerate() {
-        let key = format!("{key_prefix}-image-{index}");
-        let label = if image.alt.trim().is_empty() {
-            "Image".to_string()
-        } else {
-            image.alt.trim().to_string()
-        };
-        let open_action = |key_suffix: &str, help: String, url: String| {
-            let action_key = format!("{key}-{key_suffix}");
-            text_action_tx(
-                k,
-                "Open image",
-                k.c.text_accent,
-                move |_: &mut State, tx: &mut rune::Tx| {
-                    open_external(tx, &url);
-                },
-            )
-            .key(action_key)
-            .help(help)
-            .focusable(true)
-            .press_on_return()
-        };
-        let attachment = crate::pr_media::parse_pr_attachment(&image.url, pr);
-        let Some(_) = attachment else {
-            block = block.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .key(format!("{key}-external"))
-                    .child(selectable_text(
-                        k,
-                        text(label.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .help(image.url.clone()),
-                    ))
-                    .child(open_action(
-                        "open",
-                        "Open this image in the browser".into(),
-                        image.url.clone(),
-                    )),
-            );
+        .gap(8.0)
+        .items_start()
+        .key(format!("pr-review-sheet-reviewer-{index}"))
+        .child(avatar(
+            k,
+            crate::model::initials(&reviewer.name),
+            22.0,
+            tone,
+        ))
+        .child(details)
+        .child(vote)
+}
+
+fn pr_review_group_members(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    reviewer: &Reviewer,
+    index: usize,
+) -> El {
+    let block = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .key(format!("pr-review-sheet-group-{index}"));
+    let Some(entry) = s.reviewer_group_entry(&pr.org_url, reviewer) else {
+        return block.child(
+            text("Members not loaded")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key(format!("pr-review-sheet-group-unavailable-{index}"))
+                .help("Group members load when this pull request opens."),
+        );
+    };
+    if entry.loading {
+        return block.child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .key(format!("pr-review-sheet-group-loading-{index}"))
+                .child(Spinner::new().size(11.0).build(k))
+                .child(
+                    text("Loading members…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    if let Some(error) = &entry.error {
+        return block.child(
+            text("Could not load members")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key(format!("pr-review-sheet-group-error-{index}"))
+                .help(error.clone()),
+        );
+    }
+    if !entry.loaded {
+        return block.child(
+            text("Members not loaded")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key(format!("pr-review-sheet-group-unavailable-{index}"))
+                .help("Group members have not been loaded yet."),
+        );
+    }
+    let mut names: Vec<(String, String)> = Vec::new();
+    for member in &entry.members {
+        let label = member.label().trim().to_string();
+        if label.is_empty() {
             continue;
-        };
-        match s.pr_inline_images.get(&image.url) {
-            None | Some(crate::state::PrInlineImageState::Loading { .. }) => {
-                block = block.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(7.0)
-                        .center_y()
-                        .key(format!("{key}-loading"))
-                        .child(Spinner::new().size(11.0).build(k))
-                        .child(
-                            text("Loading image…")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(open_action(
-                            "open",
-                            "Open this image in the browser".into(),
-                            image.url.clone(),
-                        )),
-                );
-            }
-            Some(crate::state::PrInlineImageState::Error(error)) => {
-                block = block.child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .center_y()
-                        .key(format!("{key}-error"))
-                        .child(
-                            text("Image unavailable")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .help(format!("{label}: {error}")),
-                        )
-                        .child(open_action(
-                            "open",
-                            format!("Open the full-size image in the browser ({error})"),
-                            image.url.clone(),
-                        )),
-                );
-            }
-            Some(crate::state::PrInlineImageState::Ready {
-                image: picture,
-                bytes,
-            }) => {
-                if let Some([width, height]) = picture.size() {
-                    let width = width.max(1) as f32;
-                    let height = height.max(1) as f32;
-                    let scale = (440.0 / width).min(220.0 / height).min(1.0);
-                    let url = image.url.clone();
-                    let description = format!(
-                        "{label}, {width:.0} by {height:.0} pixels, {}",
-                        crate::diff::human_size(*bytes)
-                    );
-                    let preview = el()
-                        .key(key.clone())
-                        .size(width * scale, height * scale)
-                        .pixels_fit(picture.pixels(), SurfaceFit::Fit)
-                        .radius(k.radius.sm)
-                        .cursor(Cursor::ZoomIn)
-                        .role("img")
-                        .label(label.clone())
-                        .description(description.clone());
-                    block = block.child(
-                        k.interactive(preview)
-                            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                                open_external(tx, &url);
-                            })
-                            .role("button")
-                            .label(format!("Open image {label}"))
-                            .focusable(true)
-                            .press_on_return()
-                            .help(format!(
-                                "Open the full-size image in the browser. {description}"
-                            )),
-                    );
-                } else if let Some(error) = picture.error() {
-                    block = block.child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .key(format!("{key}-error"))
-                            .child(
-                                text("Image unavailable")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .truncate()
-                                    .help(format!("{label}: {error}")),
-                            )
-                            .child(open_action(
-                                "open",
-                                format!("Open the full-size image in the browser ({error})"),
-                                image.url.clone(),
-                            )),
-                    );
+        }
+        names.push((label, member.unique_name.trim().to_string()));
+    }
+    if names.is_empty() {
+        return block.child(
+            text("No members")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key(format!("pr-review-sheet-group-empty-{index}"))
+                .help("Azure DevOps returned no members for this group."),
+        );
+    }
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(1.0)
+        .key(format!("pr-review-sheet-group-members-{index}"));
+    for (member_index, (label, unique_name)) in names.into_iter().enumerate() {
+        let mut line = text(label)
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .w_full()
+            .min_w(0.0)
+            .wrap_anywhere()
+            .key(format!(
+                "pr-review-sheet-group-member-{index}-{member_index}"
+            ));
+        if !unique_name.is_empty() {
+            line = line.help(unique_name);
+        }
+        list = list.child(line);
+    }
+    block.child(list)
+}
+
+fn pr_review_jira_section(s: &State, k: &Kit, pr: &PullRequest) -> Option<El> {
+    if !s.jira_followup_visible(pr) {
+        return None;
+    }
+    let keys = s.linked_jira_keys(pr);
+    if keys.is_empty() {
+        return None;
+    }
+    let section = col()
+        .w_full()
+        .gap(8.0)
+        .key("pr-review-jira")
+        .child(
+            text("Jira follow-up")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .help(
+                    "Follow-up transitions run only after Azure DevOps accepts Complete or Set auto-complete.",
+                ),
+        );
+    let mut list = col().w_full().gap(10.0);
+    let mut seen = std::collections::HashSet::new();
+    for key in keys {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        list = list.child(pr_review_jira_row(s, k, pr, &key));
+    }
+    Some(section.child(list))
+}
+
+fn pr_review_jira_row(s: &State, k: &Kit, pr: &PullRequest, key: &str) -> El {
+    let mut container = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .key(format!("pr-review-jira-issue-{key}"));
+    let mut head = row().w_full().min_w(0.0).gap(6.0).center_y();
+    if let Some(url) = jira_issue_url(s, key) {
+        let action = text_action_tx(
+            k,
+            key,
+            k.c.text_accent,
+            move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &url);
+            },
+        )
+        .key(format!("pr-review-jira-link-{key}"))
+        .help(format!("Open {key} in Jira"))
+        .focusable(true)
+        .press_on_return();
+        head = head.child(action);
+    } else {
+        head = head.child(
+            text(key.to_string())
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent),
+        );
+    }
+    match s.jira_issues.get(key) {
+        Some(issue) => {
+            let summary = if issue.summary.trim().is_empty() {
+                "No summary".to_string()
+            } else {
+                issue.summary.clone()
+            };
+            head = head.child(
+                text(summary.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .help(summary),
+            );
+            container = container.child(head);
+            let issue_type = if issue.issue_type.trim().is_empty() {
+                "Unknown type".to_string()
+            } else {
+                issue.issue_type.trim().to_string()
+            };
+            let status = jira_status_label(issue);
+            let mut meta = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(issue_type)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key(format!("pr-review-jira-type-{key}")),
+                )
+                .child(
+                    status_text(k, &status, jira_tone(issue), true)
+                        .key(format!("pr-review-jira-status-{key}")),
+                )
+                .child(el().grow(1.0));
+            if let Some((target, is_override)) = s.jira_followup_target_for_review(pr, key, issue) {
+                let already = issue
+                    .status
+                    .trim()
+                    .eq_ignore_ascii_case(target.status_name());
+                let label = if already {
+                    format!("Already in {}", target.status_name())
                 } else {
-                    block = block.child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(7.0)
-                            .center_y()
-                            .key(format!("{key}-loading"))
-                            .child(Spinner::new().size(11.0).build(k))
-                            .child(
-                                text("Loading image…")
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .grow(1.0)
-                                    .min_w(0.0),
-                            )
-                            .child(open_action(
-                                "open",
-                                "Open this image in the browser".into(),
-                                image.url.clone(),
-                            )),
+                    format!("Moves to {}", target.status_name())
+                };
+                let help = if already {
+                    "Pick another target in the Complete or Set auto-complete dialog to move this issue."
+                } else {
+                    "Follow-up transition after Azure DevOps accepts Complete or Set auto-complete."
+                };
+                meta = meta.child(
+                    text(label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .key(format!("pr-review-jira-target-{key}"))
+                        .help(help),
+                );
+                if is_override {
+                    meta = meta.child(
+                        text("Chosen for this issue")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .key(format!("pr-review-jira-target-override-{key}")),
                     );
                 }
+            } else {
+                meta = meta.child(
+                    text("No follow-up target")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key(format!("pr-review-jira-target-{key}"))
+                        .help("Set an issue type in Jira to enable a default follow-up target."),
+                );
+            }
+            container = container.child(meta);
+        }
+        None => {
+            if s.jira_loading.contains(key) {
+                head = head.child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .key(format!("pr-review-jira-loading-{key}"))
+                        .child(Spinner::new().size(10.0).build(k))
+                        .child(
+                            text("Loading issue…")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                );
+            } else {
+                head = head.child(
+                    text("Issue details unavailable")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key(format!("pr-review-jira-unavailable-{key}"))
+                        .help("Jira issue details are not cached. Open the issue in Jira to inspect it."),
+                );
+            }
+            container = container.child(head);
+        }
+    }
+    container
+}
+
+/// The image gallery gathers bounded previews from the description and cached review threads.
+/// Ready attachments open externally at full size; unsupported external URLs and failed or
+/// pending attachments keep their own states and open action.
+fn pr_review_images_section(s: &State, k: &Kit, pr: &PullRequest) -> Option<El> {
+    let threads: Vec<PrThread> = s
+        .pr_comments
+        .as_ref()
+        .filter(|comments| comments.key == pr.key())
+        .map(|comments| comments.threads.threads().cloned().collect())
+        .or_else(|| {
+            s.pr_threads_cache
+                .get(&pr.key())
+                .map(|cached| cached.threads.clone())
+        })
+        .unwrap_or_default();
+    let thread_refs: Vec<&PrThread> = threads.iter().collect();
+    let images = crate::pr_media::collect_pr_gallery_images(pr, &thread_refs);
+    if images.is_empty() {
+        return None;
+    }
+    let section = col()
+        .w_full()
+        .gap(8.0)
+        .key("pr-review-images")
+        .child(text("Images").font(k.ty.ui_medium).color(k.c.text_base));
+    let mut list = col().w_full().gap(12.0);
+    for (index, image) in images.iter().enumerate() {
+        list = list.child(pr_review_image_item(s, k, pr, image, index));
+    }
+    Some(section.child(list))
+}
+
+const PR_REVIEW_IMAGE_TILE_W: f32 = 176.0;
+const PR_REVIEW_IMAGE_TILE_H: f32 = 108.0;
+
+fn pr_review_image_open_action(k: &Kit, key: String, help: String, url: String) -> El {
+    text_action_tx(
+        k,
+        "Open image",
+        k.c.text_accent,
+        move |_: &mut State, tx: &mut rune::Tx| {
+            open_external(tx, &url);
+        },
+    )
+    .key(key)
+    .help(help)
+    .focusable(true)
+    .press_on_return()
+}
+
+fn pr_review_image_tile(k: &Kit, key: String) -> El {
+    el().size(PR_REVIEW_IMAGE_TILE_W, PR_REVIEW_IMAGE_TILE_H)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .center()
+        .key(key)
+}
+
+fn pr_review_image_item(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    image: &crate::pr_media::PrGalleryImage,
+    index: usize,
+) -> El {
+    let key = format!("pr-review-image-{index}");
+    let label = if image.alt.trim().is_empty() {
+        "Image".to_string()
+    } else {
+        image.alt.trim().to_string()
+    };
+    let mut details = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(label.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .help(label.clone())
+                .key(format!("{key}-label")),
+        )
+        .child(
+            text(image.source.clone())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .help(image.source.clone()),
+        );
+    let item_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_start()
+        .key(key.clone());
+    let attachment = crate::pr_media::parse_pr_attachment(&image.url, pr);
+    let Some(_) = attachment else {
+        let tile = pr_review_image_tile(k, format!("{key}-external")).child(icon_el(
+            &icons::EXTERNAL,
+            16.0,
+            k.c.icon_faint,
+        ));
+        let open = pr_review_image_open_action(
+            k,
+            format!("{key}-open"),
+            "Open this image in the browser".into(),
+            image.url.clone(),
+        );
+        details = details.child(row().w_full().gap(6.0).center_y().child(open));
+        return item_row.child(tile).child(details);
+    };
+    match s.pr_inline_images.get(&image.url) {
+        None | Some(crate::state::PrInlineImageState::Loading { .. }) => {
+            let tile = pr_review_image_tile(k, format!("{key}-loading"))
+                .child(Spinner::new().size(14.0).build(k));
+            let open = pr_review_image_open_action(
+                k,
+                format!("{key}-open"),
+                "Open this image in the browser".into(),
+                image.url.clone(),
+            );
+            let status = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("Loading image…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(open);
+            details = details.child(status);
+            item_row.child(tile).child(details)
+        }
+        Some(crate::state::PrInlineImageState::Error(error)) => {
+            let tile = pr_review_image_tile(k, format!("{key}-error")).child(icon_el(
+                &icons::WARNING,
+                16.0,
+                k.c.icon_faint,
+            ));
+            let open = pr_review_image_open_action(
+                k,
+                format!("{key}-open"),
+                format!("Open the full-size image in the browser ({error})"),
+                image.url.clone(),
+            );
+            let status = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("Image unavailable")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key(format!("{key}-state"))
+                        .help(format!("{label}: {error}")),
+                )
+                .child(open);
+            details = details.child(status);
+            item_row.child(tile).child(details)
+        }
+        Some(crate::state::PrInlineImageState::Ready {
+            image: picture,
+            bytes,
+        }) => {
+            if let Some([width, height]) = picture.size() {
+                let width = width.max(1) as f32;
+                let height = height.max(1) as f32;
+                let scale = ((PR_REVIEW_IMAGE_TILE_W - 8.0) / width)
+                    .min((PR_REVIEW_IMAGE_TILE_H - 8.0) / height)
+                    .min(1.0);
+                let url = image.url.clone();
+                let description = format!(
+                    "{label}, {width:.0} by {height:.0} pixels, {}",
+                    crate::diff::human_size(*bytes)
+                );
+                let tile = pr_review_image_tile(k, format!("{key}-preview")).child(
+                    el().size(width * scale, height * scale)
+                        .pixels_fit(picture.pixels(), SurfaceFit::Fit)
+                        .radius(k.radius.sm),
+                );
+                let interactive = k
+                    .interactive(tile)
+                    .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                        open_external(tx, &url);
+                    })
+                    .role("button")
+                    .label(format!("Open image {label}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .help(format!(
+                        "Open the full-size image in the browser. {description}"
+                    ));
+                let open = pr_review_image_open_action(
+                    k,
+                    format!("{key}-open"),
+                    format!("Open the full-size image in the browser. {description}"),
+                    image.url.clone(),
+                );
+                details = details.child(row().w_full().gap(6.0).center_y().child(open));
+                item_row.child(interactive).child(details)
+            } else if let Some(error) = picture.error() {
+                let tile = pr_review_image_tile(k, format!("{key}-error")).child(icon_el(
+                    &icons::WARNING,
+                    16.0,
+                    k.c.icon_faint,
+                ));
+                let open = pr_review_image_open_action(
+                    k,
+                    format!("{key}-open"),
+                    format!("Open the full-size image in the browser ({error})"),
+                    image.url.clone(),
+                );
+                let status = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text("Image unavailable")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .key(format!("{key}-state"))
+                            .help(format!("{label}: {error}")),
+                    )
+                    .child(open);
+                details = details.child(status);
+                item_row.child(tile).child(details)
+            } else {
+                let tile = pr_review_image_tile(k, format!("{key}-loading"))
+                    .child(Spinner::new().size(14.0).build(k));
+                let open = pr_review_image_open_action(
+                    k,
+                    format!("{key}-open"),
+                    "Open this image in the browser".into(),
+                    image.url.clone(),
+                );
+                let status = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text("Loading image…")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(open);
+                details = details.child(status);
+                item_row.child(tile).child(details)
             }
         }
     }
-    (Some(block), used)
 }
 
 /// Links in PR prose open Azure DevOps pull requests inside DevBridge through the shared
@@ -4131,7 +4630,7 @@ fn pr_comments_section(
         section = section
             .child(pr_comment_group_header(k, "Pull request").key("pr-comments-group-general"));
         for thread in &general_threads {
-            section = section.child(pr_thread_card(s, k, pr, comments, thread, links));
+            section = section.child(pr_thread_card(k, pr, comments, thread, links));
         }
     }
 
@@ -4161,7 +4660,7 @@ fn pr_comments_section(
                     )),
             );
             for thread in threads {
-                section = section.child(pr_thread_card(s, k, pr, comments, thread, links));
+                section = section.child(pr_thread_card(k, pr, comments, thread, links));
             }
         }
     }
@@ -4266,7 +4765,6 @@ fn pr_comment_group_header(k: &Kit, label: &str) -> El {
 }
 
 fn pr_thread_card(
-    s: &State,
     k: &Kit,
     pr: &PullRequest,
     comments: &crate::state::PrComments,
@@ -4341,7 +4839,6 @@ fn pr_thread_card(
 
     let editor = comments.comment_edit.as_ref();
     let mut replies: Vec<El> = Vec::new();
-    let mut thread_image_budget = crate::pr_media::MAX_INLINE_IMAGES_PER_THREAD;
     for (index, comment) in thread.comments.iter().enumerate() {
         let body = comment.body();
         let own = !thread.is_system()
@@ -4522,18 +5019,6 @@ fn pr_thread_card(
                 format!("pr-comment-body-{}-{}", thread.id, comment.id),
                 links,
             ));
-            let (images, used) = pr_inline_images_block(
-                s,
-                k,
-                pr,
-                body,
-                &format!("pr-comment-{}-{}", thread.id, comment.id),
-                thread_image_budget,
-            );
-            thread_image_budget = thread_image_budget.saturating_sub(used);
-            if let Some(images) = images {
-                block = block.child(images);
-            }
         }
         if index == 0 {
             card = card.child(block);
@@ -5127,7 +5612,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
             ));
         } else {
             let description_key = format!("pr-description-{}", pr.id);
-            let mut body = col().w_full().gap(8.0).child(prose_selection(
+            let body = prose_selection(
                 crate::prose::styled_hiding_images(
                     k,
                     description_text.clone(),
@@ -5139,17 +5624,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
                 .build(k)
                 .w_full()
                 .key(description_key),
-            ));
-            if let (Some(images), _) = pr_inline_images_block(
-                s,
-                k,
-                pr,
-                &description_text,
-                "pr-description",
-                crate::pr_media::MAX_INLINE_IMAGES_PER_CARD,
-            ) {
-                body = body.child(images);
-            }
+            );
             description = description.child(
                 col()
                     .w_full()

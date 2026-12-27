@@ -276,6 +276,8 @@ fn main() {
                 "pr-jira-followup-targets-light",
                 fixtures::pr_jira_followup_targets_light,
             ),
+            ("pr-review-jira", fixtures::pr_review_jira),
+            ("pr-review-jira-light", fixtures::pr_review_jira_light),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
             ("pr-conflicts", fixtures::pr_conflicts),
@@ -2609,6 +2611,8 @@ mod tests {
                 "pr-jira-followup-targets-light",
                 fixtures::pr_jira_followup_targets_light,
             ),
+            ("pr-review-jira", fixtures::pr_review_jira),
+            ("pr-review-jira-light", fixtures::pr_review_jira_light),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
             ("pr-conflicts", fixtures::pr_conflicts),
@@ -16254,6 +16258,37 @@ mod tests {
                 has_text(&runtime, "Loading members…"),
                 "{size:?} loading group shows plain loading text"
             );
+            // The Review details sheet expands every group member while the card keeps its
+            // concise summary and both reuse the same group-member cache.
+            assert!(runtime.find("pr-review-sheet").is_some(), "{size:?}");
+            assert!(runtime.find("pr-review-reviewers").is_some(), "{size:?}");
+            for key in [
+                "pr-review-sheet-reviewer-0",
+                "pr-review-sheet-reviewer-1",
+                "pr-review-sheet-reviewer-2",
+                "pr-review-sheet-group-members-0",
+                "pr-review-sheet-group-member-0-0",
+                "pr-review-sheet-group-member-0-1",
+                "pr-review-sheet-group-member-0-2",
+                "pr-review-sheet-group-member-0-3",
+                "pr-review-sheet-group-loading-1",
+                "pr-review-sheet-reviewer-vote-2",
+            ] {
+                assert!(runtime.find(key).is_some(), "{size:?} missing {key}");
+            }
+            for name in ["Alex Morgan", "Marta Kovač", "Priya Nair", "Sam Okafor"] {
+                assert!(has_text(&runtime, name), "{size:?} expanded member {name}");
+            }
+            assert_eq!(
+                element_text(&runtime, "pr-review-sheet-group-member-0-3").as_deref(),
+                Some("Sam Okafor"),
+                "{size:?} full member list is not truncated"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-review-sheet-reviewer-vote-2").as_deref(),
+                Some("Approved"),
+                "{size:?} individual reviewer vote stays visible"
+            );
 
             let summary = keyed_rect(&runtime, "pr-reviewer-group-members-0");
             let loading = keyed_rect(&runtime, "pr-reviewer-group-members-1");
@@ -16293,16 +16328,57 @@ mod tests {
                 "{size:?} error state stays plain"
             );
             assert!(runtime.find("pr-reviewer-group-members-1").is_some());
+            assert!(runtime.find("pr-review-sheet-group-error-1").is_some());
             assert!(
                 text_fit_problems(&runtime).is_empty(),
                 "{size:?} error state clips text: {:?}",
                 text_fit_problems(&runtime)
             );
 
+            // Loaded-but-empty and not-loaded group states are plain text in the sheet too.
+            let key = state::group_members_key("https://dev.azure.com/contoso", "group-security");
+            runtime.update(|s, _| {
+                let entry = s.group_members.get_mut(&key).expect("security group");
+                entry.loading = false;
+                entry.loaded = true;
+                entry.members.clear();
+                entry.error = None;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-review-sheet-group-empty-1").is_some());
+            assert!(has_text(&runtime, "No members"));
+            runtime.update(|s, _| {
+                s.group_members.remove(&key);
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .find("pr-review-sheet-group-unavailable-1")
+                    .is_some()
+            );
+            assert!(has_text(&runtime, "Members not loaded"));
+            runtime.update(|s, _| {
+                s.group_members.insert(
+                    key.clone(),
+                    state::ReviewerGroupEntry {
+                        loading: false,
+                        error: Some(
+                            "Azure DevOps did not allow the credential to read reviewer group members."
+                                .into(),
+                        ),
+                        ..state::ReviewerGroupEntry::default()
+                    },
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-review-sheet-group-error-1").is_some());
+
             // The Manage reviewers modal expands the same resolved group and error state.
             let pr = runtime.state.selected_pr_ref().cloned().expect("PR");
             runtime.update(|s, _| s.open_pr_reviewers(&pr));
             runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.pr_review_sheet.is_none(), "{size:?}");
+            assert!(runtime.find("pr-review-sheet").is_none(), "{size:?}");
             assert!(
                 runtime.find("pr-reviewers-modal").is_some(),
                 "{size:?} reviewers modal"
@@ -16325,6 +16401,10 @@ mod tests {
                 text_fit_problems(&runtime).is_empty(),
                 "{size:?} modal clips text: {:?}",
                 text_fit_problems(&runtime)
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} reviewer group sheet and modal start no work"
             );
         }
     }
@@ -35642,62 +35722,447 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn pr_inline_images_render_bounded_previews_and_open_external_at_both_sizes() {
+    fn pr_review_images_gallery_renders_bounded_previews_and_opens_external_at_both_sizes() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
             for size in [(1360.0, 860.0), (1040.0, 680.0)] {
                 let runtime = render_sized_theme(fixtures::pr_images, size, theme);
                 assert!(
-                    runtime.find("pr-description-image-0").is_some(),
+                    runtime.find("pr-review-sheet-modal").is_some()
+                        && runtime.find("pr-review-sheet").is_some(),
+                    "Review details sheet at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-review-images").is_some(),
+                    "image gallery section at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-review-image-0-preview").is_some()
+                        && runtime.find("pr-review-image-0-open").is_some(),
                     "ready preview at {size:?} {theme:?}"
                 );
                 assert!(
-                    runtime.find("pr-description-image-1-loading").is_some(),
+                    runtime.find("pr-review-image-1-loading").is_some()
+                        && runtime.find("pr-review-image-1-open").is_some(),
                     "loading fallback at {size:?} {theme:?}"
                 );
                 assert!(
-                    runtime.find("pr-description-image-2-external").is_some(),
+                    runtime.find("pr-review-image-2-external").is_some()
+                        && runtime.find("pr-review-image-2-open").is_some(),
                     "external fallback at {size:?} {theme:?}"
                 );
                 assert!(
-                    runtime.find("pr-description-image-2-open").is_some(),
-                    "external open action at {size:?} {theme:?}"
-                );
-                assert!(
-                    runtime
-                        .find("pr-comment-9106-91061-image-0-error")
-                        .is_some(),
+                    runtime.find("pr-review-image-3-error").is_some()
+                        && runtime.find("pr-review-image-3-open").is_some(),
                     "error fallback at {size:?} {theme:?}"
                 );
+                for label in [
+                    "Catalog list",
+                    "Retry state",
+                    "External diagram",
+                    "Wireframe",
+                ] {
+                    assert!(
+                        has_text(&runtime, label),
+                        "missing image label {label} at {size:?} {theme:?}"
+                    );
+                }
+                assert!(has_text(&runtime, "Loading image…"), "{size:?} {theme:?}");
                 assert!(
-                    runtime.find("pr-comment-9106-91061-image-0-open").is_some(),
-                    "error open action at {size:?} {theme:?}"
+                    has_text(&runtime, "Image unavailable"),
+                    "{size:?} {theme:?}"
+                );
+                // The Overview stays clean: no inline image blocks remain in description/comments.
+                assert!(
+                    runtime.find("pr-description-images").is_none()
+                        && runtime.find("pr-description-image-0").is_none(),
+                    "description inline images removed at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-comment-9106-91061-images").is_none()
+                        && runtime.find("pr-comment-9106-91061-image-0").is_none(),
+                    "comment inline images removed at {size:?} {theme:?}"
+                );
+                assert!(
+                    has_text(
+                        &runtime,
+                        "Expose catalog pagination through the public API."
+                    ),
+                    "description copy stays at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.elements().iter().any(|element| element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("Deployment steps are in a")
+                            && text.contains("this one stays focused."))),
+                    "comment copy stays at {size:?} {theme:?}"
                 );
                 assert!(
                     runtime.state.shared.drain().is_empty(),
-                    "rendering images starts no work at {size:?} {theme:?}"
+                    "rendering the gallery starts no work at {size:?} {theme:?}"
                 );
             }
         }
 
         let mut runtime = render_sized(fixtures::pr_images, (1360.0, 860.0));
-        let urls = click_and_take_urls(&mut runtime, "pr-description-image-0");
+        let urls = click_and_take_urls(&mut runtime, "pr-review-image-0-preview");
         assert!(
             urls.iter().any(|url| url.contains("catalog-list.png")),
             "clicking a preview opens the full-size attachment: {urls:?}"
         );
-        let urls = click_and_take_urls(&mut runtime, "pr-description-image-2-open");
+        let urls = click_and_take_urls(&mut runtime, "pr-review-image-0-open");
+        assert!(
+            urls.iter().any(|url| url.contains("catalog-list.png")),
+            "the ready item open action opens the attachment: {urls:?}"
+        );
+        let urls = click_and_take_urls(&mut runtime, "pr-review-image-2-open");
         assert!(
             urls.iter()
                 .any(|url| url.contains("example.test/catalog-diagram.png")),
             "unsupported external image opens externally: {urls:?}"
         );
-        let urls = click_and_take_urls(&mut runtime, "pr-comment-9106-91061-image-0-open");
+        let urls = click_and_take_urls(&mut runtime, "pr-review-image-3-open");
         assert!(
             urls.iter().any(|url| url.contains("wireframe.png")),
             "failed attachment opens externally: {urls:?}"
         );
         assert!(runtime.state.shared.drain().is_empty());
+
+        // A pending cache entry renders the loading state without starting a fetch.
+        runtime.update(|s, _| {
+            let ready_url = "https://dev.azure.com/contoso/proj-platform/_apis/git/repositories/Catalog/pullRequests/31915/attachments/catalog-list.png";
+            s.pr_inline_images
+                .insert(ready_url.into(), state::PrInlineImageState::Loading { request: 7 });
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("pr-review-image-0-loading").is_some());
+        assert!(runtime.find("pr-review-image-0-preview").is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+
+        // Closing the sheet leaves the clean Overview with no inline image blocks.
+        click(&mut runtime, "pr-review-sheet-close");
+        settle(&mut runtime);
+        assert!(runtime.state.pr_review_sheet.is_none());
+        assert!(runtime.find("pr-review-sheet").is_none());
+        assert!(runtime.find("pr-review-images").is_none());
+        assert!(runtime.find("pr-description-images").is_none());
+        assert!(runtime.find("pr-comment-9106-91061-images").is_none());
+        assert!(has_text(
+            &runtime,
+            "Expose catalog pagination through the public API."
+        ));
+        assert!(runtime.state.shared.drain().is_empty());
     }
+
+    #[test]
+    fn pr_review_sheet_opens_from_header_and_closes_on_escape_backdrop_and_close() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (fixture, label) in [
+                (fixtures::pr_detail as fn(&mut State), "repository"),
+                (fixtures::pull_requests, "global"),
+            ] {
+                let mut runtime = render_sized(fixture, size);
+                assert!(
+                    runtime.find("pr-review-sheet-modal").is_none(),
+                    "{label} {size:?} starts closed"
+                );
+                assert!(runtime.find("pr-review-details").is_some());
+                assert!(has_text(&runtime, "Review details"));
+                assert!(
+                    element_info(&runtime, "pr-review-details")
+                        .help
+                        .as_deref()
+                        .is_some_and(|help| help.contains("Reviewer group members")),
+                    "{label} {size:?} Review details carries help"
+                );
+                click(&mut runtime, "pr-review-details");
+                settle(&mut runtime);
+                assert!(
+                    runtime.state.pr_review_sheet.is_some(),
+                    "{label} {size:?} sheet state open"
+                );
+                assert!(runtime.find("pr-review-sheet-modal").is_some());
+                assert!(runtime.find("pr-review-sheet").is_some());
+                assert!(
+                    runtime
+                        .find("pr-review-sheet-close")
+                        .is_some_and(|_| element_info(&runtime, "pr-review-sheet-close").focused),
+                    "{label} {size:?} sheet owns focus"
+                );
+
+                let selected = runtime.state.selected_pr.clone();
+                let tab = runtime.state.pr_tab;
+                press(&mut runtime, plain_key(rune::Key::Text("j".into())));
+                press(&mut runtime, plain_key(rune::Key::Text("k".into())));
+                assert_eq!(
+                    runtime.state.selected_pr, selected,
+                    "{label} {size:?} sheet blocks PR navigation"
+                );
+                assert_eq!(runtime.state.pr_tab, tab, "{label} {size:?}");
+
+                press(&mut runtime, plain_key(rune::Key::Escape));
+                settle(&mut runtime);
+                assert!(
+                    runtime.state.pr_review_sheet.is_none(),
+                    "{label} {size:?} Escape closes the sheet"
+                );
+                assert!(runtime.find("pr-review-sheet-modal").is_none());
+                assert_eq!(
+                    runtime.state.selected_pr, selected,
+                    "{label} {size:?} Escape leaves the PR open"
+                );
+                assert_eq!(runtime.state.pr_tab, tab);
+                assert!(
+                    element_info(&runtime, "pr-review-details").focused,
+                    "{label} {size:?} focus returns to Review details"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+
+            let mut backdrop = render_sized(fixtures::pr_detail, size);
+            click(&mut backdrop, "pr-review-details");
+            settle(&mut backdrop);
+            let sheet = keyed_rect(&backdrop, "pr-review-sheet");
+            click_at(&mut backdrop, (sheet[0] / 2.0, size.1 / 2.0));
+            settle(&mut backdrop);
+            assert!(
+                backdrop.state.pr_review_sheet.is_none(),
+                "backdrop closes sheet at {size:?}"
+            );
+            assert!(backdrop.find("pr-review-sheet-modal").is_none());
+            assert!(
+                element_info(&backdrop, "pr-review-details").focused,
+                "backdrop closes focus back to Review details at {size:?}"
+            );
+            assert!(backdrop.state.shared.drain().is_empty());
+
+            let mut close = render_sized(fixtures::pr_detail, size);
+            click(&mut close, "pr-review-details");
+            settle(&mut close);
+            click(&mut close, "pr-review-sheet-close");
+            settle(&mut close);
+            assert!(
+                close.state.pr_review_sheet.is_none(),
+                "close button closes sheet at {size:?}"
+            );
+            assert!(close.find("pr-review-sheet-modal").is_none());
+            assert!(element_info(&close, "pr-review-details").focused);
+            assert!(close.state.shared.drain().is_empty());
+
+            // A modal opened while the sheet is visible replaces it rather than stacking.
+            let mut nested = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            let pr = nested.state.selected_pr_ref().cloned().expect("PR");
+            assert!(nested.find("pr-review-sheet").is_some());
+            nested.update(|s, _| s.open_pr_reviewers(&pr));
+            nested.frame(1.0 / 60.0);
+            assert!(nested.state.pr_review_sheet.is_none(), "{size:?}");
+            assert!(nested.find("pr-review-sheet").is_none(), "{size:?}");
+            assert!(nested.find("pr-reviewers-modal").is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_review_sheet_closes_when_leaving_the_pr_tab_selection_or_screen() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            assert!(runtime.find("pr-review-sheet").is_some(), "{size:?}");
+            let pr = runtime.state.selected_pr_ref().cloned().expect("PR");
+            runtime.update(|s, _| s.open_diff_view(&pr));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.pr_review_sheet.is_none(), "{size:?}");
+            assert!(runtime.find("pr-review-sheet").is_none(), "{size:?}");
+
+            let mut runtime = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            runtime.update(|s, _| s.show_pr_commits_tab());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.pr_review_sheet.is_none(), "{size:?}");
+            assert!(runtime.find("pr-review-sheet").is_none(), "{size:?}");
+
+            let mut runtime = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            let pr = runtime.state.selected_pr_ref().cloned().expect("PR");
+            let other = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .find(|candidate| candidate.key() != pr.key())
+                .cloned()
+                .expect("another open PR");
+            runtime.update(|s, _| s.select_pr(&other));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.pr_review_sheet.is_none(), "{size:?}");
+
+            let mut runtime = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            runtime.update(|s, _| s.close_pr());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.pr_review_sheet.is_none(), "{size:?}");
+
+            let mut runtime = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            runtime.update(|s, _| s.set_screen(Screen::Dashboard));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.pr_review_sheet.is_none(), "{size:?}");
+            assert!(runtime.find("pr-review-sheet").is_none(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_review_jira_followup_shows_targets_states_and_never_writes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(fixtures::pr_review_jira, size, theme);
+                assert!(
+                    runtime.find("pr-review-sheet").is_some(),
+                    "{size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-review-jira").is_some(),
+                    "{size:?} {theme:?}"
+                );
+                for (key, kind, status, target) in [
+                    ("PROJ-41851", "Story", "In Progress", "Moves to Done"),
+                    ("PROJ-41053", "Bug", "Ready for QA", "Moves to Fixed"),
+                    ("PROJ-40000", "Epic", "In Progress", "Moves to Done"),
+                    ("PROJ-42100", "Spike", "In Progress", "Moves to Done"),
+                    ("PROJ-40522", "Story", "Done", "Already in Done"),
+                ] {
+                    assert!(
+                        runtime
+                            .find(&format!("pr-review-jira-issue-{key}"))
+                            .is_some(),
+                        "{key} at {size:?} {theme:?}"
+                    );
+                    assert_eq!(
+                        element_text(&runtime, &format!("pr-review-jira-type-{key}")).as_deref(),
+                        Some(kind),
+                        "{key} type at {size:?} {theme:?}"
+                    );
+                    assert_eq!(
+                        element_text(&runtime, &format!("pr-review-jira-status-{key}")).as_deref(),
+                        Some(status),
+                        "{key} status at {size:?} {theme:?}"
+                    );
+                    assert_eq!(
+                        element_text(&runtime, &format!("pr-review-jira-target-{key}")).as_deref(),
+                        Some(target),
+                        "{key} target at {size:?} {theme:?}"
+                    );
+                }
+                assert!(runtime.state.jira_followup_report.is_none());
+                assert!(runtime.state.pr_action.is_none());
+                assert!(runtime.state.merge_form.is_none());
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+
+        let mut runtime = render_sized(fixtures::pr_review_jira, (1040.0, 680.0));
+        let links_before = runtime.state.jira_links.clone();
+        let urls = click_and_take_urls(&mut runtime, "pr-review-jira-link-PROJ-41851");
+        assert!(
+            urls.iter().any(|url| url.contains("browse/PROJ-41851")),
+            "Jira key opens in the browser: {urls:?}"
+        );
+        assert_eq!(runtime.state.jira_links, links_before);
+        assert!(runtime.find("pr-review-sheet").is_some());
+        assert!(runtime.state.jira_followup_report.is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+
+        runtime.update(|s, _| {
+            s.jira_issues.remove("PROJ-41851");
+            s.jira_loading.insert("PROJ-41851".into());
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("pr-review-jira-loading-PROJ-41851").is_some());
+        assert!(has_text(&runtime, "Loading issue…"));
+
+        runtime.update(|s, _| {
+            s.jira_loading.remove("PROJ-41851");
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .find("pr-review-jira-unavailable-PROJ-41851")
+                .is_some()
+        );
+        assert!(has_text(&runtime, "Issue details unavailable"));
+
+        runtime.update(|s, _| {
+            if let Some(issue) = s.jira_issues.get_mut("PROJ-41053") {
+                issue.issue_type.clear();
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            element_text(&runtime, "pr-review-jira-target-PROJ-41053").as_deref(),
+            Some("No follow-up target")
+        );
+
+        runtime.update(|s, _| {
+            s.jira.enabled = false;
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("pr-review-jira").is_none());
+        assert!(runtime.find("pr-review-sheet").is_some());
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pr_review_sheet_scenes_fit_at_both_sizes_and_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for (name, scene) in [
+                    (
+                        "reviewer groups",
+                        fixtures::pr_detail_reviewer_groups as fn(&mut State),
+                    ),
+                    ("images", fixtures::pr_images),
+                    ("jira", fixtures::pr_review_jira),
+                ] {
+                    let runtime = render_sized_theme(scene, size, theme);
+                    let modal = keyed_rect(&runtime, "pr-review-sheet-modal");
+                    assert!(
+                        modal[0] >= -0.5
+                            && modal[1] >= -0.5
+                            && modal[0] + modal[2] <= size.0 + 1.0
+                            && modal[1] + modal[3] <= size.1 + 1.0,
+                        "{name} {theme:?} {size:?} backdrop fits: {modal:?}"
+                    );
+                    let sheet = keyed_rect(&runtime, "pr-review-sheet");
+                    assert!(
+                        sheet[2] >= 500.0 && sheet[2] <= 540.0,
+                        "{name} {theme:?} {size:?} sheet width: {sheet:?}"
+                    );
+                    assert!(
+                        (sheet[0] + sheet[2] - size.0).abs() <= 1.0
+                            && sheet[1].abs() <= 1.0
+                            && (sheet[1] + sheet[3] - size.1).abs() <= 1.0,
+                        "{name} {theme:?} {size:?} sheet right-aligned full height: {sheet:?}"
+                    );
+                    let close = keyed_rect(&runtime, "pr-review-sheet-close");
+                    assert!(
+                        close[0] >= sheet[0] - 1.0
+                            && close[0] + close[2] <= sheet[0] + sheet[2] + 1.0
+                            && close[1] >= sheet[1] - 1.0
+                            && close[1] + close[3] <= sheet[1] + sheet[3] + 1.0,
+                        "{name} {theme:?} {size:?} close inside sheet: {close:?}"
+                    );
+                    let body = keyed_rect(&runtime, "pr-review-sheet-body");
+                    assert!(
+                        body[0] >= sheet[0] - 1.0
+                            && body[0] + body[2] <= sheet[0] + sheet[2] + 1.0
+                            && body[1] >= sheet[1] - 1.0,
+                        "{name} {theme:?} {size:?} body inside sheet horizontally: {body:?}"
+                    );
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "{name} {theme:?} {size:?} clips text: {problems:#?}"
+                    );
+                    assert!(runtime.state.shared.drain().is_empty());
+                }
+            }
+        }
+    }
+
     #[test]
     fn conflicts_apply_bodies_cover_target_source_both_and_pick_one() {
         let state = conflicts_state();

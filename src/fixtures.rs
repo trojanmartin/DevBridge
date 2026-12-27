@@ -4681,9 +4681,9 @@ pub fn pr_conflicts_rename_light(s: &mut State) {
     s.theme = ThemeChoice::Light;
 }
 
-/// PR detail with bounded inline image previews in the description and comments: one decoded
-/// image, a loading placeholder, an external image link and a failed attachment. The images are
-/// placed directly so rendering never fetches.
+/// PR detail with the Review details sheet open on the bounded image gallery: one decoded image,
+/// a loading placeholder, an external image link and a failed attachment. The images are placed
+/// directly so rendering never fetches.
 pub fn pr_images(s: &mut State) {
     pr_detail(s);
     let Some(mut pr) = catalog_pr() else {
@@ -4733,10 +4733,12 @@ pub fn pr_images(s: &mut State) {
         error_url,
         PrInlineImageState::Error("The attachment is no longer available.".into()),
     );
+    s.mark_pr_inline_images_for(&key);
     s.pr_description_open = true;
     s.pr_tab = PrTab::Overview;
     s.screen = Screen::Repositories;
     s.repo_mode = RepoMode::PullRequests;
+    s.pr_review_sheet = Some(key);
 }
 
 /// Light-theme variant of the PR inline image preview scene.
@@ -4848,8 +4850,7 @@ pub fn pr_jira_followup_light(s: &mut State) {
 /// Auto-complete confirmation with linked Story, Bug, Epic and custom issue types. The Story
 /// overrides its default Done target to Fixed, the Epic keeps the Done default, and the shared
 /// pull-request comment opt-in is enabled.
-pub fn pr_jira_followup_targets(s: &mut State) {
-    pr_jira_followup(s);
+fn seed_review_jira_issue_types(s: &mut State) {
     let mut epic = s.jira_issues.get("PROJ-41053").cloned().unwrap_or_default();
     epic.key = "PROJ-40000".into();
     epic.summary = "Catalog API foundations".into();
@@ -4861,6 +4862,11 @@ pub fn pr_jira_followup_targets(s: &mut State) {
     custom.issue_type = "Spike".into();
     s.jira_issues.insert("PROJ-40000".into(), epic);
     s.jira_issues.insert("PROJ-42100".into(), custom);
+}
+
+pub fn pr_jira_followup_targets(s: &mut State) {
+    pr_jira_followup(s);
+    seed_review_jira_issue_types(s);
     if let Some(pr) = catalog_pr() {
         s.jira_links.insert(
             pr.key(),
@@ -4889,6 +4895,31 @@ pub fn pr_jira_followup_targets(s: &mut State) {
 
 pub fn pr_jira_followup_targets_light(s: &mut State) {
     pr_jira_followup_targets(s);
+    s.theme = ThemeChoice::Light;
+}
+
+/// PR detail with the Review details sheet open on the Jira follow-up targets for linked Story,
+/// Bug, Epic, Spike and already-Done issues.
+pub fn pr_review_jira(s: &mut State) {
+    pr_detail(s);
+    seed_review_jira_issue_types(s);
+    if let Some(pr) = catalog_pr() {
+        s.jira_links.insert(
+            pr.key(),
+            vec![
+                "PROJ-41851".into(),
+                "PROJ-41053".into(),
+                "PROJ-40000".into(),
+                "PROJ-42100".into(),
+                "PROJ-40522".into(),
+            ],
+        );
+        s.pr_review_sheet = Some(pr.key());
+    }
+}
+
+pub fn pr_review_jira_light(s: &mut State) {
+    pr_review_jira(s);
     s.theme = ThemeChoice::Light;
 }
 
@@ -5056,8 +5087,9 @@ pub fn pr_detail(s: &mut State) {
     }
 }
 
-/// PR detail with a resolved reviewer group (including the signed-in user), a second group still
-/// loading its members, and an individual approved reviewer.
+/// PR detail with the Review details sheet open on a resolved reviewer group (including the
+/// signed-in user), a second group still loading its members, and an individual approved
+/// reviewer. The Reviewers card keeps its concise group summaries behind the sheet.
 pub fn pr_detail_reviewer_groups(s: &mut State) {
     pr_detail(s);
     s.group_members.insert(
@@ -5138,6 +5170,7 @@ pub fn pr_detail_reviewer_groups(s: &mut State) {
             }
         }
     }
+    s.pr_review_sheet = catalog_pr().map(|pr| pr.key());
 }
 
 pub fn jira_prs(s: &mut State) {

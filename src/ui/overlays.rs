@@ -142,6 +142,15 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.show_setup_tips && !s.setup_welcome.open {
         out.push(super::welcome::tips_modal(k));
     }
+    if !s.other_modal_overlay_open()
+        && matches!(s.screen, Screen::PullRequests | Screen::Repositories)
+        && s.selected_pr.is_some()
+        && s.diff_view.is_none()
+        && let Some(pr) = s.selected_pr_ref()
+        && s.pr_review_sheet_open(pr)
+    {
+        out.push(super::prs::pr_review_sheet(s, k, pr));
+    }
     if let Some(toast) = &s.toast {
         out.push(toast_card(k, toast.text.clone(), toast.error));
     }
@@ -195,6 +204,7 @@ pub(super) fn sheet_frame<S: 'static>(
     k: &Kit,
     key: &str,
     panel_key: &str,
+    label: &str,
     width: f32,
     content: El,
     dismiss: impl Fn(&mut S) + 'static,
@@ -213,6 +223,8 @@ pub(super) fn sheet_frame<S: 'static>(
             row().w_full().h_full().justify_end().child(
                 col()
                     .key(panel_key)
+                    .role("dialog")
+                    .label(label)
                     .w(width)
                     .h_full()
                     .padding(20.0)
@@ -4044,6 +4056,7 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         k,
         "repo-create-modal",
         "repo-create-sheet",
+        kind.create_action(),
         400.0,
         content,
         |s: &mut State| {
@@ -4140,6 +4153,7 @@ fn repo_delete_sheet(s: &State, k: &Kit) -> El {
         k,
         "repo-delete-modal",
         "repo-delete-sheet",
+        kind.delete_action(),
         400.0,
         content,
         |s: &mut State| {

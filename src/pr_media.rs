@@ -31,6 +31,15 @@ pub struct MarkdownImage {
     pub url: String,
 }
 
+/// One image gathered from a pull request description or review comment for the read-only gallery
+/// in Review details. `source` names where it was referenced without exposing raw URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrGalleryImage {
+    pub alt: String,
+    pub url: String,
+    pub source: String,
+}
+
 /// A recognized Azure DevOps pull-request attachment that can be fetched through the
 /// authenticated REST provider. `project` and `repository` are taken from the URL path because
 /// Azure DevOps writes project and repository GUIDs into pasted-image Markdown.
@@ -408,6 +417,51 @@ pub fn collect_pr_attachments(pr: &PullRequest, threads: &[&PrThread]) -> Vec<Pr
     out
 }
 
+/// Gather the bounded image references shown in Review details, in description-then-comment
+/// order. The same per-card, per-thread and overall limits as attachment fetching apply, and
+/// repeated URLs appear once. External images stay in the list so they can still open in the
+/// browser; nothing here touches the network or an image cache.
+pub fn collect_pr_gallery_images(pr: &PullRequest, threads: &[&PrThread]) -> Vec<PrGalleryImage> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |image: MarkdownImage, source: String, out: &mut Vec<PrGalleryImage>| {
+        if out.len() >= MAX_INLINE_IMAGES_PER_PR || !seen.insert(image.url.clone()) {
+            return;
+        }
+        out.push(PrGalleryImage {
+            alt: image.alt,
+            url: image.url,
+            source,
+        });
+    };
+    for image in extract_markdown_images(&pr.description, MAX_INLINE_IMAGES_PER_CARD) {
+        add(image, "Description".into(), &mut out);
+    }
+    for thread in threads {
+        if out.len() >= MAX_INLINE_IMAGES_PER_PR {
+            break;
+        }
+        let mut thread_used = 0usize;
+        for comment in &thread.comments {
+            if out.len() >= MAX_INLINE_IMAGES_PER_PR || thread_used >= MAX_INLINE_IMAGES_PER_THREAD
+            {
+                break;
+            }
+            let images =
+                extract_markdown_images(comment.body(), MAX_INLINE_IMAGES_PER_THREAD - thread_used);
+            thread_used += images.len();
+            let source = format!("Comment by {}", comment.author_name());
+            for image in images {
+                if out.len() >= MAX_INLINE_IMAGES_PER_PR {
+                    break;
+                }
+                add(image, source.clone(), &mut out);
+            }
+        }
+    }
+    out
+}
+
 fn ado_org_identity(url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
     if host == "dev.azure.com" {
@@ -584,6 +638,38 @@ mod tests {
         let refs: Vec<&PrThread> = many.iter().collect();
         let collected = collect_pr_attachments(&pr, &refs);
         assert_eq!(collected.len(), MAX_INLINE_IMAGES_PER_PR);
+    }
+
+    #[test]
+    fn gallery_collects_bounded_unique_images_from_description_and_comments() {
+        let mut pr = test_pr();
+        let base = "https://dev.azure.com/contoso/P/_apis/git/repositories/R/pullRequests/31915/attachments";
+        pr.description = format!(
+            "![one]({base}/desc0.png)\n\n![ext](https://example.test/diagram.png)\n\n![again]({base}/desc0.png)"
+        );
+        let thread = thread_with_bodies(&[
+            &format!("![two]({base}/thread0.png) ![ext](https://example.test/diagram.png)"),
+            &format!("![three]({base}/thread1.png)"),
+        ]);
+        let gallery = collect_pr_gallery_images(&pr, &[&thread]);
+        assert_eq!(gallery.len(), 4);
+        assert_eq!(gallery[0].url, format!("{base}/desc0.png"));
+        assert_eq!(gallery[0].source, "Description");
+        assert_eq!(gallery[1].url, "https://example.test/diagram.png");
+        assert_eq!(gallery[2].url, format!("{base}/thread0.png"));
+        assert!(gallery[2].source.starts_with("Comment by "));
+        assert_eq!(gallery[3].url, format!("{base}/thread1.png"));
+
+        pr.description.clear();
+        let many: Vec<PrThread> = (0..MAX_INLINE_IMAGES_PER_PR + 3)
+            .map(|index| thread_with_bodies(&[&format!("![t]({base}/t{index}.png)")]))
+            .collect();
+        let refs: Vec<&PrThread> = many.iter().collect();
+        assert_eq!(
+            collect_pr_gallery_images(&pr, &refs).len(),
+            MAX_INLINE_IMAGES_PER_PR
+        );
+        assert!(collect_pr_gallery_images(&pr, &[]).is_empty());
     }
 
     #[test]
