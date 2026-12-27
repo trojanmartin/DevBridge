@@ -437,6 +437,58 @@ impl AzRestError {
     }
 }
 
+/// One repository file commit performed through the documented Git Pushes API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoFilePushOutcome {
+    pub commit_id: String,
+    pub new_object_id: String,
+    /// Full ref name the server reported for the updated ref.
+    pub ref_name: String,
+}
+
+/// Actionable failures for a repository file commit. Stale-tip and permission failures keep their
+/// own variants so the commit sheet can explain them without leaking raw API responses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoFilePushError {
+    Stale(String),
+    Permission(String),
+    Other(String),
+}
+
+impl RepoFilePushError {
+    pub fn message(&self) -> &str {
+        match self {
+            RepoFilePushError::Stale(message)
+            | RepoFilePushError::Permission(message)
+            | RepoFilePushError::Other(message) => message,
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        matches!(self, RepoFilePushError::Stale(_))
+    }
+
+    pub fn is_permission(&self) -> bool {
+        matches!(self, RepoFilePushError::Permission(_))
+    }
+}
+
+impl fmt::Display for RepoFilePushError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for RepoFilePushError {}
+
+/// Plain-language copy for missing Code (write) permission, shared by HTTP 401/403 and PAT scope
+/// failures so the UI never shows a raw REST URL or token error.
+const REPO_FILE_PERMISSION_MESSAGE: &str = "Your Azure DevOps account does not have permission \
+    to save file changes in this repository. Ask a repository administrator for Code (write) \
+    permission.";
+const REPO_FILE_STALE_MESSAGE: &str = "The branch changed since you opened this file. Reload \
+    the file before trying again.";
+
 impl std::fmt::Display for AzRestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message())
@@ -658,6 +710,32 @@ impl AzRest {
             Some(error) => Err(AzRestError::Command(error)),
             None => Ok(()),
         }
+    }
+
+    /// Commit an edited existing text file through the documented Git Pushes API. `target_branch`
+    /// is either the edited branch (direct commit) or a new branch name; `old_commit` is the base
+    /// branch tip used for optimistic concurrency and as the new commit's parent, including when
+    /// the target branch does not exist yet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_file_change(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        content: &str,
+        target_branch: &str,
+        old_commit: &str,
+        message: &str,
+    ) -> Result<RepoFilePushOutcome, RepoFilePushError> {
+        let body = file_push_body(path, content, target_branch, old_commit, message)
+            .map_err(RepoFilePushError::Other)?;
+        let url = git_push_url(org_url, project, repository);
+        let value = match self.request(Method::POST, &url, Some(&body)) {
+            Ok(value) => value,
+            Err(error) => return Err(map_repo_file_push_error(error)),
+        };
+        parse_file_push_outcome(&value)
     }
 
     /// Enabled branch-policy scopes for a repository. Read-only; used to mark protected
@@ -3340,6 +3418,194 @@ fn parse_ref_update_result(value: &Value) -> Result<Option<String>, AzRestError>
         return Ok(Some(message));
     }
     Ok(None)
+}
+
+/// The default branch name for editing one existing file: `edit/<slugified-file-stem>`.
+/// The slug keeps ASCII letters and digits, lowercases them and joins other runs with `-`, so the
+/// result always satisfies [`validate_git_ref_name`] for a branch.
+pub fn suggested_file_edit_branch(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path).trim();
+    let stem = if let Some((before, _extension)) = name.rsplit_once('.')
+        && !before.is_empty()
+    {
+        before
+    } else {
+        name
+    };
+    let mut slug = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "file" } else { slug };
+    let max_slug = MAX_GIT_REF_NAME_CHARS.saturating_sub("edit/".len());
+    let slug: String = slug.chars().take(max_slug).collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "file" } else { slug };
+    format!("edit/{slug}")
+}
+
+/// Documented Git Pushes request body for editing one existing file on a branch. Azure DevOps
+/// creates a new target branch when `old_commit` names an existing source commit and the target
+/// ref does not exist yet, and updates the target branch with the usual stale-tip guard otherwise.
+pub fn file_push_body(
+    path: &str,
+    content: &str,
+    target_branch: &str,
+    old_commit: &str,
+    message: &str,
+) -> Result<Value, String> {
+    let target_branch = validate_git_ref_name(RepoRefKind::Branch, target_branch)?;
+    let old_commit = validate_git_object_id(old_commit)?;
+    let path = normalize_item_path(path);
+    if path == "/" {
+        return Err("Choose a file before committing changes.".into());
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("Enter a commit message.".into());
+    }
+    Ok(json!({
+        "refUpdates": [{
+            "name": full_git_ref_name(RepoRefKind::Branch, &target_branch),
+            "oldObjectId": old_commit,
+        }],
+        "commits": [{
+            "comment": message,
+            "changes": [{
+                "changeType": "edit",
+                "item": { "path": path },
+                "newContent": {
+                    "content": content,
+                    "contentType": "rawtext",
+                },
+            }],
+        }],
+    }))
+}
+
+/// The documented Git Pushes endpoint (7.1).
+fn git_push_url(org_url: &str, project: &str, repository: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pushes?api-version=7.1",
+            encode_component(repository)
+        ),
+    )
+}
+
+/// Parse a successful Git Pushes response. A ref update rejected by the service is mapped to a
+/// stale-tip or policy message instead of looking like success.
+pub fn parse_file_push_outcome(value: &Value) -> Result<RepoFilePushOutcome, RepoFilePushError> {
+    let mut ref_name = String::new();
+    let mut ref_new_id = String::new();
+    if let Some(updates) = value.get("refUpdates").and_then(Value::as_array) {
+        for item in updates {
+            let name = s(item, "name");
+            if ref_name.is_empty() {
+                ref_name = name.clone();
+            }
+            let success = item.get("success").and_then(Value::as_bool);
+            let status = s(item, "updateStatus");
+            let failed = success == Some(false)
+                || (!status.is_empty()
+                    && !status.eq_ignore_ascii_case("ok")
+                    && !status.eq_ignore_ascii_case("succeeded"));
+            if failed {
+                let custom = s(item, "customMessage");
+                let message = if !custom.trim().is_empty() {
+                    custom.trim().to_string()
+                } else {
+                    match status.as_str() {
+                        "staleOldObjectId" => REPO_FILE_STALE_MESSAGE.into(),
+                        "rejectedByPolicy" => {
+                            "Azure DevOps rejected this change because of branch policies.".into()
+                        }
+                        "invalidRefName" => "Azure DevOps rejected the branch name.".into(),
+                        "" => "Azure DevOps rejected the file change.".into(),
+                        other => format!("Azure DevOps rejected the file change ({other})."),
+                    }
+                };
+                if status == "staleOldObjectId"
+                    || message.to_ascii_lowercase().contains("stale")
+                    || message.contains("TF401028")
+                {
+                    return Err(RepoFilePushError::Stale(REPO_FILE_STALE_MESSAGE.into()));
+                }
+                return Err(RepoFilePushError::Other(message));
+            }
+            let new_id = s(item, "newObjectId");
+            if !new_id.trim().is_empty() && new_id.bytes().any(|byte| byte != b'0') {
+                ref_new_id = new_id.to_ascii_lowercase();
+            }
+        }
+    }
+    let commit_id = value
+        .get("commits")
+        .and_then(Value::as_array)
+        .and_then(|commits| commits.first())
+        .map(|commit| s(commit, "commitId"))
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| id.to_ascii_lowercase())
+        .or_else(|| (!ref_new_id.is_empty()).then(|| ref_new_id.clone()))
+        .ok_or_else(|| {
+            RepoFilePushError::Other("Azure DevOps did not return the new commit id.".into())
+        })?;
+    let new_object_id = if ref_new_id.is_empty() {
+        commit_id.clone()
+    } else {
+        ref_new_id
+    };
+    Ok(RepoFilePushOutcome {
+        commit_id,
+        new_object_id,
+        ref_name,
+    })
+}
+
+/// Turn a REST failure from the Pushes endpoint into an actionable commit-sheet error.
+fn map_repo_file_push_error(error: AzRestError) -> RepoFilePushError {
+    match error {
+        AzRestError::NotLoggedIn(_) | AzRestError::PatMissing | AzRestError::PatRejected(_) => {
+            RepoFilePushError::Permission(REPO_FILE_PERMISSION_MESSAGE.into())
+        }
+        AzRestError::Http { status, body, .. } => {
+            let lower = body.to_ascii_lowercase();
+            if status == 409
+                || lower.contains("staleoldobjectid")
+                || lower.contains("tf401028")
+                || lower.contains("already been updated")
+                || lower.contains("oldobjectid")
+            {
+                return RepoFilePushError::Stale(REPO_FILE_STALE_MESSAGE.into());
+            }
+            if matches!(status, 401 | 403) {
+                return RepoFilePushError::Permission(REPO_FILE_PERMISSION_MESSAGE.into());
+            }
+            RepoFilePushError::Other(format!(
+                "Azure DevOps could not save the file change (HTTP {status})."
+            ))
+        }
+        AzRestError::Malformed(message)
+            if message.to_ascii_lowercase().contains("sign-in")
+                || message.to_ascii_lowercase().contains("credential") =>
+        {
+            RepoFilePushError::Permission(REPO_FILE_PERMISSION_MESSAGE.into())
+        }
+        AzRestError::RateLimited { .. } => RepoFilePushError::Other(
+            "Azure DevOps rate limited the request. Try committing again shortly.".into(),
+        ),
+        AzRestError::Timeout(_) | AzRestError::Network(_) => {
+            RepoFilePushError::Other("Could not reach Azure DevOps to save the file change.".into())
+        }
+        other => RepoFilePushError::Other(other.message()),
+    }
 }
 
 /// The rendered README for a root listing. README.md wins, then other Markdown variants, then a
@@ -8176,6 +8442,124 @@ mod tests {
         assert!(parse_ref_update_result(&json!("unexpected")).is_err());
         assert_eq!(parse_ref_update_result(&json!(null)).unwrap(), None);
     }
+    #[test]
+    fn file_push_body_creates_branch_or_updates_using_the_base_commit() {
+        let commit = "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a";
+        let body = file_push_body(
+            "src/Catalog.Api/Startup.cs",
+            "# Café\r\nline two\r\n",
+            " edit/startup ",
+            commit,
+            "  Update Startup.cs  ",
+        )
+        .unwrap();
+        assert_eq!(
+            body["refUpdates"],
+            json!([{
+                "name": "refs/heads/edit/startup",
+                "oldObjectId": commit,
+            }])
+        );
+        assert_eq!(body["commits"][0]["comment"], "Update Startup.cs");
+        assert_eq!(
+            body["commits"][0]["changes"][0],
+            json!({
+                "changeType": "edit",
+                "item": { "path": "/src/Catalog.Api/Startup.cs" },
+                "newContent": {
+                    "content": "# Café\r\nline two\r\n",
+                    "contentType": "rawtext",
+                },
+            })
+        );
+        // Direct commit to an existing branch uses the same push shape and old commit.
+        let direct = file_push_body(
+            "/README.md",
+            "text",
+            "feature/cache",
+            commit,
+            "Update README.md",
+        )
+        .unwrap();
+        assert_eq!(direct["refUpdates"][0]["name"], "refs/heads/feature/cache");
+        assert_eq!(direct["refUpdates"][0]["oldObjectId"], commit);
+        assert!(file_push_body("/README.md", "text", "bad..name", commit, "msg").is_err());
+        assert!(file_push_body("/", "text", "edit/x", commit, "msg").is_err());
+        assert!(file_push_body("/README.md", "text", "edit/x", "short", "msg").is_err());
+        assert!(file_push_body("/README.md", "text", "edit/x", commit, "  ").is_err());
+    }
+
+    #[test]
+    fn suggested_file_edit_branch_slugifies_and_stays_valid() {
+        assert_eq!(suggested_file_edit_branch("/README.md"), "edit/readme");
+        assert_eq!(
+            suggested_file_edit_branch("/src/Catalog.Api/Startup.cs"),
+            "edit/startup"
+        );
+        assert_eq!(
+            suggested_file_edit_branch("/docs/Release Notes (2026).md"),
+            "edit/release-notes-2026"
+        );
+        assert_eq!(suggested_file_edit_branch("/.env"), "edit/env");
+        for path in ["/README.md", "/a b/c___d.txt", "/Café.md", "/"] {
+            let name = suggested_file_edit_branch(path);
+            assert!(
+                validate_git_ref_name(RepoRefKind::Branch, &name).is_ok(),
+                "{path} -> {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_push_outcome_parses_commit_and_reports_actionable_failures() {
+        let commit = "beef67802b97da2a274df88855065b110f232973f";
+        let outcome = parse_file_push_outcome(&json!({
+            "commits": [{ "commitId": commit }],
+            "refUpdates": [{
+                "name": "refs/heads/edit/readme",
+                "oldObjectId": "0000000000000000000000000000000000000000",
+                "newObjectId": commit
+            }]
+        }))
+        .unwrap();
+        assert_eq!(outcome.commit_id, commit);
+        assert_eq!(outcome.new_object_id, commit);
+        assert_eq!(outcome.ref_name, "refs/heads/edit/readme");
+
+        let stale = parse_file_push_outcome(&json!({
+            "refUpdates": [{ "success": false, "updateStatus": "staleOldObjectId" }]
+        }))
+        .unwrap_err();
+        assert!(stale.is_stale());
+        assert!(stale.message().contains("Reload"));
+
+        let policy = parse_file_push_outcome(&json!({
+            "refUpdates": [{ "success": false, "updateStatus": "rejectedByPolicy" }]
+        }))
+        .unwrap_err();
+        assert!(!policy.is_stale());
+        assert!(policy.message().contains("branch policies"));
+
+        let permission = map_repo_file_push_error(AzRestError::Http {
+            status: 403,
+            url: "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pushes"
+                .into(),
+            body: "denied".into(),
+        });
+        assert!(permission.is_permission());
+        assert!(permission.message().contains("Code (write) permission"));
+        assert!(!permission.message().contains("https://"));
+
+        let stale_http = map_repo_file_push_error(AzRestError::Http {
+            status: 400,
+            url: "https://dev.azure.com/contoso/Platform/_apis/git/repositories/Catalog/pushes"
+                .into(),
+            body: "TF401028: The reference has already been updated.".into(),
+        });
+        assert!(stale_http.is_stale());
+        assert!(!stale_http.message().contains("TF401028"));
+    }
+
     #[test]
     fn parse_tags_keeps_raw_object_id_and_peeled_commit_id() {
         let value = json!({

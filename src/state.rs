@@ -2503,6 +2503,70 @@ pub struct RepoCreateForm {
     pub request: u64,
 }
 
+/// The in-place editor for one existing repository text file. The original text is kept so the
+/// header can show a plain unsaved state and navigation can guard losing edits.
+#[derive(Clone, Debug)]
+pub struct RepoFileEditor {
+    pub repo: Repo,
+    pub path: String,
+    /// Branch the edited source was read from and the base for the commit sheet.
+    pub branch: String,
+    /// Branch tip captured from cached refs when editing opened, used as `oldObjectId`.
+    pub base_commit: String,
+    pub original: String,
+    pub text: TextEdit,
+    /// Editing opened from the rendered README landing; Cancel returns to that landing.
+    pub from_readme: bool,
+}
+
+impl RepoFileEditor {
+    pub fn dirty(&self) -> bool {
+        self.text.text != self.original
+    }
+}
+
+/// Which branch the Commit changes sheet writes when the user confirms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoFileCommitMode {
+    /// Safe default: create a new branch from the edited branch and commit there.
+    #[default]
+    NewBranch,
+    /// Offered only for unprotected, non-default branches.
+    Direct,
+}
+
+/// The explicit Commit changes sheet. The typed editor content is snapshotted into the form when
+/// it opens so a failed/stale commit keeps both the sheet and the editor content intact.
+#[derive(Clone, Debug)]
+pub struct RepoFileCommitForm {
+    pub repo: Repo,
+    pub path: String,
+    pub file_name: String,
+    pub base_branch: String,
+    pub base_commit: String,
+    pub content: String,
+    pub mode: RepoFileCommitMode,
+    pub branch_picker: ComboboxState,
+    pub branch_name: TextEdit,
+    /// Inline validation under the Branch name field.
+    pub branch_name_error: Option<String>,
+    /// Inline validation under the Branch select field.
+    pub branch_error: Option<String>,
+    pub message: TextEdit,
+    /// Inline validation under the Commit message field.
+    pub message_error: Option<String>,
+    pub open_pr: bool,
+    pub busy: bool,
+    pub error: Option<crate::az_rest::RepoFilePushError>,
+    pub request: u64,
+}
+
+/// A navigation action deferred behind the unsaved-changes confirmation. It runs only after the
+/// user explicitly discards the edit.
+pub struct PendingRepoEditAction {
+    apply: Box<dyn FnOnce(&mut State)>,
+}
+
 /// The explicit Delete branch/Delete tag confirmation. The object id is resolved from cached
 /// refs when the dialog opens so the request never invents a commit.
 #[derive(Clone, Debug)]
@@ -5400,6 +5464,12 @@ pub enum Msg {
         kind: RepoWriteKind,
         result: Result<(), String>,
     },
+    /// Reply for one explicit Commit changes push.
+    RepoFileCommitted {
+        repo_key: String,
+        request: u64,
+        result: Result<crate::az_rest::RepoFilePushOutcome, crate::az_rest::RepoFilePushError>,
+    },
     Releases(Result<Vec<ReleaseManifest>, String>),
     ReleaseTrackerChecked(Result<usize, String>),
     ReleaseDetail {
@@ -5711,6 +5781,12 @@ pub struct State {
     /// Explicit create/delete ref form for the selected repository. Memory only.
     pub repo_create_form: Option<RepoCreateForm>,
     pub repo_delete_form: Option<RepoDeleteForm>,
+    /// The single in-place repository file editor, when open. Memory only.
+    pub repo_file_edit: Option<RepoFileEditor>,
+    /// The explicit Commit changes sheet for the in-place editor. Never stacked with another sheet.
+    pub repo_file_commit: Option<RepoFileCommitForm>,
+    /// Pending navigation held behind the discard-changes confirmation while the editor is dirty.
+    pub repo_edit_discard: Option<PendingRepoEditAction>,
     repo_write_seq: u64,
     /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
     /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
@@ -6658,6 +6734,9 @@ impl State {
             repo_code_search: HashMap::new(),
             repo_create_form: None,
             repo_delete_form: None,
+            repo_file_edit: None,
+            repo_file_commit: None,
+            repo_edit_discard: None,
             repo_write_seq: 0,
             repo_branch_lists: HashMap::new(),
             repo_mode: RepoMode::Files,
@@ -7281,6 +7360,9 @@ impl State {
     }
 
     pub fn go_back(&mut self) {
+        if self.can_go_back() && self.guard_repo_edit(|s| s.go_back()) {
+            return;
+        }
         self.commit_navigation();
         if self.history_index == 0 {
             return;
@@ -7291,6 +7373,9 @@ impl State {
     }
 
     pub fn go_forward(&mut self) {
+        if self.can_go_forward() && self.guard_repo_edit(|s| s.go_forward()) {
+            return;
+        }
         self.commit_navigation();
         if self.history_index + 1 >= self.history.len() {
             return;
@@ -8266,6 +8351,9 @@ impl State {
         self.repo_ref_menu = None;
         self.repo_create_form = None;
         self.repo_delete_form = None;
+        self.repo_file_edit = None;
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
         self.sidebar_menu = None;
         self.workspace_menu = false;
         self.jira_issue_menu = None;
@@ -8605,6 +8693,12 @@ impl State {
     /// Open a sidebar repository through one path shared by pointer, keyboard and the rail's
     /// jump list. It closes sidebar popovers first so they cannot stack above the workspace.
     pub fn open_sidebar_repo(&mut self, repo: &Repo) {
+        {
+            let action_repo = repo.clone();
+            if self.guard_repo_edit(move |s| s.open_sidebar_repo(&action_repo)) {
+                return;
+            }
+        }
         self.sidebar_menu = None;
         self.workspace_menu = false;
         self.sidebar_rail_repos = false;
@@ -8613,9 +8707,44 @@ impl State {
         self.select_repo(repo);
     }
 
+    /// Open one sidebar favourite through the unsaved-edit guard.
+    pub fn open_favorite(&mut self, fav: &Favorite) {
+        {
+            let action = fav.clone();
+            if self.guard_repo_edit(move |s| s.open_favorite(&action)) {
+                return;
+            }
+        }
+        if fav.kind == "pipeline" {
+            self.set_screen(Screen::Pipelines);
+            self.select_project(fav.org_url.clone(), fav.project.clone());
+            if let Ok(id) = fav.item_id.parse::<i64>()
+                && let Some(pipeline) = self
+                    .snapshot(&fav.org_url, &fav.project)
+                    .and_then(|snap| snap.pipelines.iter().find(|p| p.id == id))
+                    .cloned()
+            {
+                self.select_pipeline_from_favourite(&pipeline);
+            } else {
+                self.request_focus(FocusTarget::PipelineList);
+            }
+        } else {
+            self.set_screen(Screen::Repositories);
+            self.select_project(fav.org_url.clone(), fav.project.clone());
+            self.selected_repo = Some(format!("{}|{}|{}", fav.org_url, fav.project, fav.item_id));
+            self.touch_recent("repo", &fav.org_url, &fav.project, &fav.item_id, &fav.name);
+        }
+    }
+
     /// Open one repository's pull-request queue directly from the sidebar. The row's normal press
     /// still opens the repository; this shortcut lands on Pull requests in one explicit action.
     pub fn open_sidebar_repo_pull_requests(&mut self, repo: &Repo) {
+        {
+            let action_repo = repo.clone();
+            if self.guard_repo_edit(move |s| s.open_sidebar_repo_pull_requests(&action_repo)) {
+                return;
+            }
+        }
         self.open_sidebar_repo(repo);
         self.set_repo_mode(RepoMode::PullRequests);
         if self.selected_pr.is_none() {
@@ -11881,6 +12010,9 @@ impl State {
     }
 
     pub fn set_screen(&mut self, screen: Screen) {
+        if self.screen != screen && self.guard_repo_edit(move |s| s.set_screen(screen)) {
+            return;
+        }
         self.close_sidebar_popovers();
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
@@ -12096,6 +12228,8 @@ impl State {
             || self.pr_create.is_some()
             || self.repo_create_form.is_some()
             || self.repo_delete_form.is_some()
+            || self.repo_file_commit.is_some()
+            || self.repo_edit_discard.is_some()
             || self.jira_create.is_some()
             || self.pr_reviewers_form.is_some()
             || self.merge_form.is_some()
@@ -19562,6 +19696,9 @@ impl State {
         self.repo_code_search.clear();
         self.repo_create_form = None;
         self.repo_delete_form = None;
+        self.repo_file_edit = None;
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
         self.repo_branch_lists.clear();
         self.repo_readme.clear();
         self.expanded_projects.clear();
@@ -21087,6 +21224,9 @@ impl State {
     /// Refresh the screen the user is looking at. Azure DevOps data and ReleaseTracker have
     /// independent caches and refresh paths.
     pub fn refresh_current(&mut self) {
+        if self.guard_repo_edit(|s| s.refresh_current()) {
+            return;
+        }
         if self.selected_pr.is_some() {
             // A PR detail refresh updates the page itself (metadata/description, checks, comments,
             // Jira, branches, commits, updates and relevant conflicts) as well as the open diff
@@ -21575,9 +21715,656 @@ impl State {
             .cloned()
     }
 
+    /// The open editor for one repository, if any.
+    pub fn repo_file_edit_for(&self, repo: &crate::model::Repo) -> Option<&RepoFileEditor> {
+        self.repo_file_edit
+            .as_ref()
+            .filter(|edit| edit.repo.key() == repo.key())
+    }
+
+    pub fn repo_file_edit_dirty(&self) -> bool {
+        self.repo_file_edit
+            .as_ref()
+            .is_some_and(RepoFileEditor::dirty)
+    }
+
+    /// Whether the selected repository file can enter the in-place editor: loaded text, not
+    /// binary/oversized/missing, and viewing a branch (never a tag or History/Refs).
+    pub fn repo_file_edit_selected_available(&self, repo: &crate::model::Repo) -> bool {
+        let Some(explorer) = self.repo_explorer(repo) else {
+            return false;
+        };
+        if !explorer
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.kind == RepoRefKind::Branch)
+        {
+            return false;
+        }
+        let Some(path) = explorer.selected.as_deref() else {
+            return false;
+        };
+        if explorer.selected_is_folder
+            || explorer.entry(path).is_some_and(|entry| entry.is_folder)
+            || crate::diff::is_image_path(path)
+            || explorer.is_loading_file(path)
+            || explorer.file_error(path).is_some()
+        {
+            return false;
+        }
+        let Some(content) = explorer.content(path) else {
+            return false;
+        };
+        !content.binary && !content.too_large && !content.missing && content.text.is_some()
+    }
+
+    /// Whether the rendered README landing can enter the Markdown source editor. The rendering
+    /// must be complete (not loading, error or truncated) and the visible ref must be a branch.
+    pub fn repo_file_edit_readme_available(&self, repo: &crate::model::Repo) -> bool {
+        if repo.default_branch.trim().is_empty() {
+            return false;
+        }
+        let Some(explorer) = self.repo_explorer(repo) else {
+            return false;
+        };
+        if !explorer
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.kind == RepoRefKind::Branch)
+        {
+            return false;
+        }
+        let Some(state) = self.repo_readme(repo) else {
+            return false;
+        };
+        if state.loading || state.readme_error.is_some() {
+            return false;
+        }
+        state
+            .readme
+            .as_ref()
+            .is_some_and(|readme| !readme.truncated && !readme.path.trim().is_empty())
+    }
+
+    /// Direct commits are offered only for an unprotected branch that is not the repository
+    /// default. Unknown protection stays conservative and hides direct commit.
+    pub fn repo_file_direct_commit_available(
+        &self,
+        repo: &crate::model::Repo,
+        branch: &str,
+    ) -> bool {
+        let branch = branch.trim();
+        let default = crate::model::strip_ref(repo.default_branch.trim());
+        if branch.is_empty() || default.is_empty() || branch.eq_ignore_ascii_case(&default) {
+            return false;
+        }
+        self.branch_state(&repo.org_url, &repo.project, &repo.name)
+            .is_some_and(|state| state.protection_loaded && !state.is_protected(branch))
+    }
+
+    /// Redirect navigation or close requests through the unsaved-changes guard. A clean editor
+    /// exits immediately and the action runs; a dirty editor stores `action` for Discard changes.
+    fn guard_repo_edit(&mut self, action: impl FnOnce(&mut State) + 'static) -> bool {
+        let Some(edit) = self.repo_file_edit.as_ref() else {
+            return false;
+        };
+        if !edit.dirty() {
+            self.repo_file_edit = None;
+            self.repo_file_commit = None;
+            self.repo_edit_discard = None;
+            return false;
+        }
+        if self.repo_edit_discard.is_none() {
+            self.repo_edit_discard = Some(PendingRepoEditAction {
+                apply: Box::new(action),
+            });
+        }
+        true
+    }
+
+    /// Enter the in-place editor for the selected repository file.
+    pub fn begin_repo_file_edit(&mut self, repo: &crate::model::Repo) -> bool {
+        if self.repo_file_edit.is_some() || !self.repo_file_edit_selected_available(repo) {
+            return false;
+        }
+        let (path, branch, original) = {
+            let Some(explorer) = self.repo_explorer(repo) else {
+                return false;
+            };
+            let Some(reference) = explorer
+                .reference
+                .clone()
+                .filter(|reference| reference.kind == RepoRefKind::Branch)
+            else {
+                return false;
+            };
+            let Some(path) = explorer.selected.clone() else {
+                return false;
+            };
+            let Some(text) = explorer
+                .content(&path)
+                .and_then(|content| content.text.clone())
+            else {
+                return false;
+            };
+            (path, reference.name, text)
+        };
+        let base_commit = self.repo_branch_commit(repo, &branch).unwrap_or_default();
+        if base_commit.is_empty() {
+            self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        }
+        if let Some(explorer) = self.repo_explorer.get_mut(&repo.key()) {
+            explorer.find.reset();
+            explorer.picker_open = false;
+        }
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
+        self.repo_file_edit = Some(RepoFileEditor {
+            repo: repo.clone(),
+            path,
+            branch,
+            base_commit,
+            original: original.clone(),
+            text: TextEdit::new(original),
+            from_readme: false,
+        });
+        true
+    }
+
+    /// Enter the Markdown source editor from the rendered README landing. The explorer selection
+    /// stays empty so Cancel returns straight to the rendered README.
+    pub fn begin_repo_readme_edit(&mut self, repo: &crate::model::Repo) -> bool {
+        if self.repo_file_edit.is_some() || !self.repo_file_edit_readme_available(repo) {
+            return false;
+        }
+        let Some(readme) = self
+            .repo_readme(repo)
+            .and_then(|state| state.readme.as_ref())
+            .cloned()
+        else {
+            return false;
+        };
+        let branch = crate::model::strip_ref(repo.default_branch.trim()).to_string();
+        if branch.is_empty() {
+            return false;
+        }
+        let base_commit = self.repo_branch_commit(repo, &branch).unwrap_or_default();
+        if base_commit.is_empty() {
+            self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        }
+        if let Some(explorer) = self.repo_explorer.get_mut(&repo.key()) {
+            explorer.find.reset();
+            explorer.picker_open = false;
+        }
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
+        self.repo_file_edit = Some(RepoFileEditor {
+            repo: repo.clone(),
+            path: normalize_item_path(&readme.path),
+            branch,
+            base_commit,
+            original: readme.content.clone(),
+            text: TextEdit::new(readme.content),
+            from_readme: true,
+        });
+        true
+    }
+
+    /// Close the editor without saving. Cancel on a clean editor calls this directly.
+    pub fn cancel_repo_file_edit(&mut self) {
+        self.repo_file_edit = None;
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
+    }
+
+    /// Editor Cancel: dirty edits ask for confirmation; a clean editor exits immediately.
+    pub fn request_repo_file_edit_cancel(&mut self) -> bool {
+        if self.repo_file_edit.is_none() {
+            return false;
+        }
+        if self.repo_file_edit_dirty() {
+            if self.repo_edit_discard.is_none() {
+                self.repo_edit_discard = Some(PendingRepoEditAction {
+                    apply: Box::new(|state| state.cancel_repo_file_edit()),
+                });
+            }
+            return true;
+        }
+        self.cancel_repo_file_edit();
+        true
+    }
+
+    /// Escape closes the commit sheet first, then asks or exits the editor. Returns whether the
+    /// key was consumed while the editor owns the surface.
+    pub fn request_repo_file_edit_escape(&mut self) -> bool {
+        if self.repo_file_commit.is_some() {
+            self.close_repo_file_commit_form();
+            return true;
+        }
+        if self.repo_edit_discard.is_some() {
+            self.keep_repo_editing();
+            return true;
+        }
+        if self.repo_file_edit.is_none() {
+            return false;
+        }
+        self.request_repo_file_edit_cancel();
+        true
+    }
+
+    /// Keep editing after the unsaved-changes confirmation.
+    pub fn keep_repo_editing(&mut self) {
+        self.repo_edit_discard = None;
+    }
+
+    /// Discard the edit and run the navigation action the user originally attempted.
+    pub fn discard_repo_edit_changes(&mut self) {
+        let Some(pending) = self.repo_edit_discard.take() else {
+            return;
+        };
+        self.repo_file_edit = None;
+        self.repo_file_commit = None;
+        (pending.apply)(self);
+    }
+
+    /// Open the Commit changes sheet for the dirty editor. The sheet snapshots the typed content
+    /// and prefills safe branch/message defaults.
+    pub fn open_repo_file_commit_form(&mut self) -> bool {
+        if self.repo_file_commit.is_some() {
+            return true;
+        }
+        let Some(edit) = self.repo_file_edit.as_ref() else {
+            return false;
+        };
+        if !edit.dirty() {
+            return false;
+        }
+        let repo = edit.repo.clone();
+        let path = edit.path.clone();
+        let base_branch = edit.branch.clone();
+        let editor_content = edit.text.text.clone();
+        let base_commit = if edit.base_commit.is_empty() {
+            self.repo_branch_commit(&repo, &base_branch)
+                .unwrap_or_default()
+        } else {
+            edit.base_commit.clone()
+        };
+        if let Some(edit) = self.repo_file_edit.as_mut()
+            && edit.base_commit.is_empty()
+            && !base_commit.is_empty()
+        {
+            edit.base_commit = base_commit.clone();
+        }
+        let file_name = crate::explorer::item_name(&path).to_string();
+        let branch_name = crate::az_rest::suggested_file_edit_branch(&path);
+        let message = format!("Update {file_name}");
+        self.repo_file_commit = Some(RepoFileCommitForm {
+            repo,
+            path,
+            file_name,
+            base_branch,
+            base_commit,
+            content: editor_content,
+            mode: RepoFileCommitMode::NewBranch,
+            branch_picker: ComboboxState::default(),
+            branch_name: TextEdit::new(branch_name),
+            branch_name_error: None,
+            branch_error: None,
+            message: TextEdit::new(message),
+            message_error: None,
+            open_pr: true,
+            busy: false,
+            error: None,
+            request: 0,
+        });
+        true
+    }
+
+    pub fn close_repo_file_commit_form(&mut self) -> bool {
+        if self.repo_file_commit.as_ref().is_some_and(|form| form.busy) {
+            return false;
+        }
+        if self.repo_file_commit.is_none() {
+            return false;
+        }
+        self.repo_file_commit = None;
+        true
+    }
+
+    /// Choose the branch mode from the sheet's select. Direct is refused when protection or the
+    /// default branch makes it unavailable.
+    pub fn set_repo_file_commit_mode(&mut self, value: &str) {
+        let Some(form) = self.repo_file_commit.as_ref() else {
+            return;
+        };
+        let direct = value == "direct"
+            && !form.busy
+            && self.repo_file_direct_commit_available(&form.repo, &form.base_branch);
+        let mode = if direct {
+            RepoFileCommitMode::Direct
+        } else {
+            RepoFileCommitMode::NewBranch
+        };
+        if let Some(form) = self.repo_file_commit.as_mut() {
+            form.mode = mode;
+            form.branch_error = None;
+            form.error = None;
+        }
+    }
+
+    pub fn clear_repo_file_commit_branch_error(&mut self) {
+        if let Some(form) = self.repo_file_commit.as_mut() {
+            form.branch_name_error = None;
+            form.error = None;
+        }
+    }
+
+    pub fn clear_repo_file_commit_message_error(&mut self) {
+        if let Some(form) = self.repo_file_commit.as_mut() {
+            form.message_error = None;
+            form.error = None;
+        }
+    }
+
+    pub fn toggle_repo_file_commit_open_pr(&mut self) {
+        if let Some(form) = self.repo_file_commit.as_mut()
+            && !form.busy
+        {
+            form.open_pr = !form.open_pr;
+        }
+    }
+
+    /// Validate and send the explicit Commit changes request on a worker thread.
+    pub fn submit_repo_file_commit_form(&mut self) {
+        let Some(form) = self.repo_file_commit.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let repo = form.repo.clone();
+        let path = form.path.clone();
+        let base_branch = form.base_branch.clone();
+        let raw_branch_name = form.branch_name.text.clone();
+        let raw_message = form.message.text.clone();
+        let mode = form.mode;
+        let mut base_commit = form.base_commit.clone();
+        let content = form.content.clone();
+        if base_commit.trim().is_empty() {
+            base_commit = self
+                .repo_branch_commit(&repo, &base_branch)
+                .unwrap_or_default();
+        }
+        if let Some(form) = self.repo_file_commit.as_mut() {
+            form.branch_name_error = None;
+            form.branch_error = None;
+            form.message_error = None;
+            form.error = None;
+        }
+        let (target_branch, branch_name_normalized) = match mode {
+            RepoFileCommitMode::NewBranch => {
+                let name = match crate::az_rest::validate_git_ref_name(
+                    RepoRefKind::Branch,
+                    &raw_branch_name,
+                ) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        if let Some(form) = self.repo_file_commit.as_mut() {
+                            form.branch_name_error = Some(error);
+                        }
+                        return;
+                    }
+                };
+                let duplicate = self
+                    .repo_branches
+                    .get(&Self::repo_branch_key(&repo))
+                    .is_some_and(|state| {
+                        state
+                            .branches
+                            .iter()
+                            .any(|branch| branch.eq_ignore_ascii_case(&name))
+                            || state
+                                .commits
+                                .keys()
+                                .any(|branch| branch.eq_ignore_ascii_case(&name))
+                    });
+                if duplicate {
+                    if let Some(form) = self.repo_file_commit.as_mut() {
+                        form.branch_name_error =
+                            Some(format!("A branch named “{name}” already exists."));
+                    }
+                    return;
+                }
+                (name.clone(), Some(name))
+            }
+            RepoFileCommitMode::Direct => {
+                if !self.repo_file_direct_commit_available(&repo, &base_branch) {
+                    if let Some(form) = self.repo_file_commit.as_mut() {
+                        form.branch_error = Some(
+                            "Direct commits are not available for this branch. Choose Create branch instead."
+                                .into(),
+                        );
+                    }
+                    return;
+                }
+                (base_branch.clone(), None)
+            }
+        };
+        let message = raw_message.trim();
+        if message.is_empty() {
+            if let Some(form) = self.repo_file_commit.as_mut() {
+                form.message_error = Some("Enter a commit message.".into());
+            }
+            return;
+        }
+        let base_commit = match crate::az_rest::validate_git_object_id(&base_commit) {
+            Ok(commit) => commit,
+            Err(_) => {
+                if let Some(form) = self.repo_file_commit.as_mut() {
+                    form.error = Some(crate::az_rest::RepoFilePushError::Stale(
+                        "The current branch commit could not be determined. Reload the file before trying again."
+                            .into(),
+                    ));
+                }
+                return;
+            }
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(form) = self.repo_file_commit.as_mut() {
+                form.error = Some(crate::az_rest::RepoFilePushError::Other(
+                    "No Azure DevOps provider is available.".into(),
+                ));
+            }
+            return;
+        };
+        self.repo_write_seq = self.repo_write_seq.wrapping_add(1).max(1);
+        let request = self.repo_write_seq;
+        if let Some(form) = self.repo_file_commit.as_mut() {
+            form.busy = true;
+            form.error = None;
+            form.branch_error = None;
+            form.branch_name_error = None;
+            form.message_error = None;
+            form.base_commit = base_commit.clone();
+            if let Some(name) = branch_name_normalized {
+                form.branch_name = TextEdit::new(&name);
+            }
+            form.request = request;
+        }
+        let key = repo.key();
+        let org_url = repo.org_url.clone();
+        let project = repo.project.clone();
+        let repository = repo.name.clone();
+        let worker_path = path.clone();
+        let worker_message = message.to_string();
+        let shared = Arc::clone(&self.shared);
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-file-commit".into())
+            .spawn(move || {
+                let result = backend.commit_repo_file(
+                    &org_url,
+                    &project,
+                    &repository,
+                    &worker_path,
+                    &content,
+                    &target_branch,
+                    &base_commit,
+                    &worker_message,
+                );
+                shared.post(Msg::RepoFileCommitted {
+                    repo_key: key,
+                    request,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(form) = self.repo_file_commit.as_mut()
+        {
+            form.busy = false;
+            form.error = Some(crate::az_rest::RepoFilePushError::Other(
+                "Could not start the file commit worker.".into(),
+            ));
+        }
+    }
+
+    /// Stale-tip or unknown-base recovery path from the Commit changes sheet: close the sheet,
+    /// leave the editor and reload the file/refs at the current branch.
+    pub fn reload_repo_file_after_commit_error(&mut self) -> bool {
+        if self.repo_file_commit.as_ref().is_some_and(|form| form.busy) {
+            return false;
+        }
+        let Some(form) = self.repo_file_commit.take() else {
+            return false;
+        };
+        let from_readme = self
+            .repo_file_edit
+            .as_ref()
+            .is_some_and(|edit| edit.from_readme);
+        self.repo_file_edit = None;
+        self.repo_edit_discard = None;
+        if self.backend.is_some() {
+            self.refresh_repo_branches(&form.repo);
+        } else {
+            self.load_repo_branches(&form.repo.org_url, &form.repo.project, &form.repo.name);
+        }
+        if from_readme {
+            self.load_repo_readme(&form.repo, true);
+        } else {
+            self.reload_repo_explorer_file(&form.repo, &form.path);
+        }
+        true
+    }
+
+    fn apply_repo_file_committed_content(
+        &mut self,
+        repo: &crate::model::Repo,
+        path: &str,
+        content: &str,
+    ) {
+        let path = normalize_item_path(path);
+        let Some(explorer) = self.repo_explorer.get_mut(&repo.key()) else {
+            return;
+        };
+        explorer.apply_file_result(&path, Ok(FileContent::text(content.to_string())));
+        explorer.file_errors.remove(&path);
+        explorer.loading_files.remove(&path);
+    }
+
+    fn open_pr_create_after_file_commit(
+        &mut self,
+        repo: &crate::model::Repo,
+        source_branch: &str,
+        target_branch: &str,
+        title: &str,
+    ) {
+        if self.selected_repo.as_deref() != Some(repo.key().as_str()) {
+            return;
+        }
+        if self.open_pr_create_form()
+            && let Some(form) = self.pr_create.as_mut()
+        {
+            form.source = TextEdit::new(source_branch);
+            form.target = TextEdit::new(target_branch);
+            form.title = TextEdit::new(title);
+            form.source_manual = false;
+            form.target_manual = false;
+        }
+    }
+
+    /// Apply one explicit Commit changes success. Exits the editor, updates caches/refs and the
+    /// committed file, then optionally opens the prefilled New pull request form without creating
+    /// the pull request.
+    fn apply_repo_file_commit_success(
+        &mut self,
+        repo_key: &str,
+        request: u64,
+        outcome: crate::az_rest::RepoFilePushOutcome,
+    ) -> bool {
+        let Some(form) = self
+            .repo_file_commit
+            .as_ref()
+            .filter(|form| form.repo.key() == repo_key && form.request == request)
+        else {
+            return false;
+        };
+        let repo = form.repo.clone();
+        let mode = form.mode;
+        let path = form.path.clone();
+        let content = form.content.clone();
+        let open_pr = form.open_pr;
+        let base_branch = form.base_branch.clone();
+        let new_branch = form.branch_name.text.trim().to_string();
+        let title = format!("Update {}", form.file_name);
+        let target_branch = match mode {
+            RepoFileCommitMode::NewBranch => new_branch,
+            RepoFileCommitMode::Direct => base_branch.clone(),
+        };
+        let commit_id = outcome.commit_id.to_ascii_lowercase();
+        let new_object_id = if outcome.new_object_id.trim().is_empty() {
+            commit_id.clone()
+        } else {
+            outcome.new_object_id.to_ascii_lowercase()
+        };
+        let default_branch = crate::model::strip_ref(repo.default_branch.trim()).to_string();
+        self.repo_file_commit = None;
+        self.repo_file_edit = None;
+        self.repo_edit_discard = None;
+        match mode {
+            RepoFileCommitMode::NewBranch => {
+                self.select_repo_explorer_ref(&repo, RepoRefKind::Branch, &target_branch);
+                let selected = self
+                    .repo_explorer(&repo)
+                    .and_then(|explorer| explorer.selected.as_deref())
+                    .map(str::to_string);
+                if selected.as_deref() != Some(path.as_str()) {
+                    self.select_repo_explorer_file(&repo, &path);
+                }
+                self.apply_repo_file_committed_content(&repo, &path, &content);
+            }
+            RepoFileCommitMode::Direct => {
+                self.apply_repo_file_committed_content(&repo, &path, &content);
+            }
+        }
+        if self.backend.is_some() {
+            self.refresh_repo_branches(&repo);
+        }
+        self.record_repo_ref_created(&repo, RepoWriteKind::Branch, &target_branch, &new_object_id);
+        self.toast(format!("Committed changes to {target_branch}"), false);
+        if open_pr {
+            self.open_pr_create_after_file_commit(&repo, &target_branch, &default_branch, &title);
+        }
+        true
+    }
+
     pub fn select_repo(&mut self, repo: &crate::model::Repo) {
         if !self.repo_allowed(&repo.org_url, &repo.project, &repo.name) {
             return;
+        }
+        {
+            let action_repo = repo.clone();
+            if self.guard_repo_edit(move |s| s.select_repo(&action_repo)) {
+                return;
+            }
         }
         let key = repo.key();
         if let Some(previous) = self
@@ -21607,6 +22394,9 @@ impl State {
         self.repo_code_search.clear();
         self.repo_create_form = None;
         self.repo_delete_form = None;
+        self.repo_file_edit = None;
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
         self.repo_branch_lists.clear();
         self.reset_repo_pr_history();
         self.begin_navigation(false);
@@ -21634,6 +22424,14 @@ impl State {
         let Some(repo) = self.repo_for_pr(pr).cloned() else {
             return false;
         };
+        {
+            let action_pr = pr.clone();
+            if self.guard_repo_edit(move |s| {
+                s.open_pr_in_repository(&action_pr);
+            }) {
+                return true;
+            }
+        }
         let stop_at_list = self.screen == Screen::Repositories
             && self.repo_mode == RepoMode::PullRequests
             && self.selected_pr.is_none();
@@ -21649,6 +22447,9 @@ impl State {
     /// Switch the repository workspace's topbar mode. The mode owns the single content surface;
     /// there is no second repository tab row. Transient popovers close first.
     pub fn set_repo_mode(&mut self, mode: RepoMode) {
+        if self.repo_mode != mode && self.guard_repo_edit(move |s| s.set_repo_mode(mode)) {
+            return;
+        }
         self.repo_actions_menu = false;
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
@@ -21734,6 +22535,11 @@ impl State {
     /// same explicit load paths their old topbar modes did. The switch is a location, so Back and
     /// Forward restore it.
     pub fn set_repo_files_view(&mut self, view: RepoFilesView) {
+        if (self.repo_mode != RepoMode::Files || self.repo_files_view != view)
+            && self.guard_repo_edit(move |s| s.set_repo_files_view(view))
+        {
+            return;
+        }
         self.repo_actions_menu = false;
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
@@ -21754,6 +22560,11 @@ impl State {
     /// Open the repo-scoped pull-request workspace. This stays on the Repositories screen; the
     /// global Pull requests screen remains the cross-repository inbox.
     pub fn show_repo_pull_requests(&mut self) {
+        if self.repo_mode != RepoMode::PullRequests
+            && self.guard_repo_edit(|s| s.show_repo_pull_requests())
+        {
+            return;
+        }
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
         self.repo_refs_menu = false;
@@ -21773,6 +22584,9 @@ impl State {
     /// the saved tree search; History and Refs enter through their existing explicit loads. The
     /// repository README loads on Browse entry so the landing preview is ready.
     pub fn show_repo_files(&mut self) {
+        if self.guard_repo_edit(|s| s.show_repo_files()) {
+            return;
+        }
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
         {
@@ -21801,6 +22615,9 @@ impl State {
     /// Clear the selected tree row so Browse shows the repository README landing preview again.
     /// The tree, expanded folders and cached files stay exactly as they were.
     pub fn show_repo_readme_preview(&mut self) {
+        if self.guard_repo_edit(|s| s.show_repo_readme_preview()) {
+            return;
+        }
         let Some(repo) = self.selected_repo_ref().cloned() else {
             return;
         };
@@ -21815,6 +22632,9 @@ impl State {
 
     /// Leave repository detail and return to the repository list.
     pub fn close_repo_detail(&mut self) {
+        if self.guard_repo_edit(|s| s.close_repo_detail()) {
+            return;
+        }
         self.begin_navigation(false);
         if let Some(previous) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&previous)
@@ -21835,10 +22655,19 @@ impl State {
         self.repo_search_scope_open = false;
         self.repo_create_form = None;
         self.repo_delete_form = None;
+        self.repo_file_edit = None;
+        self.repo_file_commit = None;
+        self.repo_edit_discard = None;
     }
 
     /// Open a pull request inside the repository workspace rather than navigating globally.
     pub fn open_repo_pr(&mut self, pr: &PullRequest) {
+        {
+            let action_pr = pr.clone();
+            if self.guard_repo_edit(move |s| s.open_repo_pr(&action_pr)) {
+                return;
+            }
+        }
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
         self.repo_refs_menu = false;
@@ -21971,6 +22800,16 @@ impl State {
     /// Fetch the branch list for a repository, reusing a fresh cache and revalidating stale data
     /// in the background. The UI reads suggestions from [`State::branch_suggestions`].
     pub fn load_repo_branches(&mut self, org_url: &str, project: &str, repository: &str) {
+        self.load_repo_branches_inner(org_url, project, repository, false);
+    }
+
+    fn load_repo_branches_inner(
+        &mut self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        force: bool,
+    ) {
         let repository = repository.trim();
         if repository.is_empty() {
             return;
@@ -21991,10 +22830,11 @@ impl State {
             .ok()
             .flatten()
             .and_then(|payload| serde_json::from_str::<BranchCache>(&payload).ok());
-        let fresh = cached.as_ref().is_some_and(|cache| {
-            cache.protection_loaded
-                && age_secs(&cache.fetched_at).is_some_and(|age| age < BRANCH_CACHE_TTL_SECS)
-        });
+        let fresh = !force
+            && cached.as_ref().is_some_and(|cache| {
+                cache.protection_loaded
+                    && age_secs(&cache.fetched_at).is_some_and(|age| age < BRANCH_CACHE_TTL_SECS)
+            });
         if let Some(cache) = cached {
             let branches = cache.branches;
             let commits = cache.commits;
@@ -22334,6 +23174,12 @@ impl State {
     /// Reload the current ref from the root. Used by the explicit refresh/retry action. An active
     /// search restarts against the new tree generation instead of keeping stale results.
     pub fn refresh_repo_explorer(&mut self, repo: &crate::model::Repo) {
+        {
+            let action_repo = repo.clone();
+            if self.guard_repo_edit(move |s| s.refresh_repo_explorer(&action_repo)) {
+                return;
+            }
+        }
         self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
         self.load_repo_tags(repo);
         self.ensure_repo_explorer(repo).refresh();
@@ -22448,11 +23294,20 @@ impl State {
         kind: RepoRefKind,
         name: &str,
     ) {
-        const MAX_EXPANDED_RELOAD: usize = 256;
         let name = name.trim();
         if name.is_empty() {
             return;
         }
+        {
+            let action_repo = repo.clone();
+            let action_name = name.to_string();
+            if self.guard_repo_edit(move |s| {
+                s.select_repo_explorer_ref(&action_repo, kind, &action_name);
+            }) {
+                return;
+            }
+        }
+        const MAX_EXPANDED_RELOAD: usize = 256;
         let (selected, selected_is_folder, expanded) = {
             let state = self.ensure_repo_explorer(repo);
             if let Some(path) = state.selected.clone()
@@ -22495,6 +23350,15 @@ impl State {
     /// Expand or collapse a folder and select its row. Expanding loads only that directory.
     pub fn toggle_repo_explorer_folder(&mut self, repo: &crate::model::Repo, path: &str) {
         let path = normalize_item_path(path);
+        {
+            let action_repo = repo.clone();
+            let action_path = path.clone();
+            if self.guard_repo_edit(move |s| {
+                s.toggle_repo_explorer_folder(&action_repo, &action_path);
+            }) {
+                return;
+            }
+        }
         let expanded = {
             let state = self.ensure_repo_explorer(repo);
             if state.selected.as_deref() != Some(path.as_str()) {
@@ -22513,6 +23377,15 @@ impl State {
     /// images use the image preview path; everything else keeps the text/binary read.
     pub fn select_repo_explorer_file(&mut self, repo: &crate::model::Repo, path: &str) {
         let path = normalize_item_path(path);
+        {
+            let action_repo = repo.clone();
+            let action_path = path.clone();
+            if self.guard_repo_edit(move |s| {
+                s.select_repo_explorer_file(&action_repo, &action_path);
+            }) {
+                return;
+            }
+        }
         let image = crate::diff::is_image_path(&path);
         let mut image_request = None;
         let load = {
@@ -22550,6 +23423,15 @@ impl State {
     /// render never does. Both the text and the image caches are dropped for the path.
     pub fn reload_repo_explorer_file(&mut self, repo: &crate::model::Repo, path: &str) {
         let path = normalize_item_path(path);
+        {
+            let action_repo = repo.clone();
+            let action_path = path.clone();
+            if self.guard_repo_edit(move |s| {
+                s.reload_repo_explorer_file(&action_repo, &action_path);
+            }) {
+                return;
+            }
+        }
         if let Some(state) = self.repo_explorer.get_mut(&repo.key()) {
             state.files.remove(&path);
             state.file_errors.remove(&path);
@@ -22726,7 +23608,21 @@ impl State {
         true
     }
 
-    fn focus_repo_explorer_row(&mut self, repo: &crate::model::Repo, path: &str, is_folder: bool) {
+    pub(crate) fn focus_repo_explorer_row(
+        &mut self,
+        repo: &crate::model::Repo,
+        path: &str,
+        is_folder: bool,
+    ) {
+        {
+            let action_repo = repo.clone();
+            let action_path = path.to_string();
+            if self.guard_repo_edit(move |s| {
+                s.focus_repo_explorer_row(&action_repo, &action_path, is_folder);
+            }) {
+                return;
+            }
+        }
         if is_folder {
             let state = self.ensure_repo_explorer(repo);
             state.selected = Some(path.to_string());
@@ -23023,6 +23919,15 @@ impl State {
         if path.trim().is_empty() {
             return false;
         }
+        {
+            let action_repo = repo.clone();
+            let action_path = path.to_string();
+            if self.guard_repo_edit(move |s| {
+                s.open_repo_code_match(&action_repo, &action_path);
+            }) {
+                return false;
+            }
+        }
         self.select_repo_explorer_file(repo, path);
         if !query.is_empty() {
             let explorer = self.ensure_repo_explorer(repo);
@@ -23066,6 +23971,9 @@ impl State {
     /// Show the file history sub-view. Entering it is the explicit trigger for the first bounded
     /// page; returning to an already loaded page does not refetch.
     pub fn show_repo_history(&mut self) {
+        if self.guard_repo_edit(|s| s.show_repo_history()) {
+            return;
+        }
         self.repo_mode = RepoMode::Files;
         self.repo_files_view = RepoFilesView::History;
         self.repo_actions_menu = false;
@@ -23174,6 +24082,15 @@ impl State {
         if name.is_empty() {
             return;
         }
+        {
+            let action_repo = repo.clone();
+            let action_name = name.to_string();
+            if self.guard_repo_edit(move |s| {
+                s.select_repo_commits_ref(&action_repo, kind, &action_name);
+            }) {
+                return;
+            }
+        }
         self.ensure_repo_commits(repo)
             .set_reference(Some(RepoRef::new(kind, name)));
         self.load_repo_commits(repo, false);
@@ -23247,6 +24164,15 @@ impl State {
     /// ref and narrows the list with `searchCriteria.itemPath`; the newest commit takes the
     /// cursor once the first page arrives.
     pub fn show_repo_file_history(&mut self, repo: &crate::model::Repo, path: &str) {
+        {
+            let action_repo = repo.clone();
+            let action_path = path.to_string();
+            if self.guard_repo_edit(move |s| {
+                s.show_repo_file_history(&action_repo, &action_path);
+            }) {
+                return;
+            }
+        }
         let reference = self.repo_commits_reference(repo);
         let state = self.ensure_repo_commits(repo);
         if state.reference != reference {
@@ -23448,6 +24374,9 @@ impl State {
     /// Show the refs sub-view. Entering it loads the names lazily and starts one bounded
     /// ahead/behind batch; it never walks the whole branch list.
     pub fn show_repo_refs(&mut self) {
+        if self.guard_repo_edit(|s| s.show_repo_refs()) {
+            return;
+        }
         self.repo_mode = RepoMode::Files;
         self.repo_files_view = RepoFilesView::Refs;
         self.repo_actions_menu = false;
@@ -23509,7 +24438,10 @@ impl State {
         }
         self.repo_branches.remove(&key);
         self.repo_tags.remove(&repo.key());
-        self.enter_repo_branches(repo);
+        self.load_repo_branches_inner(&repo.org_url, &repo.project, &repo.name, true);
+        self.load_repo_tags(repo);
+        self.sync_repo_branch_list(repo);
+        self.advance_repo_branch_stats(repo);
     }
 
     /// The cached full tip commit id for a branch, if the refs response has loaded it.
@@ -28514,6 +29446,17 @@ impl State {
                 }
                 if let Some(repo) = self.repo_for_branch_key(&key) {
                     self.sync_repo_branch_list(&repo);
+                    let pending_branch = self
+                        .repo_file_edit
+                        .as_ref()
+                        .filter(|edit| edit.repo.key() == repo.key() && edit.base_commit.is_empty())
+                        .map(|edit| edit.branch.clone());
+                    if let Some(branch) = pending_branch
+                        && let Some(commit) = self.repo_branch_commit(&repo, &branch)
+                        && let Some(edit) = self.repo_file_edit.as_mut()
+                    {
+                        edit.base_commit = commit;
+                    }
                     if self.repo_mode == RepoMode::Files
                         && self.repo_files_view == RepoFilesView::Refs
                         && self
@@ -28807,6 +29750,32 @@ impl State {
                             && form.repo.key() == repo_key
                             && form.request == request
                             && form.kind == kind
+                        {
+                            form.busy = false;
+                            form.error = Some(error);
+                        }
+                        true
+                    }
+                }
+            }
+            Msg::RepoFileCommitted {
+                repo_key,
+                request,
+                result,
+            } => {
+                let Some(_form) = self
+                    .repo_file_commit
+                    .as_ref()
+                    .filter(|form| form.repo.key() == repo_key && form.request == request)
+                else {
+                    return false;
+                };
+                match result {
+                    Ok(outcome) => self.apply_repo_file_commit_success(&repo_key, request, outcome),
+                    Err(error) => {
+                        if let Some(form) = self.repo_file_commit.as_mut()
+                            && form.repo.key() == repo_key
+                            && form.request == request
                         {
                             form.busy = false;
                             form.error = Some(error);
@@ -44344,6 +45313,516 @@ stages:
                 .is_some_and(|error| error.contains("already exists"))
         );
     }
+    fn edit_fixture() -> State {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_files(&mut state);
+        state
+    }
+
+    fn edit_repo(state: &State) -> crate::model::Repo {
+        state.selected_repo_ref().expect("repo").clone()
+    }
+
+    fn mark_commit_busy(state: &mut State, request: u64) {
+        let form = state.repo_file_commit.as_mut().expect("commit form");
+        form.busy = true;
+        form.request = request;
+    }
+
+    fn push_outcome(id: &str) -> crate::az_rest::RepoFilePushOutcome {
+        crate::az_rest::RepoFilePushOutcome {
+            commit_id: id.into(),
+            new_object_id: id.into(),
+            ref_name: "refs/heads/edit/startup".into(),
+        }
+    }
+
+    #[test]
+    fn repo_file_edit_visibility_matches_editable_text_and_branch_rules() {
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.repo_file_edit_selected_available(&repo));
+        assert!(state.begin_repo_file_edit(&repo));
+        let edit = state.repo_file_edit.as_ref().unwrap();
+        assert_eq!(edit.path, "/src/Catalog.Api/Startup.cs");
+        assert_eq!(edit.branch, "main");
+        assert_eq!(edit.base_commit, format!("{:040x}", 0x1000_u64));
+        assert!(!edit.dirty());
+        assert!(state.request_repo_file_edit_cancel());
+        assert!(state.repo_file_edit.is_none());
+
+        for content in [
+            FileContent::binary(),
+            FileContent::too_large("too big"),
+            FileContent::missing(),
+        ] {
+            let mut state = edit_fixture();
+            let repo = edit_repo(&state);
+            let explorer = state.repo_explorer.get_mut(&repo.key()).unwrap();
+            explorer
+                .files
+                .insert("/src/Catalog.Api/Startup.cs".into(), Arc::new(content));
+            assert!(!state.repo_file_edit_selected_available(&repo));
+            assert!(!state.begin_repo_file_edit(&repo));
+        }
+
+        let mut loading = edit_fixture();
+        let repo = edit_repo(&loading);
+        loading
+            .repo_explorer
+            .get_mut(&repo.key())
+            .unwrap()
+            .loading_files
+            .insert("/src/Catalog.Api/Startup.cs".into());
+        assert!(!loading.repo_file_edit_selected_available(&repo));
+
+        let mut tag = edit_fixture();
+        let repo = edit_repo(&tag);
+        tag.repo_explorer.get_mut(&repo.key()).unwrap().reference =
+            Some(RepoRef::new(RepoRefKind::Tag, "v2.4.0"));
+        assert!(!tag.repo_file_edit_selected_available(&repo));
+        assert!(!tag.repo_file_edit_readme_available(&repo));
+
+        let mut readme = State::init();
+        readme.backend = None;
+        crate::fixtures::repositories(&mut readme);
+        let repo = edit_repo(&readme);
+        assert!(readme.repo_file_edit_readme_available(&repo));
+        readme.repo_readme.get_mut(&repo.key()).unwrap().loading = true;
+        assert!(!readme.repo_file_edit_readme_available(&repo));
+        let state = &mut readme.repo_readme.get_mut(&repo.key()).unwrap();
+        state.loading = false;
+        state.readme.as_mut().unwrap().truncated = true;
+        assert!(!readme.repo_file_edit_readme_available(&repo));
+
+        // UTF-8 text and CRLF line endings survive opening and snapshotting for commit.
+        let mut crlf = edit_fixture();
+        let repo = edit_repo(&crlf);
+        let original = "First line\r\nCafé — second\r\n";
+        crlf.repo_explorer
+            .get_mut(&repo.key())
+            .unwrap()
+            .files
+            .insert(
+                "/src/Catalog.Api/Startup.cs".into(),
+                Arc::new(FileContent::text(original)),
+            );
+        assert!(crlf.begin_repo_file_edit(&repo));
+        let edit = crlf.repo_file_edit.as_ref().unwrap();
+        assert_eq!(edit.original, original);
+        assert_eq!(edit.text.text, original);
+        assert!(!edit.dirty());
+        crlf.repo_file_edit.as_mut().unwrap().text = TextEdit::new("Changed\r\nCafé\r\n");
+        assert!(crlf.open_repo_file_commit_form());
+        assert_eq!(
+            crlf.repo_file_commit.as_ref().unwrap().content,
+            "Changed\r\nCafé\r\n"
+        );
+    }
+
+    #[test]
+    fn repo_file_edit_guard_confirms_discard_and_runs_the_blocked_navigation() {
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.begin_repo_file_edit(&repo));
+        state.repo_file_edit.as_mut().unwrap().text =
+            TextEdit::new("using Microsoft.AspNetCore.Builder;\n// changed\n");
+        assert!(state.repo_file_edit_dirty());
+
+        // Dirty file switches are held behind the confirmation.
+        state.select_repo_explorer_file(&repo, "/README.md");
+        assert_eq!(
+            state.repo_explorer(&repo).unwrap().selected.as_deref(),
+            Some("/src/Catalog.Api/Startup.cs")
+        );
+        assert!(state.repo_edit_discard.is_some());
+        assert!(state.repo_file_edit.is_some());
+        state.keep_repo_editing();
+        assert!(state.repo_edit_discard.is_none());
+        assert!(state.repo_file_edit.is_some());
+
+        // Discard clears the edit and completes the attempted file switch.
+        state.select_repo_explorer_file(&repo, "/README.md");
+        state.discard_repo_edit_changes();
+        assert!(state.repo_file_edit.is_none());
+        assert!(state.repo_edit_discard.is_none());
+        assert_eq!(
+            state.repo_explorer(&repo).unwrap().selected.as_deref(),
+            Some("/README.md")
+        );
+
+        // Branch, sub-view, mode, screen, repository and Escape paths all guard dirty edits.
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.begin_repo_file_edit(&repo));
+        state.repo_file_edit.as_mut().unwrap().text = TextEdit::new("dirty");
+        state.select_repo_explorer_ref(&repo, RepoRefKind::Branch, "feature/catalog-cache");
+        assert_eq!(
+            state.repo_explorer(&repo).unwrap().reference,
+            Some(RepoRef::new(RepoRefKind::Branch, "main"))
+        );
+        assert!(state.repo_edit_discard.is_some());
+        state.keep_repo_editing();
+        state.set_repo_files_view(RepoFilesView::History);
+        assert_eq!(state.repo_files_view, RepoFilesView::Browse);
+        assert!(state.repo_edit_discard.is_some());
+        state.keep_repo_editing();
+        state.set_repo_mode(RepoMode::PullRequests);
+        assert_eq!(state.repo_mode, RepoMode::Files);
+        assert!(state.repo_edit_discard.is_some());
+        state.keep_repo_editing();
+        state.set_screen(Screen::Dashboard);
+        assert_eq!(state.screen, Screen::Repositories);
+        assert!(state.repo_edit_discard.is_some());
+        state.keep_repo_editing();
+        state.close_repo_detail();
+        assert!(state.selected_repo_ref().is_some());
+        assert!(state.repo_edit_discard.is_some());
+        state.keep_repo_editing();
+        assert!(state.request_repo_file_edit_escape());
+        assert!(state.repo_edit_discard.is_some());
+        state.discard_repo_edit_changes();
+        assert!(state.repo_file_edit.is_none());
+        assert!(state.repo_edit_discard.is_none());
+
+        // A clean editor exits immediately without a confirmation.
+        let mut clean = edit_fixture();
+        let repo = edit_repo(&clean);
+        assert!(clean.begin_repo_file_edit(&repo));
+        clean.select_repo_explorer_file(&repo, "/README.md");
+        assert!(clean.repo_file_edit.is_none());
+        assert!(clean.repo_edit_discard.is_none());
+        assert_eq!(
+            clean.repo_explorer(&repo).unwrap().selected.as_deref(),
+            Some("/README.md")
+        );
+        assert!(clean.begin_repo_file_edit(&repo));
+        assert!(clean.request_repo_file_edit_escape());
+        assert!(clean.repo_file_edit.is_none());
+        assert!(clean.repo_edit_discard.is_none());
+
+        // Back/Forward also guard dirty edits and run after Discard.
+        let mut history = edit_fixture();
+        let repo = edit_repo(&history);
+        history.set_screen(Screen::Dashboard);
+        history.set_screen(Screen::Repositories);
+        assert!(history.begin_repo_file_edit(&repo));
+        history.repo_file_edit.as_mut().unwrap().text = TextEdit::new("dirty");
+        assert!(history.can_go_back());
+        history.go_back();
+        assert_eq!(history.screen, Screen::Repositories);
+        assert!(history.repo_edit_discard.is_some());
+        history.discard_repo_edit_changes();
+        assert!(history.repo_file_edit.is_none());
+        assert_eq!(history.screen, Screen::Dashboard);
+        history.go_forward();
+        assert_eq!(history.screen, Screen::Repositories);
+        history.set_screen(Screen::PullRequests);
+        history.go_back();
+        assert_eq!(history.screen, Screen::Repositories);
+        assert!(history.can_go_forward());
+        assert!(history.begin_repo_file_edit(&repo));
+        history.repo_file_edit.as_mut().unwrap().text = TextEdit::new("dirty");
+        history.go_forward();
+        assert_eq!(history.screen, Screen::Repositories);
+        assert!(history.repo_edit_discard.is_some());
+        history.keep_repo_editing();
+        assert!(history.repo_file_edit.is_some());
+    }
+
+    #[test]
+    fn repo_file_commit_choices_prefill_and_validate_before_any_write() {
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.begin_repo_file_edit(&repo));
+        state.repo_file_edit.as_mut().unwrap().text = TextEdit::new("changed");
+        assert!(state.open_repo_file_commit_form());
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert_eq!(form.mode, RepoFileCommitMode::NewBranch);
+        assert_eq!(form.branch_name.text, "edit/startup");
+        assert_eq!(form.message.text, "Update Startup.cs");
+        assert!(form.open_pr);
+        assert!(!form.busy);
+
+        // Protected default branch hides direct commit.
+        assert!(!state.repo_file_direct_commit_available(&repo, "main"));
+        assert!(!state.repo_file_direct_commit_available(&repo, "release/7.2"));
+        assert!(state.repo_file_direct_commit_available(&repo, "feature/login-redirect"));
+        state.set_repo_file_commit_mode("direct");
+        assert_eq!(
+            state.repo_file_commit.as_ref().unwrap().mode,
+            RepoFileCommitMode::NewBranch,
+            "direct commit stays unavailable on the default branch"
+        );
+
+        // Inline branch-name validation and duplicate rejection.
+        state.repo_file_commit.as_mut().unwrap().branch_name = TextEdit::new("main");
+        state.submit_repo_file_commit_form();
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert!(
+            form.branch_name_error
+                .as_deref()
+                .unwrap()
+                .contains("already exists")
+        );
+        assert!(!form.busy);
+        state.clear_repo_file_commit_branch_error();
+        state.repo_file_commit.as_mut().unwrap().branch_name = TextEdit::new("bad..name");
+        state.submit_repo_file_commit_form();
+        assert!(
+            state
+                .repo_file_commit
+                .as_ref()
+                .unwrap()
+                .branch_name_error
+                .is_some()
+        );
+        state.repo_file_commit.as_mut().unwrap().branch_name = TextEdit::new("edit/startup");
+        state.repo_file_commit.as_mut().unwrap().message = TextEdit::new("   ");
+        state.submit_repo_file_commit_form();
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert!(form.branch_name_error.is_none());
+        assert!(
+            form.message_error
+                .as_deref()
+                .unwrap()
+                .contains("commit message")
+        );
+        assert!(!form.busy);
+
+        // Valid input without a backend stays in the sheet with a plain error and no worker.
+        state.repo_file_commit.as_mut().unwrap().message = TextEdit::new("Update Startup.cs");
+        state.submit_repo_file_commit_form();
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert!(!form.busy);
+        assert!(
+            form.error
+                .as_ref()
+                .is_some_and(|error| error.message().contains("provider"))
+        );
+        state.toggle_repo_file_commit_open_pr();
+        assert!(!state.repo_file_commit.as_ref().unwrap().open_pr);
+        state.toggle_repo_file_commit_open_pr();
+        assert!(state.repo_file_commit.as_ref().unwrap().open_pr);
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn repo_file_commit_direct_validation_and_unprotected_choices() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repo_file_commit_unprotected(&mut state);
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert_eq!(form.mode, RepoFileCommitMode::Direct);
+        assert_eq!(form.base_branch, "feature/login-redirect");
+        assert_eq!(form.base_commit, format!("{:040x}", 0x1003_u64));
+        // Forged direct mode on a protected branch is refused inline.
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.begin_repo_file_edit(&repo));
+        state.repo_file_edit.as_mut().unwrap().text = TextEdit::new("changed");
+        assert!(state.open_repo_file_commit_form());
+        if let Some(form) = state.repo_file_commit.as_mut() {
+            form.mode = RepoFileCommitMode::Direct;
+        }
+        state.submit_repo_file_commit_form();
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert!(
+            form.branch_error
+                .as_deref()
+                .unwrap()
+                .contains("not available")
+        );
+        assert!(!form.busy);
+    }
+
+    #[test]
+    fn repo_file_commit_success_updates_branch_file_and_pr_form() {
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.begin_repo_file_edit(&repo));
+        state.repo_file_edit.as_mut().unwrap().text = TextEdit::new("changed file content");
+        let edited = state.repo_file_edit.as_ref().unwrap().text.text.clone();
+        assert!(state.open_repo_file_commit_form());
+        mark_commit_busy(&mut state, 7);
+        let commit_id = "beef67802b97da2a274df88855065b110f232973f";
+        assert!(state.apply(Msg::RepoFileCommitted {
+            repo_key: repo.key(),
+            request: 7,
+            result: Ok(push_outcome(commit_id)),
+        }));
+        assert!(state.repo_file_edit.is_none());
+        assert!(state.repo_file_commit.is_none());
+        assert!(state.repo_edit_discard.is_none());
+        let explorer = state.repo_explorer(&repo).unwrap();
+        assert_eq!(
+            explorer.reference,
+            Some(RepoRef::new(RepoRefKind::Branch, "edit/startup"))
+        );
+        assert_eq!(
+            explorer.selected.as_deref(),
+            Some("/src/Catalog.Api/Startup.cs")
+        );
+        assert_eq!(
+            explorer
+                .content("/src/Catalog.Api/Startup.cs")
+                .and_then(|content| content.text.as_deref()),
+            Some(edited.as_str())
+        );
+        let branches = state
+            .branch_state(&repo.org_url, &repo.project, &repo.name)
+            .unwrap();
+        assert!(
+            branches
+                .branches
+                .iter()
+                .any(|branch| branch == "edit/startup")
+        );
+        assert_eq!(
+            branches.commits.get("edit/startup").map(String::as_str),
+            Some(commit_id)
+        );
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Committed changes to edit/startup")
+        );
+        let pr = state
+            .pr_create
+            .as_ref()
+            .expect("prefilled pull request form");
+        assert_eq!(pr.source.text, "edit/startup");
+        assert_eq!(pr.target.text, "main");
+        assert_eq!(pr.title.text, "Update Startup.cs");
+        assert!(!pr.busy);
+        assert!(pr.description.text.is_empty());
+        assert!(state.selected_pr.is_none());
+    }
+
+    #[test]
+    fn repo_file_commit_direct_success_and_unchecked_pr_flow() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repo_file_commit_unprotected(&mut state);
+        let repo = edit_repo(&state);
+        let edited = state.repo_file_commit.as_ref().unwrap().content.clone();
+        // With no form modification, the default unchecked fixture path keeps the PR checked.
+        mark_commit_busy(&mut state, 9);
+        let commit_id = "cafe67802b97da2a274df88855065b110f232973f";
+        assert!(state.apply(Msg::RepoFileCommitted {
+            repo_key: repo.key(),
+            request: 9,
+            result: Ok(push_outcome(commit_id)),
+        }));
+        let explorer = state.repo_explorer(&repo).unwrap();
+        assert_eq!(
+            explorer.reference,
+            Some(RepoRef::new(RepoRefKind::Branch, "feature/login-redirect"))
+        );
+        assert_eq!(
+            explorer
+                .content("/src/Catalog.Api/Startup.cs")
+                .and_then(|content| content.text.as_deref()),
+            Some(edited.as_str())
+        );
+        let pr = state
+            .pr_create
+            .as_ref()
+            .expect("prefilled pull request from direct commit");
+        assert_eq!(pr.source.text, "feature/login-redirect");
+        assert_eq!(pr.target.text, "main");
+        assert_eq!(pr.title.text, "Update Startup.cs");
+        let branches = state
+            .branch_state(&repo.org_url, &repo.project, &repo.name)
+            .unwrap();
+        assert_eq!(
+            branches
+                .commits
+                .get("feature/login-redirect")
+                .map(String::as_str),
+            Some(commit_id)
+        );
+
+        // Unchecking Open a pull request exits the editor without opening the PR form.
+        let mut unchecked = edit_fixture();
+        let repo = edit_repo(&unchecked);
+        assert!(unchecked.begin_repo_file_edit(&repo));
+        unchecked.repo_file_edit.as_mut().unwrap().text = TextEdit::new("changed");
+        assert!(unchecked.open_repo_file_commit_form());
+        unchecked.repo_file_commit.as_mut().unwrap().open_pr = false;
+        mark_commit_busy(&mut unchecked, 10);
+        assert!(unchecked.apply(Msg::RepoFileCommitted {
+            repo_key: repo.key(),
+            request: 10,
+            result: Ok(push_outcome(commit_id)),
+        }));
+        assert!(unchecked.pr_create.is_none());
+        assert!(unchecked.repo_file_edit.is_none());
+    }
+
+    #[test]
+    fn repo_file_commit_errors_keep_content_and_handle_stale_reload() {
+        let mut state = edit_fixture();
+        let repo = edit_repo(&state);
+        assert!(state.begin_repo_file_edit(&repo));
+        state.repo_file_edit.as_mut().unwrap().text = TextEdit::new("changed");
+        assert!(state.open_repo_file_commit_form());
+        mark_commit_busy(&mut state, 12);
+        // A stale reply is ignored without touching the busy form.
+        assert!(!state.apply(Msg::RepoFileCommitted {
+            repo_key: repo.key(),
+            request: 11,
+            result: Err(crate::az_rest::RepoFilePushError::Stale("stale".into())),
+        }));
+        assert!(state.repo_file_commit.as_ref().unwrap().busy);
+        assert!(state.apply(Msg::RepoFileCommitted {
+            repo_key: repo.key(),
+            request: 12,
+            result: Err(crate::az_rest::RepoFilePushError::Stale(
+                "The branch changed since you opened this file. Reload the file before trying again."
+                    .into(),
+            )),
+        }));
+        let form = state.repo_file_commit.as_ref().unwrap();
+        assert!(!form.busy);
+        assert!(form.error.as_ref().is_some_and(|error| error.is_stale()));
+        assert_eq!(form.content, "changed");
+        assert!(
+            state
+                .repo_file_edit
+                .as_ref()
+                .is_some_and(|edit| edit.dirty())
+        );
+        assert!(state.reload_repo_file_after_commit_error());
+        assert!(state.repo_file_commit.is_none());
+        assert!(state.repo_file_edit.is_none());
+        assert!(state.repo_edit_discard.is_none());
+
+        // Permission failures stay in the sheet with the typed content.
+        let mut denied = edit_fixture();
+        let repo = edit_repo(&denied);
+        assert!(denied.begin_repo_file_edit(&repo));
+        denied.repo_file_edit.as_mut().unwrap().text = TextEdit::new("changed");
+        assert!(denied.open_repo_file_commit_form());
+        mark_commit_busy(&mut denied, 13);
+        assert!(denied.apply(Msg::RepoFileCommitted {
+            repo_key: repo.key(),
+            request: 13,
+            result: Err(crate::az_rest::RepoFilePushError::Permission(
+                "Your Azure DevOps account does not have permission to save file changes in this repository."
+                    .into(),
+            )),
+        }));
+        let form = denied.repo_file_commit.as_ref().unwrap();
+        assert!(
+            form.error
+                .as_ref()
+                .is_some_and(|error| error.is_permission())
+        );
+        assert_eq!(form.content, "changed");
+        assert!(denied.repo_file_edit.is_some());
+    }
+
     #[test]
     fn repo_create_success_updates_caches_toasts_and_surfaces_server_errors_inline() {
         let mut state = State::init();

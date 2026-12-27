@@ -1602,11 +1602,7 @@ fn explorer_tree_row(k: &Kit, repo: &Repo, item: &ExplorerRow, selected: bool) -
             // the selection follow keyboard focus so stepping the tree updates the preview and
             // stays in sync with the highlighted row, without toggling a folder on every step.
             if focused {
-                if focus_is_folder {
-                    s.ensure_repo_explorer(&focus_repo).selected = Some(focus_path.clone());
-                } else {
-                    s.select_repo_explorer_file(&focus_repo, &focus_path);
-                }
+                s.focus_repo_explorer_row(&focus_repo, &focus_path, focus_is_folder);
             }
         })
         .focusable(true)
@@ -1642,9 +1638,10 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .key("repo-readme")
-        .child(section_label(k, "Readme"))
+        .child(section_label(k, "Readme").key("repo-readme-label"))
         .child(
             text(branch.to_string())
+                .key("repo-readme-branch")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .max_w(140.0)
@@ -1654,6 +1651,7 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
     if let Some(readme) = readme {
         header = header.child(
             text(readme.path.clone())
+                .key("repo-readme-path")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .max_w(180.0)
@@ -1662,9 +1660,29 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         );
     }
     if loading {
-        header = header.child(Spinner::new().size(11.0).build(k));
+        header = header.child(
+            Spinner::new()
+                .size(11.0)
+                .build(k)
+                .key("repo-readme-spinner"),
+        );
     }
-    header = header.child(el().grow(1.0)).child(
+    header = header.child(el().key("repo-readme-spacer").grow(1.0));
+    if s.repo_file_edit_readme_available(repo) {
+        let edit_repo = repo.clone();
+        header = header.child(
+            text_action(k, "Edit file", k.c.text_accent, move |s: &mut State| {
+                s.begin_repo_readme_edit(&edit_repo);
+            })
+            .key("repo-readme-edit")
+            .help("Edit the readme source as Markdown")
+            .focusable(true)
+            .press_on_return()
+            .focus_fill(k.c.hover)
+            .no_focus_ring(),
+        );
+    }
+    header = header.child(
         IconButton::new(&icons::REFRESH)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
@@ -1756,6 +1774,7 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         .child(header)
         .child(
             col()
+                .key("repo-readme-scroll-body")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -1767,6 +1786,9 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
 }
 
 fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+    if let Some(edit) = s.repo_file_edit_for(repo) {
+        return repo_file_editor_preview(k, edit);
+    }
     let Some(selected) = explorer.selected.as_deref() else {
         return repo_readme_preview(s, k, repo);
     };
@@ -1783,10 +1805,12 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .key("repo-explorer-file-header")
         .child(
             // Keep this path plain: the preview below owns the file's selection group, and a
             // second selectable label in the header would make Cmd+A ambiguous.
             text(selected.to_string())
+                .key("repo-explorer-file-path")
                 .font(k.ty.mono)
                 .color(k.c.text_base)
                 .grow(1.0)
@@ -1795,7 +1819,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         );
     let content = explorer.content(selected);
     let size = entry.and_then(|entry| entry.size);
-    let mut meta = row().gap(8.0).center_y();
+    let mut meta = row().key("repo-explorer-file-meta").gap(8.0).center_y();
     if is_image {
         if let Some(image) = explorer.image(selected) {
             if let Some([width, height]) = image.image.size() {
@@ -1838,6 +1862,20 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .focus_fill(k.c.hover)
         .no_focus_ring(),
     );
+    if !is_folder && s.repo_file_edit_selected_available(repo) {
+        let repo = repo.clone();
+        header = header.child(
+            text_action(k, "Edit file", k.c.text_accent, move |s: &mut State| {
+                s.begin_repo_file_edit(&repo);
+            })
+            .key("repo-file-edit-open")
+            .help("Edit this text file on the selected branch")
+            .focusable(true)
+            .press_on_return()
+            .focus_fill(k.c.hover)
+            .no_focus_ring(),
+        );
+    }
     if !is_folder {
         header = header.child(
             text_action(k, "History", k.c.text_accent, {
@@ -1946,6 +1984,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
 
     let header = if explorer.find.open {
         col()
+            .key("repo-explorer-file-header-wrap")
             .w_full()
             .child(header)
             .child(find_ui::repo_bar(k, repo, explorer, &find_hits))
@@ -1958,7 +1997,123 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         .h_full()
         .min_h(0.0)
         .child(header)
-        .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+        .child(
+            el().key("repo-explorer-preview-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(body),
+        )
+}
+
+/// The in-place editor preview. The file tree and toolbar stay visible above/beside it; the
+/// preview header keeps the path, a plain unsaved state, Cancel and the single filled Save
+/// changes action. Cmd/Ctrl+S opens the same Commit changes sheet as Save changes.
+fn repo_file_editor_preview(k: &Kit, edit: &crate::state::RepoFileEditor) -> El {
+    let dirty = edit.dirty();
+    let mut header = row()
+        .w_full()
+        .min_h(36.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .key("repo-file-edit-header")
+        .child(
+            text(edit.path.clone())
+                .key("repo-file-edit-path")
+                .font(k.ty.mono)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(edit.path.clone()),
+        );
+    if dirty {
+        header = header.child(
+            text("Unsaved changes")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("repo-file-edit-dirty"),
+        );
+    }
+    header = header
+        .child(
+            text_action(k, "Cancel", k.c.text_muted, |s: &mut State| {
+                s.request_repo_file_edit_cancel();
+            })
+            .key("repo-file-edit-cancel")
+            .help("Discard edits or return to the preview")
+            .focusable(true)
+            .press_on_return()
+            .focus_fill(k.c.hover)
+            .no_focus_ring(),
+        )
+        .child(
+            Button::new("Save changes")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(!dirty)
+                .help("Open the Commit changes sheet")
+                .on_press(|s: &mut State| {
+                    s.open_repo_file_commit_form();
+                })
+                .build(k)
+                .key("repo-file-edit-save"),
+        );
+    let input = rune::text_input(&edit.text, k.ty.mono)
+        .key("repo-file-editor-input")
+        .label("File content")
+        .description("Edit the file contents. Save changes or press the save shortcut to commit.")
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.selection())
+        .return_inserts_newline(true)
+        .line_home_end(true)
+        .spellcheck(false)
+        .smart_quotes(false)
+        .smart_dashes(false)
+        .text_substitutions(rune::TextSubstitutions::NONE)
+        .on_edit(|s: &mut State| &mut s.repo_file_edit.as_mut().expect("repo file editor").text)
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            super::repo_editor_key(s, ev, tx)
+        })
+        .on_mount(|_: &mut State, tx: &mut rune::Tx| {
+            tx.focus("repo-file-editor-input", false);
+        });
+    col()
+        .key("repo-explorer-preview")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(14.0)
+                .cursor(Cursor::Text)
+                .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                    tx.focus("repo-file-editor-input", false);
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .padding(6.0)
+                        .child(input.w_full().min_h(240.0)),
+                )
+                .key("repo-file-editor-scroll")
+                .scroll_bar_styled(
+                    rune_kit::ScrollBarStyle::from_kit(k)
+                        .always_visible()
+                        .width(4.0)
+                        .hover_width(6.0)
+                        .thumb(k.c.border_strong)
+                        .thumb_hover(k.c.text_muted),
+                ),
+        )
 }
 
 /// A file-level missing/error preview for the currently selected path. The header keeps the

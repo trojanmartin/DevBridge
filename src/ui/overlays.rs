@@ -16,8 +16,8 @@ use crate::model::{
     MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url,
 };
 use crate::state::{
-    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoCommitMenu, RepoWriteKind, Screen,
-    SidebarMenu, State, TriggerForm, UpdatePhase,
+    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoCommitMenu, RepoFileCommitMode,
+    RepoWriteKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase,
 };
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
@@ -66,6 +66,12 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     }
     if s.repo_delete_form.is_some() {
         out.push(repo_delete_sheet(s, k));
+    }
+    if s.repo_file_commit.is_some() {
+        out.push(repo_file_commit_sheet(s, k, popover_layers));
+    }
+    if s.repo_edit_discard.is_some() {
+        out.push(repo_edit_discard_modal(s, k));
     }
     if s.repo_refs_menu
         && s.screen == Screen::Repositories
@@ -4061,6 +4067,273 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         content,
         |s: &mut State| {
             s.close_repo_create_form();
+        },
+    )
+}
+
+fn repo_file_commit_picker(s: &mut State) -> &mut ComboboxState {
+    &mut s
+        .repo_file_commit
+        .as_mut()
+        .expect("repo file commit form")
+        .branch_picker
+}
+
+fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
+    let Some(form) = s.repo_file_commit.as_ref() else {
+        return el();
+    };
+    let busy = form.busy;
+    let stale = form.error.as_ref().is_some_and(|error| error.is_stale());
+    let path_label = form.path.trim_start_matches('/').to_string();
+    let mut content = col().w_full().h_full().gap(12.0).child(modal_header(
+        k,
+        "Commit changes",
+        &path_label,
+        |s: &mut State| {
+            s.close_repo_file_commit_form();
+        },
+    ));
+
+    let direct = s.repo_file_direct_commit_available(&form.repo, &form.base_branch);
+    let create_label = format!("Create branch from {}", form.base_branch);
+    let direct_label = format!("Commit directly to {}", form.base_branch);
+    let mut options = vec![ComboboxOption::new("new", &create_label)];
+    if direct {
+        options.push(ComboboxOption::new("direct", &direct_label));
+    }
+    let current = match form.mode {
+        RepoFileCommitMode::NewBranch => "new",
+        RepoFileCommitMode::Direct if direct => "direct",
+        RepoFileCommitMode::Direct => "new",
+    };
+    let branch_combo = Combobox::new(
+        "repo-commit-branch-picker",
+        &form.branch_picker,
+        &options,
+        repo_file_commit_picker,
+    )
+    .label("Branch")
+    .current(Some(current))
+    .placeholder("Choose where to commit")
+    .search_placeholder("Choose where to commit…")
+    .empty_message("No branch choice matches")
+    .width(320.0)
+    .max_height(220.0)
+    .disabled(busy)
+    .on_choose(|s: &mut State, value: &str, _| s.set_repo_file_commit_mode(value))
+    .build(k, popover_layers);
+    let mut fields = col().w_full().gap(12.0).child(
+        Field::new()
+            .label("Branch")
+            .control(branch_combo)
+            .error_opt(form.branch_error.clone())
+            .build(k),
+    );
+
+    if form.mode == RepoFileCommitMode::NewBranch {
+        let name_field = TextInput::new(&form.branch_name)
+            .label("Branch name")
+            .placeholder("edit/readme")
+            .width(None)
+            .disabled(busy)
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .repo_file_commit
+                    .as_mut()
+                    .expect("repo file commit form")
+                    .branch_name
+            })
+            .on_change(|s: &mut State, _: &mut rune::Tx| {
+                s.clear_repo_file_commit_branch_error();
+            })
+            .build(k)
+            .key("repo-commit-branch-name")
+            .on_mount(|_: &mut State, tx: &mut rune::Tx| {
+                tx.focus("repo-commit-branch-name", false);
+            });
+        fields = fields.child(
+            Field::new()
+                .label("Branch name")
+                .control(name_field)
+                .error_opt(form.branch_name_error.clone())
+                .build(k),
+        );
+    }
+
+    let message_field = TextInput::new(&form.message)
+        .label("Commit message")
+        .placeholder("Update README.md")
+        .width(None)
+        .disabled(busy)
+        .on_edit(|s: &mut State| {
+            &mut s
+                .repo_file_commit
+                .as_mut()
+                .expect("repo file commit form")
+                .message
+        })
+        .on_change(|s: &mut State, _: &mut rune::Tx| {
+            s.clear_repo_file_commit_message_error();
+        })
+        .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit_repo_file_commit_form())
+        .build(k)
+        .key("repo-commit-message");
+    fields = fields.child(
+        Field::new()
+            .label("Commit message")
+            .control(message_field)
+            .error_opt(form.message_error.clone())
+            .build(k),
+    );
+    fields = fields.child(
+        Checkbox::new(form.open_pr)
+            .label("Open a pull request after saving")
+            .disabled(busy)
+            .on_toggle(|s: &mut State| s.toggle_repo_file_commit_open_pr())
+            .build(k)
+            .key("repo-commit-open-pr"),
+    );
+    content = content.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(fields),
+    );
+
+    if let Some(error) = &form.error {
+        let reload = if stale && !busy {
+            Some(
+                Button::new("Reload file")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.reload_repo_file_after_commit_error();
+                    })
+                    .build(k)
+                    .key("repo-commit-reload"),
+            )
+        } else {
+            None
+        };
+        content = content.child(
+            banner(
+                k,
+                if stale { Tone::Warning } else { Tone::Danger },
+                if stale {
+                    "Branch changed"
+                } else if error.is_permission() {
+                    "Permission needed"
+                } else {
+                    "Could not save changes"
+                },
+                error.message(),
+                reload,
+            )
+            .key("repo-commit-error"),
+        );
+    }
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| {
+                    s.close_repo_file_commit_form();
+                })
+                .build(k)
+                .key("repo-commit-cancel"),
+        )
+        .child(
+            Button::new(if busy {
+                "Committing…".to_string()
+            } else {
+                "Commit changes".to_string()
+            })
+            .variant(ButtonVariant::Submit)
+            .disabled(busy || stale)
+            .on_press(|s: &mut State| s.submit_repo_file_commit_form())
+            .build(k)
+            .key("repo-commit-submit"),
+        );
+    content = content.child(actions);
+    sheet_frame(
+        k,
+        "repo-commit-modal",
+        "repo-commit-sheet",
+        "Commit changes",
+        400.0,
+        content,
+        |s: &mut State| {
+            s.close_repo_file_commit_form();
+        },
+    )
+}
+
+fn repo_edit_discard_modal(s: &State, k: &Kit) -> El {
+    let file_name = s
+        .repo_file_edit
+        .as_ref()
+        .map(|edit| {
+            crate::explorer::item_name(&edit.path)
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .unwrap_or_default();
+    let content = col()
+        .w_full()
+        .gap(14.0)
+        .child(modal_header(
+            k,
+            "Discard changes?",
+            &file_name,
+            |s: &mut State| {
+                s.keep_repo_editing();
+            },
+        ))
+        .child(
+            text("Your edits have not been saved.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("Keep editing")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.keep_repo_editing())
+                        .build(k)
+                        .key("repo-edit-discard-cancel"),
+                )
+                .child(
+                    Button::new("Discard changes")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(|s: &mut State| s.discard_repo_edit_changes())
+                        .build(k)
+                        .key("repo-edit-discard-confirm"),
+                ),
+        );
+    modal_frame(
+        k,
+        "repo-edit-discard-modal",
+        420.0,
+        content,
+        |s: &mut State| {
+            s.keep_repo_editing();
         },
     )
 }
