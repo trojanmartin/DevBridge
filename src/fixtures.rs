@@ -5282,6 +5282,7 @@ pub fn ado_link_light(s: &mut State) {
 pub fn loading(s: &mut State) {
     install(s);
     s.snapshots.clear();
+    s.releases.loading = true;
     s.sync.in_flight = 3;
     s.sync.last_synced = None;
     s.screen = Screen::Dashboard;

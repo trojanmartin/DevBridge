@@ -830,14 +830,14 @@ mod tests {
     }
     #[test]
     fn every_page_scrolls() {
-        // The focused dashboard is deliberately short; it still scrolls once its three cards
-        // exceed the viewport, but by less than the longer inbox and detail pages.
+        // The single-column dashboard is deliberately compact; it still scrolls once its three
+        // sections exceed a short viewport, but by less than the longer inbox and detail pages.
         assert_page_scrolls_at(
             fixtures::dashboard,
             "screen-dashboard",
             "dashboard",
             (760.0, 430.0),
-            20.0,
+            10.0,
         );
         assert_page_scrolls(fixtures::pull_requests, "screen-prs", "pull requests");
         // Pipelines owns the full content height and scrolls its panes internally (covered by
@@ -2679,7 +2679,9 @@ mod tests {
             let runtime = render_sized(fixtures::dashboard, size);
             for key in [
                 "screen-dashboard",
+                "dashboard-needs-attention",
                 "dashboard-active-releases",
+                "dashboard-your-work",
                 "dashboard-favourites",
                 "dashboard-my-prs",
                 "dashboard-release-2.10.0",
@@ -3168,40 +3170,87 @@ mod tests {
         assert!(runtime.find("screen-dashboard").is_some());
     }
     #[test]
-    fn dashboard_swaps_columns_and_stacks_pull_requests_first() {
-        let wide = render_sized(fixtures::dashboard, (1360.0, 860.0));
-        let wide_my = wide.presented("dashboard-my-prs").expect("my PRs").0;
-        let wide_favourites = wide
-            .presented("dashboard-favourites")
-            .expect("favourites")
-            .0;
-        assert!(
-            wide_my[0] < wide_favourites[0],
-            "My pull requests is the left column at 1360x860"
-        );
-        assert!(
-            (wide_my[1] - wide_favourites[1]).abs() < 1.0,
-            "the wide columns start on the same row"
-        );
-        assert!(
-            wide_my[2] > wide_favourites[2],
-            "My pull requests keeps the wider left column"
-        );
+    fn dashboard_stacks_sections_in_action_order_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::dashboard, size);
+            let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
+            let pr_key = pr.key();
+            runtime.update(|state, _| {
+                state.dashboard_checks.insert(
+                    pr_key,
+                    state::DashboardChecks {
+                        policies: vec![crate::model::Policy {
+                            name: "Gateway API build".into(),
+                            kind: "Build".into(),
+                            status: "rejected".into(),
+                            blocking: true,
+                            detail: String::new(),
+                            ..crate::model::Policy::default()
+                        }],
+                        loading: false,
+                        error: None,
+                        refresh_at: None,
+                    },
+                );
+            });
+            runtime.frame(1.0 / 60.0);
 
-        let compact = render_sized(fixtures::dashboard, (1040.0, 680.0));
-        let compact_my = compact.presented("dashboard-my-prs").expect("my PRs").0;
-        let compact_favourites = compact
-            .presented("dashboard-favourites")
-            .expect("favourites")
-            .0;
-        assert!(
-            compact_my[1] < compact_favourites[1],
-            "My pull requests stacks above Favourites at 1040x680"
-        );
-        assert!(
-            (compact_my[0] - compact_favourites[0]).abs() < 1.0,
-            "compact cards share the content column"
-        );
+            let attention = runtime
+                .presented("dashboard-needs-attention")
+                .expect("needs attention")
+                .0;
+            let your_work = runtime
+                .presented("dashboard-your-work")
+                .expect("your work")
+                .0;
+            let favourites = runtime
+                .presented("dashboard-favourites")
+                .expect("favourites")
+                .0;
+            assert!(
+                attention[1] < your_work[1] && your_work[1] < favourites[1],
+                "sections stack Needs attention, Your work, Favourites at {size:?}: \
+                 {attention:?} {your_work:?} {favourites:?}"
+            );
+            assert!(
+                (attention[0] - your_work[0]).abs() < 1.0
+                    && (your_work[0] - favourites[0]).abs() < 1.0,
+                "single-column sections share the content edge at {size:?}"
+            );
+            assert!(
+                (attention[2] - your_work[2]).abs() < 1.0
+                    && (your_work[2] - favourites[2]).abs() < 1.0,
+                "single-column sections share the content width at {size:?}"
+            );
+
+            let attention_pr = runtime
+                .presented(&format!("dashboard-attention-pr-{}", pr.key()))
+                .expect("attention PR row")
+                .0;
+            let release = runtime
+                .presented("dashboard-release-2.10.0")
+                .expect("release row")
+                .0;
+            let your_work_pr = runtime
+                .presented(&format!("dashboard-my-pr-{}", pr.key()))
+                .expect("my PR row")
+                .0;
+            assert!(
+                attention_pr[1] < release[1] && release[1] < your_work_pr[1],
+                "actionable PRs lead the queue, then releases, then the work list at {size:?}"
+            );
+            for key in [
+                format!("dashboard-my-pr-{}", pr.key()),
+                format!("dashboard-my-pr-checks-{}", pr.key()),
+                format!("dashboard-my-pr-merge-{}", pr.key()),
+                format!("dashboard-attention-pr-reason-{}", pr.key()),
+            ] {
+                assert!(
+                    runtime.find(&key).is_some(),
+                    "{key} is preserved at {size:?}"
+                );
+            }
+        }
     }
     #[test]
     fn dashboard_shows_ten_my_pull_requests_and_a_view_all_link() {
@@ -3283,6 +3332,263 @@ mod tests {
             "off-page PRs are not hydrated"
         );
     }
+    #[test]
+    fn dashboard_needs_attention_flags_failed_checks_conflicts_and_policy_blocks() {
+        let policy = |kind: &str, status: &str, blocking: bool| crate::model::Policy {
+            name: "Gateway API build".into(),
+            kind: kind.into(),
+            status: status.into(),
+            blocking,
+            detail: String::new(),
+            ..crate::model::Policy::default()
+        };
+        for (kind, status, blocking, expected) in [
+            ("Build", "rejected", true, state::PrAttention::BuildFailed),
+            (
+                "Required",
+                "rejected",
+                true,
+                state::PrAttention::ChecksFailed,
+            ),
+        ] {
+            let mut runtime = render(fixtures::dashboard);
+            let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
+            let reason_key = format!("dashboard-attention-pr-reason-{}", pr.key());
+            let row_key = format!("dashboard-attention-pr-{}", pr.key());
+            runtime.update(|state, _| {
+                state.dashboard_checks.insert(
+                    pr.key(),
+                    state::DashboardChecks {
+                        policies: vec![policy(kind, status, blocking)],
+                        loading: false,
+                        error: None,
+                        refresh_at: None,
+                    },
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.state.dashboard_attention_prs()[0].1,
+                expected,
+                "{kind} {status}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, expected.label(), &reason_key),
+                "{} reason renders on the attention row",
+                expected.label()
+            );
+            assert!(runtime.find(&row_key).is_some());
+        }
+
+        for (merge, checks, expected) in [
+            ("conflicts", "approved", state::PrAttention::Conflicts),
+            (
+                "rejectedByPolicy",
+                "approved",
+                state::PrAttention::BlockedByPolicy,
+            ),
+            ("failed", "approved", state::PrAttention::MergeBlocked),
+        ] {
+            let mut runtime = render(fixtures::dashboard);
+            let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
+            let row_key = format!("dashboard-attention-pr-{}", pr.key());
+            let repo = runtime.state.repo_for_pr(&pr).cloned().expect("repo");
+            runtime.update(|state, _| {
+                state.dashboard_checks.insert(
+                    pr.key(),
+                    state::DashboardChecks {
+                        policies: vec![policy("Build", checks, true)],
+                        loading: false,
+                        error: None,
+                        refresh_at: None,
+                    },
+                );
+                for snapshot in state.snapshots.values_mut() {
+                    for candidate in snapshot.prs_open.iter_mut() {
+                        if candidate.key() == pr.key() {
+                            candidate.merge_status = merge.into();
+                        }
+                    }
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.state.dashboard_attention_prs()[0].1,
+                expected,
+                "{merge}"
+            );
+            let reason_key = format!("dashboard-attention-pr-reason-{}", pr.key());
+            assert!(
+                text_in_keyed_row(&runtime, expected.label(), &reason_key),
+                "{} reason renders",
+                expected.label()
+            );
+            if merge == "conflicts" {
+                for _ in 0..30 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                click(&mut runtime, &row_key);
+                assert_eq!(runtime.state.screen, Screen::Repositories);
+                assert_eq!(
+                    runtime.state.selected_pr.as_deref(),
+                    Some(pr.key().as_str())
+                );
+                assert_eq!(
+                    runtime.state.selected_repo.as_deref(),
+                    Some(repo.key().as_str())
+                );
+            }
+        }
+
+        let runtime = render(fixtures::dashboard);
+        let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
+        assert!(
+            runtime.state.dashboard_attention_prs().is_empty(),
+            "a mergeable PR with passed checks is ordinary work"
+        );
+        assert!(
+            runtime
+                .find(&format!("dashboard-attention-pr-{}", pr.key()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dashboard_attention_respects_the_page_filter_and_keeps_a_single_no_match() {
+        let mut runtime = render(fixtures::dashboard);
+        let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
+        runtime.update(|state, _| {
+            for snapshot in state.snapshots.values_mut() {
+                for candidate in snapshot.prs_open.iter_mut() {
+                    if candidate.key() == pr.key() {
+                        candidate.merge_status = "conflicts".into();
+                    }
+                }
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        let attention_key = format!("dashboard-attention-pr-{}", pr.key());
+        assert!(runtime.find(&attention_key).is_some());
+        assert!(
+            runtime
+                .find(&format!("dashboard-my-pr-{}", pr.key()))
+                .is_some()
+        );
+
+        runtime.update(|state, _| state.search = rune::TextEdit::new("conflicts"));
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.find(&attention_key).is_some(),
+            "the attention reason is searchable"
+        );
+        assert!(runtime.find("dashboard-release-2.10.0").is_none());
+        assert!(
+            runtime.find("dashboard-releases-no-match").is_none(),
+            "a matching attention PR keeps the section from showing no-match"
+        );
+        assert!(runtime.find("dashboard-my-prs-no-match").is_some());
+
+        runtime.update(|state, _| state.search = rune::TextEdit::new("catalog"));
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("dashboard-release-2.10.0").is_some());
+        assert!(runtime.find(&attention_key).is_none());
+        assert!(runtime.find("dashboard-releases-no-match").is_none());
+
+        runtime.update(|state, _| state.search = rune::TextEdit::new("no such dashboard item"));
+        runtime.frame(1.0 / 60.0);
+        for key in [
+            "dashboard-releases-no-match",
+            "dashboard-favourites-no-match",
+            "dashboard-my-prs-no-match",
+        ] {
+            assert!(runtime.find(key).is_some(), "{key} should render");
+        }
+    }
+
+    #[test]
+    fn dashboard_loading_and_empty_states_never_flash_zero_counts() {
+        let loading = render(fixtures::loading);
+        for key in [
+            "dashboard-needs-attention",
+            "dashboard-your-work",
+            "dashboard-favourites",
+            "dashboard-releases-loading",
+            "dashboard-my-prs-loading",
+            "dashboard-favourites-loading",
+        ] {
+            assert!(
+                loading.find(key).is_some(),
+                "{key} should render while loading"
+            );
+        }
+        for key in [
+            "dashboard-releases-empty",
+            "dashboard-my-prs-empty",
+            "dashboard-favourites-empty",
+            "dashboard-releases-no-match",
+            "dashboard-my-prs-no-match",
+            "dashboard-favourites-no-match",
+        ] {
+            assert!(
+                loading.find(key).is_none(),
+                "{key} must not flash while loading"
+            );
+        }
+
+        let mut empty = render(fixtures::dashboard);
+        empty.update(|state, _| {
+            state.releases.releases.clear();
+            state.releases.loading = false;
+            state.releases.error = None;
+            state.favorites.clear();
+            for snapshot in state.snapshots.values_mut() {
+                snapshot.prs_open.clear();
+            }
+        });
+        empty.frame(1.0 / 60.0);
+        for key in [
+            "dashboard-releases-empty",
+            "dashboard-my-prs-empty",
+            "dashboard-favourites-empty",
+        ] {
+            assert!(empty.find(key).is_some(), "{key} should render when empty");
+        }
+    }
+
+    #[test]
+    fn dashboard_sections_fit_both_window_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::dashboard, size);
+            for key in [
+                "dashboard-needs-attention",
+                "dashboard-your-work",
+                "dashboard-favourites",
+            ] {
+                let [x, y, width, height] = runtime
+                    .presented(key)
+                    .unwrap_or_else(|| panic!("{key} at {size:?}"))
+                    .0;
+                assert!(
+                    x >= 0.0 && x + width <= size.0 + 0.5,
+                    "{key} overflows horizontally at {size:?}: {x} + {width}"
+                );
+                assert!(
+                    y >= 0.0 && y + height <= size.1 + 0.5,
+                    "{key} overflows vertically at {size:?}: {y} + {height}"
+                );
+            }
+            let favourite = runtime.state.dashboard_favourites()[0];
+            let row = runtime
+                .presented(&format!("dashboard-favourite-{}", favourite.key()))
+                .expect("favourite row")
+                .0;
+            assert!(
+                row[0] >= 0.0 && row[0] + row[2] <= size.0 + 0.5,
+                "favourite row stays inside the window at {size:?}: {row:?}"
+            );
+        }
+    }
+
     #[test]
     fn dashboard_my_pr_merge_status_badges() {
         let mut runtime = render(fixtures::dashboard);
@@ -29778,10 +30084,12 @@ mod tests {
             assert_topbar(
                 &runtime,
                 "Dashboard",
-                &["Active releases", "favourites", "my pull requests"],
+                &["Needs attention", "your work", "favourites"],
             );
             assert!(runtime.find("dashboard-focus").is_some());
+            assert!(runtime.find("dashboard-needs-attention").is_some());
             assert!(runtime.find("dashboard-active-releases").is_some());
+            assert!(runtime.find("dashboard-your-work").is_some());
             assert!(runtime.find("dashboard-favourites").is_some());
             assert!(runtime.find("dashboard-my-prs").is_some());
 
