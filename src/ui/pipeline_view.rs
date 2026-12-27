@@ -11,8 +11,8 @@ use rune_kit::{
 use super::components::*;
 use crate::icons;
 use crate::model::{
-    ApprovalDecision, Pipeline, PipelineApproval, PipelineRun, RunDetail, RunParameter,
-    TestSummary, TimelineRecord, normalize_pipeline_folder, relative_time,
+    Pipeline, PipelineApproval, PipelineRun, Project, RunDetail, RunParameter, TestSummary,
+    TimelineRecord, normalize_pipeline_folder, relative_time,
 };
 use crate::state::{PipelineStatusFilter, State, first_error_line};
 
@@ -129,6 +129,13 @@ struct PipelineRow<'a> {
     latest: Option<&'a PipelineRun>,
     runs: Vec<&'a PipelineRun>,
     active: usize,
+    failed: bool,
+}
+
+impl PipelineRow<'_> {
+    fn running(&self) -> bool {
+        self.active > 0 || self.latest.is_some_and(PipelineRun::running)
+    }
 }
 
 /// One cached run in the middle list, paired with the definition that owns it.
@@ -264,53 +271,12 @@ fn run_rows<'a>(
     rows
 }
 
-fn text_filtering(s: &State) -> bool {
-    !s.search.text.trim().is_empty() || !s.pipeline_filter.text.trim().is_empty()
-}
-
-fn project_group_key(org_url: &str, project: &str) -> String {
-    format!("{org_url}|{project}")
-}
-
-fn run_folder_path(row: &RunRow<'_>) -> String {
-    row.pipeline
-        .map(|pipeline| normalize_pipeline_folder(&pipeline.folder))
-        .unwrap_or_default()
-}
-
-/// Whether a run is inside a collapsed project or ancestor folder. Text filters force every
-/// matching group open so a search hit never stays hidden behind a persisted collapse.
-fn run_inside_collapsed_group(s: &State, row: &RunRow<'_>, filtering: bool) -> bool {
-    if filtering {
-        return false;
-    }
-    let project = project_group_key(&row.run.org_url, &row.run.project);
-    if s.is_pipeline_project_collapsed(&project) {
-        return true;
-    }
-    let mut path = String::new();
-    for segment in run_folder_path(row)
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-    {
-        if !path.is_empty() {
-            path.push('/');
-        }
-        path.push_str(segment);
-        if s.is_pipeline_folder_collapsed(&folder_collapse_key(&project, &path)) {
-            return true;
-        }
-    }
-    false
-}
-
 fn visible_run_rows(s: &State) -> Vec<RunRow<'_>> {
     let pipelines = s.all_pipelines();
     let runs = s.all_runs();
-    let filtering = text_filtering(s);
     run_rows(s, &pipelines, &runs)
         .into_iter()
-        .filter(|row| run_matches_status(s, row) && !run_inside_collapsed_group(s, row, filtering))
+        .filter(|row| run_matches_status(s, row))
         .collect()
 }
 
@@ -333,14 +299,66 @@ pub(super) fn adjacent_run_row_key(s: &State, current: &str, delta: isize) -> Op
     (next != index).then(|| rows[next].key())
 }
 
-pub(super) fn overview(s: &State, k: &Kit, _compact: bool) -> El {
+/// Tree rows use one pass over the cached runs so the project/folder counts and worst status do
+/// not rescan every project's run history for each pipeline.
+fn tree_rows<'a>(
+    s: &State,
+    pipelines: &[&'a Pipeline],
+    runs: &[&'a PipelineRun],
+) -> Vec<PipelineRow<'a>> {
+    let mut runs_by_pipeline: HashMap<(&str, &str, i64), Vec<&PipelineRun>> = HashMap::new();
+    for run in runs {
+        runs_by_pipeline
+            .entry((run.org_url.as_str(), run.project.as_str(), run.pipeline_id))
+            .or_default()
+            .push(run);
+    }
+    pipelines
+        .iter()
+        .copied()
+        .filter(|pipeline| s.pipeline_matches_tree_filters(pipeline))
+        .map(|pipeline| {
+            let mut runs = runs_by_pipeline
+                .remove(&(
+                    pipeline.org_url.as_str(),
+                    pipeline.project.as_str(),
+                    pipeline.id,
+                ))
+                .unwrap_or_default();
+            runs.sort_by(|a, b| b.queue_time.cmp(&a.queue_time));
+            let latest = runs.first().copied();
+            PipelineRow {
+                pipeline,
+                latest,
+                active: runs.iter().filter(|run| run.running()).count(),
+                failed: latest.is_some_and(PipelineRun::failed),
+                runs,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
+    // Load the pipelines and runs once: the tree, the run list and the inspector all read the
+    // same two collections instead of re-walking every snapshot.
     let pipelines = s.all_pipelines();
     let runs = s.all_runs();
     if s.pipeline_detail_open && s.selected_pipeline.is_some() {
         return definition_surface(s, k, &pipelines, &runs);
     }
+    let tree_rows = tree_rows(s, &pipelines, &runs);
     let scoped = run_rows(s, &pipelines, &runs);
-    let filtering = text_filtering(s);
+    if compact
+        && s.pipeline_inspector_open
+        && let Some(selected) = selected_run_row(s, &pipelines, &runs)
+    {
+        return inspector_surface(s, k, &pipelines, &runs, selected);
+    }
+    let visible: Vec<RunRow<'_>> = scoped
+        .iter()
+        .copied()
+        .filter(|row| run_matches_status(s, row))
+        .collect();
 
     let mut page = col()
         .key("screen-pipelines")
@@ -348,22 +366,121 @@ pub(super) fn overview(s: &State, k: &Kit, _compact: bool) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(10.0);
-    page = page.child(toolbar(s, k, &scoped));
+    page = page.child(toolbar(s, k, compact, &scoped));
 
     if let Some(error) = &s.sync.error {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
     }
 
-    page.child(
-        run_list_panel(s, k, &pipelines, &runs, filtering)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0),
-    )
+    if compact {
+        if s.pipeline_compact_tree_open {
+            page = page.child(
+                col()
+                    .w_full()
+                    .h(280.0)
+                    .min_h(0.0)
+                    .child(tree_panel(s, k, &tree_rows).w_full().h_full()),
+            );
+        }
+        page = page.child(
+            run_list_panel(s, k, &visible, false, true)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
+    } else {
+        let selected = selected_run_row(s, &pipelines, &runs);
+        page = page.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .child(tree_panel(s, k, &tree_rows).w(224.0).h_full().min_h(0.0))
+                .child(
+                    run_list_panel(s, k, &visible, true, false)
+                        .grow(1.0)
+                        .min_w(300.0)
+                        .min_h(0.0),
+                )
+                .child(
+                    run_inspector(s, k, &pipelines, &runs, &scoped, selected)
+                        .w(360.0)
+                        .h_full()
+                        .min_h(0.0),
+                ),
+        );
+    }
+    page
 }
 
-fn toolbar(s: &State, k: &Kit, scoped: &[RunRow<'_>]) -> El {
+/// Compact layout's dedicated inspector surface, opened by activating a run row. It keeps the
+/// overview out of a cramped split while still previewing the run before the explicit Open run.
+fn inspector_surface<'a>(
+    s: &State,
+    k: &Kit,
+    pipelines: &[&Pipeline],
+    runs: &[&'a PipelineRun],
+    selected: RunRow<'a>,
+) -> El {
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            IconButton::new(&icons::CHEVRON_LEFT)
+                .variant(IconButtonVariant::GhostMuted)
+                .help("Back to pipeline runs")
+                .on_press(|s: &mut State| s.close_pipeline_inspector())
+                .build(k)
+                .key("pipeline-inspector-back"),
+        )
+        .child(card_title(k, "Run inspector"));
+    col()
+        .key("screen-pipeline-inspector")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(header)
+        .child(
+            card(k)
+                .key("pipeline-inspector")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .child(
+                            inspector_run(s, k, selected, pipelines, runs)
+                                .w_full()
+                                .padding(12.0)
+                                .gap(10.0),
+                        )
+                        .scroll_bar(k),
+                ),
+        )
+}
+
+fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
     let mut bar = row().w_full().gap(8.0).center_y().wrap();
+    if compact {
+        let label = pipeline_scope_label(s);
+        bar = bar.child(
+            Button::new(label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&icons::PIPELINE)
+                .help("Show or hide the Projects and folders tree")
+                .on_press(|s: &mut State| s.toggle_pipeline_compact_tree())
+                .build(k)
+                .key("pipeline-compact-tree-toggle"),
+        );
+    }
     bar = bar.child(
         TextInput::new(&s.pipeline_filter)
             .label("Filter runs or pipelines")
@@ -465,6 +582,21 @@ fn extra_filter_count(s: &State) -> usize {
         + usize::from(s.pipeline_problems_only)
         + usize::from(s.pipeline_mine_only)
         + usize::from(s.pipeline_recent_only)
+}
+
+fn pipeline_scope_label(s: &State) -> String {
+    if let Some(folder) = &s.pipeline_folder {
+        let folder = if folder.is_empty() {
+            "Root".to_string()
+        } else {
+            folder.replace('/', " / ")
+        };
+        if let Some(project) = pipeline_project_label(s) {
+            return format!("{project} / {folder}");
+        }
+        return folder;
+    }
+    pipeline_project_label(s).unwrap_or_else(|| "Projects".into())
 }
 
 fn active_filter_chips(s: &State, k: &Kit) -> Vec<El> {
@@ -656,12 +788,32 @@ fn build_pipeline_row<'a>(
         pipeline,
         latest,
         active: pipeline_runs.iter().filter(|run| run.running()).count(),
+        failed: latest.is_some_and(PipelineRun::failed),
         runs: pipeline_runs,
     })
 }
 
+fn selected_run_row<'a>(
+    s: &State,
+    pipelines: &[&'a Pipeline],
+    runs: &[&'a PipelineRun],
+) -> Option<RunRow<'a>> {
+    let key = s.selected_pipeline_run.as_deref()?;
+    runs.iter().copied().find_map(|run| {
+        if run.key() != key {
+            return None;
+        }
+        let pipeline = pipelines.iter().copied().find(|pipeline| {
+            pipeline.org_url == run.org_url
+                && pipeline.project == run.project
+                && pipeline.id == run.pipeline_id
+        });
+        Some(RunRow { run, pipeline })
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
-// Run summaries shared by rows and inline details
+// Run summaries shared by rows and the inspector
 
 fn failed_record(detail: &RunDetail) -> Option<&TimelineRecord> {
     let mut fallback = None;
@@ -784,7 +936,114 @@ fn pinned_pipelines<'a>(s: &State, pipelines: &'a [&'a Pipeline]) -> Vec<&'a Pip
 }
 
 // ---------------------------------------------------------------------------------------------
-// Grouped runs: projects, folder hierarchy, pinned pipelines and no-run definitions
+// Folder tree
+
+/// A folder in the pipeline tree. `path` is canonical (`Services/API`); the root group is empty.
+struct FolderNode {
+    name: String,
+    path: String,
+    pipelines: Vec<usize>,
+    children: Vec<FolderNode>,
+    count: usize,
+    active: usize,
+    failed: usize,
+    worst: Tone,
+    direct_active: usize,
+    direct_failed: usize,
+    direct_worst: Tone,
+}
+
+impl Default for FolderNode {
+    fn default() -> Self {
+        FolderNode {
+            name: String::new(),
+            path: String::new(),
+            pipelines: Vec::new(),
+            children: Vec::new(),
+            count: 0,
+            active: 0,
+            failed: 0,
+            worst: Tone::Muted,
+            direct_active: 0,
+            direct_failed: 0,
+            direct_worst: Tone::Muted,
+        }
+    }
+}
+
+impl FolderNode {
+    fn child(&mut self, name: &str, path: &str) -> &mut FolderNode {
+        let index = match self.children.iter().position(|child| child.name == name) {
+            Some(index) => index,
+            None => {
+                self.children.push(FolderNode {
+                    name: name.to_string(),
+                    path: path.to_string(),
+                    ..FolderNode::default()
+                });
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[index]
+    }
+
+    fn sort_by_name(&mut self) {
+        self.children.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        for child in &mut self.children {
+            child.sort_by_name();
+        }
+    }
+}
+
+fn folder_tree(rows: &[PipelineRow<'_>]) -> FolderNode {
+    let mut root = FolderNode {
+        name: "Root".into(),
+        ..FolderNode::default()
+    };
+    for (index, row) in rows.iter().enumerate() {
+        root.count += 1;
+        root.active += usize::from(row.running());
+        root.failed += usize::from(row.failed);
+        root.worst = worse(root.worst, row_worst(row));
+        let normalized = normalize_pipeline_folder(&row.pipeline.folder);
+        let mut node = &mut root;
+        let mut path = String::new();
+        for segment in normalized.split('/').filter(|segment| !segment.is_empty()) {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(segment);
+            node = node.child(segment, &path);
+            node.count += 1;
+            node.active += usize::from(row.running());
+            node.failed += usize::from(row.failed);
+            node.worst = worse(node.worst, row_worst(row));
+        }
+        node.pipelines.push(index);
+        node.direct_active += usize::from(row.running());
+        node.direct_failed += usize::from(row.failed);
+        node.direct_worst = worse(node.direct_worst, row_worst(row));
+    }
+    root.sort_by_name();
+    root
+}
+
+fn row_worst(row: &PipelineRow<'_>) -> Tone {
+    if row.failed {
+        Tone::Danger
+    } else if row.running() {
+        Tone::Info
+    } else if row.latest.is_some_and(PipelineRun::succeeded) {
+        Tone::Success
+    } else {
+        Tone::Muted
+    }
+}
 
 /// Order tones from calm to needing attention so a parent folder can show its worst child.
 fn worse(current: Tone, next: Tone) -> Tone {
@@ -817,15 +1076,12 @@ fn folder_collapse_key(project_key: &str, path: &str) -> String {
     format!("{project_key}|{path}")
 }
 
-fn group_summary(runs: usize, pipelines: usize, failed: usize, running: usize) -> String {
-    let mut summary = if runs > 0 {
-        format!("{runs} run{}", if runs == 1 { "" } else { "s" })
-    } else {
-        format!(
-            "{pipelines} pipeline{}",
-            if pipelines == 1 { "" } else { "s" }
-        )
-    };
+fn project_key(project: &Project) -> String {
+    project.key()
+}
+
+fn group_summary(count: usize, failed: usize, running: usize) -> String {
+    let mut summary = format!("{count} pipeline{}", if count == 1 { "" } else { "s" });
     if failed > 0 {
         summary.push_str(&format!(", {failed} failed"));
     } else if running > 0 {
@@ -834,256 +1090,213 @@ fn group_summary(runs: usize, pipelines: usize, failed: usize, running: usize) -
     summary
 }
 
-/// One folder node in the grouped run list. `runs` and `pipelines` index the owning project's
-/// visible run rows and no-run pipeline definitions.
-struct GroupFolder {
-    name: String,
-    path: String,
-    runs: Vec<usize>,
-    pipelines: Vec<usize>,
-    children: Vec<GroupFolder>,
-    run_count: usize,
-    pipeline_count: usize,
-    failed: usize,
-    running: usize,
-    worst: Tone,
+fn pipeline_tree_leaf_key(pipeline: &Pipeline) -> String {
+    format!("pipeline-tree-pipeline-{}", pipeline.key())
 }
 
-impl GroupFolder {
-    fn new(name: &str, path: &str) -> Self {
-        GroupFolder {
-            name: name.into(),
-            path: path.into(),
-            runs: Vec::new(),
-            pipelines: Vec::new(),
-            children: Vec::new(),
-            run_count: 0,
-            pipeline_count: 0,
-            failed: 0,
-            running: 0,
-            worst: Tone::Muted,
-        }
-    }
+// ---------------------------------------------------------------------------------------------
+// Left tree: Pinned pipelines, projects, folders and definition leaves.
 
-    fn child(&mut self, name: &str, path: &str) -> &mut GroupFolder {
-        let index = match self.children.iter().position(|child| child.name == name) {
-            Some(index) => index,
-            None => {
-                self.children.push(GroupFolder::new(name, path));
-                self.children.len() - 1
-            }
-        };
-        &mut self.children[index]
-    }
-
-    fn sort_by_name(&mut self) {
-        self.children.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        for child in &mut self.children {
-            child.sort_by_name();
-        }
-    }
-}
-
-fn group_folder(rows: &[RunRow<'_>], pipelines: &[&Pipeline]) -> GroupFolder {
-    let mut root = GroupFolder::new("Root", "");
-    for (index, row) in rows.iter().enumerate() {
-        let path = run_folder_path(row);
-        let failed = row.run.failed();
-        let running = row.run.running();
-        let tone = run_tone(row.run);
-        root.run_count += 1;
-        root.failed += usize::from(failed);
-        root.running += usize::from(running);
-        root.worst = worse(root.worst, tone);
-        let mut node = &mut root;
-        let mut current = String::new();
-        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-            if !current.is_empty() {
-                current.push('/');
-            }
-            current.push_str(segment);
-            node = node.child(segment, &current);
-            node.run_count += 1;
-            node.failed += usize::from(failed);
-            node.running += usize::from(running);
-            node.worst = worse(node.worst, tone);
-        }
-        node.runs.push(index);
-    }
-    for (index, pipeline) in pipelines.iter().enumerate() {
-        let path = normalize_pipeline_folder(&pipeline.folder);
-        root.pipeline_count += 1;
-        let mut node = &mut root;
-        let mut current = String::new();
-        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-            if !current.is_empty() {
-                current.push('/');
-            }
-            current.push_str(segment);
-            node = node.child(segment, &current);
-            node.pipeline_count += 1;
-        }
-        node.pipelines.push(index);
-    }
-    root.sort_by_name();
-    root
-}
-
-struct ProjectGroup<'a> {
-    key: String,
-    name: String,
-    org_name: String,
-    rows: Vec<RunRow<'a>>,
-    pipelines: Vec<&'a Pipeline>,
-    folder: GroupFolder,
-}
-
-fn ensure_project_group<'a>(
-    groups: &mut Vec<ProjectGroup<'a>>,
-    key: String,
-    name: String,
-    org_name: String,
-) -> usize {
-    if let Some(index) = groups.iter().position(|group| group.key == key) {
-        return index;
-    }
-    groups.push(ProjectGroup {
-        key,
-        name,
-        org_name,
-        rows: Vec::new(),
-        pipelines: Vec::new(),
-        folder: GroupFolder::new("Root", ""),
-    });
-    groups.len() - 1
-}
-
-fn grouped_projects<'a>(
-    s: &State,
-    pipelines: &[&'a Pipeline],
-    runs: &[&'a PipelineRun],
-) -> Vec<ProjectGroup<'a>> {
-    let rows: Vec<RunRow<'a>> = run_rows(s, pipelines, runs)
-        .into_iter()
-        .filter(|row| run_matches_status(s, row))
-        .collect();
-    let no_run: Vec<&'a Pipeline> = pipelines
-        .iter()
-        .copied()
-        .filter(|pipeline| {
-            s.pipeline_runs(pipeline).is_empty()
-                && s.pipeline_matches_query(pipeline)
-                && s.pipeline_matches_scope_filters(pipeline)
-                && s.pipeline_matches_status_filter(pipeline)
-        })
-        .collect();
-
-    let mut groups: Vec<ProjectGroup<'a>> = Vec::new();
-    for project in s.sidebar_projects() {
-        let key = project.key();
-        let has_runs = rows
-            .iter()
-            .any(|row| row.run.org_url == project.org_url && row.run.project == project.name);
-        let has_pipelines = no_run.iter().any(|pipeline| {
-            pipeline.org_url == project.org_url && pipeline.project == project.name
-        });
-        if has_runs || has_pipelines {
-            ensure_project_group(
-                &mut groups,
-                key,
-                project.name.clone(),
-                project.org_name.clone(),
-            );
-        }
-    }
-    for row in &rows {
-        let key = project_group_key(&row.run.org_url, &row.run.project);
-        ensure_project_group(
-            &mut groups,
-            key,
-            row.run.project.clone(),
-            row.run.org_name.clone(),
-        );
-    }
-    for pipeline in &no_run {
-        let key = project_group_key(&pipeline.org_url, &pipeline.project);
-        ensure_project_group(
-            &mut groups,
-            key,
-            pipeline.project.clone(),
-            pipeline.org_name.clone(),
-        );
-    }
-    for row in rows {
-        let key = project_group_key(&row.run.org_url, &row.run.project);
-        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
-            group.rows.push(row);
-        }
-    }
-    for pipeline in no_run {
-        let key = project_group_key(&pipeline.org_url, &pipeline.project);
-        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
-            group.pipelines.push(pipeline);
-        }
-    }
-    groups.retain(|group| !group.rows.is_empty() || !group.pipelines.is_empty());
-    for group in &mut groups {
-        group.folder = group_folder(&group.rows, &group.pipelines);
-    }
-    groups
-}
-
-fn all_projects_row(s: &State, k: &Kit) -> El {
-    let selected = s.pipeline_project.is_none() && s.pipeline_folder.is_none();
-    k.interactive(
+fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
+    let mut tree = focus_list(card(k).h_full(), "Pipeline tree").key("pipeline-tree");
+    tree = tree.child(
         row()
             .w_full()
-            .h(30.0)
-            .px(8.0)
+            .h(34.0)
+            .px(10.0)
             .gap(6.0)
             .center_y()
-            .radius(k.radius.sm)
-            .fill(if selected {
-                selection_fill(k)
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(icon(&icons::PIPELINE, 12.0).color(k.c.icon_faint))
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .child(card_title(k, "Projects").grow(1.0))
             .child(
-                text("All projects")
-                    .font(k.ty.small_medium)
-                    .color(if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    })
-                    .grow(1.0)
-                    .truncate(),
+                IconButton::new(&icons::MORE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Collapse or expand every project and folder")
+                    .on_press(|s: &mut State| s.toggle_pipeline_tree_menu())
+                    .build(k)
+                    .key("pipeline-tree-menu"),
             ),
+    );
+    if s.pipeline_tree_menu {
+        tree = tree.child(
+            col()
+                .w_full()
+                .key("pipeline-tree-menu-panel")
+                .gap(2.0)
+                .padding(6.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .child(
+                    text_action(k, "Collapse all", k.c.text_muted, |s: &mut State| {
+                        s.set_all_pipeline_projects_collapsed(true);
+                        s.set_all_pipeline_folders_collapsed(true);
+                        s.close_pipeline_tree_menu();
+                    })
+                    .key("pipeline-collapse-all")
+                    .help("Collapse every project and folder in the tree"),
+                )
+                .child(
+                    text_action(k, "Expand all", k.c.text_muted, |s: &mut State| {
+                        s.set_all_pipeline_projects_collapsed(false);
+                        s.set_all_pipeline_folders_collapsed(false);
+                        s.close_pipeline_tree_menu();
+                    })
+                    .key("pipeline-expand-all")
+                    .help("Expand every project and folder in the tree"),
+                ),
+        );
+    }
+
+    let mut body = col().w_full().gap(0.0).py(4.0);
+    let all_pipelines: Vec<&Pipeline> = s.all_pipelines();
+    let pinned = pinned_pipelines(s, &all_pipelines);
+    if !pinned.is_empty() {
+        let mut section = col().w_full().gap(0.0).key("pipeline-tree-pinned-section");
+        section = section.child(
+            row()
+                .w_full()
+                .h(26.0)
+                .px(10.0)
+                .gap(5.0)
+                .center_y()
+                .child(icon(&icons::STAR, 11.0).color(k.c.icon_muted))
+                .child(text("Pinned").font(k.ty.small_medium).color(k.c.text_faint)),
+        );
+        for pipeline in pinned {
+            let latest = s.pipeline_latest_run(pipeline);
+            let tone = latest.map(run_tone).unwrap_or(Tone::Muted);
+            let select = pipeline.clone();
+            section = section.child(
+                k.interactive(
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .pl(14.0)
+                        .pr(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .hover(k.c.layer_02)
+                        .child(dot(k, tone, 6.0))
+                        .child(
+                            text(pipeline.name.clone())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                )
+                .on_press(move |s: &mut State| s.select_pipeline(&select))
+                .key(format!("pipeline-tree-pinned-{}", pipeline.id))
+                .focusable(true)
+                .focus_fill(k.c.hover)
+                .no_focus_ring()
+                .help("Open this pinned pipeline's definition and actions"),
+            );
+        }
+        body = body.child(section);
+    }
+
+    let filtering = !s.search.text.trim().is_empty() || !s.pipeline_filter.text.trim().is_empty();
+    let all_selected = s.pipeline_project.is_none() && s.pipeline_folder.is_none();
+    let all_key = "pipeline-tree-all";
+    body = body.child(
+        k.interactive(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if all_selected {
+                    selection_fill(k)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(icon(&icons::PIPELINE, 12.0).color(k.c.icon_faint))
+                .child(
+                    text("All projects")
+                        .font(k.ty.small_medium)
+                        .color(if all_selected {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .grow(1.0)
+                        .truncate(),
+                ),
+        )
+        .on_press(|s: &mut State| s.select_pipeline_group(None, None))
+        .key(all_key)
+        .focusable(true)
+        .focus_selected(all_selected)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+        .help("Show runs from every project"),
+    );
+
+    for project in s.sidebar_projects() {
+        let rows: Vec<&PipelineRow<'_>> = scoped
+            .iter()
+            .filter(|row| {
+                row.pipeline.org_url == project.org_url && row.pipeline.project == project.name
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let key = project_key(project);
+        let collapsed = !filtering && s.is_pipeline_project_collapsed(&key);
+        let selected =
+            s.pipeline_project.as_deref() == Some(key.as_str()) && s.pipeline_folder.is_none();
+        body = body.child(tree_project_header(
+            k, project, &key, &rows, collapsed, selected,
+        ));
+        if collapsed {
+            continue;
+        }
+        let rows_owned: Vec<PipelineRow<'_>> = rows.iter().map(|row| (*row).clone()).collect();
+        let root = folder_tree(&rows_owned);
+        body = tree_folder_groups(k, s, &root, 0, filtering, &key, &rows_owned, body);
+    }
+
+    let body = highlight_filter_matches(
+        body,
+        k,
+        &[s.search.text.as_str(), s.pipeline_filter.text.as_str()],
+        "filter-hit-pipeline-tree",
+    );
+    tree.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(body)
+            .scroll_bar(k),
     )
-    .on_press(|s: &mut State| s.select_pipeline_group(None, None))
-    .key("pipeline-tree-all")
-    .focusable(true)
-    .focus_selected(selected)
-    .focus_fill(k.c.hover)
-    .no_focus_ring()
-    .help("Show runs from every project")
 }
 
-fn project_group_header(k: &Kit, group: &ProjectGroup<'_>, collapsed: bool, selected: bool) -> El {
-    let project_key = group.key.clone();
-    let toggle_key = project_key.clone();
-    let summary = group_summary(
-        group.folder.run_count,
-        group.folder.pipeline_count,
-        group.folder.failed,
-        group.folder.running,
-    );
+fn tree_project_header(
+    k: &Kit,
+    project: &Project,
+    project_key: &str,
+    rows: &[&PipelineRow<'_>],
+    collapsed: bool,
+    selected: bool,
+) -> El {
+    let key = project_key.to_string();
+    let toggle_key = key.clone();
+    let row_key = format!("pipeline-tree-project-{project_key}");
+    let count = rows.len();
+    let active = rows.iter().filter(|row| row.running()).count();
+    let failed = rows.iter().filter(|row| row.failed).count();
+    let worst = rows
+        .iter()
+        .map(|row| row_worst(row))
+        .fold(Tone::Muted, worse);
+    let summary = group_summary(count, failed, active);
     let summary_help = summary.clone();
     k.interactive(
         row()
@@ -1119,18 +1332,18 @@ fn project_group_header(k: &Kit, group: &ProjectGroup<'_>, collapsed: bool, sele
                 )
                 .key(format!("pipeline-project-toggle-{project_key}")),
             )
-            .child(dot(k, group.folder.worst, 6.0))
+            .child(dot(k, worst, 6.0))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(0.0)
                     .child(
-                        text(group.name.clone())
+                        text(project.name.clone())
                             .font(k.ty.small_medium)
                             .color(k.c.text_base)
                             .truncate()
-                            .help(format!("{} / {}", group.org_name, group.name)),
+                            .help(format!("{} / {}", project.org_name, project.name)),
                     )
                     .child(
                         text(summary)
@@ -1143,10 +1356,14 @@ fn project_group_header(k: &Kit, group: &ProjectGroup<'_>, collapsed: bool, sele
             ),
     )
     .on_press({
-        let project_key = project_key.clone();
-        move |s: &mut State| s.select_pipeline_group(Some(project_key.clone()), None)
+        let project_key = key.clone();
+        move |s: &mut State| {
+            // Selecting a project narrows the run list; the chevron is the only collapse control
+            // so choosing a project never hides its sibling trees.
+            s.select_pipeline_group(Some(project_key.clone()), None);
+        }
     })
-    .key(format!("pipeline-tree-project-{project_key}"))
+    .key(row_key)
     .focusable(true)
     .focus_selected(selected)
     .focus_fill(k.c.hover)
@@ -1154,131 +1371,66 @@ fn project_group_header(k: &Kit, group: &ProjectGroup<'_>, collapsed: bool, sele
     .help("Show this project's runs")
 }
 
-fn folder_group_header(
+#[allow(clippy::too_many_arguments)]
+fn tree_folder_groups(
     k: &Kit,
-    node: &GroupFolder,
+    s: &State,
+    node: &FolderNode,
     depth: usize,
-    collapsed: bool,
-    selected: bool,
-    collapse_key: &str,
-    group_key: &str,
+    filtering: bool,
+    project_key: &str,
+    rows: &[PipelineRow<'_>],
+    mut out: El,
 ) -> El {
-    let key = collapse_key.to_string();
-    let project = group_key.to_string();
-    let folder = node.path.clone();
-    let toggle_key = collapse_key.to_string();
-    let summary = group_summary(
-        node.run_count,
-        node.pipeline_count,
-        node.failed,
-        node.running,
-    );
-    let summary_help = summary.clone();
-    k.interactive(
-        row()
-            .w_full()
-            .h(34.0)
-            .pl(4.0 + depth as f32 * 12.0)
-            .pr(8.0)
-            .gap(3.0)
-            .center_y()
-            .fill(if selected {
-                selection_fill(k)
-            } else {
-                k.c.layer_01
-            })
-            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(
-                icon_action(
-                    k,
-                    if collapsed {
-                        &icons::CHEVRON_RIGHT
-                    } else {
-                        &icons::CHEVRON_DOWN
-                    },
-                    11.0,
-                    k.c.icon_faint,
-                    if collapsed {
-                        "Expand folder"
-                    } else {
-                        "Collapse folder"
-                    },
-                    move |s: &mut State| s.toggle_pipeline_folder(&toggle_key),
-                )
-                .key(format!("pipeline-tree-folder-toggle-{collapse_key}")),
-            )
-            .child(icon(&FOLDER_ICON, 11.0).color(k.c.icon_faint))
-            .child(dot(k, node.worst, 5.0))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(0.0)
-                    .child(
-                        text(node.name.clone())
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_muted)
-                            .truncate()
-                            .help(folder_label(&node.path)),
-                    )
-                    .child(
-                        text(summary)
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .truncate()
-                            .help(summary_help)
-                            .key(format!("pipeline-tree-folder-count-{collapse_key}")),
-                    ),
-            ),
-    )
-    .on_press(move |s: &mut State| {
-        s.select_pipeline_group(Some(project.clone()), Some(folder.clone()))
-    })
-    .key(format!("pipeline-tree-folder-{key}"))
-    .focusable(true)
-    .focus_selected(selected)
-    .focus_fill(k.c.hover)
-    .no_focus_ring()
-    .help(format!(
-        "{}, {}{}{}",
-        folder_label(&node.path),
-        if node.run_count > 0 {
-            format!(
-                "{} run{}",
-                node.run_count,
-                if node.run_count == 1 { "" } else { "s" }
-            )
-        } else {
-            format!(
-                "{} pipeline{}",
-                node.pipeline_count,
-                if node.pipeline_count == 1 { "" } else { "s" }
-            )
-        },
-        if node.failed > 0 {
-            format!(", {} failed", node.failed)
-        } else if node.running > 0 {
-            format!(", {} running", node.running)
-        } else {
-            String::new()
-        },
-        ", click to filter"
-    ))
+    let is_root = node.path.is_empty();
+    // The project header is the root: root-level pipelines are listed as leaves under it.
+    let show_header = !is_root;
+    if show_header {
+        let collapse_key = folder_collapse_key(project_key, &node.path);
+        let collapsed = !filtering && s.is_pipeline_folder_collapsed(&collapse_key);
+        let selected = s.pipeline_project.as_deref() == Some(project_key)
+            && s.pipeline_folder
+                .as_deref()
+                .is_some_and(|folder| normalize_pipeline_folder(folder) == node.path);
+        out = out.child(tree_folder_header(
+            k,
+            node,
+            depth,
+            collapsed,
+            selected,
+            &collapse_key,
+        ));
+        if collapsed {
+            return out;
+        }
+    }
+    for index in &node.pipelines {
+        if let Some(data) = rows.get(*index) {
+            out = out.child(tree_pipeline_leaf(k, data, depth));
+        }
+    }
+    for child in &node.children {
+        let child_depth = if is_root { 0 } else { depth + 1 };
+        out = tree_folder_groups(k, s, child, child_depth, filtering, project_key, rows, out);
+    }
+    out
 }
 
-fn no_run_pipeline_row(k: &Kit, pipeline: &Pipeline, depth: usize) -> El {
+fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
+    let pipeline = data.pipeline;
+    let tone = row_worst(data);
     let select = pipeline.clone();
     let disabled = pipeline.disabled;
     k.interactive(
         row()
             .w_full()
             .h(28.0)
-            .pl(10.0 + depth as f32 * 10.0)
+            .pl(12.0 + depth as f32 * 10.0)
             .pr(8.0)
             .gap(6.0)
             .center_y()
             .hover(k.c.layer_02)
-            .child(dot(k, Tone::Muted, 5.0))
+            .child(dot(k, tone, 5.0))
             .child(
                 text(pipeline.name.clone())
                     .font(k.ty.small)
@@ -1292,234 +1444,161 @@ fn no_run_pipeline_row(k: &Kit, pipeline: &Pipeline, depth: usize) -> El {
                     .truncate()
                     .help(pipeline.name.clone()),
             )
-            .child(text("No runs").font(k.ty.small).color(k.c.text_faint)),
+            .child(if disabled {
+                text("Disabled").font(k.ty.small).color(k.c.text_faint)
+            } else {
+                el()
+            }),
     )
     .on_press(move |s: &mut State| s.select_pipeline(&select))
-    .key(format!("pipeline-tree-pipeline-{}", pipeline.key()))
+    .key(pipeline_tree_leaf_key(pipeline))
     .focusable(true)
     .focus_fill(k.c.hover)
     .no_focus_ring()
     .help("Open this pipeline's definition, actions and recent runs")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn group_folder_els<'a>(
-    s: &State,
+fn tree_folder_header(
     k: &Kit,
-    group: &ProjectGroup<'a>,
-    node: &GroupFolder,
+    node: &FolderNode,
     depth: usize,
-    is_root: bool,
-    filtering: bool,
-    mut out: El,
+    collapsed: bool,
+    selected: bool,
+    collapse_key: &str,
 ) -> El {
-    if !is_root {
-        let collapse_key = folder_collapse_key(&group.key, &node.path);
-        let collapsed = !filtering && s.is_pipeline_folder_collapsed(&collapse_key);
-        let selected = s.pipeline_project.as_deref() == Some(group.key.as_str())
-            && s.pipeline_folder
-                .as_deref()
-                .is_some_and(|folder| normalize_pipeline_folder(folder) == node.path);
-        out = out.child(folder_group_header(
-            k,
-            node,
-            depth,
-            collapsed,
-            selected,
-            &collapse_key,
-            &group.key,
-        ));
-        if collapsed {
-            return out;
-        }
-    }
-    let entry_depth = if is_root { 0 } else { depth + 1 };
-    for &index in &node.runs {
-        if let Some(row) = group.rows.get(index) {
-            out = out.child(run_list_row(s, k, row, entry_depth));
-            if s.selected_pipeline_run.as_deref() == Some(row.run.key().as_str()) {
-                out = out.child(run_inline_details(s, k, row));
-            }
-        }
-    }
-    for &index in &node.pipelines {
-        if let Some(pipeline) = group.pipelines.get(index) {
-            out = out.child(no_run_pipeline_row(k, pipeline, entry_depth));
-        }
-    }
-    for child in &node.children {
-        let child_depth = if is_root { 0 } else { depth + 1 };
-        out = group_folder_els(s, k, group, child, child_depth, false, filtering, out);
-    }
-    out
-}
-
-fn grouped_body(s: &State, k: &Kit, groups: &[ProjectGroup<'_>], filtering: bool) -> El {
-    let mut body = col().w_full().gap(0.0).child(all_projects_row(s, k));
-    for group in groups {
-        let collapsed = !filtering && s.is_pipeline_project_collapsed(&group.key);
-        let selected = s.pipeline_project.as_deref() == Some(group.key.as_str())
-            && s.pipeline_folder.is_none();
-        body = body.child(project_group_header(k, group, collapsed, selected));
-        if collapsed {
-            continue;
-        }
-        body = group_folder_els(s, k, group, &group.folder, 0, true, filtering, body);
-    }
-    body
-}
-
-fn pinned_group(s: &State, k: &Kit, pipelines: &[&Pipeline]) -> Option<El> {
-    let pinned = pinned_pipelines(s, pipelines);
-    if pinned.is_empty() {
-        return None;
-    }
-    let collapsed = s.pipeline_pinned_collapsed;
-    let mut section = col().w_full().gap(0.0).key("pipeline-tree-pinned-section");
-    section = section.child(
-        k.interactive(
-            row()
-                .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .hover(k.c.layer_02)
-                .child(
-                    icon(
-                        if collapsed {
-                            &icons::CHEVRON_RIGHT
-                        } else {
-                            &icons::CHEVRON_DOWN
-                        },
-                        11.0,
-                    )
-                    .color(k.c.icon_faint),
-                )
-                .child(icon(&icons::STAR, 11.0).color(k.c.icon_muted))
-                .child(
-                    text("Pinned pipelines")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        )
-        .on_press(|s: &mut State| s.toggle_pipeline_pinned())
-        .key("pipeline-pinned-toggle")
-        .focusable(true)
-        .focus_fill(k.c.hover)
-        .no_focus_ring()
-        .help(if collapsed {
-            "Expand pinned pipelines"
+    let is_root = node.path.is_empty();
+    let short_name = if is_root {
+        "Root".to_string()
+    } else {
+        node.name.clone()
+    };
+    let key = collapse_key.to_string();
+    let project = collapse_key
+        .rsplit_once('|')
+        .map(|(project, _)| project.to_string());
+    let folder = node.path.clone();
+    let toggle_key = collapse_key.to_string();
+    let count = if is_root {
+        node.pipelines.len()
+    } else {
+        node.count
+    };
+    let active = if is_root {
+        node.direct_active
+    } else {
+        node.active
+    };
+    let failed = if is_root {
+        node.direct_failed
+    } else {
+        node.failed
+    };
+    let worst = if is_root {
+        node.direct_worst
+    } else {
+        node.worst
+    };
+    let summary = group_summary(count, failed, active);
+    let summary_help = summary.clone();
+    let mut header = row()
+        .w_full()
+        .h(34.0)
+        .pl(4.0 + depth as f32 * 10.0)
+        .pr(6.0)
+        .gap(3.0)
+        .center_y()
+        .fill(if selected {
+            selection_fill(k)
         } else {
-            "Collapse pinned pipelines"
-        }),
-    );
-    if !collapsed {
-        for pipeline in pinned {
-            let latest = s.pipeline_latest_run(pipeline);
-            let tone = latest.map(run_tone).unwrap_or(Tone::Muted);
-            let select = pipeline.clone();
-            let folder = folder_label(&pipeline.folder);
-            section = section.child(
-                k.interactive(
-                    row()
-                        .w_full()
-                        .h(30.0)
-                        .pl(18.0)
-                        .pr(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .hover(k.c.layer_02)
-                        .child(dot(k, tone, 6.0))
-                        .child(
-                            text(pipeline.name.clone())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(pipeline.project.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_faint),
-                        ),
-                )
-                .on_press(move |s: &mut State| s.select_pipeline(&select))
-                .key(format!("pipeline-tree-pinned-{}", pipeline.id))
-                .focusable(true)
-                .focus_fill(k.c.hover)
-                .no_focus_ring()
-                .help(format!(
-                    "Pinned pipeline in {} / {} — open its definition and actions",
-                    pipeline.project, folder
-                )),
-            );
-        }
+            k.c.layer_01
+        })
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+    if !node.children.is_empty() {
+        header = header.child(
+            icon_action(
+                k,
+                if collapsed {
+                    &icons::CHEVRON_RIGHT
+                } else {
+                    &icons::CHEVRON_DOWN
+                },
+                11.0,
+                k.c.icon_faint,
+                if collapsed {
+                    "Expand folder"
+                } else {
+                    "Collapse folder"
+                },
+                move |s: &mut State| s.toggle_pipeline_folder(&toggle_key),
+            )
+            .key(format!("pipeline-tree-folder-toggle-{collapse_key}")),
+        );
     }
-    Some(section.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted))
+    k.interactive(
+        header
+            .child(icon(&FOLDER_ICON, 11.0).color(k.c.icon_faint))
+            .child(dot(k, worst, 5.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(0.0)
+                    .child(
+                        text(short_name)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .help(if is_root {
+                                "Pipelines without a folder".to_string()
+                            } else {
+                                folder_label(&node.path)
+                            }),
+                    )
+                    .child(
+                        text(summary)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .truncate()
+                            .help(summary_help)
+                            .key(format!("pipeline-tree-folder-count-{collapse_key}")),
+                    ),
+            ),
+    )
+    .on_press(move |s: &mut State| s.select_pipeline_group(project.clone(), Some(folder.clone())))
+    .key(format!("pipeline-tree-folder-{key}"))
+    .focusable(true)
+    .focus_selected(selected)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
+    .help(format!(
+        "{}, {count} pipeline{}{}",
+        if is_root {
+            "Root folder".to_string()
+        } else {
+            folder_label(&node.path)
+        },
+        if count == 1 { "" } else { "s" },
+        if failed > 0 {
+            format!(", {failed} failed")
+        } else if active > 0 {
+            format!(", {active} running")
+        } else {
+            String::new()
+        }
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
-// Main grouped run list and inline run details
+// Middle run list
 
-fn run_list_panel(
-    s: &State,
-    k: &Kit,
-    pipelines: &[&Pipeline],
-    runs: &[&PipelineRun],
-    filtering: bool,
-) -> El {
-    let mut list = card(k)
-        .role("list")
-        .label("Pipeline runs")
-        .directional_focus()
-        .key("pipeline-runs")
-        .h_full()
-        .min_h(0.0)
-        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
-            if ev.mods != rune::Mods::default()
-                || s.screen != crate::state::Screen::Pipelines
-                || s.run_view.is_some()
-                || s.pipeline_detail_open
-            {
-                return false;
-            }
-            let focused = tx.focused().map(str::to_owned);
-            let current = focused.as_deref().and_then(|key| {
-                if key.starts_with("pipeline-run-") && key.matches('|').count() >= 2 {
-                    Some(key.to_string())
-                } else if key == "pipeline-open-run"
-                    || key == "pipeline-run"
-                    || key.starts_with("pipeline-run-")
-                {
-                    selected_run_row_key(s)
-                } else {
-                    None
-                }
-            });
-            let delta = match &ev.key {
-                rune::Key::Down => Some(1isize),
-                rune::Key::Up => Some(-1isize),
-                rune::Key::Text(text) if text.eq_ignore_ascii_case("j") => Some(1isize),
-                rune::Key::Text(text) if text.eq_ignore_ascii_case("k") => Some(-1isize),
-                _ => None,
-            };
-            let Some(delta) = delta else {
-                return false;
-            };
-            let Some(current) = current else {
-                return false;
-            };
-            if let Some(next) = adjacent_run_row_key(s, &current, delta) {
-                tx.focus(&next, false);
-                tx.scroll_into_view(&next);
-            }
-            true
-        });
+fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compact: bool) -> El {
+    // Every pane uses the base card surface; the selected run paints its own selection tint and
+    // rows keep the base fill, avoiding the recessed gray trough that read as a shadow in light
+    // themes.
+    let mut list = focus_list(card(k), "Pipeline runs").key("pipeline-runs");
+    if stretch {
+        list = list.h_full().min_h(0.0);
+    }
     list = list.child(
         row()
             .w_full()
@@ -1528,41 +1607,30 @@ fn run_list_panel(
             .gap(8.0)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-            .child(card_title(k, "Runs").grow(1.0))
-            .child(
-                IconButton::new(&icons::MORE)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help("Collapse or expand every project and folder")
-                    .on_press(|s: &mut State| s.toggle_pipeline_tree_menu())
-                    .build(k)
-                    .key("pipeline-tree-menu"),
-            ),
+            .child(card_title(k, "Runs").grow(1.0)),
     );
-    let groups = grouped_projects(s, pipelines, runs);
-    let mut body = col().w_full().gap(0.0);
-    if let Some(pinned) = pinned_group(s, k, pipelines) {
-        body = body.child(pinned);
-    }
-    if groups.is_empty() {
+
+    if rows.is_empty() {
         let loading = s.sync.in_flight > 0 && !s.pipeline_filter_active();
         if loading {
-            body = body.child(run_list_loading(s, k));
-        } else {
-            let (title, description) = empty_copy(s);
-            body = body.child(
-                empty_state(
-                    k,
-                    &icons::PIPELINE,
-                    &title,
-                    &description,
-                    pipeline_clear_action(s, k),
-                )
-                .key("pipeline-runs-empty"),
-            );
+            return list.child(run_list_loading(s, k));
         }
-    } else {
-        body = body.child(grouped_body(s, k, &groups, filtering));
+        let (title, description) = empty_copy(s);
+        return list.child(
+            empty_state(
+                k,
+                &icons::PIPELINE,
+                &title,
+                &description,
+                pipeline_clear_action(s, k),
+            )
+            .key("pipeline-runs-empty"),
+        );
+    }
+
+    let mut body = col().w_full().gap(0.0);
+    for data in rows {
+        body = body.child(run_list_row(s, k, data, compact));
     }
     let body = highlight_filter_matches(
         body,
@@ -1581,7 +1649,7 @@ fn run_list_panel(
     )
 }
 
-fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, depth: usize) -> El {
+fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
     let run = data.run;
     let tone = run_tone(run);
     let selected = s.selected_pipeline_run.as_deref() == Some(run.key().as_str());
@@ -1619,14 +1687,10 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, depth: usize) -> El {
         .w_full()
         .min_h(58.0)
         .py(7.0)
-        .pl(10.0 + depth as f32 * 12.0)
-        .pr(10.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .border_sides(
-            [0.0, 0.0, if selected { 0.0 } else { 1.0 }, 0.0],
-            k.c.border_base,
-        )
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .fill(if selected {
             selection_fill(k)
         } else {
@@ -1635,24 +1699,12 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, depth: usize) -> El {
     if selected {
         content = content.child(el().size(0.0, 0.0).key("pipeline-run-selected"));
     }
-    content = content
-        .child(
-            icon(
-                if selected {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                11.0,
-            )
-            .color(k.c.icon_faint),
-        )
-        .child(
-            el().w(12.0)
-                .center()
-                .child(dot(k, tone, 8.0))
-                .help(run_label(run)),
-        );
+    content = content.child(
+        el().w(12.0)
+            .center()
+            .child(dot(k, tone, 8.0))
+            .help(run_label(run)),
+    );
     let mut info = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1789,7 +1841,7 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, depth: usize) -> El {
     content
         .hover(k.c.layer_02)
         .press(k.c.layer_03)
-        .on_press(move |s: &mut State| s.open_pipeline_inline(&run_for_press))
+        .on_press(move |s: &mut State| s.open_pipeline_inspector(&run_for_press, compact))
         .key(pipeline_run_key(data.run))
         .label(format!(
             "{} run #{}, {}",
@@ -1810,465 +1862,212 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, depth: usize) -> El {
         })
         .focus_fill(k.c.layer_02)
         .no_focus_ring()
-        .help("Show this run's details inline")
+        .help("Show this run in the inspector")
 }
 
-fn run_inline_details(s: &State, k: &Kit, data: &RunRow<'_>) -> El {
-    let run = data.run;
-    let key = run.key();
-    let detail = s.run_detail_for_key(&key);
-    let preview = s
-        .pipeline_preview
-        .as_ref()
-        .filter(|preview| preview.key == key);
-    let preview_error = preview.and_then(|preview| preview.error.as_deref());
-    let pipeline = data.pipeline.cloned();
-    let parameters: &[RunParameter] = if !run.parameters.is_empty() {
-        &run.parameters
-    } else {
-        detail
-            .map(|detail| detail.run.parameters.as_slice())
-            .unwrap_or(&[])
+// ---------------------------------------------------------------------------------------------
+// Right inspector: default attention list or the selected/previewed run.
+
+fn run_inspector(
+    s: &State,
+    k: &Kit,
+    pipelines: &[&Pipeline],
+    runs: &[&PipelineRun],
+    scoped: &[RunRow<'_>],
+    selected: Option<RunRow<'_>>,
+) -> El {
+    let mut card = card(k).h_full().key("pipeline-inspector");
+    card = card.child(
+        row()
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .child(card_title(k, "Inspector").grow(1.0)),
+    );
+    let body = match selected {
+        Some(row) => inspector_run(s, k, row, pipelines, runs),
+        None => inspector_default(s, k, pipelines, runs, scoped),
     };
-
-    let mut body = col()
-        .w_full()
-        .key("pipeline-run-inline")
-        .pl(34.0)
-        .pr(14.0)
-        .py(10.0)
-        .gap(10.0)
-        .fill(k.c.layer_01)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
-
-    let open_run = run.clone();
-    let mut primary = row().w_full().gap(6.0).center_y().wrap().child(
-        Button::new("Open run details")
-            .variant(ButtonVariant::Submit)
-            .icon(&icons::CLOCK)
-            .control_size(ControlSize::Small)
-            .help("Open this run's full timeline and logs")
-            .on_press(move |s: &mut State| s.select_run(&open_run))
-            .build(k)
-            .key("pipeline-open-run"),
-    );
-    if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
-        let pr_run = run.clone();
-        primary = primary.child(
-            Button::new(format!("Pull request #{pr_id}"))
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::PULL_REQUEST)
-                .control_size(ControlSize::Small)
-                .help(format!("Open pull request #{pr_id} in DevBridge"))
-                .on_press(move |s: &mut State| {
-                    s.open_pipeline_run_pr(&pr_run);
-                })
-                .build(k)
-                .key("pipeline-run-open-pr"),
-        );
-    }
-    let rerun = run.clone();
-    let mut secondary = row().w_full().gap(6.0).center_y().wrap().child(
-        Button::new("Run again")
-            .variant(ButtonVariant::Outline)
-            .icon(&icons::PLAY)
-            .control_size(ControlSize::Small)
-            .help("Open the trigger form prefilled from this run")
-            .on_press(move |s: &mut State| s.rerun_run(&rerun))
-            .build(k)
-            .key("pipeline-run-rerun"),
-    );
-    if run.running() {
-        let cancel_run = run.clone();
-        secondary = secondary.child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Danger)
-                .icon(&icons::STOP)
-                .control_size(ControlSize::Small)
-                .help("Cancel this running run")
-                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
-                .build(k)
-                .key("pipeline-run-inline-cancel"),
-        );
-    }
-    let open_url = run.web_url.clone();
-    secondary = secondary.child(
-        Button::new("Open in Azure DevOps")
-            .variant(ButtonVariant::GhostMuted)
-            .icon(&icons::EXTERNAL)
-            .control_size(ControlSize::Small)
-            .help("Open this run in Azure DevOps in the default browser")
-            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                open_external(tx, &open_url);
-            })
-            .build(k)
-            .key("pipeline-run-open-ado"),
-    );
-    if let Some(pipeline) = &pipeline {
-        let view_pipeline = pipeline.clone();
-        secondary = secondary.child(
-            Button::new("Pipeline details")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::INFO)
-                .control_size(ControlSize::Small)
-                .help("Open this pipeline's definition and recent runs")
-                .on_press(move |s: &mut State| s.select_pipeline(&view_pipeline))
-                .build(k)
-                .key("pipeline-run-pipeline"),
-        );
-    }
-    body = body.child(
+    card.child(
         col()
             .w_full()
-            .gap(6.0)
-            .key("pipeline-run-inline-actions")
-            .child(primary)
-            .child(secondary),
-    );
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(body.w_full().padding(12.0).gap(10.0))
+            .scroll_bar(k),
+    )
+}
 
-    if let Some(detail) = detail {
-        if let Some(error) = &detail.error {
-            body = body.child(unavailable_section_text(
+fn inspector_default(
+    s: &State,
+    k: &Kit,
+    pipelines: &[&Pipeline],
+    runs: &[&PipelineRun],
+    scoped: &[RunRow<'_>],
+) -> El {
+    let mut body = col().w_full().gap(10.0).key("pipeline-inspector-default");
+    let attention: Vec<&RunRow<'_>> = scoped
+        .iter()
+        .filter(|row| row.run.failed() || row.run.running())
+        .take(4)
+        .collect();
+    body = body.child(section_label(k, "Needs attention"));
+    if attention.is_empty() {
+        body = body.child(
+            text("No failed or running runs right now.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    } else {
+        for row in &attention {
+            body = body.child(inspector_run_link(
+                s,
                 k,
-                "Timeline unavailable",
-                error,
-                "pipeline-run-timeline-unavailable".into(),
+                row,
+                "pipeline-inspector-attention",
             ));
         }
-        let stages: Vec<&TimelineRecord> = detail
-            .records
-            .iter()
-            .filter(|record| record.is_defined_stage())
-            .collect();
-        if !stages.is_empty() {
-            let mut stage_row = row().w_full().gap(8.0).center_y().wrap();
-            for stage in stages {
-                let (label, tone) = timeline_status(stage);
-                let fg = tone_fg(k, tone);
-                let stage_icon = match tone {
-                    Tone::Danger => &icons::ERROR,
-                    Tone::Success => &icons::CHECK,
-                    Tone::Info => &icons::CLOCK,
-                    _ => &icons::STOP,
-                };
-                stage_row = stage_row.child(
-                    row()
-                        .h(24.0)
-                        .gap(4.0)
-                        .center_y()
-                        .child(icon(stage_icon, 10.0).color(fg))
-                        .child(
-                            text(stage.name.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_base),
-                        )
-                        .child(text(label).font(k.ty.small_medium).color(fg)),
-                );
-            }
-            body = body.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .key("pipeline-run-stages")
-                    .child(section_label(k, "Stages"))
-                    .child(stage_row),
-            );
-        }
-        if let Some(evidence) = inline_evidence(k, run, detail) {
-            body = body.child(evidence);
-        }
-        let queued = relative_time(&run.queue_time);
-        body = body.child(
-            col().w_full().key("pipeline-run-facts").gap(8.0).child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .wrap()
-                    .child(detail_meta(
-                        k,
-                        "Requested by",
-                        Some(run.requested_by.clone()),
-                    ))
-                    .child(detail_meta(k, "Queued", Some(queued)))
-                    .child(detail_meta(k, "Run ID", Some(run.id.to_string()))),
-            ),
-        );
-    } else if let Some(error) = preview_error {
-        body = body.child(unavailable_section_text(
-            k,
-            "Run details unavailable",
-            error,
-            "pipeline-run-detail-error".into(),
-        ));
-    } else {
-        let mut skeleton = col()
-            .w_full()
-            .gap(6.0)
-            .key("pipeline-run-inline-loading")
-            .label("Loading run details…")
-            .help("Loading run details…")
-            .child(loading_line(k, 9.0, 40.0))
-            .child(loading_line(k, 9.0, 68.0));
-        skeleton = skeleton.child(loading_line(k, 9.0, 54.0));
-        body = body.child(skeleton);
     }
-
-    if let Some(pipeline) = pipeline {
-        let favourite = s.is_favorite(
-            "pipeline",
-            &pipeline.org_url,
-            &pipeline.project,
-            &pipeline.id.to_string(),
-        );
-        let favourite_tone = if favourite {
-            k.c.icon_accent
-        } else {
-            k.c.icon_muted
-        };
-        let run_pipeline = pipeline.clone();
-        let pin_pipeline = pipeline.clone();
+    let pinned = pinned_pipelines(s, pipelines);
+    body = body.child(section_label(k, "Pinned pipelines").pt(4.0));
+    if pinned.is_empty() {
         body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .key("pipeline-run-pipeline")
-                .child(
+            text("Pin a pipeline from its details or the star to keep it here.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    } else {
+        for pipeline in pinned {
+            let tone = s
+                .pipeline_latest_run(pipeline)
+                .map(run_tone)
+                .unwrap_or(Tone::Muted);
+            let select = pipeline.clone();
+            body = body.child(
+                k.interactive(
                     row()
                         .w_full()
+                        .min_h(32.0)
+                        .px(6.0)
                         .gap(6.0)
                         .center_y()
-                        .child(section_label(k, "Pipeline").grow(1.0))
-                        .child(
-                            IconButton::new(&icons::STAR)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Small)
-                                .help(if favourite {
-                                    "Unpin this pipeline"
-                                } else {
-                                    "Pin this pipeline in the pinned section and sidebar"
-                                })
-                                .on_press(move |s: &mut State| {
-                                    s.toggle_favorite(
-                                        "pipeline",
-                                        &pin_pipeline.org_url,
-                                        &pin_pipeline.project,
-                                        &pin_pipeline.id.to_string(),
-                                        &pin_pipeline.name,
-                                    );
-                                })
-                                .build(k)
-                                .key("pipeline-run-pin"),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon_el(&icons::PIPELINE, 12.0, favourite_tone))
+                        .radius(k.radius.sm)
+                        .hover(k.c.layer_02)
+                        .child(icon(&icons::STAR, 11.0).color(k.c.icon_muted))
+                        .child(dot(k, tone, 5.0))
                         .child(
                             text(pipeline.name.clone())
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_base)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .truncate()
-                                .help(pipeline.name.clone()),
+                                .truncate(),
                         )
-                        .child(if pipeline.disabled {
-                            text("Disabled").font(k.ty.small).color(k.c.text_faint)
-                        } else {
-                            el()
-                        }),
+                        .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(k.c.icon_faint)),
                 )
-                .child(
-                    row().w_full().gap(6.0).center_y().wrap().child(
-                        Button::new("Run pipeline")
-                            .variant(ButtonVariant::Outline)
-                            .icon(&icons::PLAY)
-                            .control_size(ControlSize::Small)
-                            .disabled(!s.ready() || pipeline.disabled)
-                            .on_press(move |s: &mut State| s.begin_trigger(&run_pipeline))
-                            .build(k)
-                            .key("pipeline-run"),
-                    ),
-                ),
-        );
+                .on_press(move |s: &mut State| s.select_pipeline(&select))
+                .key(format!("pipeline-inspector-pinned-{}", pipeline.id))
+                .focusable(true)
+                .focus_fill(k.c.hover)
+                .no_focus_ring()
+                .help("Open this pipeline's definition and actions"),
+            );
+        }
     }
-    if !parameters.is_empty() {
-        body = body.child(run_parameters_block(
-            k,
-            parameters,
-            "pipeline-run-parameters",
-            "pipeline-run-parameter",
-            s.show_system_run_parameters,
-        ));
+    let attention_ids: Vec<i64> = attention.iter().map(|row| row.run.id).collect();
+    let recent: Vec<&PipelineRun> = runs
+        .iter()
+        .copied()
+        .filter(|run| run.failed() && !attention_ids.contains(&run.id))
+        .take(4)
+        .collect();
+    if !recent.is_empty() {
+        body = body.child(section_label(k, "Recent failures").pt(4.0));
+        for run in recent {
+            let pipeline = pipelines.iter().copied().find(|pipeline| {
+                pipeline.org_url == run.org_url
+                    && pipeline.project == run.project
+                    && pipeline.id == run.pipeline_id
+            });
+            let data = RunRow { run, pipeline };
+            body = body.child(inspector_run_link(
+                s,
+                k,
+                &data,
+                "pipeline-inspector-failure-run",
+            ));
+        }
     }
     body
 }
 
-fn inline_evidence(k: &Kit, run: &PipelineRun, detail: &RunDetail) -> Option<El> {
-    let pending: Vec<&PipelineApproval> = detail.pending_approvals().collect();
-    let has_approvals = !pending.is_empty() || detail.approvals_error.is_some();
-    let has_tests = detail
-        .tests
-        .as_ref()
-        .is_some_and(|summary| !summary.is_empty())
-        || detail.tests_error.is_some();
-    let has_artifacts = !detail.artifacts.is_empty() || detail.artifacts_error.is_some();
-    if !has_approvals && !has_tests && !has_artifacts {
-        return None;
-    }
-    let open_run = run.clone();
-    let mut block = col().w_full().gap(8.0).key("pipeline-run-evidence").child(
+fn inspector_run_link(s: &State, k: &Kit, data: &RunRow<'_>, key_prefix: &str) -> El {
+    let run = data.run;
+    let tone = run_tone(run);
+    let preview_run = run.clone();
+    let age = run
+        .finish_time
+        .as_deref()
+        .map(relative_time)
+        .unwrap_or_else(|| relative_time(&run.queue_time));
+    let _ = s;
+    k.interactive(
         row()
             .w_full()
+            .min_h(42.0)
+            .px(6.0)
+            .py(5.0)
             .gap(8.0)
             .center_y()
-            .child(section_label(k, "Evidence").grow(1.0))
+            .radius(k.radius.md)
+            .hover(k.c.layer_02)
+            .child(dot(k, tone, 6.0))
             .child(
-                text_action(k, "Open evidence", k.c.text_accent, move |s: &mut State| {
-                    s.open_pipeline_run_evidence(&open_run)
-                })
-                .key("pipeline-run-open-evidence")
-                .help("Open approvals, tests and artifacts in run details"),
-            ),
-    );
-    if has_approvals {
-        let mut approvals = col().w_full().gap(6.0).key("pipeline-run-approvals");
-        for approval in &pending {
-            let label = approval_display_label(detail, approval);
-            let approve = (*approval).clone();
-            let reject = (*approval).clone();
-            let approve_run = detail.run.clone();
-            let reject_run = detail.run.clone();
-            approvals = approvals.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .wrap()
-                    .key(format!("pipeline-run-approval-{}", approval.id))
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
                     .child(
-                        text(label.clone())
-                            .font(k.ty.ui_medium)
+                        text(data.name().to_string())
+                            .font(k.ty.small_medium)
                             .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(140.0)
-                            .truncate()
-                            .help(label),
+                            .truncate(),
                     )
                     .child(
                         row()
-                            .gap(6.0)
+                            .w_full()
+                            .gap(4.0)
                             .center_y()
                             .child(
-                                Button::new(ApprovalDecision::Approve.row_label())
-                                    .variant(ButtonVariant::Outline)
-                                    .icon(&icons::CHECK)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut State| {
-                                        s.request_run_approval(
-                                            &approve,
-                                            ApprovalDecision::Approve,
-                                            &approve_run,
-                                        )
-                                    })
-                                    .build(k)
-                                    .key(format!("pipeline-run-approve-{}", approval.id)),
+                                text(format!("#{}", run.build_number))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint),
                             )
                             .child(
-                                Button::new(ApprovalDecision::Reject.row_label())
-                                    .variant(ButtonVariant::Danger)
-                                    .icon(&icons::CLOSE)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut State| {
-                                        s.request_run_approval(
-                                            &reject,
-                                            ApprovalDecision::Reject,
-                                            &reject_run,
-                                        )
-                                    })
-                                    .build(k)
-                                    .key(format!("pipeline-run-reject-{}", approval.id)),
+                                text(run_label(run))
+                                    .font(k.ty.small)
+                                    .color(tone_fg(k, tone)),
                             ),
                     ),
-            );
-        }
-        if let Some(error) = &detail.approvals_error {
-            approvals = approvals.child(unavailable_section_text(
-                k,
-                "Approvals unavailable",
-                error,
-                "pipeline-run-approvals-unavailable".into(),
-            ));
-        }
-        block = block.child(approvals);
-    }
-    if has_tests {
-        let open_run = run.clone();
-        let mut inner = col().w_full().gap(3.0).child(section_label(k, "Tests"));
-        if let Some(summary) = &detail.tests
-            && !summary.is_empty()
-        {
-            inner = inner.child(test_summary_line(k, summary, "pipeline-run-tests"));
-        }
-        if let Some(error) = &detail.tests_error {
-            inner = inner.child(unavailable_section_text(
-                k,
-                "Test results unavailable",
-                error,
-                "pipeline-run-tests-unavailable".into(),
-            ));
-        }
-        block = block.child(
-            k.interactive(inner.w_full().radius(k.radius.sm).hover(k.c.layer_02))
-                .on_press(move |s: &mut State| s.open_pipeline_run_evidence(&open_run))
-                .key("pipeline-run-tests")
-                .focusable(true)
-                .focus_fill(k.c.hover)
-                .no_focus_ring()
-                .help("Open test results in run details"),
-        );
-    }
-    if has_artifacts {
-        let open_run = run.clone();
-        let count = detail.artifacts.len();
-        let mut inner = col().w_full().gap(3.0).child(section_label(k, "Artifacts"));
-        if count > 0 {
-            inner = inner.child(
-                text(format!(
-                    "{count} artifact{}",
-                    if count == 1 { "" } else { "s" }
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_base)
-                .key("pipeline-run-artifacts-count"),
-            );
-        }
-        if let Some(error) = &detail.artifacts_error {
-            inner = inner.child(unavailable_section_text(
-                k,
-                "Artifacts unavailable",
-                error,
-                "pipeline-run-artifacts-unavailable".into(),
-            ));
-        }
-        block = block.child(
-            k.interactive(inner.w_full().radius(k.radius.sm).hover(k.c.layer_02))
-                .on_press(move |s: &mut State| s.open_pipeline_run_evidence(&open_run))
-                .key("pipeline-run-artifacts")
-                .focusable(true)
-                .focus_fill(k.c.hover)
-                .no_focus_ring()
-                .help("Open artifacts in run details"),
-        );
-    }
-    Some(block)
+            )
+            .child(text(age).font(k.ty.small).color(k.c.text_faint)),
+    )
+    .on_press(move |s: &mut State| s.open_pipeline_inspector(&preview_run, false))
+    .key(format!("{key_prefix}-{}", run.id))
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
+    .help("Preview this run in the inspector")
 }
 
 /// The timeline record name attached to an approval, or a plain fallback when the record has no
-/// name. Shared by the run detail and the inline overview details.
+/// name. Shared by the run detail and the overview inspector.
 pub(super) fn approval_display_label(detail: &RunDetail, approval: &PipelineApproval) -> String {
     detail
         .records
@@ -2331,9 +2130,456 @@ pub(super) fn unavailable_section_text(k: &Kit, label: &str, error: &str, key: S
         .key(key)
 }
 
-/// The parameters recorded on a run, as a labelled key/value list shared by the inline
-/// details and the full run detail. Empty runs still show a quiet "No runtime parameters" line
-/// in detail; callers can omit the block where space is tight.
+fn inspector_run(
+    s: &State,
+    k: &Kit,
+    data: RunRow<'_>,
+    pipelines: &[&Pipeline],
+    runs: &[&PipelineRun],
+) -> El {
+    let run = data.run;
+    let key = run.key();
+    let tone = run_tone(run);
+    let pipeline = data.pipeline.cloned().or_else(|| {
+        pipelines
+            .iter()
+            .copied()
+            .find(|pipeline| {
+                pipeline.org_url == run.org_url
+                    && pipeline.project == run.project
+                    && pipeline.id == run.pipeline_id
+            })
+            .cloned()
+    });
+    let queued = relative_time(&run.queue_time);
+    let detail = s.run_detail_for_key(&key);
+    let parameters = if run.parameters.is_empty() {
+        detail
+            .map(|detail| detail.run.parameters.as_slice())
+            .unwrap_or(&[])
+    } else {
+        run.parameters.as_slice()
+    };
+    let preview_loading = s
+        .pipeline_preview
+        .as_ref()
+        .is_some_and(|preview| preview.key == key && preview.loading && preview.detail.is_none());
+
+    let pipeline_path = format!("{} / {} / {}", run.project, data.folder(), run.repo);
+    let mut body = col().w_full().gap(10.0).key("pipeline-inspector-run");
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(dot(k, tone, 8.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(data.name().to_string())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .help(data.name().to_string()),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .wrap()
+                            .child(run_status_marker(k, run))
+                            .child(
+                                text(format!("#{}", run.build_number))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(
+                                row()
+                                    .gap(3.0)
+                                    .center_y()
+                                    .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
+                                    .child(
+                                        text(run.source_branch.clone())
+                                            .font(k.ty.small)
+                                            .color(k.c.text_muted),
+                                    )
+                                    .help(run.source_branch.clone()),
+                            ),
+                    ),
+            ),
+    );
+    body = body.child(
+        row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .child(icon(&icons::PIPELINE, 10.0).color(k.c.icon_faint))
+            .child(
+                text(pipeline_path.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .help(pipeline_path),
+            ),
+    );
+
+    let pending_approvals = detail.map_or(0, |detail| detail.pending_approvals().count());
+    if pending_approvals > 0 {
+        let open_evidence = run.clone();
+        body = body.child(
+            row().w_full().child(
+                text_action(
+                    k,
+                    &format!(
+                        "Review {pending_approvals} pending approval{}",
+                        if pending_approvals == 1 { "" } else { "s" }
+                    ),
+                    k.c.text_accent,
+                    move |s: &mut State| s.open_pipeline_run_evidence(&open_evidence),
+                )
+                .key("pipeline-inspector-pending-approvals")
+                .help("Open the run detail to review pending approvals"),
+            ),
+        );
+    }
+
+    let open_run = run.clone();
+    let mut primary_actions = row().gap(6.0).center_y().wrap();
+    primary_actions = primary_actions.child(
+        Button::new("Open run details")
+            .variant(ButtonVariant::Submit)
+            .icon(&icons::CLOCK)
+            .control_size(ControlSize::Small)
+            .help("Open this run's full timeline and logs")
+            .on_press(move |s: &mut State| s.select_run(&open_run))
+            .build(k)
+            .key("pipeline-open-run"),
+    );
+    if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
+        let pr_run = run.clone();
+        primary_actions = primary_actions.child(
+            Button::new(format!("Pull request #{pr_id}"))
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PULL_REQUEST)
+                .control_size(ControlSize::Small)
+                .help(format!("Open pull request #{pr_id} in DevBridge"))
+                .on_press(move |s: &mut State| {
+                    s.open_pipeline_run_pr(&pr_run);
+                })
+                .build(k)
+                .key("pipeline-inspector-open-pr"),
+        );
+    }
+    let mut secondary_actions = row().gap(6.0).center_y().wrap();
+    let rerun = run.clone();
+    secondary_actions = secondary_actions.child(
+        Button::new("Run again")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::PLAY)
+            .control_size(ControlSize::Small)
+            .help("Open the trigger form prefilled from this run")
+            .on_press(move |s: &mut State| s.rerun_run(&rerun))
+            .build(k)
+            .key("pipeline-inspector-rerun"),
+    );
+    if run.running() {
+        let cancel_run = run.clone();
+        secondary_actions = secondary_actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Danger)
+                .icon(&icons::STOP)
+                .control_size(ControlSize::Small)
+                .help("Cancel this running run")
+                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
+                .build(k)
+                .key("pipeline-inspector-cancel"),
+        );
+    }
+    let open_url = run.web_url.clone();
+    secondary_actions = secondary_actions.child(
+        Button::new("Open in Azure DevOps")
+            .variant(ButtonVariant::GhostMuted)
+            .icon(&icons::EXTERNAL)
+            .control_size(ControlSize::Small)
+            .help("Open this run in Azure DevOps in the default browser")
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &open_url);
+            })
+            .build(k)
+            .key("pipeline-inspector-open-ado"),
+    );
+    body = body.child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .key("pipeline-inspector-actions")
+            .child(primary_actions)
+            .child(secondary_actions),
+    );
+
+    body = body.child(
+        col()
+            .w_full()
+            .key("pipeline-inspector-facts")
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(detail_meta(
+                        k,
+                        "Requested by",
+                        Some(run.requested_by.clone()),
+                    ))
+                    .child(detail_meta(k, "Duration", Some(run.duration()))),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(detail_meta(k, "Queued", Some(queued)))
+                    .child(detail_meta(k, "Run ID", Some(run.id.to_string()))),
+            ),
+    );
+    if preview_loading {
+        body = body.child(
+            col()
+                .w_full()
+                .gap(7.0)
+                .key("pipeline-inspector-loading")
+                .label("Loading run summary…")
+                .help("Loading run summary…")
+                .child(loading_line(k, 10.0, 42.0))
+                .child(loading_line(k, 10.0, 68.0)),
+        );
+    }
+    if let Some(detail) = detail {
+        let stages: Vec<&TimelineRecord> = detail
+            .records
+            .iter()
+            .filter(|record| record.is_defined_stage())
+            .collect();
+        if !stages.is_empty() {
+            let mut stage_row = row().w_full().gap(5.0).center_y().wrap();
+            for stage in stages {
+                let (label, tone) = timeline_status(stage);
+                let fg = tone_fg(k, tone);
+                let stage_icon = match tone {
+                    Tone::Danger => &icons::ERROR,
+                    Tone::Success => &icons::CHECK,
+                    Tone::Info => &icons::CLOCK,
+                    _ => &icons::STOP,
+                };
+                stage_row = stage_row.child(
+                    row()
+                        .h(24.0)
+                        .gap(4.0)
+                        .center_y()
+                        .child(icon(stage_icon, 10.0).color(fg))
+                        .child(
+                            text(stage.name.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_base),
+                        )
+                        .child(text(label).font(k.ty.small_medium).color(fg)),
+                );
+            }
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .key("pipeline-inspector-stages")
+                    .child(section_label(k, "Stages"))
+                    .child(stage_row),
+            );
+        }
+    }
+    if run.failed() {
+        let hint = failure_hint(s, &key);
+        let (task, error) = match hint {
+            Some((task, error)) => (task, error),
+            None => (
+                "Run failed".to_string(),
+                Some("Open the run to inspect the failure".to_string()),
+            ),
+        };
+        body = body.child(
+            col()
+                .w_full()
+                .key("pipeline-inspector-failure")
+                .padding(9.0)
+                .gap(3.0)
+                .radius(k.radius.md)
+                .fill(k.c.danger.fg.alpha(0.08))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::ERROR, 12.0).color(k.c.danger.fg))
+                        .child(
+                            text(task)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    text(error.unwrap_or_else(|| "Open the run to inspect the failure".into()))
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .wrap_anywhere(),
+                ),
+        );
+    } else if run.running() {
+        let progress = running_progress(s, &key)
+            .unwrap_or_else(|| "Open the run for the live timeline".into());
+        body = body.child(
+            col()
+                .w_full()
+                .key("pipeline-inspector-progress")
+                .padding(9.0)
+                .gap(3.0)
+                .radius(k.radius.md)
+                .fill(k.c.info.fg.alpha(0.07))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::CLOCK, 12.0).color(k.c.info.fg))
+                        .child(
+                            text("In progress")
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(text(progress).font(k.ty.small).color(k.c.info.fg).wrap()),
+        );
+    }
+
+    if let Some(pipeline) = pipeline {
+        let favourite = s.is_favorite(
+            "pipeline",
+            &pipeline.org_url,
+            &pipeline.project,
+            &pipeline.id.to_string(),
+        );
+        let favourite_tone = if favourite {
+            k.c.icon_accent
+        } else {
+            k.c.icon_muted
+        };
+        let run_pipeline = pipeline.clone();
+        let pin_pipeline = pipeline.clone();
+        let view_pipeline = pipeline.clone();
+        body = body.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .key("pipeline-inspector-pipeline")
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(section_label(k, "Pipeline").grow(1.0))
+                        .child(
+                            IconButton::new(&icons::STAR)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .help(if favourite {
+                                    "Unpin this pipeline"
+                                } else {
+                                    "Pin this pipeline in the tree and sidebar"
+                                })
+                                .on_press(move |s: &mut State| {
+                                    s.toggle_favorite(
+                                        "pipeline",
+                                        &pin_pipeline.org_url,
+                                        &pin_pipeline.project,
+                                        &pin_pipeline.id.to_string(),
+                                        &pin_pipeline.name,
+                                    );
+                                })
+                                .build(k)
+                                .key("pipeline-inspector-pin"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon_el(&icons::PIPELINE, 12.0, favourite_tone))
+                        .child(
+                            text(pipeline.name.clone())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .help(pipeline.name.clone()),
+                        )
+                        .child(if pipeline.disabled {
+                            badge(k, "Disabled", Tone::Muted)
+                        } else {
+                            el()
+                        }),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .wrap()
+                        .child(
+                            Button::new("Run pipeline")
+                                .variant(ButtonVariant::Outline)
+                                .icon(&icons::PLAY)
+                                .control_size(ControlSize::Small)
+                                .disabled(!s.ready() || pipeline.disabled)
+                                .on_press(move |s: &mut State| s.begin_trigger(&run_pipeline))
+                                .build(k)
+                                .key("pipeline-run"),
+                        )
+                        .child(
+                            Button::new("Pipeline details")
+                                .variant(ButtonVariant::GhostMuted)
+                                .icon(&icons::INFO)
+                                .control_size(ControlSize::Small)
+                                .help("Open this pipeline's definition and recent runs")
+                                .on_press(move |s: &mut State| s.select_pipeline(&view_pipeline))
+                                .build(k)
+                                .key("pipeline-inspector-view-pipeline"),
+                        ),
+                ),
+        );
+    }
+    if !parameters.is_empty() {
+        body = body.child(run_parameters_block(
+            k,
+            parameters,
+            "pipeline-inspector-parameters",
+            "pipeline-inspector-parameter",
+            s.show_system_run_parameters,
+        ));
+    }
+    let _ = runs;
+    body
+}
+
+/// The parameters recorded on a run, as a labelled key/value list shared by the inspector and
+/// the full run detail. Empty runs still show a quiet "No runtime parameters" line in detail;
+/// callers can omit the block where space is tight.
 pub(super) fn run_parameters_block(
     k: &Kit,
     parameters: &[RunParameter],
@@ -2818,7 +3064,7 @@ mod tests {
     }
 
     #[test]
-    fn group_folder_nests_run_paths_and_counts_each_subtree() {
+    fn folder_tree_nests_paths_and_counts_each_subtree() {
         let pipelines = [
             pipeline("Root CI", "", 1),
             pipeline("Billing worker", "Services", 2),
@@ -2826,42 +3072,24 @@ mod tests {
             pipeline("Orders API", "\\Services\\API\\", 4),
             pipeline("Identity API", "Services/Identity", 5),
         ];
-        let runs = [
-            PipelineRun {
-                id: 1,
-                pipeline_id: 3,
-                ..PipelineRun::default()
-            },
-            PipelineRun {
-                id: 2,
-                pipeline_id: 4,
-                ..PipelineRun::default()
-            },
-            PipelineRun {
-                id: 3,
-                pipeline_id: 1,
-                ..PipelineRun::default()
-            },
-        ];
-        let rows = [
-            RunRow {
-                run: &runs[0],
-                pipeline: Some(&pipelines[2]),
-            },
-            RunRow {
-                run: &runs[1],
-                pipeline: Some(&pipelines[3]),
-            },
-            RunRow {
-                run: &runs[2],
-                pipeline: Some(&pipelines[0]),
-            },
-        ];
-        let no_run = [&pipelines[1], &pipelines[4]];
-        let root = group_folder(&rows, &no_run);
-        assert_eq!(root.runs.len(), 1, "root runs are their own group");
-        assert_eq!(root.run_count, 3);
-        assert_eq!(root.pipeline_count, 2);
+        let rows: Vec<PipelineRow<'_>> = pipelines
+            .iter()
+            .map(|pipeline| PipelineRow {
+                pipeline,
+                latest: None,
+                runs: Vec::new(),
+                active: 0,
+                failed: false,
+            })
+            .collect();
+
+        let root = folder_tree(&rows);
+        assert_eq!(
+            root.pipelines.len(),
+            1,
+            "root pipelines are their own group"
+        );
+        assert_eq!(root.count, 5);
         assert_eq!(
             root.children
                 .iter()
@@ -2872,13 +3100,8 @@ mod tests {
 
         let services = &root.children[0];
         assert_eq!(services.path, "Services");
-        assert_eq!(services.run_count, 2, "counts include nested runs");
-        assert_eq!(services.pipeline_count, 2);
-        assert_eq!(
-            services.pipelines.len(),
-            1,
-            "direct services no-run pipeline"
-        );
+        assert_eq!(services.count, 4, "counts include nested pipelines");
+        assert_eq!(services.pipelines.len(), 1, "direct services pipeline");
         assert_eq!(
             services
                 .children
@@ -2890,11 +3113,8 @@ mod tests {
 
         let api = &services.children[0];
         assert_eq!(api.path, "Services/API");
-        assert_eq!(api.run_count, 2);
-        assert_eq!(api.runs.len(), 2);
-        let identity = &services.children[1];
-        assert_eq!(identity.path, "Services/Identity");
-        assert_eq!(identity.pipelines.len(), 1);
+        assert_eq!(api.count, 2);
+        assert_eq!(api.pipelines.len(), 2);
     }
 
     #[test]
