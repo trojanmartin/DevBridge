@@ -462,7 +462,7 @@ fn run(
         (CONTOSO, "contoso")
     };
     let queue_time = ago(queue_min);
-    let start = if status == "completed" || status == "inProgress" {
+    let start = if matches!(status, "completed" | "inProgress" | "cancelling") {
         Some(ago(queue_min - 1))
     } else {
         None
@@ -3355,6 +3355,59 @@ pub fn pipelines_overview(s: &mut State) {
 pub fn pipelines_overview_light(s: &mut State) {
     pipelines_overview(s);
     s.theme = crate::state::ThemeChoice::Light;
+}
+
+/// Overview with queued, cancelling and canceled runs for exhaustive status facet checks.
+#[cfg(test)]
+pub fn pipelines_status_states(s: &mut State) {
+    pipelines_overview(s);
+    let key = Snapshot::key(CONTOSO, "Platform");
+    if let Some(snapshot) = s.snapshots.get_mut(&key) {
+        snapshot.runs.extend([
+            run(
+                "Platform",
+                102,
+                "Gateway API",
+                9901,
+                "20261129.12",
+                "notstarted",
+                "none",
+                1,
+                None,
+                "main",
+                "GatewayApi",
+                "Alex Morgan",
+            ),
+            run(
+                "Platform",
+                102,
+                "Gateway API",
+                9902,
+                "20261129.13",
+                "cancelling",
+                "none",
+                2,
+                None,
+                "main",
+                "GatewayApi",
+                "Alex Morgan",
+            ),
+            run(
+                "Platform",
+                102,
+                "Gateway API",
+                9903,
+                "20261129.14",
+                "completed",
+                "canceled",
+                3,
+                Some(1),
+                "main",
+                "GatewayApi",
+                "Alex Morgan",
+            ),
+        ]);
+    }
 }
 
 /// Overview with the secondary Filters popover open and one facet selected, for visual and

@@ -247,6 +247,35 @@ fn service_filter_count(rows: &[ServiceRow], filter: ReleaseServiceFilter) -> us
     rows.iter().filter(|row| row.matches_filter(filter)).count()
 }
 
+const RELEASE_COLUMN_GAP: f32 = 10.0;
+
+/// One column layout shared by the release list header and every data row so each header cell
+/// starts at the same x as the value below it.
+#[derive(Clone, Copy)]
+struct ReleaseColumns {
+    release: f32,
+    status: f32,
+    warning: f32,
+    jira: f32,
+    changed: f32,
+    committed: f32,
+    chevron: f32,
+}
+
+impl ReleaseColumns {
+    fn for_layout(compact: bool) -> Self {
+        Self {
+            release: 150.0,
+            status: 84.0,
+            warning: 13.0,
+            jira: if compact { 130.0 } else { 240.0 },
+            changed: 64.0,
+            committed: 76.0,
+            chevron: 13.0,
+        }
+    }
+}
+
 fn overview(s: &State, k: &Kit, compact: bool) -> El {
     let query = s.search.text.trim();
     let releases: Vec<&ReleaseManifest> = s
@@ -392,6 +421,7 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
         return page;
     }
 
+    let columns = ReleaseColumns::for_layout(compact);
     let mut list = focus_list(card(k), "Platform releases").key("release-list");
     list = list.child(
         row()
@@ -399,23 +429,44 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
             .h(40.0)
             .px(14.0)
             .center_y()
-            .gap(10.0)
+            .gap(RELEASE_COLUMN_GAP)
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(section_label(k, "Release"))
-            .child(el().grow(1.0))
-            .child(text("Jira item").font(k.ty.small).color(k.c.text_faint))
             .child(
-                text("Changed")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w(64.0),
+                row()
+                    .w(columns.release)
+                    .min_w(0.0)
+                    .key("release-col-release")
+                    .child(section_label(k, "Release")),
             )
             .child(
-                text("Committed")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .w(76.0),
-            ),
+                row()
+                    .w(columns.status)
+                    .min_w(0.0)
+                    .key("release-col-status")
+                    .child(text("Status").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(row().w(columns.warning).key("release-col-warning"))
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .w(columns.jira)
+                    .min_w(0.0)
+                    .key("release-col-jira")
+                    .child(text("Jira item").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(
+                row()
+                    .w(columns.changed)
+                    .key("release-col-changed")
+                    .child(text("Changed").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(
+                row()
+                    .w(columns.committed)
+                    .key("release-col-committed")
+                    .child(text("Committed").font(k.ty.small).color(k.c.text_faint)),
+            )
+            .child(row().w(columns.chevron).key("release-col-chevron")),
     );
     for release in releases {
         let reference = s.releases.jira_references.get(&release.version);
@@ -430,14 +481,15 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
             .w_full()
             .h(58.0)
             .px(14.0)
-            .gap(10.0)
+            .gap(RELEASE_COLUMN_GAP)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
             .child(
                 col()
-                    .w(150.0)
+                    .w(columns.release)
                     .min_w(0.0)
                     .gap(2.0)
+                    .key(format!("release-version-{}", release.version))
                     .child(
                         text(format!("v{}", release.version))
                             .font(k.text(ts(14.0, 600.0, 18.0)))
@@ -453,24 +505,39 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                     ),
             )
             .child(
-                text(if stable { "Stable" } else { "Candidate" })
-                    .font(k.ty.small_medium)
-                    .color(if stable {
-                        k.c.text_muted
+                row()
+                    .w(columns.status)
+                    .min_w(0.0)
+                    .key(format!("release-status-{}", release.version))
+                    .child(
+                        text(if stable { "Stable" } else { "Candidate" })
+                            .font(k.ty.small_medium)
+                            .color(if stable {
+                                k.c.text_muted
+                            } else {
+                                k.c.warning.fg
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .w(columns.warning)
+                    .center_y()
+                    .key(format!("release-warning-slot-{}", release.version))
+                    .child(if let Some(warning) = warning {
+                        icon(&icons::WARNING, 13.0)
+                            .color(k.c.warning.fg)
+                            .help(warning)
+                            .key(format!("release-warning-{}", release.version))
                     } else {
-                        k.c.warning.fg
+                        el()
                     }),
             )
-            .child(if let Some(warning) = warning {
-                icon(&icons::WARNING, 13.0)
-                    .color(k.c.warning.fg)
-                    .help(warning)
-                    .key(format!("release-warning-{}", release.version))
-            } else {
-                el()
-            })
             .child(el().grow(1.0));
-        line = line.child(jira_reference_cell(k, reference, compact));
+        line = line.child(
+            jira_reference_cell(k, reference, columns.jira)
+                .key(format!("release-jira-{}", release.version)),
+        );
         line = line.child(
             text(format!("{changed} of {}", release.components.len()))
                 .font(k.ty.small_medium)
@@ -479,7 +546,8 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                 } else {
                     k.c.text_faint
                 })
-                .w(64.0),
+                .w(columns.changed)
+                .key(format!("release-changed-{}", release.version)),
         );
         line = line.child(
             text(
@@ -491,10 +559,17 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
             )
             .font(k.ty.small)
             .color(k.c.text_faint)
-            .w(76.0)
-            .truncate(),
+            .w(columns.committed)
+            .truncate()
+            .key(format!("release-committed-{}", release.version)),
         );
-        line = line.child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
+        line = line.child(
+            row()
+                .w(columns.chevron)
+                .center_y()
+                .key(format!("release-chevron-{}", release.version))
+                .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint)),
+        );
         list = list.child(
             k.interactive(line)
                 .key(format!("release-{}", release.version))
@@ -519,18 +594,15 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
     page
 }
 
-fn jira_reference_cell(k: &Kit, reference: Option<&ReleaseJiraReference>, compact: bool) -> El {
+fn jira_reference_cell(k: &Kit, reference: Option<&ReleaseJiraReference>, width: f32) -> El {
     let Some(reference) = reference else {
         return text("—")
             .font(k.ty.small)
             .color(k.c.text_faint)
-            .w(if compact { 130.0 } else { 240.0 })
+            .w(width)
             .help("Jira release item is loading or unavailable. Fix versions require ReleaseTracker Jira information.");
     };
-    let mut cell = col()
-        .w(if compact { 130.0 } else { 240.0 })
-        .min_w(0.0)
-        .gap(2.0);
+    let mut cell = col().w(width).min_w(0.0).gap(2.0);
     let fix = if reference.fix_versions.is_empty() {
         "No fix version".to_string()
     } else {

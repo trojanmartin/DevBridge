@@ -12589,7 +12589,7 @@ mod tests {
             ),
             (
                 "pipeline-status-running",
-                "Running",
+                "Active",
                 runs.iter().filter(|run| run.running()).count(),
             ),
             (
@@ -40662,6 +40662,343 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert_eq!(
             element_info(&runs, "pipeline-run-more-3120").expanded,
             Some(false)
+        );
+    }
+
+    #[test]
+    fn pipeline_tree_rows_share_one_gutter_and_indent_with_depth() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::pipelines_overview, size, theme);
+                if runtime.find("pipeline-tree").is_none() {
+                    click(&mut runtime, "pipeline-compact-tree-toggle");
+                    settle(&mut runtime);
+                }
+                let platform = project_key(&runtime.state, "Platform");
+                let project_label = format!("pipeline-tree-project-label-{platform}");
+                let root_leaf = format!(
+                    "pipeline-tree-leaf-label-{}",
+                    definition_key(&runtime.state, "Platform", 101)
+                );
+                let libraries = folder_collapse_key(&runtime.state, "Platform", "Libraries");
+                let libraries_label = format!("pipeline-tree-folder-label-{libraries}");
+                let shared = format!(
+                    "pipeline-tree-leaf-label-{}",
+                    definition_key(&runtime.state, "Platform", 103)
+                );
+                let services = folder_collapse_key(&runtime.state, "Platform", "Services");
+                let services_label = format!("pipeline-tree-folder-label-{services}");
+                let billing = format!(
+                    "pipeline-tree-leaf-label-{}",
+                    definition_key(&runtime.state, "Platform", 104)
+                );
+                let api = folder_collapse_key(&runtime.state, "Platform", "Services/API");
+                let api_label = format!("pipeline-tree-folder-label-{api}");
+                let gateway = format!(
+                    "pipeline-tree-leaf-label-{}",
+                    definition_key(&runtime.state, "Platform", 102)
+                );
+                let identity = folder_collapse_key(&runtime.state, "Platform", "Services/Identity");
+                let identity_label = format!("pipeline-tree-folder-label-{identity}");
+                let identity_api = format!(
+                    "pipeline-tree-leaf-label-{}",
+                    definition_key(&runtime.state, "Platform", 105)
+                );
+                let x = |key: &str| keyed_rect(&runtime, key)[0];
+                let project_x = x(&project_label);
+                let depth_one = [
+                    x(&root_leaf),
+                    x(&libraries_label),
+                    x(&shared),
+                    x(&services_label),
+                    x(&billing),
+                ];
+                let depth_two = [
+                    x(&api_label),
+                    x(&gateway),
+                    x(&identity_label),
+                    x(&identity_api),
+                ];
+                for value in depth_one {
+                    assert!(
+                        (value - depth_one[0]).abs() <= 1.0,
+                        "depth-1 labels share one x at {theme:?} {size:?}: {depth_one:?}"
+                    );
+                }
+                for value in depth_two {
+                    assert!(
+                        (value - depth_two[0]).abs() <= 1.0,
+                        "depth-2 labels share one x at {theme:?} {size:?}: {depth_two:?}"
+                    );
+                }
+                assert!(
+                    project_x + 10.0 <= depth_one[0],
+                    "depth-1 rows indent past the project header at {theme:?} {size:?}: {project_x} -> {depth_one:?}"
+                );
+                assert!(
+                    depth_one[0] + 10.0 <= depth_two[0],
+                    "depth-2 rows indent past depth-1 at {theme:?} {size:?}: {depth_one:?} -> {depth_two:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_status_facets_are_exhaustive_and_partition_all_runs() {
+        let mut runtime = render(fixtures::pipelines_status_states);
+        let queued = run_in_list_key(&runtime.state, "Platform", 9901);
+        let cancelling = run_in_list_key(&runtime.state, "Platform", 9902);
+        let canceled = run_in_list_key(&runtime.state, "Platform", 9903);
+        for (key, suffix) in [
+            (&queued, ", Queued"),
+            (&cancelling, ", Cancelling"),
+            (&canceled, ", Canceled"),
+        ] {
+            let label = element_label(&runtime, key).expect("run row label");
+            assert!(
+                label.ends_with(suffix),
+                "run row labels match the status vocabulary: {label}"
+            );
+        }
+        let (visible, failed, active, succeeded, canceled_count, completed) = {
+            let runs = runtime.state.all_runs();
+            let count = |predicate: &dyn Fn(&crate::model::PipelineRun) -> bool| {
+                runs.iter().filter(|run| predicate(run)).count()
+            };
+            (
+                runs.len(),
+                count(&|run| run.outcome() == crate::model::RunOutcome::Failed),
+                count(&|run| run.outcome().is_active()),
+                count(&|run| run.outcome() == crate::model::RunOutcome::Succeeded),
+                count(&|run| run.outcome() == crate::model::RunOutcome::Canceled),
+                count(&|run| run.outcome() == crate::model::RunOutcome::Completed),
+            )
+        };
+        assert_eq!(
+            failed + active + succeeded + canceled_count + completed,
+            visible
+        );
+        for (label, count) in [
+            ("All", visible),
+            ("Failed", failed),
+            ("Active", active),
+            ("Succeeded", succeeded),
+        ] {
+            assert!(
+                has_text(&runtime, &format!("{label} {count}")),
+                "status tab shows {label} {count}"
+            );
+        }
+
+        click(&mut runtime, "pipeline-filters-toggle");
+        settle(&mut runtime);
+        assert!(runtime.find("pipeline-status-canceled").is_some());
+        assert!(runtime.find("pipeline-status-completed").is_some());
+        assert!(text_in_keyed_row(
+            &runtime,
+            &canceled_count.to_string(),
+            "pipeline-status-canceled"
+        ));
+        assert!(text_in_keyed_row(
+            &runtime,
+            &completed.to_string(),
+            "pipeline-status-completed"
+        ));
+        click(&mut runtime, "pipeline-status-canceled");
+        settle(&mut runtime);
+        assert_eq!(
+            runtime.state.pipeline_status,
+            crate::state::PipelineStatusFilter::Canceled
+        );
+        assert!(runtime.find(&queued).is_none());
+        assert!(runtime.find(&cancelling).is_none());
+        assert!(runtime.find(&canceled).is_some());
+        assert!(runtime.find("pipeline-filter-chip-canceled").is_some());
+    }
+
+    #[test]
+    fn pipeline_pin_controls_show_active_and_neutral_states_on_both_surfaces() {
+        let mut detail = render(fixtures::pipelines_detail);
+        let pinned = element_info(&detail, "pipeline-detail-favourite");
+        assert!(
+            pinned.fill.a > 0.0,
+            "pinned definition star shows an active surface: {:?}",
+            pinned.fill
+        );
+        assert_eq!(pinned.help.as_deref(), Some("Unpin this pipeline"));
+        click(&mut detail, "pipeline-detail-favourite");
+        settle(&mut detail);
+        let unpinned = element_info(&detail, "pipeline-detail-favourite");
+        assert!(
+            unpinned.fill.a <= 0.0,
+            "unpinned definition star returns to neutral: {:?}",
+            unpinned.fill
+        );
+        assert_eq!(
+            unpinned.help.as_deref(),
+            Some("Pin this pipeline in the tree and sidebar")
+        );
+        click(&mut detail, "pipeline-detail-favourite");
+        settle(&mut detail);
+        assert!(element_info(&detail, "pipeline-detail-favourite").fill.a > 0.0);
+
+        let mut inspector = render(fixtures::pipelines_inspector_running);
+        let pinned = element_info(&inspector, "pipeline-inspector-pin");
+        assert!(
+            pinned.fill.a > 0.0,
+            "pinned inspector star shows an active surface: {:?}",
+            pinned.fill
+        );
+        assert_eq!(pinned.help.as_deref(), Some("Unpin this pipeline"));
+        click(&mut inspector, "pipeline-inspector-pin");
+        settle(&mut inspector);
+        let unpinned = element_info(&inspector, "pipeline-inspector-pin");
+        assert!(unpinned.fill.a <= 0.0);
+        assert_eq!(
+            unpinned.help.as_deref(),
+            Some("Pin this pipeline in the tree and sidebar")
+        );
+
+        for scene in [
+            fixtures::pipelines_inspector_expanded as fn(&mut State),
+            fixtures::pipelines_inspector_succeeded,
+        ] {
+            let runtime = render(scene);
+            let pin = element_info(&runtime, "pipeline-inspector-pin");
+            assert!(pin.fill.a <= 0.0, "unpinned inspector star stays neutral");
+            assert_eq!(
+                pin.help.as_deref(),
+                Some("Pin this pipeline in the tree and sidebar")
+            );
+        }
+    }
+
+    #[test]
+    fn release_list_headers_align_with_their_cells() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(fixtures::releases, size, theme);
+                for version in ["2.10.0", "2.9.0"] {
+                    let pairs = [
+                        ("release-col-release", format!("release-version-{version}")),
+                        ("release-col-status", format!("release-status-{version}")),
+                        (
+                            "release-col-warning",
+                            format!("release-warning-slot-{version}"),
+                        ),
+                        ("release-col-jira", format!("release-jira-{version}")),
+                        ("release-col-changed", format!("release-changed-{version}")),
+                        (
+                            "release-col-committed",
+                            format!("release-committed-{version}"),
+                        ),
+                        ("release-col-chevron", format!("release-chevron-{version}")),
+                    ];
+                    for (header, cell) in pairs {
+                        let header_rect = keyed_rect(&runtime, header);
+                        let cell_rect = keyed_rect(&runtime, &cell);
+                        assert!(
+                            (header_rect[0] - cell_rect[0]).abs() <= 1.0
+                                && (header_rect[2] - cell_rect[2]).abs() <= 1.0,
+                            "{header} aligns with {cell} at {theme:?} {size:?}: {header_rect:?} vs {cell_rect:?}"
+                        );
+                    }
+                }
+                let problems = text_fit_problems(&runtime);
+                assert!(
+                    problems.is_empty(),
+                    "release list clips at {theme:?} {size:?}: {problems:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_sidebar_shows_one_workspace_state_and_hides_empty_facets() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::empty, size);
+            assert!(
+                runtime.find("sidebar-empty-workspace").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(
+                &runtime,
+                "No repositories selected for sync. Choose some in Workspace."
+            ));
+            assert!(!has_text(&runtime, "No repositories selected"), "{size:?}");
+            assert!(
+                keys_with_prefix(&runtime, "sidebar-project-toggle-").is_empty(),
+                "empty scope hides repeated project rows at {size:?}"
+            );
+            assert!(runtime.find("sidebar-filter-all").is_none(), "{size:?}");
+            assert!(runtime.find("sidebar-filter-pinned").is_none(), "{size:?}");
+            assert!(runtime.find("sidebar-repo-count").is_none(), "{size:?}");
+            let cta = keyed_rect(&runtime, "sidebar-empty-workspace");
+            assert!(
+                cta[0] >= 0.0 && cta[0] + cta[2] <= runtime.state.sidebar_width + 0.5,
+                "the empty CTA stays inside the sidebar at {size:?}: {cta:?}"
+            );
+        }
+
+        let mut runtime = render(fixtures::empty);
+        click(&mut runtime, "sidebar-empty-workspace");
+        settle(&mut runtime);
+        assert!(runtime.find("workspace-menu-card").is_some());
+
+        let mut collapsed = render(fixtures::empty);
+        click(&mut collapsed, "sidebar-header-toggle");
+        settle(&mut collapsed);
+        click(&mut collapsed, "rail-nav-repositories");
+        settle(&mut collapsed);
+        assert!(collapsed.find("rail-repos-card").is_some());
+        assert!(collapsed.find("sidebar-empty-workspace").is_some());
+        assert!(collapsed.find("rail-repo-nav-repo-gateway").is_none());
+        click(&mut collapsed, "sidebar-empty-workspace");
+        settle(&mut collapsed);
+        assert!(collapsed.find("workspace-menu-card").is_some());
+        assert!(collapsed.find("rail-repos-card").is_none());
+    }
+
+    #[test]
+    fn empty_sidebar_preserves_filter_and_focus_actions() {
+        let mut runtime = render(fixtures::empty);
+        click(&mut runtime, "sidebar-repo-filter");
+        type_text(&mut runtime, "catalog");
+        settle(&mut runtime);
+        assert_eq!(runtime.presented_focus_key(), Some("sidebar-repo-filter"));
+        assert_eq!(runtime.state.sidebar_filter.text, "catalog");
+        assert!(runtime.find("sidebar-empty-clear").is_some());
+        assert!(has_text(&runtime, "No repositories match “catalog”."));
+        assert!(runtime.find("sidebar-filter-all").is_some());
+        assert!(runtime.find("sidebar-filter-pinned").is_some());
+        assert_eq!(
+            element_text(&runtime, "sidebar-repo-count").as_deref(),
+            Some("0")
+        );
+        click(&mut runtime, "sidebar-empty-clear");
+        settle(&mut runtime);
+        assert!(runtime.find("sidebar-empty-workspace").is_some());
+        assert!(runtime.find("sidebar-filter-all").is_none());
+
+        runtime.update(|state, _| state.sidebar_pinned_only = true);
+        settle(&mut runtime);
+        assert!(runtime.find("sidebar-empty-all").is_some());
+        assert!(has_text(
+            &runtime,
+            "No pinned repositories yet. Pin a repository to see it here."
+        ));
+        assert!(runtime.find("sidebar-filter-all").is_some());
+        click(&mut runtime, "sidebar-empty-all");
+        settle(&mut runtime);
+        assert!(runtime.find("sidebar-empty-workspace").is_some());
+        assert!(runtime.find("sidebar-filter-all").is_none());
+
+        runtime.update(|state, _| state.set_sidebar_width(state::SIDEBAR_WIDTH_MIN));
+        settle(&mut runtime);
+        let cta = keyed_rect(&runtime, "sidebar-empty-workspace");
+        assert!(
+            cta[0] >= 0.0 && cta[0] + cta[2] <= state::SIDEBAR_WIDTH_MIN + 0.5,
+            "the empty CTA fits the minimum sidebar width: {cta:?}"
         );
     }
 }

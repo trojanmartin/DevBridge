@@ -1579,8 +1579,12 @@ pub enum PipelineStatusFilter {
     #[default]
     All,
     Failed,
+    /// All active run states: running, queued and cancelling. The slug stays `running` so the
+    /// existing status tab key and saved UI selectors keep working.
     Running,
     Succeeded,
+    Canceled,
+    Completed,
     Disabled,
 }
 
@@ -1589,8 +1593,10 @@ impl PipelineStatusFilter {
         match self {
             PipelineStatusFilter::All => "All",
             PipelineStatusFilter::Failed => "Failed",
-            PipelineStatusFilter::Running => "Running",
+            PipelineStatusFilter::Running => "Active",
             PipelineStatusFilter::Succeeded => "Succeeded",
+            PipelineStatusFilter::Canceled => "Canceled",
+            PipelineStatusFilter::Completed => "Completed",
             PipelineStatusFilter::Disabled => "Disabled",
         }
     }
@@ -1601,6 +1607,8 @@ impl PipelineStatusFilter {
             PipelineStatusFilter::Failed => "failed",
             PipelineStatusFilter::Running => "running",
             PipelineStatusFilter::Succeeded => "succeeded",
+            PipelineStatusFilter::Canceled => "canceled",
+            PipelineStatusFilter::Completed => "completed",
             PipelineStatusFilter::Disabled => "disabled",
         }
     }
@@ -9487,9 +9495,16 @@ impl State {
         }
         match self.pipeline_status {
             PipelineStatusFilter::All => true,
-            PipelineStatusFilter::Failed => latest.is_some_and(PipelineRun::failed),
+            PipelineStatusFilter::Failed => {
+                latest.is_some_and(|run| matches!(run.outcome(), crate::model::RunOutcome::Failed))
+            }
             PipelineStatusFilter::Running => running,
-            PipelineStatusFilter::Succeeded => latest.is_some_and(PipelineRun::succeeded),
+            PipelineStatusFilter::Succeeded => latest
+                .is_some_and(|run| matches!(run.outcome(), crate::model::RunOutcome::Succeeded)),
+            PipelineStatusFilter::Canceled => latest
+                .is_some_and(|run| matches!(run.outcome(), crate::model::RunOutcome::Canceled)),
+            PipelineStatusFilter::Completed => latest
+                .is_some_and(|run| matches!(run.outcome(), crate::model::RunOutcome::Completed)),
             PipelineStatusFilter::Disabled => pipeline.disabled,
         }
     }

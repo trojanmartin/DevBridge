@@ -1298,8 +1298,44 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
 /// The Pipelines filter popover. Secondary facets (Disabled definition runs, saved Only problems,
 /// My pipelines, Has recent run) live here so the overview keeps one compact toolbar row.
 fn pipeline_filters_popover(s: &State, k: &Kit) -> El {
+    let canceled =
+        super::pipeline_view::status_facet_count(s, crate::state::PipelineStatusFilter::Canceled);
+    let completed =
+        super::pipeline_view::status_facet_count(s, crate::state::PipelineStatusFilter::Completed);
+    let canceled_count = canceled.to_string();
+    let completed_count = completed.to_string();
     let mut rows = col().w(268.0).gap(2.0);
     rows = rows
+        .child(action_menu_item(
+            k,
+            &icons::CLOSE,
+            "Canceled",
+            &canceled_count,
+            s.pipeline_status == crate::state::PipelineStatusFilter::Canceled
+                && !s.pipeline_problems_only,
+            false,
+            false,
+            "pipeline-status-canceled",
+            "Show canceled runs",
+            |s: &mut State| {
+                s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Canceled)
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::CHECK,
+            "Completed",
+            &completed_count,
+            s.pipeline_status == crate::state::PipelineStatusFilter::Completed
+                && !s.pipeline_problems_only,
+            false,
+            false,
+            "pipeline-status-completed",
+            "Show completed runs with other results",
+            |s: &mut State| {
+                s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Completed)
+            },
+        ))
         .child(action_menu_item(
             k,
             &icons::STOP,

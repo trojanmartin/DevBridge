@@ -42,11 +42,11 @@ pub(crate) fn view(s: &State, cx: &rune::Cx<State>, k: &Kit) -> El {
         .w(s.sidebar_width)
         .h_full()
         .fill(k.c.bg_base)
-        .child(header(s, k, inset))
-        .child(primary_nav(s, k))
+        .child(header(s, k, inset).key("sidebar-header"))
+        .child(primary_nav(s, k).key("sidebar-primary-nav"))
         .child(tree(s, k))
         .child(workspace_summary(s, k))
-        .child(footer(s, k))
+        .child(footer(s, k).key("sidebar-footer"))
 }
 
 /// The filter field and the collapse control replace the old empty brand band.
@@ -143,11 +143,19 @@ fn primary_nav(s: &State, k: &Kit) -> El {
     nav
 }
 
+/// Whether the sidebar is unfiltered and has no synced repositories to list. Loading is not
+/// treated as empty so the first sync keeps its existing countless loading state.
+fn unfiltered_repo_empty(s: &State, views: &[crate::state::SidebarProjectView<'_>]) -> bool {
+    let loading = s.sync.in_flight > 0 && s.all_snapshots().is_empty();
+    !loading && !s.sidebar_filter_active() && views.iter().all(|view| view.repos.is_empty())
+}
+
 fn tree(s: &State, k: &Kit) -> El {
     let views = s.sidebar_view();
+    let empty_scope = unfiltered_repo_empty(s, &views);
     let mut body = col().w_full().padding(10.0).gap(2.0);
-    body = body.child(repositories_header(s, k, &views));
-    if views.is_empty() {
+    body = body.child(repositories_header(s, k, &views, empty_scope));
+    if views.is_empty() || empty_scope {
         body = body.child(repositories_empty(s, k));
     } else {
         body = body.child(project_list(s, k, &views));
@@ -212,7 +220,12 @@ fn project_list(s: &State, k: &Kit, views: &[crate::state::SidebarProjectView<'_
         .build(k)
 }
 
-fn repositories_header(s: &State, k: &Kit, views: &[crate::state::SidebarProjectView<'_>]) -> El {
+fn repositories_header(
+    s: &State,
+    k: &Kit,
+    views: &[crate::state::SidebarProjectView<'_>],
+    empty_scope: bool,
+) -> El {
     let visible: usize = views.iter().map(|view| view.repos.len()).sum();
     let help = if !s.sidebar_filter.text.trim().is_empty() {
         format!("{visible} matching repositories")
@@ -229,33 +242,42 @@ fn repositories_header(s: &State, k: &Kit, views: &[crate::state::SidebarProject
         .center_y()
         .sticky_top(0.0)
         .fill(k.c.bg_base)
-        .child(section_label(k, "Repositories").grow(1.0));
-    if s.sidebar_width >= 232.0 && !(s.sync.in_flight > 0 && s.all_snapshots().is_empty()) {
+        .child(
+            section_label(k, "Repositories")
+                .key("sidebar-repositories-label")
+                .grow(1.0),
+        );
+    if !empty_scope {
+        if s.sidebar_width >= 232.0 && !(s.sync.in_flight > 0 && s.all_snapshots().is_empty()) {
+            row = row.child(
+                text(visible.to_string())
+                    .key("sidebar-repo-count")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .help(help)
+                    .mr(4.0),
+            );
+        }
         row = row.child(
-            text(visible.to_string())
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .help(help)
-                .mr(4.0),
+            segmented_compact(k)
+                .key("sidebar-repo-facets")
+                .child(segment_button(
+                    k,
+                    "All",
+                    !s.sidebar_pinned_only,
+                    "sidebar-filter-all",
+                    |s: &mut State| s.sidebar_pinned_only = false,
+                ))
+                .child(segment_button(
+                    k,
+                    "Pinned",
+                    s.sidebar_pinned_only,
+                    "sidebar-filter-pinned",
+                    |s: &mut State| s.sidebar_pinned_only = true,
+                )),
         );
     }
-    row.child(
-        segmented_compact(k)
-            .child(segment_button(
-                k,
-                "All",
-                !s.sidebar_pinned_only,
-                "sidebar-filter-all",
-                |s: &mut State| s.sidebar_pinned_only = false,
-            ))
-            .child(segment_button(
-                k,
-                "Pinned",
-                s.sidebar_pinned_only,
-                "sidebar-filter-pinned",
-                |s: &mut State| s.sidebar_pinned_only = true,
-            )),
-    )
+    row
 }
 
 fn repositories_empty(s: &State, k: &Kit) -> El {
@@ -314,12 +336,14 @@ fn repositories_empty(s: &State, k: &Kit) -> El {
         return el();
     };
     col()
+        .key("sidebar-repositories-empty")
         .w_full()
         .gap(5.0)
         .px(8.0)
         .py(6.0)
         .child(
             text(message)
+                .key("sidebar-repositories-empty-message")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .w_full()
@@ -1596,28 +1620,15 @@ fn workspace_tree(s: &State, k: &Kit) -> El {
 /// switching repositories never requires expanding the whole sidebar.
 pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
     let views = s.sidebar_view();
+    let empty_scope = unfiltered_repo_empty(s, &views);
     let visible: usize = views.iter().map(|view| view.repos.len()).sum();
     let rows = views.iter().map(|view| 1 + view.repos.len()).sum::<usize>() + 2;
     let height = (110.0 + rows as f32 * 30.0).clamp(180.0, 420.0);
     let mut list = col().w_full().gap(2.0);
-    if views.is_empty() {
-        list = list.child(
-            row().w_full().padding(10.0).child(
-                text(if s.sidebar_pinned_only {
-                    "No pinned repositories yet."
-                } else if !s.sidebar_filter.text.trim().is_empty() {
-                    "No repositories match the filter."
-                } else {
-                    "No repositories are selected for sync."
-                })
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap(),
-            ),
-        );
+    if views.is_empty() || empty_scope {
+        list = list.child(repositories_empty(s, k));
     }
-    for view in &views {
+    for view in views.iter().filter(|_| !empty_scope) {
         list = list.child(
             row()
                 .w_full()
@@ -1701,37 +1712,42 @@ pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
         .role("dialog")
         .label("Repositories")
         .child(filter_field(s, k).w_full())
-        .child(
-            row()
+        .child({
+            let header = row()
                 .w_full()
                 .h(28.0)
                 .px(6.0)
                 .center_y()
-                .child(section_label(k, "Repositories").grow(1.0))
-                .child(
-                    text(visible.to_string())
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .mr(4.0),
-                )
-                .child(
-                    segmented_compact(k)
-                        .child(segment_button(
-                            k,
-                            "All",
-                            !s.sidebar_pinned_only,
-                            "sidebar-filter-all",
-                            |s: &mut State| s.sidebar_pinned_only = false,
-                        ))
-                        .child(segment_button(
-                            k,
-                            "Pinned",
-                            s.sidebar_pinned_only,
-                            "sidebar-filter-pinned",
-                            |s: &mut State| s.sidebar_pinned_only = true,
-                        )),
-                ),
-        )
+                .child(section_label(k, "Repositories").grow(1.0));
+            if empty_scope {
+                header
+            } else {
+                header
+                    .child(
+                        text(visible.to_string())
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .mr(4.0),
+                    )
+                    .child(
+                        segmented_compact(k)
+                            .child(segment_button(
+                                k,
+                                "All",
+                                !s.sidebar_pinned_only,
+                                "sidebar-filter-all",
+                                |s: &mut State| s.sidebar_pinned_only = false,
+                            ))
+                            .child(segment_button(
+                                k,
+                                "Pinned",
+                                s.sidebar_pinned_only,
+                                "sidebar-filter-pinned",
+                                |s: &mut State| s.sidebar_pinned_only = true,
+                            )),
+                    )
+            }
+        })
         .child(popover::fit_scroll(list).grow(1.0));
     popover::anchored(
         k,
