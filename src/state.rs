@@ -49,12 +49,14 @@ use crate::jira::{
     JiraProjectMetadata, JiraUser,
 };
 use crate::model::{
-    ApprovalDecision, Environment, Favorite, IdentityRef, Me, MergeStrategy, NewPullRequest, Org,
-    Pipeline, PipelineApproval, PipelineRun, Policy, PrAutoComplete, PrSeen, Project, PullRequest,
-    Recent, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord, age_secs,
-    branch_matches_search, favorite_key, log_text, normalize_pipeline_folder, now_iso,
-    protected_branches, relative_time, sort_tags_newest_first, strip_ref, suggested_log_file_name,
+    ApprovalDecision, Environment, Favorite, GroupMember, IdentityRef, Me, MergeStrategy,
+    NewPullRequest, Org, Pipeline, PipelineApproval, PipelineRun, Policy, PrAutoComplete, PrSeen,
+    Project, PullRequest, Recent, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot,
+    TimelineRecord, age_secs, branch_matches_search, favorite_key, log_text,
+    normalize_pipeline_folder, now_iso, protected_branches, relative_time, sort_tags_newest_first,
+    strip_ref, suggested_log_file_name,
 };
+use crate::notifications::{self, AppNotification, NotificationTarget};
 use crate::release_tracker::{
     DEFAULT_BASE_URL, DEFAULT_PLATFORM_COMPONENTS, ReleaseDetail, ReleaseJiraItem,
     ReleaseJiraReference, ReleaseManifest, ReleaseTrackerClient, compare_versions,
@@ -159,6 +161,11 @@ const INBOX_CHECKS_WINDOW: usize = 24;
 /// A failed inbox check retries later; a successful, settled row stops refreshing until it leaves
 /// the window and comes back (or a check starts running again).
 const INBOX_CHECKS_ERROR_RETRY_SECS: f64 = 90.0;
+/// A failed Graph reviewer-group expansion retries after this delay.
+const GROUP_MEMBERS_ERROR_RETRY_SECS: f64 = 60.0;
+/// Reviewer-group expansions allowed in flight at once and cached per session.
+const MAX_GROUP_MEMBERS_IN_FLIGHT: usize = 3;
+const MAX_GROUP_MEMBERS_CACHE: usize = 96;
 /// How often an active run's detail is refreshed in the background.
 const RUN_REFRESH_SECS: f64 = 10.0;
 /// While a pull request has queued/running policy checks, poll just those checks.
@@ -1358,8 +1365,9 @@ impl SettingsCategory {
             SettingsCategory::General => {
                 "appearance theme system light dark text size scale font larger accessibility \
                  startup launch restore last screen dashboard \
-                 notifications unread markers activity badges pull requests display diff diffs \
-                 viewer content whole file layout unified split whitespace ignore defaults"
+                 notifications desktop alerts toasts unread markers activity badges pull requests \
+                 display diff diffs viewer content whole file layout unified split whitespace \
+                 ignore defaults"
             }
             SettingsCategory::Connections => {
                 "connection azure devops rest oauth token personal access pat basic auth memory \
@@ -2775,6 +2783,23 @@ pub struct DashboardChecks {
     /// Next poll time that may refresh this entry. `None` marks a fixture/manual entry that should
     /// not start background work.
     pub refresh_at: Option<f64>,
+}
+
+/// Cached Graph member expansion for one reviewer group, keyed by organization + group id.
+/// Entries start loading, settle into a bounded member list, or carry a concise error that can
+/// retry later. They are only loaded for the open PR and its reviewers modal.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewerGroupEntry {
+    pub loading: bool,
+    pub loaded: bool,
+    pub members: Vec<GroupMember>,
+    pub error: Option<String>,
+    /// Next poll time an error may retry. `None` while loading or after a successful expansion.
+    pub retry_at: Option<f64>,
+}
+
+pub(crate) fn group_members_key(org_url: &str, group_id: &str) -> String {
+    format!("{}|{}", org_url.trim_end_matches('/'), group_id.trim())
 }
 
 /// Poll bookkeeping for one visible inbox or queue row's policy evaluations. The evaluations
@@ -5092,6 +5117,17 @@ pub enum Msg {
         path: Option<String>,
         result: Result<Option<String>, String>,
     },
+    /// One reviewer-group member expansion reply. `request` keeps a stale reply from overwriting
+    /// a newer load.
+    GroupMembers {
+        key: String,
+        request: u64,
+        result: Result<Vec<GroupMember>, String>,
+    },
+    /// A desktop notification click routed back to the running app from a background thread.
+    NotificationClick {
+        target: NotificationTarget,
+    },
     ReviewerLookup {
         key: String,
         request: u64,
@@ -5522,6 +5558,11 @@ pub struct State {
     /// Policy checks cached from a previously loaded PR detail, keyed by `PullRequest::key()`.
     /// The inbox reads these for row readiness; it never loads them from render.
     pub pr_checks: HashMap<String, Vec<Policy>>,
+    /// Lazily expanded Graph members for reviewer groups on the open PR / reviewers modal, keyed
+    /// by `group_members_key`. Counts and the Reviewers UI read this cache.
+    pub group_members: HashMap<String, ReviewerGroupEntry>,
+    group_members_in_flight: HashMap<String, u64>,
+    group_members_seq: u64,
     /// Poll bookkeeping for hydrated visible inbox/queue rows. Bounded to the first
     /// [`INBOX_CHECKS_WINDOW`] visible rows and dropped when they scroll out of range.
     pub inbox_checks: HashMap<String, InboxChecks>,
@@ -5693,6 +5734,14 @@ pub struct State {
     pub startup_screen: StartupScreen,
     /// Show New/Updated/Unread markers on pull-request rows. Hiding them never marks PRs read.
     pub show_unread_markers: bool,
+    /// Whether desktop notifications are posted for new review requests, comments, checks, run
+    /// failures and pending approvals. Persisted; enabled by default.
+    pub desktop_notifications: bool,
+    notification_tracker: notifications::NotificationTracker,
+    /// Notifications that would have been posted during this test run. Kept per state so
+    /// parallel tests never observe each other's events.
+    #[cfg(test)]
+    pub notification_log: Vec<AppNotification>,
     /// Global diff presentation defaults, remembered across PRs and restarts.
     pub diff_defaults: DiffDefaults,
     /// Whether the once-per-install diff-defaults hint has been shown.
@@ -6222,6 +6271,14 @@ impl State {
             .unwrap_or(StartupScreen::Restore);
         let show_unread_markers =
             db.pref("show_unread_markers").ok().flatten().as_deref() != Some("0");
+        let desktop_notifications =
+            db.pref(notifications::PREF_KEY).ok().flatten().as_deref() != Some("0");
+        let notification_tracker = notifications::NotificationTracker::from_payload(
+            db.pref(notifications::SEEN_PREF_KEY)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
         let diff_defaults = load_diff_defaults(&db);
         let diff_defaults_hint_seen =
             db.pref(DIFF_DEFAULTS_HINT_PREF).ok().flatten().as_deref() == Some("1");
@@ -6453,6 +6510,9 @@ impl State {
             selected_pr: None,
             pr_detail: None,
             pr_checks: HashMap::new(),
+            group_members: HashMap::new(),
+            group_members_in_flight: HashMap::new(),
+            group_members_seq: 0,
             inbox_checks: HashMap::new(),
             followed_prs,
             pr_inbox_history: PrInboxHistory::default(),
@@ -6550,6 +6610,10 @@ impl State {
             settings_search: TextEdit::default(),
             startup_screen,
             show_unread_markers,
+            desktop_notifications,
+            notification_tracker,
+            #[cfg(test)]
+            notification_log: Vec::new(),
             diff_defaults,
             diff_defaults_hint_seen,
             update,
@@ -7296,6 +7360,443 @@ impl State {
         let _ = self
             .db
             .set_pref("show_unread_markers", if enabled { "1" } else { "0" });
+    }
+
+    /// Persist the desktop notifications switch. Detection keeps tracking seen events while it is
+    /// off so turning it back on never replays old events.
+    pub fn set_desktop_notifications(&mut self, enabled: bool) {
+        self.desktop_notifications = enabled;
+        let _ = self
+            .db
+            .set_pref(notifications::PREF_KEY, if enabled { "1" } else { "0" });
+    }
+
+    pub fn toggle_desktop_notifications(&mut self) {
+        self.set_desktop_notifications(!self.desktop_notifications);
+    }
+
+    /// Cached Graph expansion for one group reviewer. `None` for individuals or before loading.
+    pub fn reviewer_group_entry(
+        &self,
+        org_url: &str,
+        reviewer: &Reviewer,
+    ) -> Option<&ReviewerGroupEntry> {
+        let key = Self::reviewer_group_cache_key(org_url, reviewer)?;
+        self.group_members.get(&key)
+    }
+
+    /// Resolved members for a group reviewer, or `None` while loading, unavailable or errored.
+    pub fn resolved_group_members(
+        &self,
+        org_url: &str,
+        reviewer: &Reviewer,
+    ) -> Option<&[GroupMember]> {
+        let entry = self.reviewer_group_entry(org_url, reviewer)?;
+        entry.loaded.then_some(entry.members.as_slice())
+    }
+
+    fn reviewer_group_cache_key(org_url: &str, reviewer: &Reviewer) -> Option<String> {
+        if !reviewer.is_container {
+            return None;
+        }
+        let id = reviewer.id.trim();
+        let descriptor = reviewer.descriptor.trim();
+        if id.is_empty() && descriptor.is_empty() {
+            return None;
+        }
+        Some(group_members_key(
+            org_url,
+            if !id.is_empty() { id } else { descriptor },
+        ))
+    }
+
+    /// Group-aware *Awaiting my review* for the inbox, dashboard and filters. Individual
+    /// reviewers keep their existing match; group rows count once members resolve to the
+    /// signed-in user's id, unique name or email.
+    pub fn pr_awaiting_my_review(&self, pr: &PullRequest) -> bool {
+        let Some(me) = self.env.user.as_ref() else {
+            return false;
+        };
+        pr.awaiting_my_review_with(Some(me), |reviewer| {
+            self.resolved_group_members(&pr.org_url, reviewer)
+                .is_some_and(|members| members.iter().any(|member| member.matches_me(me)))
+        })
+    }
+
+    /// Whether the PR needs the signed-in user's review (or reapproval) and whether an existing
+    /// approval is marked for reapproval. Used by notification detection and review counts.
+    fn review_request_state(&self, pr: &PullRequest) -> Option<bool> {
+        let me = self.env.user.as_ref()?;
+        let mut awaiting = false;
+        let mut reapproval = false;
+        for reviewer in &pr.reviewers {
+            let matches = if reviewer.is_container {
+                self.resolved_group_members(&pr.org_url, reviewer)
+                    .is_some_and(|members| members.iter().any(|member| member.matches_me(me)))
+            } else {
+                reviewer.matches_me(me)
+            };
+            if matches && (reviewer.vote <= 0 || reviewer.requires_reapproval()) {
+                awaiting = true;
+                reapproval |= reviewer.requires_reapproval();
+            }
+        }
+        awaiting.then_some(reapproval)
+    }
+
+    /// Deliver newly detected events. The tracker has already remembered every event key, so
+    /// disabling notifications or skipping while focused never replays old events later.
+    fn deliver_notifications(&mut self, events: Vec<AppNotification>) {
+        for event in events {
+            if !self.desktop_notifications {
+                continue;
+            }
+            notifications::post(&event);
+            #[cfg(test)]
+            self.notification_log.push(event);
+            #[cfg(not(test))]
+            let _ = &event;
+        }
+        self.persist_notification_seen();
+    }
+
+    fn persist_notification_seen(&mut self) {
+        if let Some(payload) = self.notification_tracker.seen_payload() {
+            let _ = self.db.set_pref(notifications::SEEN_PREF_KEY, &payload);
+        }
+    }
+
+    /// Prime/observe review requests from one project snapshot. On the first snapshot for a
+    /// project, unresolved group reviewers get their future review keys remembered silently so
+    /// resolving members on startup cannot replay pre-existing review requests.
+    fn observe_snapshot_review_requests(&mut self, snapshot: &Snapshot) {
+        let snapshot_key = Snapshot::key(&snapshot.org_url, &snapshot.project);
+        let source = format!("review:{snapshot_key}");
+        let initial = !self.notification_tracker.is_primed(&source);
+        if initial {
+            for pr in snapshot.prs_open.iter().filter(|pr| pr.is_active()) {
+                let unresolved_group = pr.reviewers.iter().any(|reviewer| {
+                    reviewer.is_container
+                        && Self::reviewer_group_cache_key(&pr.org_url, reviewer).is_some()
+                        && self.resolved_group_members(&pr.org_url, reviewer).is_none()
+                });
+                if unresolved_group {
+                    self.notification_tracker
+                        .mark_seen(&notifications::review_request(pr, false).0);
+                    self.notification_tracker
+                        .mark_seen(&notifications::review_request(pr, true).0);
+                }
+            }
+        }
+        let candidates: Vec<(String, AppNotification)> = snapshot
+            .prs_open
+            .iter()
+            .filter(|pr| pr.is_active())
+            .filter_map(|pr| {
+                let reapproval = self.review_request_state(pr)?;
+                Some(notifications::review_request(pr, reapproval))
+            })
+            .collect();
+        let events = self.notification_tracker.observe(&source, candidates);
+        self.deliver_notifications(events);
+    }
+
+    fn observe_review_requests_for_snapshots(&mut self) {
+        let snapshots: Vec<(String, Vec<PullRequest>)> = self
+            .snapshots
+            .iter()
+            .map(|(key, snapshot)| (key.clone(), snapshot.prs_open.clone()))
+            .collect();
+        for (snapshot_key, prs) in snapshots {
+            let candidates: Vec<(String, AppNotification)> = prs
+                .iter()
+                .filter(|pr| pr.is_active())
+                .filter_map(|pr| {
+                    let reapproval = self.review_request_state(pr)?;
+                    Some(notifications::review_request(pr, reapproval))
+                })
+                .collect();
+            let events = self
+                .notification_tracker
+                .observe(&format!("review:{snapshot_key}"), candidates);
+            self.deliver_notifications(events);
+        }
+    }
+
+    fn observe_run_failure_notifications(
+        &mut self,
+        org_url: &str,
+        project: &str,
+        runs: &[PipelineRun],
+    ) {
+        let snapshot_key = Snapshot::key(org_url, project);
+        let events = self
+            .notification_tracker
+            .observe_runs(&format!("runs:{snapshot_key}"), runs);
+        self.deliver_notifications(events);
+    }
+
+    fn observe_run_detail_notifications(&mut self, detail: &RunDetail) {
+        let events = self.notification_tracker.observe_runs(
+            &format!(
+                "runs:{}",
+                Snapshot::key(&detail.run.org_url, &detail.run.project)
+            ),
+            std::slice::from_ref(&detail.run),
+        );
+        self.deliver_notifications(events);
+        let events = self
+            .notification_tracker
+            .observe_approvals(&detail.run, &detail.approvals);
+        self.deliver_notifications(events);
+    }
+
+    fn observe_policy_notifications(&mut self, key: &str, policies: &[Policy]) {
+        let Some(pr) = self.pr_by_key(key) else {
+            return;
+        };
+        let events = self.notification_tracker.observe_checks(&pr, policies);
+        self.deliver_notifications(events);
+    }
+
+    fn observe_thread_notifications(&mut self, key: &str, threads: &[PrThread]) {
+        let Some(pr) = self.pr_by_key(key) else {
+            return;
+        };
+        let source = format!("comments:{key}");
+        let initial = !self.notification_tracker.is_primed(&source);
+        self.notification_tracker.prime_source(&source);
+        let me = self.env.user.clone();
+        let me_unique = me
+            .as_ref()
+            .map(|user| user.unique_name.trim())
+            .filter(|name| !name.is_empty());
+        let relevant = self.followed_prs.contains(key) || pr.is_mine(me.as_ref());
+        let mut events = Vec::new();
+        for thread in threads {
+            for comment in &thread.comments {
+                if comment.id <= 0 {
+                    continue;
+                }
+                let comment_key = notifications::comment_key(key, comment.id);
+                let was_seen = self.notification_tracker.seen_contains(&comment_key);
+                self.notification_tracker.mark_seen(&comment_key);
+                if initial || was_seen || comment.is_deleted || !relevant {
+                    continue;
+                }
+                if me_unique.is_some_and(|unique| comment.authored_by(Some(unique))) {
+                    continue;
+                }
+                let mentioned = me
+                    .as_ref()
+                    .is_some_and(|user| notifications::mentions_user(comment.body(), user));
+                events.push(notifications::comment(&pr, comment, mentioned).1);
+            }
+        }
+        self.deliver_notifications(events);
+    }
+
+    /// The group reviewers shown on the open PR and in the Manage reviewers modal. Each entry is
+    /// `(cache key, org url, group id, descriptor)` with duplicates removed.
+    fn group_reviewer_targets(&self) -> Vec<(String, String, String, String)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let add = |pr: &PullRequest,
+                   out: &mut Vec<(String, String, String, String)>,
+                   seen: &mut HashSet<String>| {
+            for reviewer in &pr.reviewers {
+                if !reviewer.is_container {
+                    continue;
+                }
+                let Some(cache_key) = Self::reviewer_group_cache_key(&pr.org_url, reviewer) else {
+                    continue;
+                };
+                if !seen.insert(cache_key.clone()) {
+                    continue;
+                }
+                out.push((
+                    cache_key,
+                    pr.org_url.clone(),
+                    reviewer.id.trim().to_string(),
+                    reviewer.descriptor.trim().to_string(),
+                ));
+            }
+        };
+        if let Some(pr) = self.selected_pr_ref() {
+            add(pr, &mut out, &mut seen);
+        }
+        if let Some(form) = &self.pr_reviewers_form {
+            add(&form.pr, &mut out, &mut seen);
+        }
+        out
+    }
+
+    /// Start bounded Graph expansions for reviewer groups on the open PR and its modal. Runs from
+    /// `poll`; render only reads cached entries, and stale replies are ignored by request id.
+    fn poll_reviewer_groups(&mut self, now: f64) -> bool {
+        if cfg!(test) || rune::is_headless() {
+            return false;
+        }
+        let targets = self.group_reviewer_targets();
+        if targets.is_empty() {
+            return false;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return false;
+        };
+        let target_keys: HashSet<String> = targets.iter().map(|(key, ..)| key.clone()).collect();
+        let mut changed = false;
+        for (key, org_url, group_id, descriptor) in targets {
+            if self.group_members_in_flight.len() >= MAX_GROUP_MEMBERS_IN_FLIGHT {
+                break;
+            }
+            let needs_load = match self.group_members.get(&key) {
+                Some(entry) if entry.loading => false,
+                Some(entry) if entry.loaded => false,
+                Some(entry) => entry.retry_at.is_none_or(|at| now >= at),
+                None => true,
+            };
+            if !needs_load {
+                continue;
+            }
+            if !self.group_members.contains_key(&key)
+                && self.group_members.len() >= MAX_GROUP_MEMBERS_CACHE
+            {
+                let removable = self
+                    .group_members
+                    .keys()
+                    .find(|candidate| {
+                        !target_keys.contains(*candidate)
+                            && !self.group_members_in_flight.contains_key(*candidate)
+                    })
+                    .cloned();
+                if let Some(removable) = removable {
+                    self.group_members.remove(&removable);
+                } else {
+                    continue;
+                }
+            }
+            self.group_members_seq = self.group_members_seq.wrapping_add(1).max(1);
+            let request = self.group_members_seq;
+            self.group_members_in_flight.insert(key.clone(), request);
+            let existing_members = self
+                .group_members
+                .get(&key)
+                .map(|entry| entry.members.clone())
+                .unwrap_or_default();
+            self.group_members.insert(
+                key.clone(),
+                ReviewerGroupEntry {
+                    loading: true,
+                    loaded: false,
+                    members: existing_members,
+                    error: None,
+                    retry_at: None,
+                },
+            );
+            let shared = Arc::clone(&self.shared);
+            let worker_key = key.clone();
+            let backend = backend.clone();
+            let spawned = thread::Builder::new()
+                .name("devbridge-reviewer-group".into())
+                .spawn(move || {
+                    let result = backend
+                        .group_members(&org_url, &group_id, &descriptor)
+                        .map_err(|err| err.message());
+                    shared.post(Msg::GroupMembers {
+                        key: worker_key,
+                        request,
+                        result,
+                    });
+                });
+            if spawned.is_err() {
+                self.group_members_in_flight.remove(&key);
+                if let Some(entry) = self.group_members.get_mut(&key) {
+                    entry.loading = false;
+                    entry.error = Some("Could not start the reviewer group request.".into());
+                    entry.retry_at = Some(now + GROUP_MEMBERS_ERROR_RETRY_SECS);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Invalidate cached group expansions for a PR so an explicit PR refresh re-resolves members.
+    fn invalidate_reviewer_groups(&mut self, pr: &PullRequest) {
+        for reviewer in &pr.reviewers {
+            if let Some(key) = Self::reviewer_group_cache_key(&pr.org_url, reviewer)
+                && !self.group_members_in_flight.contains_key(&key)
+            {
+                self.group_members.remove(&key);
+            }
+        }
+    }
+
+    /// Apply a desktop-notification click to the running workspace: open the PR, or the pipeline
+    /// run / approval's run detail. Returns whether navigation changed the workspace.
+    pub fn open_notification_target(&mut self, target: &NotificationTarget) -> bool {
+        self.settings_open = false;
+        self.shortcuts_open = false;
+        if self.palette_open {
+            self.close_palette();
+        }
+        match target {
+            NotificationTarget::PullRequest {
+                org_url,
+                project,
+                repository,
+                id,
+            } => {
+                let key = format!("{org_url}|{project}|{id}");
+                let cached = self.pr_by_key(&key).or_else(|| {
+                    self.snapshots
+                        .values()
+                        .flat_map(|snapshot| {
+                            snapshot.prs_open.iter().chain(snapshot.prs_merged.iter())
+                        })
+                        .find(|pr| {
+                            pr.org_url == *org_url
+                                && pr.project == *project
+                                && pr.id == *id
+                                && (repository.is_empty()
+                                    || pr.repo.eq_ignore_ascii_case(repository))
+                        })
+                        .cloned()
+                });
+                if let Some(pr) = cached {
+                    self.pr_view = if pr.is_merged() {
+                        PrView::Merged
+                    } else {
+                        PrView::Open
+                    };
+                    self.set_screen(Screen::PullRequests);
+                    self.activate_pr(&pr);
+                    return true;
+                }
+                if !repository.is_empty() {
+                    let url = crate::model::pr_web_url(org_url, project, repository, *id);
+                    self.open_pull_request_link(&url);
+                    return true;
+                }
+                false
+            }
+            NotificationTarget::PipelineRun {
+                org_url,
+                project,
+                run_id,
+            }
+            | NotificationTarget::Approval {
+                org_url,
+                project,
+                run_id,
+                ..
+            } => {
+                self.set_screen(Screen::Pipelines);
+                self.open_run_id(org_url.clone(), project.clone(), *run_id);
+                true
+            }
+        }
     }
 
     /// Probe the selected credential source again from the Connections category. The button is
@@ -8552,7 +9053,7 @@ impl State {
             PrView::Review => open
                 .iter()
                 .copied()
-                .filter(|p| p.awaiting_my_review(me))
+                .filter(|p| self.pr_awaiting_my_review(p))
                 .collect(),
             PrView::Updated => open.iter().chain(merged.iter()).copied().collect(),
         };
@@ -8572,7 +9073,7 @@ impl State {
                 if self.pr_view == PrView::Mine && !pr.is_mine(me) {
                     continue;
                 }
-                if self.pr_view == PrView::Review && !pr.awaiting_my_review(me) {
+                if self.pr_view == PrView::Review && !self.pr_awaiting_my_review(pr) {
                     continue;
                 }
                 if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
@@ -18371,6 +18872,7 @@ impl State {
             vote: 0,
             required: false,
             is_reapprove: false,
+            ..Reviewer::default()
         };
         let Some(backend) = self.backend.clone() else {
             form.action_error = Some("No Azure DevOps provider is available.".into());
@@ -18379,11 +18881,16 @@ impl State {
         self.pr_reviewer_change_seq = self.pr_reviewer_change_seq.wrapping_add(1).max(1);
         let request = self.pr_reviewer_change_seq;
         let key = pr.key();
+        let busy_label = if remove.unique_name.trim().is_empty() {
+            remove.id.trim().to_string()
+        } else {
+            remove.unique_name.clone()
+        };
         let change = ReviewerChange::Removed {
             id: remove.id,
             unique_name: remove.unique_name.clone(),
         };
-        form.action_busy = Some(remove.unique_name);
+        form.action_busy = Some(busy_label);
         form.action_error = None;
         form.change_request = request;
         let shared = Arc::clone(&self.shared);
@@ -18660,6 +19167,7 @@ impl State {
                         vote,
                         required: false,
                         is_reapprove: false,
+                        ..Reviewer::default()
                     });
                 }
                 pr.reviewers
@@ -18687,6 +19195,7 @@ impl State {
                     vote,
                     required: false,
                     is_reapprove: false,
+                    ..Reviewer::default()
                 });
             }
         }
@@ -23649,6 +24158,7 @@ impl State {
     pub fn reload_pr(&mut self, pr: &PullRequest) {
         self.selected_pr = Some(pr.key());
         self.mark_pr_seen(pr);
+        self.invalidate_reviewer_groups(pr);
         self.jira_detail_open = true;
         self.load_repo_branches(&pr.org_url, &pr.project, &pr.repo);
         self.load_policies(pr, true);
@@ -25181,6 +25691,12 @@ impl State {
                 if let Some(first) = snapshot.errors.first() {
                     self.sync.error = Some(first.clone());
                 }
+                self.observe_snapshot_review_requests(&snapshot);
+                self.observe_run_failure_notifications(
+                    &snapshot.org_url,
+                    &snapshot.project,
+                    &snapshot.runs,
+                );
                 self.snapshots.insert(key, snapshot);
                 self.sync.in_flight = self.sync.in_flight.saturating_sub(1);
                 if self.sync.in_flight == 0 {
@@ -25202,12 +25718,15 @@ impl State {
             }
             Msg::RunsRefreshed { key, result } => {
                 self.running_runs_in_flight.remove(&key);
-                if let Ok(mut runs) = result
-                    && let Some(snapshot) = self.snapshots.get_mut(&key)
-                {
+                if let Ok(mut runs) = result {
                     runs.sort_by(|a, b| b.queue_time.cmp(&a.queue_time));
-                    snapshot.runs = runs;
-                    let _ = self.db.save_snapshot(snapshot);
+                    if let Some((org_url, project)) = key.split_once('|') {
+                        self.observe_run_failure_notifications(org_url, project, &runs);
+                    }
+                    if let Some(snapshot) = self.snapshots.get_mut(&key) {
+                        snapshot.runs = runs;
+                        let _ = self.db.save_snapshot(snapshot);
+                    }
                 }
                 true
             }
@@ -25306,6 +25825,7 @@ impl State {
                             let _ = self.db.cache_put(&format!("run|{key}"), &payload);
                         }
                         if current {
+                            self.observe_run_detail_notifications(&detail);
                             if let Some(view) = &mut self.run_view {
                                 view.detail = Some(detail);
                                 view.loading = false;
@@ -25578,6 +26098,7 @@ impl State {
                 }
                 if let Ok(policies) = &result {
                     self.pr_checks.insert(key.clone(), policies.clone());
+                    self.observe_policy_notifications(&key, policies);
                 }
                 if let Some(detail) = &mut self.pr_detail
                     && detail.key == key
@@ -26472,6 +26993,41 @@ impl State {
                 }
                 true
             }
+            Msg::GroupMembers {
+                key,
+                request,
+                result,
+            } => {
+                if self.group_members_in_flight.get(&key).copied() != Some(request) {
+                    return false;
+                }
+                self.group_members_in_flight.remove(&key);
+                let now = self.last_poll;
+                let mut resolved = false;
+                {
+                    let entry = self.group_members.entry(key).or_default();
+                    entry.loading = false;
+                    match result {
+                        Ok(members) => {
+                            entry.members = members;
+                            entry.loaded = true;
+                            entry.error = None;
+                            entry.retry_at = None;
+                            resolved = true;
+                        }
+                        Err(err) => {
+                            entry.loaded = false;
+                            entry.error = Some(err);
+                            entry.retry_at = Some(now + GROUP_MEMBERS_ERROR_RETRY_SECS);
+                        }
+                    }
+                }
+                if resolved {
+                    self.observe_review_requests_for_snapshots();
+                }
+                true
+            }
+            Msg::NotificationClick { target } => self.open_notification_target(&target),
             Msg::PrActionDone {
                 key,
                 request,
@@ -26634,6 +27190,7 @@ impl State {
                                         vote: 0,
                                         required: false,
                                         is_reapprove: false,
+                                        ..Reviewer::default()
                                     });
                                 }
                                 "Reviewer added"
@@ -26881,6 +27438,7 @@ impl State {
                 self.pr_threads_in_flight.remove(&key);
                 match result {
                     Ok(threads) => {
+                        self.observe_thread_notifications(&key, &threads);
                         self.pr_threads_cache.insert(
                             key.clone(),
                             CachedThreads {
@@ -28368,6 +28926,15 @@ impl State {
             changed |= self.apply(msg);
         }
         changed |= self.poll_open_pr_background();
+        changed |= self.poll_reviewer_groups(now);
+        if let Some(next) = self
+            .group_members
+            .values()
+            .filter_map(|entry| entry.retry_at)
+            .min_by(f64::total_cmp)
+        {
+            tx.wake_at(next);
+        }
         changed |= self.poll_pipeline_preview();
         changed |= self.start_pending_log_save(tx);
         if self.screen == Screen::Pipelines && self.run_view.is_some() {
@@ -30515,6 +31082,7 @@ mod tests {
                 vote: 10,
                 required: true,
                 is_reapprove: false,
+                ..Reviewer::default()
             }],
             ..pr.clone()
         };
@@ -41131,6 +41699,7 @@ stages:
     }
     fn sign_in_as_alex(state: &mut State) {
         state.env.user = Some(Me {
+            id: String::new(),
             display_name: "Alex Morgan".into(),
             unique_name: "alex@contoso.com".into(),
         });
@@ -43011,5 +43580,676 @@ stages:
                 .get(&repo.key())
                 .is_some_and(|state| !state.tags.iter().any(|tag| tag.name == "v2.4.0"))
         );
+    }
+    fn notify_reviewer(name: &str, unique: &str, vote: i32) -> Reviewer {
+        Reviewer {
+            id: format!("id-{unique}"),
+            name: name.into(),
+            unique_name: unique.into(),
+            vote,
+            required: true,
+            ..Reviewer::default()
+        }
+    }
+
+    fn group_reviewer(id: &str, name: &str, descriptor: &str) -> Reviewer {
+        Reviewer {
+            id: id.into(),
+            name: name.into(),
+            unique_name: format!("{id}@contoso.com"),
+            vote: 0,
+            required: true,
+            is_container: true,
+            descriptor: descriptor.into(),
+            ..Reviewer::default()
+        }
+    }
+
+    fn group_member(name: &str, unique: &str, id: &str) -> GroupMember {
+        GroupMember {
+            id: id.into(),
+            display_name: name.into(),
+            unique_name: unique.into(),
+            mail: unique.into(),
+        }
+    }
+
+    fn notify_policy(name: &str, status: &str) -> Policy {
+        Policy {
+            name: name.into(),
+            kind: "Build".into(),
+            status: status.into(),
+            blocking: true,
+            detail: String::new(),
+            evaluation_id: format!("eval-{name}"),
+            build_id: Some(1),
+        }
+    }
+
+    fn notify_comment(id: i64, author: &str, body: &str) -> crate::comments::PrThreadComment {
+        crate::comments::PrThreadComment {
+            id,
+            author: Some(crate::comments::PrThreadAuthor {
+                display_name: Some(author.into()),
+                unique_name: Some(if author == "Alex Morgan" {
+                    "alex@contoso.com".into()
+                } else {
+                    format!(
+                        "{}@contoso.com",
+                        author.to_ascii_lowercase().replace(' ', ".")
+                    )
+                }),
+            }),
+            content: Some(body.into()),
+            ..crate::comments::PrThreadComment::default()
+        }
+    }
+
+    #[test]
+    fn desktop_notification_setting_defaults_on_and_persists() {
+        let path = std::env::temp_dir().join(format!(
+            "devbridge-notifications-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut state = State::init_with_store(Store::open(&path).expect("open store"));
+            assert!(state.desktop_notifications);
+            state.toggle_desktop_notifications();
+            assert!(!state.desktop_notifications);
+            assert_eq!(
+                state
+                    .db
+                    .pref(crate::notifications::PREF_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("0")
+            );
+            state.set_desktop_notifications(true);
+        }
+        let state = State::init_with_store(Store::open(&path).expect("reopen store"));
+        assert!(state.desktop_notifications);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn notifications_prime_initial_load_and_dedupe_new_review_requests() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let snapshot = state
+            .snapshots
+            .values()
+            .find(|snapshot| snapshot.project == "Platform")
+            .cloned()
+            .expect("fixture snapshot");
+        assert!(state.apply(Msg::Snapshot(Box::new(snapshot.clone()))));
+        assert!(
+            state.notification_log.is_empty(),
+            "initial load must not notify existing review requests"
+        );
+        assert!(state.apply(Msg::Snapshot(Box::new(snapshot.clone()))));
+        assert!(state.notification_log.is_empty());
+
+        let mut new_pr = snapshot.prs_open[0].clone();
+        new_pr.id = 99_001;
+        new_pr.title = "New review request".into();
+        new_pr.reviewers = vec![notify_reviewer("Alex Morgan", "alex@contoso.com", 0)];
+        let mut next = snapshot.clone();
+        next.prs_open.push(new_pr);
+        assert!(state.apply(Msg::Snapshot(Box::new(next.clone()))));
+        assert_eq!(state.notification_log.len(), 1);
+        assert_eq!(state.notification_log[0].title, "Review requested");
+        assert_eq!(
+            state.notification_log[0].body,
+            "Catalog #99001 New review request"
+        );
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PullRequest { id: 99_001, .. }
+        ));
+        assert!(state.apply(Msg::Snapshot(Box::new(next))));
+        assert_eq!(state.notification_log.len(), 1, "dedupe by PR review key");
+
+        // The bounded seen key list is stored so a restart does not repeat it.
+        assert!(
+            state
+                .db
+                .pref(crate::notifications::SEEN_PREF_KEY)
+                .unwrap()
+                .is_some_and(|payload| payload.contains("99001"))
+        );
+    }
+
+    #[test]
+    fn disabled_desktop_notifications_suppress_posting_but_keep_seen_state() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.set_desktop_notifications(false);
+        let snapshot = state
+            .snapshots
+            .values()
+            .next()
+            .cloned()
+            .expect("fixture snapshot");
+        assert!(state.apply(Msg::Snapshot(Box::new(snapshot.clone()))));
+
+        let mut first_new = snapshot.prs_open[0].clone();
+        first_new.id = 99_010;
+        first_new.reviewers = vec![notify_reviewer("Alex Morgan", "alex@contoso.com", 0)];
+        let mut with_first = snapshot.clone();
+        with_first.prs_open.push(first_new);
+        assert!(state.apply(Msg::Snapshot(Box::new(with_first.clone()))));
+        assert!(
+            state.notification_log.is_empty(),
+            "switch off suppresses posts"
+        );
+
+        state.set_desktop_notifications(true);
+        assert!(state.apply(Msg::Snapshot(Box::new(with_first.clone()))));
+        assert!(
+            state.notification_log.is_empty(),
+            "an event seen while off is not replayed when notifications turn back on"
+        );
+
+        let mut second_new = snapshot.prs_open[0].clone();
+        second_new.id = 99_011;
+        second_new.reviewers = vec![notify_reviewer("Alex Morgan", "alex@contoso.com", 0)];
+        with_first.prs_open.push(second_new);
+        assert!(state.apply(Msg::Snapshot(Box::new(with_first))));
+        assert_eq!(state.notification_log.len(), 1);
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PullRequest { id: 99_011, .. }
+        ));
+    }
+
+    #[test]
+    fn notifications_detect_check_transitions_and_dedupe_by_status_and_check() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("catalog PR");
+        let key = pr.key();
+        let cache_key = format!("policies|{}", key);
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "queued")]),
+            quiet: true,
+        }));
+        assert!(
+            state.notification_log.is_empty(),
+            "initial checks are primed"
+        );
+
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "rejected")]),
+            quiet: true,
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+        assert_eq!(state.notification_log[0].title, "Checks failed on #31915");
+        assert_eq!(state.notification_log[0].body, "Catalog #31915: Build");
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PullRequest { id: 31915, .. }
+        ));
+
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "rejected")]),
+            quiet: true,
+        }));
+        assert_eq!(
+            state.notification_log.len(),
+            1,
+            "same failure does not repeat"
+        );
+
+        assert!(state.apply(Msg::Policies {
+            key,
+            cache_key,
+            result: Ok(vec![notify_policy("Build", "approved")]),
+            quiet: true,
+        }));
+        assert_eq!(state.notification_log.len(), 2);
+        assert_eq!(state.notification_log[1].title, "Checks passed on #31915");
+    }
+
+    #[test]
+    fn notifications_detect_new_comments_and_mentions_only_on_refresh() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("catalog PR");
+        let key = pr.key();
+        state.followed_prs.insert(key.clone());
+        let initial_thread = PrThread {
+            id: 1,
+            comments: vec![notify_comment(100, "Marta Kovač", "Existing comment")],
+            ..PrThread::default()
+        };
+        state.pr_threads_in_flight.insert(key.clone(), 1);
+        assert!(state.apply(Msg::Threads {
+            key: key.clone(),
+            request: 1,
+            result: Ok(vec![initial_thread.clone()]),
+        }));
+        assert!(
+            state.notification_log.is_empty(),
+            "existing comments on first load must not notify"
+        );
+
+        let mut next_thread = initial_thread.clone();
+        next_thread
+            .comments
+            .push(notify_comment(101, "Sam Okafor", "Looks good to me"));
+        next_thread
+            .comments
+            .push(notify_comment(102, "Alex Morgan", "My own reply"));
+        state.pr_threads_in_flight.insert(key.clone(), 2);
+        assert!(state.apply(Msg::Threads {
+            key: key.clone(),
+            request: 2,
+            result: Ok(vec![next_thread]),
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+        assert_eq!(state.notification_log[0].title, "New comment on #31915");
+        assert_eq!(
+            state.notification_log[0].body,
+            "Sam Okafor: Looks good to me"
+        );
+
+        let mention_thread = PrThread {
+            id: 2,
+            comments: vec![notify_comment(103, "Marta Kovač", "Thanks @Alex Morgan")],
+            ..PrThread::default()
+        };
+        state.pr_threads_in_flight.insert(key.clone(), 3);
+        assert!(state.apply(Msg::Threads {
+            key: key.clone(),
+            request: 3,
+            result: Ok(vec![mention_thread]),
+        }));
+        assert_eq!(state.notification_log.len(), 2);
+        assert_eq!(
+            state.notification_log[1].title,
+            "You were mentioned on #31915"
+        );
+
+        // A stale thread reply is ignored and does not emit a notification.
+        state.pr_threads_in_flight.insert(key.clone(), 4);
+        state.apply(Msg::Threads {
+            key,
+            request: 3,
+            result: Ok(vec![]),
+        });
+        assert_eq!(state.notification_log.len(), 2);
+    }
+
+    #[test]
+    fn notifications_detect_failed_pipeline_runs_and_pending_approvals() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let mut snapshot = state
+            .snapshots
+            .values()
+            .next()
+            .cloned()
+            .expect("fixture snapshot");
+        let mut run = snapshot.runs[0].clone();
+        run.id = 77_001;
+        run.pipeline_name = "Catalog CI".into();
+        run.build_number = "20261203.9".into();
+        run.status = "inProgress".into();
+        run.result = String::new();
+        snapshot.runs = vec![run.clone()];
+        assert!(state.apply(Msg::Snapshot(Box::new(snapshot))));
+        assert!(state.notification_log.is_empty());
+
+        let mut failed = run.clone();
+        failed.status = "completed".into();
+        failed.result = "failed".into();
+        let snap_key = Snapshot::key(&failed.org_url, &failed.project);
+        assert!(state.apply(Msg::RunsRefreshed {
+            key: snap_key.clone(),
+            result: Ok(vec![failed.clone()]),
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+        assert_eq!(state.notification_log[0].title, "Pipeline run failed");
+        assert_eq!(state.notification_log[0].body, "Catalog CI #20261203.9");
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PipelineRun { run_id: 77_001, .. }
+        ));
+        assert!(state.apply(Msg::RunsRefreshed {
+            key: snap_key.clone(),
+            result: Ok(vec![failed.clone()]),
+        }));
+        assert_eq!(state.notification_log.len(), 1, "run failure is deduped");
+
+        let running = run.clone();
+        let run_key = running.key();
+        state.run_view = Some(RunView {
+            key: run_key.clone(),
+            detail: None,
+            loading: true,
+            error: None,
+            log: None,
+            stage_overrides: HashMap::new(),
+            artifacts_expanded: false,
+        });
+        let detail_without_approval = RunDetail {
+            run: running.clone(),
+            ..RunDetail::default()
+        };
+        assert!(state.apply(Msg::RunDetail {
+            key: run_key.clone(),
+            result: Ok(detail_without_approval),
+        }));
+        assert_eq!(
+            state.notification_log.len(),
+            1,
+            "initial approvals prime silently"
+        );
+
+        let approval = PipelineApproval {
+            id: "approval-77".into(),
+            status: "pending".into(),
+            ..PipelineApproval::default()
+        };
+        let detail_with_approval = RunDetail {
+            run: running.clone(),
+            approvals: vec![approval],
+            ..RunDetail::default()
+        };
+        assert!(state.apply(Msg::RunDetail {
+            key: run_key.clone(),
+            result: Ok(detail_with_approval.clone()),
+        }));
+        assert_eq!(state.notification_log.len(), 2);
+        assert_eq!(state.notification_log[1].title, "Approval needed");
+        assert_eq!(state.notification_log[1].body, "Catalog CI #20261203.9");
+        assert!(matches!(
+            state.notification_log[1].target,
+            NotificationTarget::Approval { run_id: 77_001, .. }
+        ));
+        assert!(state.apply(Msg::RunDetail {
+            key: run_key,
+            result: Ok(detail_with_approval),
+        }));
+        assert_eq!(
+            state.notification_log.len(),
+            2,
+            "pending approval notifies once"
+        );
+    }
+
+    #[test]
+    fn notification_clicks_open_cached_pull_requests_and_pipeline_runs() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31931)
+            .cloned()
+            .expect("gateway PR");
+        state.close_pr();
+        let target = NotificationTarget::PullRequest {
+            org_url: pr.org_url.clone(),
+            project: pr.project.clone(),
+            repository: pr.repo.clone(),
+            id: pr.id,
+        };
+        assert!(state.apply(Msg::NotificationClick { target }));
+        assert_eq!(state.screen, Screen::PullRequests);
+        assert_eq!(state.selected_pr.as_deref(), Some(pr.key().as_str()));
+
+        let run = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.runs.iter())
+            .next()
+            .cloned()
+            .expect("fixture run");
+        let run_key = run.key();
+        let approval_target = NotificationTarget::Approval {
+            org_url: run.org_url.clone(),
+            project: run.project.clone(),
+            run_id: run.id,
+            approval_id: "approval-1".into(),
+        };
+        assert!(state.apply(Msg::NotificationClick {
+            target: approval_target,
+        }));
+        assert_eq!(state.screen, Screen::Pipelines);
+        assert_eq!(
+            state.run_view.as_ref().map(|view| view.key.as_str()),
+            Some(run_key.as_str())
+        );
+    }
+
+    #[test]
+    fn group_members_expand_and_dedupe_with_loading_error_and_stale_guards() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let mut pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("catalog PR");
+        let group = group_reviewer("group-platform", "Platform Reviewers", "aadgp.1");
+        pr.reviewers = vec![group.clone()];
+        assert!(
+            !state.pr_awaiting_my_review(&pr),
+            "unresolved groups do not block on initial display or count yet"
+        );
+        // Individual reviewer matching is preserved.
+        let mut individual = pr.clone();
+        individual.reviewers = vec![notify_reviewer("Alex Morgan", "alex@contoso.com", 0)];
+        assert!(state.pr_awaiting_my_review(&individual));
+
+        let key = group_members_key(&pr.org_url, "group-platform");
+        assert!(!state.apply(Msg::GroupMembers {
+            key: key.clone(),
+            request: 1,
+            result: Ok(vec![group_member(
+                "Alex Morgan",
+                "alex@contoso.com",
+                "user-alex"
+            )]),
+        }));
+        assert!(state.reviewer_group_entry(&pr.org_url, &group).is_none());
+
+        state.group_members_in_flight.insert(key.clone(), 2);
+        assert!(state.apply(Msg::GroupMembers {
+            key: key.clone(),
+            request: 2,
+            result: Ok(vec![
+                group_member("Alex Morgan", "alex@contoso.com", "user-alex"),
+                group_member("Sam Okafor", "sam@contoso.com", "user-sam"),
+            ]),
+        }));
+        assert!(state.pr_awaiting_my_review(&pr));
+        let entry = state
+            .reviewer_group_entry(&pr.org_url, &group)
+            .expect("group cache");
+        assert!(entry.loaded);
+        assert!(!entry.loading);
+        assert_eq!(entry.members.len(), 2);
+        assert!(entry.error.is_none());
+
+        // Stale reply for a superseded request is ignored.
+        state.group_members_in_flight.insert(key.clone(), 3);
+        assert!(!state.apply(Msg::GroupMembers {
+            key: key.clone(),
+            request: 2,
+            result: Err("stale error".into()),
+        }));
+        assert!(
+            state
+                .reviewer_group_entry(&pr.org_url, &group)
+                .is_some_and(|entry| entry.loaded && entry.error.is_none())
+        );
+
+        // Error state stays unavailable without noisy badges; groups with no matching member
+        // remain non-awaiting.
+        let other_group = group_reviewer("group-other", "Other Reviewers", "aadgp.2");
+        let other_key = group_members_key(&pr.org_url, "group-other");
+        state.group_members_in_flight.insert(other_key.clone(), 4);
+        assert!(state.apply(Msg::GroupMembers {
+            key: other_key,
+            request: 4,
+            result: Err("Azure DevOps request failed (HTTP 403).".into()),
+        }));
+        let other_entry = state
+            .reviewer_group_entry(&pr.org_url, &other_group)
+            .expect("error entry");
+        assert!(!other_entry.loaded);
+        assert_eq!(
+            other_entry.error.as_deref(),
+            Some("Azure DevOps request failed (HTTP 403).")
+        );
+        assert!(other_entry.retry_at.is_some());
+        let mut with_other = pr.clone();
+        with_other.reviewers = vec![group.clone(), other_group.clone()];
+        // Alex is a member of group-platform, so the PR is awaiting review through that group.
+        assert!(state.pr_awaiting_my_review(&with_other));
+        let mut group_without_alex = pr;
+        group_without_alex.reviewers = vec![group_reviewer(
+            "group-platform",
+            "Platform Reviewers",
+            "aadgp.1",
+        )];
+        let no_member_key = group_members_key(&group_without_alex.org_url, "group-platform");
+        state.group_members.get_mut(&no_member_key).unwrap().members =
+            vec![group_member("Sam Okafor", "sam@contoso.com", "user-sam")];
+        assert!(!state.pr_awaiting_my_review(&group_without_alex));
+    }
+
+    #[test]
+    fn group_aware_review_filter_and_counts_use_resolved_members() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let pr = state
+            .snapshots
+            .values_mut()
+            .flat_map(|snapshot| snapshot.prs_open.iter_mut())
+            .find(|pr| pr.id == 31915)
+            .expect("catalog PR");
+        pr.reviewers = vec![group_reviewer(
+            "group-platform",
+            "Platform Reviewers",
+            "aadgp.1",
+        )];
+        state.pr_view = PrView::Review;
+        state.screen = Screen::PullRequests;
+        assert!(
+            !state.visible_prs().iter().any(|row| row.id == 31915),
+            "unresolved group is not counted yet"
+        );
+        let key = group_members_key("https://dev.azure.com/contoso", "group-platform");
+        state.group_members.insert(
+            key,
+            ReviewerGroupEntry {
+                loading: false,
+                loaded: true,
+                members: vec![group_member("Alex Morgan", "alex@contoso.com", "user-alex")],
+                error: None,
+                retry_at: None,
+            },
+        );
+        assert!(state.visible_prs().iter().any(|row| row.id == 31915));
+        // Preview fixture snapshot PR still matched by unique name for individual reviewers.
+        assert!(
+            state.pr_awaiting_my_review(
+                state
+                    .snapshots
+                    .values()
+                    .flat_map(|snapshot| snapshot.prs_open.iter())
+                    .find(|row| row.id == 812)
+                    .expect("storefront PR")
+            )
+        );
+    }
+
+    #[test]
+    fn group_review_requests_notify_after_resolution_without_initial_spam() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let snapshot = state
+            .snapshots
+            .values()
+            .next()
+            .cloned()
+            .expect("fixture snapshot");
+        let mut group_a_pr = snapshot.prs_open[0].clone();
+        group_a_pr.reviewers = vec![group_reviewer("group-a", "Group A", "aadgp.a")];
+        let mut first = snapshot.clone();
+        first.prs_open = vec![group_a_pr.clone()];
+        assert!(state.apply(Msg::Snapshot(Box::new(first.clone()))));
+        assert!(state.notification_log.is_empty());
+
+        let key_a = group_members_key(&group_a_pr.org_url, "group-a");
+        state.group_members_in_flight.insert(key_a.clone(), 1);
+        assert!(state.apply(Msg::GroupMembers {
+            key: key_a,
+            request: 1,
+            result: Ok(vec![group_member(
+                "Alex Morgan",
+                "alex@contoso.com",
+                "user-alex",
+            )]),
+        }));
+        assert!(
+            state.notification_log.is_empty(),
+            "resolving members for a PR from the first load stays silent"
+        );
+
+        let mut group_b_pr = group_a_pr.clone();
+        group_b_pr.id = 99_020;
+        group_b_pr.title = "Later group request".into();
+        group_b_pr.reviewers = vec![group_reviewer("group-b", "Group B", "aadgp.b")];
+        let mut later = first.clone();
+        later.prs_open = vec![group_a_pr, group_b_pr.clone()];
+        assert!(state.apply(Msg::Snapshot(Box::new(later))));
+        assert!(state.notification_log.is_empty());
+
+        let key_b = group_members_key(&group_b_pr.org_url, "group-b");
+        state.group_members_in_flight.insert(key_b.clone(), 2);
+        assert!(state.apply(Msg::GroupMembers {
+            key: key_b,
+            request: 2,
+            result: Ok(vec![group_member(
+                "Alex Morgan",
+                "alex@contoso.com",
+                "user-alex",
+            )]),
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+        assert_eq!(state.notification_log[0].title, "Review requested");
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PullRequest { id: 99_020, .. }
+        ));
     }
 }

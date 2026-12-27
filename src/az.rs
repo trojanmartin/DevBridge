@@ -108,6 +108,7 @@ impl Az {
                     .unwrap_or_default();
                 if !name.is_empty() {
                     env.user = Some(Me {
+                        id: String::new(),
                         display_name: name.clone(),
                         unique_name: name,
                     });

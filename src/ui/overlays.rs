@@ -3909,15 +3909,51 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
         );
     }
     for reviewer in &form.pr.reviewers {
+        let key_part = super::prs::reviewer_key_part(reviewer);
         let removing = form
             .action_busy
             .as_deref()
-            .is_some_and(|busy| busy.eq_ignore_ascii_case(&reviewer.unique_name));
+            .is_some_and(|busy| busy.eq_ignore_ascii_case(&key_part));
         let row_key = if reviewer.id.is_empty() {
-            format!("pr-reviewer-{}", reviewer.unique_name)
+            format!("pr-reviewer-{}", key_part)
         } else {
             format!("pr-reviewer-{}", reviewer.id)
         };
+        let mut info = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(0.0)
+            .child(
+                text(reviewer.name.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .truncate(),
+            )
+            .child(
+                text(if reviewer.is_container {
+                    if reviewer.required {
+                        "Required group".to_string()
+                    } else {
+                        "Group".to_string()
+                    }
+                } else {
+                    reviewer.unique_name.clone()
+                })
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate(),
+            );
+        if reviewer.is_container {
+            let (summary, help) = super::prs::group_members_summary(s, &form.pr.org_url, reviewer);
+            info = info.child(
+                text(summary)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .help(help)
+                    .key(format!("pr-reviewer-group-members-modal-{}", key_part)),
+            );
+        }
         current = current.child(
             row()
                 .w_full()
@@ -3938,24 +3974,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                         Tone::Muted
                     },
                 ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(0.0)
-                        .child(
-                            text(reviewer.name.clone())
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
-                                .truncate(),
-                        )
-                        .child(
-                            text(reviewer.unique_name.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .truncate(),
-                        ),
-                )
+                .child(info)
                 .child(if reviewer.rejected() {
                     badge(k, reviewer.vote_label(), reviewer_tone(reviewer))
                 } else {
@@ -3978,7 +3997,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                             move |s: &mut State| s.request_remove_pr_reviewer(&reviewer)
                         })
                         .build(k)
-                        .key(format!("pr-reviewer-remove-{}", reviewer.unique_name))
+                        .key(format!("pr-reviewer-remove-{}", key_part))
                 }),
         );
     }

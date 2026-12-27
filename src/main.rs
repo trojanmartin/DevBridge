@@ -19,6 +19,7 @@ mod fixtures;
 mod icons;
 mod jira;
 mod model;
+mod notifications;
 mod pat;
 mod pr_markdown;
 mod pr_title;
@@ -94,8 +95,11 @@ fn main() {
     // a bundled app as Launch Services-single-instance and ignores direct executable launches
     // (the bundle also sets LSMultipleInstancesProhibited in Info.plist). Headless snapshots and
     // explicit dev scenes stay separate so tooling never steals or blocks the running app.
-    rune::url_schemes(single_instance::LINK_SCHEMES);
     let dev_launch = is_dev_launch();
+    if !dev_launch {
+        register_desktop_notifications();
+    }
+    rune::url_schemes(single_instance::LINK_SCHEMES);
     #[cfg(target_os = "macos")]
     {
         let dev_artifact_cleanup =
@@ -245,6 +249,10 @@ fn main() {
             ("jira-link", fixtures::jira_link),
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
+            (
+                "pr-detail-reviewer-groups",
+                fixtures::pr_detail_reviewer_groups,
+            ),
             ("pr-actions-menu", fixtures::pr_actions_menu),
             ("pr-change-target", fixtures::pr_change_target),
             ("pr-change-target-light", fixtures::pr_change_target_light),
@@ -357,6 +365,35 @@ fn receive_secondary_instance(launch: single_instance::Received) {
         for url in &launch.links {
             handle_open_url(state, url, tx);
         }
+    });
+}
+
+/// Register the app's notification identity and route clicks from any background thread through
+/// the running app's UI loop. Headless tooling and tests never touch the OS notification layer.
+fn register_desktop_notifications() {
+    if cfg!(test) || rune::is_headless() || rune_notify::is_headless() {
+        return;
+    }
+    let _ = rune_notify::register(&rune_notify::Identity::new(
+        "com.trojanmartin.devbridge",
+        "DevBridge",
+    ));
+    rune_notify::on_click(|click| {
+        let Some(target) = notifications::target_from_click(&click) else {
+            return;
+        };
+        let Some(handle) = APP_HANDLE.get() else {
+            return;
+        };
+        handle.update(move |state, tx| {
+            let _ = state.apply(state::Msg::NotificationClick { target });
+            state.flush_pending_external_url(tx);
+            if !rune::is_headless() {
+                rune_notify::bring_to_front();
+            }
+        });
+        handle.open();
+        handle.focus();
     });
 }
 
@@ -2531,6 +2568,10 @@ mod tests {
             ("jira-link", fixtures::jira_link),
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
+            (
+                "pr-detail-reviewer-groups",
+                fixtures::pr_detail_reviewer_groups,
+            ),
             ("pr-actions-menu", fixtures::pr_actions_menu),
             ("pr-change-target", fixtures::pr_change_target),
             ("pr-change-target-light", fixtures::pr_change_target_light),
@@ -16099,6 +16140,225 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
+    #[test]
+    fn pr_reviewer_groups_expand_members_with_loading_and_error_states() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail_reviewer_groups, size);
+            for key in [
+                "pr-checks-reviewers",
+                "pr-reviewer-row-0",
+                "pr-reviewer-row-1",
+                "pr-reviewer-role-0",
+                "pr-reviewer-group-members-0",
+                "pr-reviewer-group-members-1",
+                "pr-reviewer-vote-0",
+                "pr-reviewer-vote-2",
+            ] {
+                assert!(runtime.find(key).is_some(), "{size:?} missing {key}");
+            }
+            assert!(has_text(&runtime, "Platform Reviewers"), "{size:?}");
+            assert!(has_text(&runtime, "Security Reviewers"), "{size:?}");
+            assert!(has_text(&runtime, "Required group"), "{size:?}");
+            assert!(has_text(&runtime, "Group"), "{size:?}");
+            assert!(
+                has_text(
+                    &runtime,
+                    "4 members: Alex Morgan, Marta Kovač, Priya Nair, +1 more"
+                ),
+                "{size:?} resolved group shows a bounded member summary"
+            );
+            assert!(
+                has_text(&runtime, "Loading members…"),
+                "{size:?} loading group shows plain loading text"
+            );
+
+            let summary = keyed_rect(&runtime, "pr-reviewer-group-members-0");
+            let loading = keyed_rect(&runtime, "pr-reviewer-group-members-1");
+            let container = if size.0 > 1100.0 {
+                keyed_rect(&runtime, "pr-review-rail")
+            } else {
+                keyed_rect(&runtime, "pr-detail")
+            };
+            for (label, rect) in [("summary", summary), ("loading", loading)] {
+                assert!(
+                    rect[0] >= container[0] - 0.5
+                        && rect[1] >= container[1] - 0.5
+                        && rect[0] + rect[2] <= container[0] + container[2] + 0.5
+                        && rect[1] + rect[3] <= container[1] + container[3] + 0.5,
+                    "{size:?} {label} escapes the detail card: {rect:?} vs {container:?}"
+                );
+            }
+            assert!(
+                text_fit_problems(&runtime).is_empty(),
+                "{size:?} reviewer groups clip text: {:?}",
+                text_fit_problems(&runtime)
+            );
+
+            runtime.update(|s, _| {
+                let key =
+                    state::group_members_key("https://dev.azure.com/contoso", "group-security");
+                let entry = s.group_members.get_mut(&key).expect("security group");
+                entry.loading = false;
+                entry.error = Some(
+                    "Azure DevOps did not allow the credential to read reviewer group members."
+                        .into(),
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                has_text(&runtime, "Could not load members"),
+                "{size:?} error state stays plain"
+            );
+            assert!(runtime.find("pr-reviewer-group-members-1").is_some());
+            assert!(
+                text_fit_problems(&runtime).is_empty(),
+                "{size:?} error state clips text: {:?}",
+                text_fit_problems(&runtime)
+            );
+
+            // The Manage reviewers modal expands the same resolved group and error state.
+            let pr = runtime.state.selected_pr_ref().cloned().expect("PR");
+            runtime.update(|s, _| s.open_pr_reviewers(&pr));
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-reviewers-modal").is_some(),
+                "{size:?} reviewers modal"
+            );
+            assert!(
+                runtime
+                    .find("pr-reviewer-group-members-modal-platform-reviewers@contoso.com")
+                    .is_some(),
+                "{size:?} modal group member summary"
+            );
+            assert!(
+                has_text(
+                    &runtime,
+                    "4 members: Alex Morgan, Marta Kovač, Priya Nair, +1 more"
+                ),
+                "{size:?} modal expands members"
+            );
+            assert!(has_text(&runtime, "Could not load members"), "{size:?}");
+            assert!(
+                text_fit_problems(&runtime).is_empty(),
+                "{size:?} modal clips text: {:?}",
+                text_fit_problems(&runtime)
+            );
+        }
+    }
+
+    #[test]
+    fn group_aware_awaiting_review_updates_inbox_and_topbar_counts() {
+        let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
+        runtime.update(|s, _| {
+            let pr = s
+                .snapshots
+                .values_mut()
+                .flat_map(|snapshot| snapshot.prs_open.iter_mut())
+                .find(|pr| pr.id == 31915)
+                .expect("catalog PR");
+            pr.reviewers = vec![crate::model::Reviewer {
+                id: "group-platform".into(),
+                name: "Platform Reviewers".into(),
+                unique_name: "platform-reviewers@contoso.com".into(),
+                vote: 0,
+                required: true,
+                is_container: true,
+                descriptor: "aadgp.platform".into(),
+                ..crate::model::Reviewer::default()
+            }];
+            s.group_members.clear();
+        });
+        runtime.frame(1.0 / 60.0);
+        let before = runtime
+            .state
+            .all_open_prs()
+            .iter()
+            .filter(|pr| runtime.state.pr_awaiting_my_review(pr))
+            .count();
+        let context = element_text(&runtime, "topbar-context").expect("topbar context");
+        assert!(
+            context.contains(&format!("{before} awaiting review")),
+            "unresolved group count: {context}"
+        );
+
+        runtime.update(|s, _| {
+            let key = state::group_members_key("https://dev.azure.com/contoso", "group-platform");
+            s.group_members.insert(
+                key,
+                state::ReviewerGroupEntry {
+                    loading: false,
+                    loaded: true,
+                    members: vec![crate::model::GroupMember {
+                        id: "user-alex".into(),
+                        display_name: "Alex Morgan".into(),
+                        unique_name: "alex@contoso.com".into(),
+                        mail: "alex@contoso.com".into(),
+                    }],
+                    error: None,
+                    retry_at: None,
+                },
+            );
+        });
+        runtime.frame(1.0 / 60.0);
+        let after = runtime
+            .state
+            .all_open_prs()
+            .iter()
+            .filter(|pr| runtime.state.pr_awaiting_my_review(pr))
+            .count();
+        assert_eq!(after, before + 1);
+        let context = element_text(&runtime, "topbar-context").expect("topbar context");
+        assert!(
+            context.contains(&format!("{after} awaiting review")),
+            "resolved group updates count: {context}"
+        );
+    }
+
+    #[test]
+    fn settings_desktop_notifications_switch_persists_and_is_searchable() {
+        let mut runtime = render(fixtures::settings);
+        runtime.update(|_, tx| tx.scroll_into_view("settings-notifications-switch"));
+        settle(&mut runtime);
+        assert!(runtime.find("settings-notifications-switch").is_some());
+        assert!(has_text(&runtime, "Desktop notifications"));
+        assert!(runtime.state.desktop_notifications);
+        click(&mut runtime, "settings-notifications-switch");
+        assert!(!runtime.state.desktop_notifications);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("desktop_notifications")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        click(&mut runtime, "settings-notifications-switch");
+        assert!(runtime.state.desktop_notifications);
+        assert_eq!(
+            runtime
+                .state
+                .db
+                .pref("desktop_notifications")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        runtime.update(|s, _| {
+            s.settings_search = rune::TextEdit::new("desktop notifications");
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            has_text(&runtime, "General"),
+            "settings search finds General"
+        );
+        assert!(
+            runtime.find("settings-search-hit-general").is_some() || has_text(&runtime, "General"),
+            "desktop notifications is a General setting"
+        );
+    }
+
     #[test]
     fn pr_review_actions_are_right_aligned_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {

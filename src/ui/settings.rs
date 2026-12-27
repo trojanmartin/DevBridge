@@ -233,6 +233,37 @@ fn general_settings(s: &State, k: &Kit) -> El {
             ),
     );
 
+    content = content.child(section_label(k, "Notifications"));
+    content = content.child(
+        section_card(k)
+            .w_full()
+            .key("settings-notifications")
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        card_title(k, "Desktop notifications")
+                            .grow(1.0)
+                            .help(
+                                "Notify about review requests, comments on followed or authored pull requests, checks, failed pipeline runs and pending approvals. Paused while DevBridge is focused.",
+                            ),
+                    )
+                    .child(
+                        Switch::new(s.desktop_notifications)
+                            .label("Desktop notifications")
+                            .hide_label()
+                            .on_toggle(|s: &mut State| {
+                                s.toggle_desktop_notifications();
+                            })
+                            .build(k)
+                            .key("settings-notifications-switch"),
+                    ),
+            ),
+    );
+
     content
 }
 

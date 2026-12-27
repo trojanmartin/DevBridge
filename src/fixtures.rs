@@ -23,9 +23,9 @@ use crate::explorer::{
 use crate::jira::{JiraIssue, JiraProjectMetadata};
 use crate::model::RepoTag;
 use crate::model::{
-    Favorite, Me, MergeStrategy, Org, Pipeline, PipelineRun, Policy, Project, PullRequest, Recent,
-    Repo, RepoReadme, Reviewer, RunDetail, Snapshot, TimelineRecord, order_timeline,
-    sort_tags_newest_first,
+    Favorite, GroupMember, Me, MergeStrategy, Org, Pipeline, PipelineRun, Policy, Project,
+    PullRequest, Recent, Repo, RepoReadme, Reviewer, RunDetail, Snapshot, TimelineRecord,
+    order_timeline, sort_tags_newest_first,
 };
 use crate::release_tracker::{
     ReleaseComponent, ReleaseDetail, ReleaseJiraInformation, ReleaseJiraIssue, ReleaseJiraItem,
@@ -37,9 +37,10 @@ use crate::state::{
     DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments, PrCommitsState,
     PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrSort, PrTab, PrUpdatesState, PrView,
     ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
-    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState, RunLog,
-    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
-    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState,
+    ReviewerGroupEntry, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep,
+    State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    group_members_key,
 };
 use crate::updater;
 
@@ -196,6 +197,7 @@ fn reviewer(name: &str, unique: &str, vote: i32, required: bool) -> Reviewer {
         vote,
         required,
         is_reapprove: false,
+        ..Reviewer::default()
     }
 }
 
@@ -882,6 +884,7 @@ fn base_env() -> crate::model::Environment {
         version: Some("2.91.0".into()),
         logged_in: true,
         user: Some(Me {
+            id: String::new(),
             display_name: "Alex Morgan".into(),
             unique_name: "alex@contoso.com".into(),
         }),
@@ -3506,6 +3509,7 @@ pub fn settings_connections_pat(s: &mut State) {
         version: Some("Personal access token".into()),
         logged_in: true,
         user: Some(Me {
+            id: String::new(),
             display_name: "Alex Morgan".into(),
             unique_name: "alex@contoso.com".into(),
         }),
@@ -4820,6 +4824,90 @@ pub fn pr_detail(s: &mut State) {
                 threads: 5,
             },
         );
+    }
+}
+
+/// PR detail with a resolved reviewer group (including the signed-in user), a second group still
+/// loading its members, and an individual approved reviewer.
+pub fn pr_detail_reviewer_groups(s: &mut State) {
+    pr_detail(s);
+    s.group_members.insert(
+        group_members_key(CONTOSO, "group-platform"),
+        ReviewerGroupEntry {
+            loading: false,
+            loaded: true,
+            members: vec![
+                GroupMember {
+                    id: "user-alex".into(),
+                    display_name: "Alex Morgan".into(),
+                    unique_name: "alex@contoso.com".into(),
+                    mail: "alex@contoso.com".into(),
+                },
+                GroupMember {
+                    id: "user-marta".into(),
+                    display_name: "Marta Kovač".into(),
+                    unique_name: "marta.kovac@contoso.com".into(),
+                    mail: "marta.kovac@contoso.com".into(),
+                },
+                GroupMember {
+                    id: "user-priya".into(),
+                    display_name: "Priya Nair".into(),
+                    unique_name: "priya.nair@fabrikam.com".into(),
+                    mail: "priya.nair@fabrikam.com".into(),
+                },
+                GroupMember {
+                    id: "user-sam".into(),
+                    display_name: "Sam Okafor".into(),
+                    unique_name: "sam.okafor@fabrikam.com".into(),
+                    mail: "sam.okafor@fabrikam.com".into(),
+                },
+            ],
+            error: None,
+            retry_at: None,
+        },
+    );
+    s.group_members.insert(
+        group_members_key(CONTOSO, "group-security"),
+        ReviewerGroupEntry {
+            loading: true,
+            loaded: false,
+            members: Vec::new(),
+            error: None,
+            retry_at: None,
+        },
+    );
+    for snapshot in s.snapshots.values_mut() {
+        for pr in snapshot
+            .prs_open
+            .iter_mut()
+            .chain(snapshot.prs_merged.iter_mut())
+        {
+            if pr.id == 31915 {
+                pr.reviewers = vec![
+                    Reviewer {
+                        id: "group-platform".into(),
+                        name: "Platform Reviewers".into(),
+                        unique_name: "platform-reviewers@contoso.com".into(),
+                        vote: 0,
+                        required: true,
+                        descriptor: "aadgp.platform".into(),
+                        is_container: true,
+                        ..Reviewer::default()
+                    },
+                    Reviewer {
+                        id: "group-security".into(),
+                        name: "Security Reviewers".into(),
+                        unique_name: "security-reviewers@contoso.com".into(),
+                        vote: 0,
+                        required: false,
+                        descriptor: "aadgp.security".into(),
+                        is_container: true,
+                        ..Reviewer::default()
+                    },
+                    reviewer("Marta Kovač", "marta.kovac@contoso.com", 10, false),
+                ];
+            }
+        }
     }
 }
 

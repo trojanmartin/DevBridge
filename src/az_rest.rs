@@ -36,11 +36,11 @@ use crate::explorer::{
 };
 use crate::model::{
     ApprovalDecision, ApprovalIdentity, ApprovalStep, BranchPolicyScope, BuildArtifact,
-    IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineApproval, PipelineRun,
-    Policy, PrAutoComplete, Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail,
-    RunParameter, Snapshot, TestSummary, TimelineRecord, approvals_for_run, encode_component,
-    now_iso, order_timeline, pipeline_web_url, pr_web_url, repo_web_url, run_web_url,
-    sort_tags_newest_first, strip_ref,
+    GroupMember, IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineApproval,
+    PipelineRun, Policy, PrAutoComplete, Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer,
+    RunDetail, RunParameter, Snapshot, TestSummary, TimelineRecord, approvals_for_run,
+    encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url, repo_web_url,
+    run_web_url, sort_tags_newest_first, strip_ref,
 };
 
 /// Azure DevOps' well-known resource id, used when asking the CLI for a token.
@@ -57,6 +57,12 @@ const MAX_FULL_LOG_LINES: usize = 50_000;
 const MAX_PENDING_APPROVALS: usize = 100;
 const MAX_APPROVAL_STEPS: usize = 100;
 const MAX_APPROVAL_COMMENTS: usize = 20;
+/// Reviewer group expansion is bounded in group hops, total members and lookup batch size.
+const MAX_GROUP_EXPANSION_GROUPS: usize = 8;
+const MAX_GROUP_EXPANSION_DEPTHS: usize = 2;
+const MAX_GROUP_MEMBER_DESCRIPTORS: usize = 200;
+const MAX_GROUP_MEMBERS: usize = 120;
+const MAX_GROUP_LOOKUP_KEYS: usize = 300;
 /// Build artifact lists are bounded so one large build cannot exhaust memory.
 const MAX_ARTIFACTS: usize = 200;
 /// Fallback test-run summaries read at most this many runs for one build.
@@ -1997,6 +2003,140 @@ impl AzRest {
         Ok(identities)
     }
 
+    /// Expand a pull-request reviewer group into its user members through the Graph API.
+    /// Read-only, bounded in groups/members/lookup batches, and works from either the group's
+    /// Graph descriptor (when the reviewer payload carried one) or its Azure DevOps identity id.
+    pub fn group_members(
+        &self,
+        org_url: &str,
+        group_id: &str,
+        descriptor: &str,
+    ) -> Result<Vec<GroupMember>, AzRestError> {
+        let group_id = group_id.trim();
+        let descriptor = descriptor.trim();
+        if group_id.is_empty() && descriptor.is_empty() {
+            return Err(AzRestError::Command(
+                "Choose a reviewer group before expanding its members.".into(),
+            ));
+        }
+        let root_descriptor = if !descriptor.is_empty() {
+            descriptor.to_string()
+        } else {
+            let url = graph_descriptor_url(org_url, group_id);
+            let value = self
+                .request_graph(Method::GET, &url, None, "find the reviewer group")
+                .map_err(|err| concise_group_error(err, "find the reviewer group"))?;
+            parse_graph_descriptor(&value).ok_or_else(|| {
+                AzRestError::Malformed("reviewer group descriptor was missing.".into())
+            })?
+        };
+        let mut queue = std::collections::VecDeque::from([root_descriptor]);
+        let mut fetched_groups: HashSet<String> = HashSet::new();
+        let mut subjects: HashMap<String, GraphSubjectSummary> = HashMap::new();
+        let mut members: Vec<GroupMember> = Vec::new();
+        let mut seen_members: HashSet<String> = HashSet::new();
+        for _depth in 0..=MAX_GROUP_EXPANSION_DEPTHS {
+            if queue.is_empty() || members.len() >= MAX_GROUP_MEMBERS {
+                break;
+            }
+            let mut next_groups: Vec<String> = Vec::new();
+            while let Some(group_descriptor) = queue.pop_front() {
+                if fetched_groups.len() >= MAX_GROUP_EXPANSION_GROUPS
+                    || members.len() >= MAX_GROUP_MEMBERS
+                {
+                    break;
+                }
+                if !fetched_groups.insert(group_descriptor.clone()) {
+                    continue;
+                }
+                let memberships_url = graph_memberships_url(org_url, &group_descriptor);
+                let value = self
+                    .request_graph(
+                        Method::GET,
+                        &memberships_url,
+                        None,
+                        "read reviewer group members",
+                    )
+                    .map_err(|err| concise_group_error(err, "read reviewer group members"))?;
+                let descriptors = parse_membership_member_descriptors(&value).map_err(|_| {
+                    AzRestError::Malformed("reviewer group membership data was unexpected.".into())
+                })?;
+                let unknown: Vec<String> = descriptors
+                    .iter()
+                    .filter(|descriptor| !subjects.contains_key(descriptor.as_str()))
+                    .take(MAX_GROUP_LOOKUP_KEYS.saturating_sub(subjects.len()))
+                    .cloned()
+                    .collect();
+                if !unknown.is_empty() {
+                    let lookup_url = graph_subject_lookup_url(org_url);
+                    let body = json!({
+                        "lookupKeys": unknown
+                            .iter()
+                            .map(|descriptor| json!({ "descriptor": descriptor }))
+                            .collect::<Vec<_>>()
+                    });
+                    let lookup = self
+                        .request_graph(
+                            Method::POST,
+                            &lookup_url,
+                            Some(&body),
+                            "resolve reviewer group members",
+                        )
+                        .map_err(|err| {
+                            concise_group_error(err, "resolve reviewer group members")
+                        })?;
+                    let parsed = parse_subject_lookup(&lookup).map_err(|_| {
+                        AzRestError::Malformed("reviewer group member data was unexpected.".into())
+                    })?;
+                    subjects.extend(parsed);
+                }
+                for descriptor in descriptors {
+                    let Some(subject) = subjects.get(&descriptor) else {
+                        continue;
+                    };
+                    if subject.subject_kind.eq_ignore_ascii_case("group") {
+                        if !fetched_groups.contains(&descriptor)
+                            && !next_groups.contains(&descriptor)
+                            && next_groups.len() < MAX_GROUP_EXPANSION_GROUPS
+                        {
+                            next_groups.push(descriptor);
+                        }
+                    } else if (subject.subject_kind.is_empty()
+                        || subject.subject_kind.eq_ignore_ascii_case("user"))
+                        && seen_members.insert(descriptor.clone())
+                        && members.len() < MAX_GROUP_MEMBERS
+                    {
+                        members.push(GroupMember {
+                            id: subject.id.clone(),
+                            display_name: subject.display_name.clone(),
+                            unique_name: subject.unique_name.clone(),
+                            mail: subject.mail.clone(),
+                        });
+                    }
+                }
+            }
+            queue = next_groups.into();
+        }
+        members.sort_by(|a, b| {
+            a.label()
+                .to_ascii_lowercase()
+                .cmp(&b.label().to_ascii_lowercase())
+                .then_with(|| a.unique_name.cmp(&b.unique_name))
+        });
+        members.truncate(MAX_GROUP_MEMBERS);
+        Ok(members)
+    }
+
+    fn request_graph(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+        _action: &str,
+    ) -> Result<Value, AzRestError> {
+        self.request(method, url, body)
+    }
+
     /// Add a reviewer by Azure DevOps identity id. Existing reviewers and their votes are
     /// untouched; Azure DevOps keeps the vote at 0 until that reviewer votes.
     pub fn add_pull_request_reviewer(
@@ -3782,6 +3922,11 @@ fn parse_pull_request(item: &Value, org_url: &str, project: &str) -> Option<Pull
                         .get("isReapprove")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    is_container: reviewer
+                        .get("isContainer")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    descriptor: opt_s(reviewer, "descriptor").unwrap_or_default(),
                 })
                 .collect()
         })
@@ -4241,6 +4386,130 @@ fn identity_search_url(org_url: &str, query: &str) -> String {
         encode_component(&org),
         encode_component(query)
     )
+}
+
+fn graph_descriptor_url(org_url: &str, storage_key: &str) -> String {
+    let org = org_name_from_url(org_url);
+    format!(
+        "https://vssps.dev.azure.com/{}/_apis/graph/descriptors/{}?api-version=7.1",
+        encode_component(&org),
+        encode_component(storage_key)
+    )
+}
+
+fn graph_memberships_url(org_url: &str, descriptor: &str) -> String {
+    let org = org_name_from_url(org_url);
+    format!(
+        "https://vssps.dev.azure.com/{}/_apis/graph/Memberships/{}?direction=Down&depth=1&api-version=7.1-preview.1",
+        encode_component(&org),
+        encode_component(descriptor)
+    )
+}
+
+fn graph_subject_lookup_url(org_url: &str) -> String {
+    let org = org_name_from_url(org_url);
+    format!(
+        "https://vssps.dev.azure.com/{}/_apis/graph/subjectlookup?api-version=7.1-preview.1",
+        encode_component(&org)
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+struct GraphSubjectSummary {
+    id: String,
+    display_name: String,
+    unique_name: String,
+    mail: String,
+    subject_kind: String,
+}
+
+fn parse_graph_descriptor(value: &Value) -> Option<String> {
+    let descriptor = match value {
+        Value::String(text) => text.trim().to_string(),
+        _ => opt_s(value, "value").unwrap_or_default().trim().to_string(),
+    };
+    (!descriptor.is_empty()).then_some(descriptor)
+}
+
+fn parse_membership_member_descriptors(value: &Value) -> Result<Vec<String>, AzRestError> {
+    let rows = value
+        .get("value")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AzRestError::Malformed("reviewer group membership data was unexpected.".into())
+        })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(descriptor) = opt_s(row, "memberDescriptor") else {
+            continue;
+        };
+        let descriptor = descriptor.trim();
+        if descriptor.is_empty() || out.iter().any(|existing| existing == descriptor) {
+            continue;
+        }
+        if out.len() >= MAX_GROUP_MEMBER_DESCRIPTORS {
+            break;
+        }
+        out.push(descriptor.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_subject_lookup(
+    value: &Value,
+) -> Result<HashMap<String, GraphSubjectSummary>, AzRestError> {
+    let map = value
+        .get("value")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            AzRestError::Malformed("reviewer group member data was unexpected.".into())
+        })?;
+    let mut out = HashMap::new();
+    for (descriptor, item) in map {
+        if !item.is_object() {
+            continue;
+        }
+        let subject_kind = opt_s(item, "subjectKind").unwrap_or_default();
+        let display_name = opt_s(item, "displayName").unwrap_or_default();
+        let mail = opt_s(item, "mailAddress").unwrap_or_default();
+        let unique_name = opt_s(item, "principalName")
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| (!mail.trim().is_empty()).then(|| mail.clone()))
+            .unwrap_or_default();
+        out.insert(
+            descriptor.clone(),
+            GraphSubjectSummary {
+                id: opt_s(item, "originId").unwrap_or_default(),
+                display_name,
+                unique_name,
+                mail,
+                subject_kind,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Map Graph request failures to concise user-facing errors instead of raw URLs and bodies.
+fn concise_group_error(err: AzRestError, action: &str) -> AzRestError {
+    match err {
+        AzRestError::Http { status, .. } => match status {
+            401 => AzRestError::Command(format!(
+                "Azure DevOps rejected the credential while trying to {action}."
+            )),
+            403 => AzRestError::Command(format!(
+                "Azure DevOps did not allow the credential to {action}. Check the Graph (Read) and Identity (Read) scopes."
+            )),
+            404 => AzRestError::Command(format!(
+                "Azure DevOps could not find the reviewer group while trying to {action}."
+            )),
+            _ => AzRestError::Command(format!("Azure DevOps could not {action} (HTTP {status}).")),
+        },
+        AzRestError::Malformed(_) => AzRestError::Malformed(format!(
+            "graph data was unexpected while trying to {action}."
+        )),
+        other => other,
+    }
 }
 
 fn abandon_body() -> Value {
@@ -7870,5 +8139,175 @@ mod tests {
             lightweight.commit_id,
             "3333333333333333333333333333333333333333"
         );
+    }
+    #[test]
+    fn parses_group_reviewers_and_keeps_old_cached_reviewers_compatible() {
+        let value = json!({
+            "pullRequestId": 51,
+            "title": "Group review",
+            "status": "active",
+            "repository": { "name": "Catalog" },
+            "reviewers": [
+                {
+                    "id": "group-platform",
+                    "displayName": "Platform Reviewers",
+                    "uniqueName": "platform-reviewers@contoso.com",
+                    "vote": 0,
+                    "isRequired": true,
+                    "isContainer": true,
+                    "descriptor": "aadgp.platform"
+                },
+                {
+                    "id": "user-sam",
+                    "displayName": "Sam",
+                    "uniqueName": "sam@contoso.com",
+                    "vote": 0
+                }
+            ]
+        });
+        let pr = parse_pull_request(&value, "https://dev.azure.com/contoso", "Platform")
+            .expect("pull request");
+        let group = pr
+            .reviewers
+            .iter()
+            .find(|reviewer| reviewer.id == "group-platform")
+            .expect("group reviewer");
+        assert!(group.is_container);
+        assert_eq!(group.descriptor, "aadgp.platform");
+        assert!(group.required);
+        let individual = pr
+            .reviewers
+            .iter()
+            .find(|reviewer| reviewer.id == "user-sam")
+            .expect("individual reviewer");
+        assert!(!individual.is_container);
+        assert!(individual.descriptor.is_empty());
+
+        // Older cached snapshots lack isContainer/descriptor and default to an individual.
+        let legacy: Reviewer = serde_json::from_value(json!({
+            "id": "user-old",
+            "name": "Old Reviewer",
+            "unique_name": "old@contoso.com",
+            "vote": 0,
+            "required": false
+        }))
+        .expect("legacy reviewer");
+        assert!(!legacy.is_container);
+        assert!(legacy.descriptor.is_empty());
+    }
+
+    #[test]
+    fn graph_group_expansion_urls_and_parsers_match_documented_shapes() {
+        assert_eq!(
+            graph_descriptor_url("https://dev.azure.com/contoso", "group-1"),
+            "https://vssps.dev.azure.com/contoso/_apis/graph/descriptors/group-1?api-version=7.1"
+        );
+        assert_eq!(
+            graph_memberships_url("https://dev.azure.com/contoso", "aadgp.abc"),
+            "https://vssps.dev.azure.com/contoso/_apis/graph/Memberships/aadgp.abc?direction=Down&depth=1&api-version=7.1-preview.1"
+        );
+        assert_eq!(
+            graph_subject_lookup_url("https://dev.azure.com/contoso"),
+            "https://vssps.dev.azure.com/contoso/_apis/graph/subjectlookup?api-version=7.1-preview.1"
+        );
+        assert_eq!(
+            parse_graph_descriptor(&json!({ "value": "aadgp.abc" })),
+            Some("aadgp.abc".into())
+        );
+        assert_eq!(
+            parse_graph_descriptor(&json!("aadgp.abc")),
+            Some("aadgp.abc".into())
+        );
+        assert_eq!(parse_graph_descriptor(&json!({ "value": "" })), None);
+
+        let memberships = json!({
+            "count": 3,
+            "value": [
+                { "containerDescriptor": "aadgp.abc", "memberDescriptor": "aad.user-1" },
+                { "containerDescriptor": "aadgp.abc", "memberDescriptor": "aad.user-2" },
+                { "containerDescriptor": "aadgp.abc", "memberDescriptor": "aad.user-1" }
+            ]
+        });
+        let descriptors =
+            parse_membership_member_descriptors(&memberships).expect("membership descriptors");
+        assert_eq!(descriptors, vec!["aad.user-1", "aad.user-2"]);
+
+        let lookup = json!({
+            "count": 2,
+            "value": {
+                "aad.user-1": {
+                    "subjectKind": "user",
+                    "displayName": "Alex Morgan",
+                    "principalName": "alex@contoso.com",
+                    "mailAddress": "alex@contoso.com",
+                    "originId": "origin-alex"
+                },
+                "aad.user-2": {
+                    "subjectKind": "user",
+                    "displayName": "Sam Okafor",
+                    "principalName": "sam@contoso.com"
+                }
+            }
+        });
+        let subjects = parse_subject_lookup(&lookup).expect("subjects");
+        assert_eq!(subjects.len(), 2);
+        let alex = &subjects["aad.user-1"];
+        assert_eq!(alex.display_name, "Alex Morgan");
+        assert_eq!(alex.unique_name, "alex@contoso.com");
+        assert_eq!(alex.mail, "alex@contoso.com");
+        assert_eq!(alex.subject_kind, "user");
+        assert!(parse_membership_member_descriptors(&json!({})).is_err());
+        assert!(parse_subject_lookup(&json!({ "value": [] })).is_err());
+    }
+
+    #[test]
+    fn graph_group_errors_are_concise_and_empty_requests_never_hit_the_network() {
+        let forbidden = concise_group_error(
+            AzRestError::Http {
+                status: 403,
+                url: "https://vssps.dev.azure.com/contoso/_apis/graph/Memberships/x".into(),
+                body: "<html>long body</html>".into(),
+            },
+            "read reviewer group members",
+        );
+        assert!(forbidden.message().contains("Graph (Read)"));
+        assert!(!forbidden.message().contains("long body"));
+        assert!(!forbidden.message().contains("_apis/graph"));
+
+        let missing = concise_group_error(
+            AzRestError::Http {
+                status: 404,
+                url: "https://vssps.dev.azure.com/contoso/x".into(),
+                body: String::new(),
+            },
+            "find the reviewer group",
+        );
+        assert!(
+            missing
+                .message()
+                .contains("could not find the reviewer group")
+        );
+        let unauthorized = concise_group_error(
+            AzRestError::Http {
+                status: 401,
+                url: "https://vssps.dev.azure.com/contoso/x".into(),
+                body: String::new(),
+            },
+            "read reviewer group members",
+        );
+        assert!(unauthorized.message().contains("rejected the credential"));
+        let malformed = concise_group_error(
+            AzRestError::Malformed("invalid JSON".into()),
+            "resolve reviewer group members",
+        );
+        assert_eq!(
+            malformed.message(),
+            "Azure DevOps returned unexpected output. graph data was unexpected while trying to resolve reviewer group members."
+        );
+
+        let empty = AzRest::new()
+            .group_members("https://dev.azure.com/contoso", "", "")
+            .expect_err("empty group must be rejected");
+        assert!(empty.message().contains("Choose a reviewer group"));
     }
 }

@@ -12,9 +12,9 @@ use crate::explorer::{
     BranchStats, RepoCodeSearchPage, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage,
 };
 use crate::model::{
-    ApprovalDecision, BranchPolicyScope, BuildArtifact, IdentityRef, MergeStrategy, NewPullRequest,
-    Org, PipelineApproval, PipelineRun, Policy, Project, PullRequest, Repo, RepoTag, Reviewer,
-    RunDetail, Snapshot, TestSummary,
+    ApprovalDecision, BranchPolicyScope, BuildArtifact, GroupMember, IdentityRef, MergeStrategy,
+    NewPullRequest, Org, PipelineApproval, PipelineRun, Policy, Project, PullRequest, Repo,
+    RepoTag, Reviewer, RunDetail, Snapshot, TestSummary,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -930,6 +930,16 @@ impl Backend {
         query: &str,
     ) -> Result<Vec<IdentityRef>, AzRestError> {
         self.rest.search_identities(org_url, query)
+    }
+
+    /// Expand a reviewer group into its Graph user members. Read-only and bounded.
+    pub fn group_members(
+        &self,
+        org_url: &str,
+        group_id: &str,
+        descriptor: &str,
+    ) -> Result<Vec<GroupMember>, AzRestError> {
+        self.rest.group_members(org_url, group_id, descriptor)
     }
 
     pub fn add_pull_request_reviewer(

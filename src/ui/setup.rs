@@ -568,7 +568,7 @@ pub(super) fn pat_guidance(s: &State, k: &Kit) -> El {
                 .wrap_anywhere(),
         )
         .child(
-            text("Scopes: Code, Build, Project & Team, Identity, Policy (read/write). Use All accessible organizations.")
+            text("Scopes: Code, Build, Project & Team, Identity, Graph, Policy (read/write). Use All accessible organizations.")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .w_full()

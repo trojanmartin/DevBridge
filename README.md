@@ -16,6 +16,8 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
 - **Diff viewer** with unified/split, whole-file/source modes that land on the first diff when you open Whole file, inline threads, comment filters, multi-line comments (hover a line, select code lines and click the gutter comment action, or Shift-click to extend) in both Diff and Whole file, viewed tracking, previous/next diff chevrons that roll into the adjacent changed file, and per-push scopes.
 - **Pipelines** as a live run triage queue: a wide project/folder tree with pinned pipelines and worst-status summaries, a single search/status/Filters toolbar, a run list with failure/running hints, and a 360-point run inspector with attention defaults, stage progress, the run's parameters and explicit Open run, Run again, Cancel, Azure DevOps and pipeline actions. Primary activation previews the run in the inspector (or the compact inspector surface), while the explicit Open run button opens detail; definitions open from tree leaves or favourites. The overview fills the available page height with internally scrolling panes. Run detail adds a stage stepper, collapsible timeline stages, a failure callout with Jump to error, severity-styled log search with next/previous match navigation, a compact Timeline/Log toggle and the parameters used for the run (system parameters are hidden by default behind a Show system toggle). Bounded logs, explicit triggering/cancellation and live polling are unchanged.
 - **Platform releases** from ReleaseTracker, including service evidence and Jira issue pairings.
+- **Reviewer groups** expand to their Azure DevOps Graph members in the Reviewers section and Manage reviewers modal; *Awaiting my review* and dashboard/inbox counts include groups once membership resolves.
+- **Desktop notifications** for new review requests, comments and mentions on followed or authored pull requests, finished or failed checks, failed pipeline runs and pending approvals. Clicking a notification opens the pull request or pipeline run.
 - **Desktop extras**: command palette, keyboard-first navigation, themes, session restore and in-app updates.
 
 ## Main pages
@@ -39,7 +41,7 @@ DevBridge is a native viewer, not a replacement for Azure DevOps. It reads throu
     ```
 
     macOS: `brew install azure-cli`. Windows: `winget install Microsoft.AzureCLI`.
-  - **Personal access token**, saved in the app. Use Code (Read & Write), Build (Read & Execute), Project and Team (Read), Identity (Read) and Policy (Read & Write) scopes, and **All accessible organizations** if you monitor more than one.
+  - **Personal access token**, saved in the app. Use Code (Read & Write), Build (Read & Execute), Project and Team (Read), Identity (Read), Graph (Read) and Policy (Read & Write) scopes, and **All accessible organizations** if you monitor more than one.
 
 The `azure-devops` extension is not required. DevBridge uses the CLI only to check sign-in and mint a token; every Azure DevOps read and write goes through REST.
 
@@ -133,7 +135,13 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 - `DEBRIDGE_AZ` — custom `az` executable.
 - `DEBRIDGE_DISABLE_UPDATE_CHECK=1` — disable automatic update checks.
 - **Settings → Connections** — choose Azure CLI or a saved personal access token.
-- **Settings** (`⌘,`) — theme, startup, remembered pull-request diff presentation defaults, connections, ReleaseTracker/Jira, link routing, storage and updates.
+- **Settings** (`⌘,`) — theme, startup, desktop notifications, remembered pull-request diff presentation defaults, connections, ReleaseTracker/Jira, link routing, storage and updates.
+
+## Desktop notifications
+
+**Settings → General → Desktop notifications** is enabled by default. DevBridge notifies when a pull request appears awaiting your review, a new comment or mention arrives on a followed or authored pull request, checks finish or fail for an open or visible pull request, a pipeline run fails, or a pending approval appears on the open run. Existing state on the first load is remembered silently, so starting DevBridge does not replay old events, and seen keys are bounded. Notifications are skipped while DevBridge is focused. Clicking a notification opens the matching pull request, pipeline run or approval run.
+
+Notifications need the OS notification permission and an installed/bundled app (macOS only posts from a bundled `.app`). Headless renders and tests never post OS notifications, and `RUNE_NOTIFY=memory` records instead of posting.
 
 ## Keyboard
 
@@ -141,7 +149,8 @@ macOS builds are unsigned, so Gatekeeper may warn on first launch. Windows build
 
 ## Known limitations
 
-- Review requests assigned to Azure DevOps groups are not expanded; *Awaiting my review* matches individual reviewers.
+- Reviewer group expansion needs Azure DevOps Graph access; when the API refuses or cannot resolve a group, the Reviewers section says the members could not be loaded while individual reviewers keep working. *Awaiting my review* includes a group only after its members resolve.
+- Desktop notifications are skipped while DevBridge is focused and require OS notification permission; on macOS they are delivered only by a bundled `.app`.
 - Draft PRs only offer Publish; reviewer votes and completion become available after publishing. Retargeting depends on Azure DevOps' PR retargeting feature and project permissions, and policy bypass depends on the user's Azure DevOps permissions; DevBridge validates inputs client-side and reports the server's rejection inline because those permissions/feature flags are not part of cached PR data.
 - PR writes stay within Azure DevOps pull requests: no Azure DevOps work-item transitions, reviewer-group management or separate delete-source-branch action; Jira follow-up transitions/worklogs are the only linked work-item writes and cover Task, Story and Bug types.
 - Azure DevOps has no public blame REST API; file history is the supported substitute.
