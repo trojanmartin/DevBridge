@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
 
 use super::components::*;
 use crate::icons;
@@ -417,36 +415,22 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
     page
 }
 
-/// Compact layout's dedicated inspector surface, opened by activating a run row. It keeps the
-/// overview out of a cramped split while still previewing the run before the explicit Open run.
-fn inspector_surface<'a>(s: &State, k: &Kit, pipelines: &[&Pipeline], selected: RunRow<'a>) -> El {
-    let header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            IconButton::new(&icons::CHEVRON_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Back to pipeline runs")
-                .on_press(|s: &mut State| s.close_pipeline_inspector())
-                .build(k)
-                .key("pipeline-inspector-back"),
-        )
-        .child(card_title(k, "Run inspector"));
+/// Compact layout's dedicated inspector surface, opened by activating a run row. The root
+/// breadcrumb/title and topbar Back handle returning to the run list; the object header and
+/// actions live inside the inspector card.
+fn inspector_surface<'a>(_s: &State, k: &Kit, pipelines: &[&Pipeline], selected: RunRow<'a>) -> El {
     col()
         .key("screen-pipeline-inspector")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(10.0)
-        .child(header)
         .child(
             card(k)
                 .key("pipeline-inspector")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(inspector_run(s, k, selected, pipelines).w_full()),
+                .child(inspector_run(_s, k, selected, pipelines).w_full()),
         )
 }
 
@@ -465,18 +449,19 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
                 .key("pipeline-compact-tree-toggle"),
         );
     }
-    bar = bar.child(
-        TextInput::new(&s.pipeline_filter)
-            .label("Filter runs, pipelines, projects or folders")
-            .placeholder("Filter runs, projects or folders…")
-            .width(Some(240.0))
-            .height(30.0)
-            .leading_icon(&icons::SEARCH)
-            .clear_button()
-            .on_edit(|s: &mut State| &mut s.pipeline_filter)
-            .build(k)
-            .key("pipeline-filter"),
+    let search_help = format!(
+        "Filter runs, pipelines, projects and folders by name, branch, build number or requester. Press {} to focus this field. Press {} to open the command palette.",
+        super::shortcut_label("mod+f"),
+        super::shortcut_label("mod+k")
     );
+    let search = super::page_search_field(
+        s,
+        k,
+        240.0,
+        "Filter runs, projects or folders…",
+        search_help,
+    );
+    bar = bar.child(row().key("pipeline-filter").child(search));
 
     let mut segments = segmented_compact(k).key("pipeline-status-filter");
     for status in [
@@ -534,13 +519,13 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
             .build(k)
             .key("pipeline-filters-toggle"),
     );
-    if s.pipeline_filter_active() {
+    if s.pipeline_filter_active() || !s.search.text.trim().is_empty() {
         bar = bar.child(
             text_action(k, "Reset", k.c.text_accent, |s: &mut State| {
                 s.clear_pipeline_filters()
             })
             .key("pipeline-filters-clear")
-            .help("Clear every pipeline filter"),
+            .help("Clear the page search and every pipeline filter"),
         );
     }
 
@@ -702,11 +687,14 @@ fn empty_copy(s: &State) -> (String, String) {
 }
 
 fn pipeline_clear_action(s: &State, k: &Kit) -> Option<El> {
-    if !s.pipeline_filter.text.trim().is_empty() {
+    if !s.pipeline_filter.text.trim().is_empty() || !s.search.text.trim().is_empty() {
         Some(
-            Button::new("Clear run filter")
+            Button::new("Clear filter")
                 .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut State| s.pipeline_filter = rune::TextEdit::default())
+                .on_press(|s: &mut State| {
+                    s.pipeline_filter = rune::TextEdit::default();
+                    s.search = rune::TextEdit::default();
+                })
                 .build(k)
                 .key("pipeline-filter-clear"),
         )
@@ -717,14 +705,6 @@ fn pipeline_clear_action(s: &State, k: &Kit) -> Option<El> {
                 .on_press(|s: &mut State| s.clear_pipeline_filters())
                 .build(k)
                 .key("pipeline-filters-clear"),
-        )
-    } else if !s.search.text.trim().is_empty() {
-        Some(
-            Button::new("Clear page filter")
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut State| s.search = rune::TextEdit::default())
-                .build(k)
-                .key("pipeline-clear-page-filter"),
         )
     } else {
         None
@@ -2789,23 +2769,9 @@ fn definition_surface(s: &State, k: &Kit, pipelines: &[&Pipeline], runs: &[&Pipe
         None => {
             content = content.child(
                 padded_card(k).key("pipeline-detail").child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            IconButton::new(&icons::CHEVRON_LEFT)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .help("Back to pipeline runs")
-                                .on_press(|s: &mut State| s.close_pipeline_detail())
-                                .build(k)
-                                .key("pipeline-detail-back"),
-                        )
-                        .child(
-                            text("This pipeline definition is no longer available.")
-                                .font(k.ty.ui)
-                                .color(k.c.text_muted),
-                        ),
+                    text("This pipeline definition is no longer available.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
                 ),
             );
         }
@@ -2828,58 +2794,47 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
         .and_then(|key| data.runs.iter().copied().find(|run| run.key() == key));
     let open_run = selected_run.or(data.latest);
 
-    let header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
+    let header = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .key("pipeline-detail-header")
         .child(
-            IconButton::new(&icons::CHEVRON_LEFT)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Back to pipeline runs")
-                .on_press(|s: &mut State| s.close_pipeline_detail())
-                .build(k)
-                .key("pipeline-detail-back"),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .wrap()
+                .child(
+                    text(pipeline.name.clone())
+                        .key("pipeline-detail-title")
+                        .font(subpage(k))
+                        .color(k.c.text_base)
+                        .truncate()
+                        .help(pipeline.name.clone()),
+                )
+                .child(if let Some(run) = data.latest {
+                    run_status_marker(k, run)
+                } else {
+                    text("No runs").font(k.ty.small).color(k.c.text_muted)
+                })
+                .child(if pipeline.disabled {
+                    badge(k, "Disabled", Tone::Muted)
+                } else {
+                    el()
+                }),
         )
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .wrap()
-                        .child(
-                            text(pipeline.name.clone())
-                                .font(subpage(k))
-                                .color(k.c.text_base)
-                                .truncate()
-                                .help(pipeline.name.clone()),
-                        )
-                        .child(if let Some(run) = data.latest {
-                            run_status_marker(k, run)
-                        } else {
-                            text("No runs").font(k.ty.small).color(k.c.text_muted)
-                        })
-                        .child(if pipeline.disabled {
-                            badge(k, "Disabled", Tone::Muted)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(
-                    text(format!(
-                        "{} / {} / {}",
-                        pipeline.org_name,
-                        pipeline.project,
-                        folder_label(&pipeline.folder)
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .truncate(),
-                ),
+            text(format!(
+                "{} / {} / {}",
+                pipeline.org_name,
+                pipeline.project,
+                folder_label(&pipeline.folder)
+            ))
+            .key("pipeline-detail-context")
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .truncate(),
         );
 
     let pipeline_for_run = pipeline.clone();
@@ -2891,75 +2846,68 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
         &pipeline.project,
         &pipeline.id.to_string(),
     );
-    let actions = col()
-        .w_full()
+    let actions = row()
         .gap(6.0)
+        .center_y()
+        .wrap()
+        .key("pipeline-detail-actions")
         .child(
-            row().w_full().gap(6.0).center_y().wrap().child(
-                Button::new("Run pipeline")
-                    .variant(ButtonVariant::Submit)
-                    .icon(&icons::PLAY)
-                    .disabled(!s.ready() || pipeline.disabled)
-                    .on_press(move |s: &mut State| s.begin_trigger(&pipeline_for_run))
-                    .build(k)
-                    .key("pipeline-run"),
-            ),
+            Button::new("Run pipeline")
+                .variant(ButtonVariant::Submit)
+                .icon(&icons::PLAY)
+                .disabled(!s.ready() || pipeline.disabled)
+                .on_press(move |s: &mut State| s.begin_trigger(&pipeline_for_run))
+                .build(k)
+                .key("pipeline-run"),
         )
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .wrap()
-                .child(
-                    Button::new("Open run details")
-                        .variant(ButtonVariant::Outline)
-                        .icon(&icons::CLOCK)
-                        .disabled(open_run.is_none())
-                        .help("Open the selected or latest run's timeline and logs")
-                        .on_press({
-                            let run = open_run.cloned();
-                            move |s: &mut State| {
-                                if let Some(run) = &run {
-                                    s.select_run(run);
-                                }
-                            }
-                        })
-                        .build(k)
-                        .key("pipeline-open-run"),
-                )
-                .child(
-                    Button::new("Open in Azure DevOps")
-                        .variant(ButtonVariant::GhostMuted)
-                        .icon(&icons::EXTERNAL)
-                        .help("Open this pipeline in Azure DevOps")
-                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                            let _ = tx.open_url(&open_url);
-                        })
-                        .build(k)
-                        .key("pipeline-detail-open"),
-                )
-                .child(
-                    IconButton::new(&icons::STAR)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help(if favourite {
-                            "Unpin this pipeline"
-                        } else {
-                            "Pin this pipeline in the tree and sidebar"
-                        })
-                        .on_press(move |s: &mut State| {
-                            s.toggle_favorite(
-                                "pipeline",
-                                &pipeline_for_favourite.org_url,
-                                &pipeline_for_favourite.project,
-                                &pipeline_for_favourite.id.to_string(),
-                                &pipeline_for_favourite.name,
-                            );
-                        })
-                        .build(k)
-                        .key("pipeline-detail-favourite"),
-                ),
+            Button::new("Open run details")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::CLOCK)
+                .disabled(open_run.is_none())
+                .help("Open the selected or latest run's timeline and logs")
+                .on_press({
+                    let run = open_run.cloned();
+                    move |s: &mut State| {
+                        if let Some(run) = &run {
+                            s.select_run(run);
+                        }
+                    }
+                })
+                .build(k)
+                .key("pipeline-open-run"),
+        )
+        .child(
+            Button::new("Open in Azure DevOps")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::EXTERNAL)
+                .help("Open this pipeline in Azure DevOps")
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                    let _ = tx.open_url(&open_url);
+                })
+                .build(k)
+                .key("pipeline-detail-open"),
+        )
+        .child(
+            IconButton::new(&icons::STAR)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(if favourite {
+                    "Unpin this pipeline"
+                } else {
+                    "Pin this pipeline in the tree and sidebar"
+                })
+                .on_press(move |s: &mut State| {
+                    s.toggle_favorite(
+                        "pipeline",
+                        &pipeline_for_favourite.org_url,
+                        &pipeline_for_favourite.project,
+                        &pipeline_for_favourite.id.to_string(),
+                        &pipeline_for_favourite.name,
+                    );
+                })
+                .build(k)
+                .key("pipeline-detail-favourite"),
         );
 
     let repository = open_run
@@ -2980,8 +2928,15 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
     let card_el = padded_card(k)
         .key("pipeline-detail")
         .gap(10.0)
-        .child(header)
-        .child(actions)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .flex_wrap()
+                .child(header)
+                .child(actions),
+        )
         .child(meta);
 
     let mut runs_header = row().w_full().center_y().gap(6.0).pt(4.0);

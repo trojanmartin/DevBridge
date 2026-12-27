@@ -172,7 +172,8 @@ pub(super) fn modal_frame<S: 'static>(
         .h_full()
         .center()
         .child(
-            el().absolute(0.0, 0.0)
+            el().key(format!("{key}-scrim"))
+                .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
                 .fill(Color::BLACK.alpha(0.52)),
@@ -214,7 +215,8 @@ pub(super) fn sheet_frame<S: 'static>(
         .w_full()
         .h_full()
         .child(
-            el().absolute(0.0, 0.0)
+            el().key(format!("{key}-scrim"))
+                .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
                 .fill(Color::BLACK.alpha(0.52)),
@@ -2078,7 +2080,6 @@ fn repo_refs_menu(s: &State, k: &Kit) -> El {
     };
     let branch_repo = repo.clone();
     let tag_repo = repo.clone();
-    let refresh_repo = repo.clone();
     let rows = col()
         .w_full()
         .gap(1.0)
@@ -2110,22 +2111,6 @@ fn repo_refs_menu(s: &State, k: &Kit) -> El {
             move |s: &mut State| {
                 s.close_repo_refs_menu();
                 s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, None);
-            },
-        ))
-        .child(divider(k).my(3.0))
-        .child(action_menu_item(
-            k,
-            &icons::REFRESH,
-            "Refresh refs",
-            "",
-            false,
-            false,
-            false,
-            "repo-branches-refresh",
-            "Reload branches, tags and ahead/behind",
-            move |s: &mut State| {
-                s.close_repo_refs_menu();
-                s.refresh_repo_branches(&refresh_repo);
             },
         ));
     let body = col()
@@ -2313,20 +2298,9 @@ fn repo_actions_menu(s: &State, k: &Kit) -> El {
         return el();
     };
     let favourite = s.is_favorite("repo", &repo.org_url, &repo.project, &repo.id);
-    let refresh_disabled = s.sync.in_flight > 0 || !s.ready();
-    let mut rows = col().w_full().gap(1.0).child(action_menu_item(
-        k,
-        &icons::CHEVRON_LEFT,
-        "Back to repositories",
-        "",
-        false,
-        false,
-        false,
-        "repo-menu-back",
-        "Leave this repository workspace",
-        |s: &mut State| s.close_repo_detail(),
-    ));
-    rows = rows
+    let rows = col()
+        .w_full()
+        .gap(1.0)
         .child(action_menu_item(
             k,
             &icons::STAR,
@@ -2365,22 +2339,6 @@ fn repo_actions_menu(s: &State, k: &Kit) -> El {
                     s.close_repo_actions_menu();
                     open_external(tx, &url);
                 }
-            },
-        ))
-        .child(divider(k).my(3.0))
-        .child(action_menu_item(
-            k,
-            &icons::REFRESH,
-            "Refresh repository",
-            shortcut_label("mod+r").as_str(),
-            false,
-            refresh_disabled,
-            false,
-            "repo-menu-refresh",
-            "Reload repository data and the README",
-            |s: &mut State| {
-                s.close_repo_actions_menu();
-                s.refresh_current();
             },
         ));
     let body = col()

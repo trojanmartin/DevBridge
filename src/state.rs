@@ -244,13 +244,13 @@ pub enum Screen {
     Setup,
 }
 
-/// The repository detail's topbar mode. A repository workspace has one content surface at a time;
-/// the topbar switch replaces the old in-content tab row. Commits and branches are sub-views of
-/// Files (see [`RepoFilesView`]), so the topbar keeps exactly two peer modes.
+/// The repository workspace's primary mode. The flat workspace tab row routes Pull requests
+/// through this value, while Commits and branches are sub-views of Files (see [`RepoFilesView`]).
+/// Serialized values stay compatible with older sessions.
 ///
 /// Files is the default: selecting a repository opens its Browse workspace with the repository
 /// README as the landing preview. Older sessions stored separate Overview, Commits and Branches
-/// topbar modes; all of them now deserialize to Files (with Browse restoring the sub-view).
+/// modes; all of them now deserialize to Files (with Browse restoring the sub-view).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoMode {
@@ -260,42 +260,9 @@ pub enum RepoMode {
     PullRequests,
 }
 
-impl RepoMode {
-    pub const ALL: [RepoMode; 2] = [RepoMode::Files, RepoMode::PullRequests];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RepoMode::Files => "Files",
-            RepoMode::PullRequests => "Pull requests",
-        }
-    }
-
-    pub fn help(self) -> &'static str {
-        match self {
-            RepoMode::Files => "Browse files, README, commit history, branches and tags",
-            RepoMode::PullRequests => "Show the repository pull-request queue",
-        }
-    }
-
-    /// The chord that switches to this mode while a repository workspace is open.
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            RepoMode::Files => "mod+shift+f",
-            RepoMode::PullRequests => "mod+shift+p",
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            RepoMode::Files => "repo-mode-files",
-            RepoMode::PullRequests => "repo-mode-prs",
-        }
-    }
-}
-
-/// The Files workspace's quiet sub-navigation. Browse keeps the file tree and preview, History
+/// The Files workspace's sub-navigation. Browse keeps the file tree and preview, History
 /// the commit list and detail, and Refs the full-width branch/tag table. It is a routing choice
-/// inside Files, not a fourth topbar mode.
+/// inside the Files tab, not a separate workspace tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoFilesView {
@@ -305,43 +272,69 @@ pub enum RepoFilesView {
     Refs,
 }
 
-impl RepoFilesView {
-    pub const ALL: [RepoFilesView; 3] = [
-        RepoFilesView::Browse,
-        RepoFilesView::History,
-        RepoFilesView::Refs,
+/// The repository workspace's one flat tab row: Browse, History, Refs and Pull requests. It is a
+/// routing surface, not a modal or mode switch, and stays visible while a repository PR is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoTab {
+    Browse,
+    History,
+    Refs,
+    PullRequests,
+}
+
+impl RepoTab {
+    pub const ALL: [RepoTab; 4] = [
+        RepoTab::Browse,
+        RepoTab::History,
+        RepoTab::Refs,
+        RepoTab::PullRequests,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            RepoFilesView::Browse => "Browse",
-            RepoFilesView::History => "History",
-            RepoFilesView::Refs => "Refs",
+            RepoTab::Browse => "Browse",
+            RepoTab::History => "History",
+            RepoTab::Refs => "Refs",
+            RepoTab::PullRequests => "Pull requests",
         }
     }
 
     pub fn help(self) -> &'static str {
         match self {
-            RepoFilesView::Browse => "Browse the file tree and read a file preview",
-            RepoFilesView::History => "Browse the commit history at the current branch or tag",
-            RepoFilesView::Refs => "Browse branches and tags with ahead/behind",
+            RepoTab::Browse => "Browse the file tree and read a file preview",
+            RepoTab::History => "Browse the commit history at the current branch or tag",
+            RepoTab::Refs => "Browse branches and tags with ahead/behind",
+            RepoTab::PullRequests => "Show the repository pull-request queue",
         }
     }
 
-    /// The chord that opens this Files sub-view while a repository workspace is open.
+    /// The chord that opens this repository workspace tab.
     pub fn shortcut(self) -> &'static str {
         match self {
-            RepoFilesView::Browse => "mod+shift+f",
-            RepoFilesView::History => "mod+shift+k",
-            RepoFilesView::Refs => "mod+shift+b",
+            RepoTab::Browse => "mod+shift+f",
+            RepoTab::History => "mod+shift+k",
+            RepoTab::Refs => "mod+shift+b",
+            RepoTab::PullRequests => "mod+shift+p",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            RepoFilesView::Browse => "repo-files-view-browse",
-            RepoFilesView::History => "repo-files-view-history",
-            RepoFilesView::Refs => "repo-files-view-refs",
+            RepoTab::Browse => "repo-files-view-browse",
+            RepoTab::History => "repo-files-view-history",
+            RepoTab::Refs => "repo-files-view-refs",
+            RepoTab::PullRequests => "repo-mode-prs",
+        }
+    }
+
+    pub fn from_parts(mode: RepoMode, files_view: RepoFilesView) -> Self {
+        match mode {
+            RepoMode::PullRequests => RepoTab::PullRequests,
+            RepoMode::Files => match files_view {
+                RepoFilesView::Browse => RepoTab::Browse,
+                RepoFilesView::History => RepoTab::History,
+                RepoFilesView::Refs => RepoTab::Refs,
+            },
         }
     }
 }
@@ -1129,8 +1122,10 @@ pub enum PaletteItem {
 
 /// A meaningful workspace location for browser-style back and forward navigation.
 ///
-/// Search text, dialogs, run detail and toasts are deliberately absent: they are transient
-/// surfaces rather than places the user navigated to.
+/// Search text, dialogs, expanded rows, menus and toasts are deliberately absent: they are
+/// transient surfaces rather than places the user navigated to. Every real content surface is
+/// here so Back/Forward restores exactly what the user left, including rows, tabs and detail
+/// sub-views.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Location {
     screen: Screen,
@@ -1138,12 +1133,22 @@ struct Location {
     scope_project: Option<String>,
     selected_repo: Option<String>,
     selected_pipeline: Option<String>,
+    /// Whether the explicit pipeline definition replaced the overview.
+    pipeline_detail_open: bool,
+    /// Whether the compact run inspector surface is showing.
+    pipeline_inspector_open: bool,
+    /// The selected or previewed run in the overview/definition/inspector.
+    selected_pipeline_run: Option<String>,
+    /// The full run detail identity when the run detail surface is open.
+    run_key: Option<String>,
+    run_detail_tab: RunDetailTab,
     selected_pr: Option<String>,
     /// The pull-request diff workspace opened on top of the selected PR, keyed by PR key.
     diff: Option<String>,
     /// The active tab in the opened PR shell.
     pr_tab: Option<PrTab>,
     selected_release: Option<String>,
+    release_detail_tab: ReleaseDetailTab,
     repo_mode: RepoMode,
     repo_files_view: RepoFilesView,
     pr_view: PrView,
@@ -5715,7 +5720,7 @@ pub struct State {
     /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
     /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
     pub repo_branch_lists: HashMap<String, RepoBranchesState>,
-    /// The repository detail's current topbar mode: Files or Pull requests.
+    /// The repository workspace's current mode: Files or Pull requests.
     pub repo_mode: RepoMode,
     /// The active Files sub-view (Browse/History/Refs). It survives repository switches and is
     /// part of the session and browser history.
@@ -6053,11 +6058,8 @@ pub struct State {
     /// A navigation method changed the workspace; the final location is recorded once the
     /// interaction (which may call several methods) settles.
     history_pending: bool,
-    /// A screen change is still accepting its scope/selection follow-ups in the same entry.
-    history_merge: bool,
-    /// Overrides whether opening a PR records the list/queue as an intermediate history stop.
-    /// `Some(false)` keeps Dashboard-originated opens merged into the destination screen.
-    pending_pr_list_stop: Option<bool>,
+    /// Nesting depth of a compound navigation action that should record one history entry.
+    nav_batch: u32,
     /// The payload currently in the `ui_session` pref, kept to make saves change-driven.
     last_saved_session: Option<UiSession>,
 }
@@ -6874,8 +6876,7 @@ impl State {
             pending_key_focus: None,
             focus_epoch: 0,
             history_pending: false,
-            history_merge: false,
-            pending_pr_list_stop: None,
+            nav_batch: 0,
             last_saved_session: saved_session.clone(),
         };
         if let Some(error) = db_error {
@@ -7085,22 +7086,77 @@ impl State {
     }
 
     fn location(&self) -> Location {
+        let on_pipelines = self.screen == Screen::Pipelines;
+        let on_repositories = self.screen == Screen::Repositories;
+        let on_pull_requests = matches!(self.screen, Screen::PullRequests | Screen::Repositories);
+        let on_releases = self.screen == Screen::Releases;
+        let selected_pr = if on_pull_requests {
+            self.selected_pr.clone()
+        } else {
+            None
+        };
         Location {
             screen: self.screen,
             scope_org: self.scope_org.clone(),
             scope_project: self.scope_project.clone(),
-            selected_repo: self.selected_repo.clone(),
-            selected_pipeline: self.selected_pipeline.clone(),
-            selected_pr: self.selected_pr.clone(),
+            selected_repo: if on_repositories {
+                self.selected_repo.clone()
+            } else {
+                None
+            },
+            selected_pipeline: if on_pipelines {
+                self.selected_pipeline.clone()
+            } else {
+                None
+            },
+            pipeline_detail_open: on_pipelines && self.pipeline_detail_open,
+            pipeline_inspector_open: on_pipelines && self.pipeline_inspector_open,
+            selected_pipeline_run: if on_pipelines {
+                self.selected_pipeline_run.clone()
+            } else {
+                None
+            },
+            run_key: if on_pipelines {
+                self.run_view.as_ref().map(|view| view.key.clone())
+            } else {
+                None
+            },
+            run_detail_tab: if on_pipelines {
+                self.run_detail_tab
+            } else {
+                RunDetailTab::Timeline
+            },
+            selected_pr: selected_pr.clone(),
             diff: self
                 .diff_view
                 .as_ref()
-                .filter(|_| self.pr_tab == PrTab::Diff)
+                .filter(|view| {
+                    on_pull_requests
+                        && selected_pr.as_deref() == Some(view.key.as_str())
+                        && self.pr_tab == PrTab::Diff
+                })
                 .map(|view| view.key.clone()),
-            pr_tab: self.selected_pr.as_ref().map(|_| self.pr_tab.normalized()),
-            selected_release: self.selected_release.clone(),
-            repo_mode: self.repo_mode,
-            repo_files_view: self.repo_files_view,
+            pr_tab: selected_pr.as_ref().map(|_| self.pr_tab.normalized()),
+            selected_release: if on_releases {
+                self.selected_release.clone()
+            } else {
+                None
+            },
+            release_detail_tab: if on_releases {
+                self.release_detail_tab
+            } else {
+                ReleaseDetailTab::Services
+            },
+            repo_mode: if on_repositories {
+                self.repo_mode
+            } else {
+                RepoMode::Files
+            },
+            repo_files_view: if on_repositories {
+                self.repo_files_view
+            } else {
+                RepoFilesView::Browse
+            },
             pr_view: self.pr_view,
             pr_projects: self.pr_projects.clone(),
             pr_repos: self.pr_repos.clone(),
@@ -7170,7 +7226,7 @@ impl State {
             }),
             Screen::Pipelines => Some(if self.run_view.is_some() {
                 FocusTarget::RunDetail
-            } else if self.selected_pipeline.is_some() {
+            } else if self.pipeline_detail_open && self.selected_pipeline.is_some() {
                 FocusTarget::PipelineDefinition
             } else {
                 FocusTarget::PipelineList
@@ -7211,25 +7267,43 @@ impl State {
         }
     }
 
-    /// Capture the location before it changes. A screen change opens a transaction, so its
-    /// scope and selection follow-ups (all called from the same user action) commit as one
-    /// entry. A second screen change finalizes the previous one immediately.
-    fn begin_navigation(&mut self, opens_action: bool) {
-        if self.history_pending && (!self.history_merge || opens_action) {
+    /// Capture the location before it changes. A top-level navigation action runs inside
+    /// [`Self::navigation_batch`], so its screen, scope and selection follow-ups settle into one
+    /// history entry. The destination is recorded on the next action, on Back/Forward, or by the
+    /// poll loop.
+    fn begin_navigation(&mut self) {
+        if self.history_pending {
+            return;
+        }
+        self.seed_history();
+        self.history_pending = true;
+    }
+
+    /// Run a compound UI navigation as one history entry. Used by sidebar and overlay helpers
+    /// that orchestrate several public navigation methods from one click.
+    pub(crate) fn with_navigation_batch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.navigation_batch(f)
+    }
+
+    /// Run one navigation action atomically. Nested navigation helpers update the same pending
+    /// destination instead of stacking intermediate history entries.
+    fn navigation_batch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.nav_batch > 0 {
+            return f(self);
+        }
+        if self.history_pending {
             self.commit_navigation();
         }
-        if !self.history_pending {
-            self.seed_history();
-        }
-        self.history_pending = true;
-        self.history_merge |= opens_action;
+        self.nav_batch = 1;
+        let result = f(self);
+        self.nav_batch = 0;
+        result
     }
 
     fn clear_history(&mut self) {
         self.history.clear();
         self.history_index = 0;
         self.history_pending = false;
-        self.history_merge = false;
     }
 
     /// Record the workspace the user actually landed on, dropping any forward entries.
@@ -7238,7 +7312,6 @@ impl State {
             return;
         }
         self.history_pending = false;
-        self.history_merge = false;
         // Setup is onboarding, never a workspace the user can navigate back to.
         if self.screen == Screen::Setup {
             self.clear_history();
@@ -7300,8 +7373,73 @@ impl State {
         self.apply_location(&location);
     }
 
+    /// Resolve a cached run by its `Run::key()` without starting work.
+    fn run_by_key(&self, key: &str) -> Option<PipelineRun> {
+        self.snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.runs.iter())
+            .find(|run| run.key() == key)
+            .cloned()
+            .or_else(|| {
+                self.run_view
+                    .as_ref()
+                    .filter(|view| view.key == key)
+                    .and_then(|view| view.detail.as_ref().map(|detail| detail.run.clone()))
+            })
+            .or_else(|| {
+                self.pipeline_preview
+                    .as_ref()
+                    .filter(|preview| preview.key == key)
+                    .and_then(|preview| preview.detail.as_ref().map(|detail| detail.run.clone()))
+            })
+    }
+
+    /// Reopen the run detail view for a history entry without recording another entry.
+    fn restore_run_detail(&mut self, key: &str, tab: RunDetailTab) {
+        if let Some(run) = self.run_by_key(key) {
+            self.open_run_detail_untracked(&run, Some(tab));
+            return;
+        }
+        let Some((org_url, project, id)) = split_key(key) else {
+            return;
+        };
+        let Ok(id) = id.parse::<i64>() else {
+            return;
+        };
+        let cached = self
+            .db
+            .cache_get(&format!("run|{key}"))
+            .ok()
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
+        if let Some(detail) = &cached {
+            self.selected_pipeline = Some(format!(
+                "{}|{}|{}",
+                detail.run.org_url, detail.run.project, detail.run.pipeline_id
+            ));
+        }
+        self.selected_pipeline_run = Some(key.to_string());
+        self.run_view = Some(RunView {
+            key: key.to_string(),
+            detail: cached,
+            loading: true,
+            error: None,
+            log: None,
+            stage_overrides: HashMap::new(),
+            artifacts_expanded: false,
+        });
+        self.run_detail_tab = tab;
+        self.run_detail_tab_user = true;
+        self.run_log_scroll_pending = false;
+        self.run_failed_scroll_pending = None;
+        self.next_run_refresh = None;
+        self.load_run(key, org_url.to_string(), project.to_string(), id);
+    }
+
     /// Restore a history entry without recording another entry. Selections that no longer
-    /// exist in the cached workspace are dropped rather than navigating to a ghost.
+    /// exist in the cached workspace are dropped rather than navigating to a ghost. Every
+    /// transient surface flag is reset to what the location itself owns so stale panels,
+    /// sheets, run details or tabs never leak across Back/Forward.
     fn apply_location(&mut self, location: &Location) {
         let previous_pr_key = self.selected_pr.clone();
         let scope_org = location
@@ -7341,14 +7479,18 @@ impl State {
         if pr_tab == PrTab::Diff && diff.is_none() {
             pr_tab = PrTab::Overview;
         }
+        let run_key = location
+            .run_key
+            .clone()
+            .filter(|_| location.screen == Screen::Pipelines);
+        let saved_run_tab = location.run_detail_tab;
+        let previous_release = self.selected_release.clone();
 
         self.screen = location.screen;
         self.search = TextEdit::default();
         self.scope_org = scope_org;
         self.scope_project = scope_project;
         self.selected_repo = selected_repo;
-        self.selected_pipeline = selected_pipeline;
-        self.selected_pipeline_run = None;
         self.repo_mode = location.repo_mode;
         self.repo_files_view = location.repo_files_view;
         self.pr_view = location.pr_view;
@@ -7362,21 +7504,79 @@ impl State {
         self.repo_pr_filter = location.repo_pr_filter;
         self.repo_pr_sort = location.repo_pr_sort;
         self.repo_pr_sort_direction = location.repo_pr_sort_direction;
-        self.run_view = None;
-        self.trigger = None;
-        self.confirm_cancel = None;
-        self.confirm_run_approval = None;
-        self.diff_view = None;
-        self.pr_tab = PrTab::Overview;
-        // Keep the per-PR Commits/Updates snapshots: the tab renderers filter them by key, and
-        // walking history back to a tab reuses the loaded read instead of fetching it again.
-        self.confirm_reject = None;
+
+        // Reset transient surfaces that are never part of a history entry.
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.pr_review_sheet = None;
+        self.pr_row_menu = None;
+        self.merge_form = None;
+        self.confirm_reject = None;
+        self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
+        self.repo_search_scope_open = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
+        self.sidebar_menu = None;
+        self.workspace_menu = false;
+        self.sidebar_rail_repos = false;
+        self.pr_presets_open = false;
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+        self.pipeline_run_menu = None;
+        self.pipeline_compact_tree_open = false;
+        self.trigger = None;
+        self.confirm_cancel = None;
+        self.confirm_run_approval = None;
         self.reset_jira_interaction();
+        self.reset_pipeline_inspector_disclosures();
+        self.run_log_scroll_pending = false;
+        self.run_failed_scroll_pending = None;
+
+        self.selected_pipeline = selected_pipeline;
+        self.pipeline_detail_open =
+            location.pipeline_detail_open && self.selected_pipeline.is_some();
+        self.pipeline_inspector_open = location.pipeline_inspector_open;
+        self.selected_pipeline_run = if location.screen == Screen::Pipelines {
+            location.selected_pipeline_run.clone()
+        } else {
+            None
+        };
+        self.run_view = None;
+        self.next_run_refresh = None;
+        self.pipeline_preview = None;
+        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
+        if let Some(key) = run_key.as_deref() {
+            self.selected_pipeline_run = Some(key.to_string());
+            self.restore_run_detail(key, saved_run_tab);
+        } else if let Some(key) = self.selected_pipeline_run.clone() {
+            if let Some(run) = self.run_by_key(&key) {
+                self.preview_pipeline_run(&run);
+            } else {
+                self.selected_pipeline_run = None;
+            }
+            // Restore the destination flags after the preview helper adjusts its surface.
+            self.pipeline_detail_open =
+                location.pipeline_detail_open && self.selected_pipeline.is_some();
+            self.pipeline_inspector_open =
+                location.pipeline_inspector_open && self.selected_pipeline_run.is_some();
+        } else {
+            self.pipeline_detail_open =
+                location.pipeline_detail_open && self.selected_pipeline.is_some();
+            self.pipeline_inspector_open = false;
+        }
+        if location.screen != Screen::Pipelines {
+            self.pipeline_detail_open = false;
+            self.pipeline_inspector_open = false;
+            self.selected_pipeline_run = None;
+        }
+
+        self.diff_view = None;
+        self.pr_tab = PrTab::Overview;
         if previous_pr_key != selected_pr {
             self.pr_conflicts = None;
             if let Some(previous) = self.selected_pr.clone() {
@@ -7400,19 +7600,49 @@ impl State {
             }
         } else {
             self.pr_detail = None;
+            self.pr_comments = None;
+            self.pr_open_warm = None;
         }
         if let Some(key) = diff
             && self.selected_pr.as_deref() == Some(key.as_str())
             && let Some(pr) = self.pr_by_key(&key)
         {
             self.enter_diff_view(&pr);
-        } else if self.selected_pr.is_some() {
+        } else if let Some(key) = self.selected_pr.clone() {
             self.pr_tab = pr_tab;
-            // Restored tabs reuse any per-PR snapshot already in memory; missing tab data is
-            // started by the open-PR background poll rather than from history replay.
+            match pr_tab {
+                PrTab::Conflicts => {
+                    if let Some(pr) = self.pr_by_key(&key) {
+                        self.load_pr_conflicts(&pr, false);
+                    }
+                }
+                PrTab::Commits => {
+                    if let Some(pr) = self.pr_by_key(&key) {
+                        self.load_pr_commits(&pr, false);
+                    }
+                }
+                PrTab::Updates => {
+                    if let Some(pr) = self.pr_by_key(&key) {
+                        self.load_pr_updates(&pr, false);
+                    }
+                }
+                _ => {}
+            }
         }
-        self.selected_release = location.selected_release.clone();
+
+        self.selected_release = location
+            .selected_release
+            .clone()
+            .filter(|_| location.screen == Screen::Releases);
         self.release_detail = None;
+        if previous_release != self.selected_release {
+            self.reset_release_filters();
+        }
+        self.release_detail_tab = if location.screen == Screen::Releases {
+            location.release_detail_tab
+        } else {
+            ReleaseDetailTab::Services
+        };
         if self.screen == Screen::Releases {
             self.ensure_releases_loaded();
             if let Some(version) = self.selected_release.clone() {
@@ -7886,7 +8116,7 @@ impl State {
         if self.palette_open {
             self.close_palette();
         }
-        match target {
+        self.navigation_batch(|s| match target {
             NotificationTarget::PullRequest {
                 org_url,
                 project,
@@ -7894,8 +8124,8 @@ impl State {
                 id,
             } => {
                 let key = format!("{org_url}|{project}|{id}");
-                let cached = self.pr_by_key(&key).or_else(|| {
-                    self.snapshots
+                let cached = s.pr_by_key(&key).or_else(|| {
+                    s.snapshots
                         .values()
                         .flat_map(|snapshot| {
                             snapshot.prs_open.iter().chain(snapshot.prs_merged.iter())
@@ -7910,18 +8140,18 @@ impl State {
                         .cloned()
                 });
                 if let Some(pr) = cached {
-                    self.pr_view = if pr.is_merged() {
+                    s.pr_view = if pr.is_merged() {
                         PrView::Merged
                     } else {
                         PrView::Open
                     };
-                    self.set_screen(Screen::PullRequests);
-                    self.activate_pr(&pr);
+                    s.set_screen(Screen::PullRequests);
+                    s.activate_pr(&pr);
                     return true;
                 }
                 if !repository.is_empty() {
                     let url = crate::model::pr_web_url(org_url, project, repository, *id);
-                    self.open_pull_request_link(&url);
+                    s.open_pull_request_link(&url);
                     return true;
                 }
                 false
@@ -7937,11 +8167,11 @@ impl State {
                 run_id,
                 ..
             } => {
-                self.set_screen(Screen::Pipelines);
-                self.open_run_id(org_url.clone(), project.clone(), *run_id);
+                s.set_screen(Screen::Pipelines);
+                s.open_run_id(org_url.clone(), project.clone(), *run_id);
                 true
             }
-        }
+        })
     }
 
     /// Probe the selected credential source again from the Connections category. The button is
@@ -8605,22 +8835,26 @@ impl State {
     /// Open a sidebar repository through one path shared by pointer, keyboard and the rail's
     /// jump list. It closes sidebar popovers first so they cannot stack above the workspace.
     pub fn open_sidebar_repo(&mut self, repo: &Repo) {
-        self.sidebar_menu = None;
-        self.workspace_menu = false;
-        self.sidebar_rail_repos = false;
-        self.set_screen(Screen::Repositories);
-        self.select_project(repo.org_url.clone(), repo.project.clone());
-        self.select_repo(repo);
+        self.navigation_batch(|s| {
+            s.sidebar_menu = None;
+            s.workspace_menu = false;
+            s.sidebar_rail_repos = false;
+            s.set_screen(Screen::Repositories);
+            s.select_project(repo.org_url.clone(), repo.project.clone());
+            s.select_repo(repo);
+        });
     }
 
     /// Open one repository's pull-request queue directly from the sidebar. The row's normal press
     /// still opens the repository; this shortcut lands on Pull requests in one explicit action.
     pub fn open_sidebar_repo_pull_requests(&mut self, repo: &Repo) {
-        self.open_sidebar_repo(repo);
-        self.set_repo_mode(RepoMode::PullRequests);
-        if self.selected_pr.is_none() {
-            self.request_focus(FocusTarget::RepoPrQueue);
-        }
+        self.navigation_batch(|s| {
+            s.open_sidebar_repo(repo);
+            s.set_repo_mode(RepoMode::PullRequests);
+            if s.selected_pr.is_none() {
+                s.request_focus(FocusTarget::RepoPrQueue);
+            }
+        });
     }
 
     /// Hide a repository from sync using the current project list for the selection payload.
@@ -8876,6 +9110,7 @@ impl State {
 
     pub fn clear_pipeline_filters(&mut self) {
         self.pipeline_filter = TextEdit::default();
+        self.search = TextEdit::default();
         self.pipeline_project = None;
         self.pipeline_folder = None;
         self.pipeline_status = PipelineStatusFilter::All;
@@ -8886,6 +9121,7 @@ impl State {
 
     pub fn pipeline_filter_active(&self) -> bool {
         !self.pipeline_filter.text.trim().is_empty()
+            || !self.search.text.trim().is_empty()
             || self.pipeline_project.is_some()
             || self.pipeline_folder.is_some()
             || self.pipeline_status != PipelineStatusFilter::All
@@ -8895,12 +9131,19 @@ impl State {
     }
 
     pub fn close_pipeline_detail(&mut self) {
-        self.pipeline_detail_open = false;
-        self.request_focus(FocusTarget::PipelineList);
+        if !self.pipeline_detail_open {
+            return;
+        }
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.pipeline_detail_open = false;
+            s.request_focus(FocusTarget::PipelineList);
+        });
     }
 
     /// Escape from the definition returns to the overview; Escape again clears the selected
-    /// preview run so the inspector shows its quiet empty state.
+    /// preview run so the inspector shows its quiet empty state. This only dismisses a transient
+    /// preview selection, so it is not recorded as a history location.
     pub fn clear_pipeline_selection(&mut self) {
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
@@ -10412,33 +10655,55 @@ impl State {
                     return Ok(());
                 }
             };
-        self.set_screen(Screen::Pipelines);
-        self.open_run_id(org.url, project.name, link.id);
+        self.navigation_batch(|s| {
+            s.set_screen(Screen::Pipelines);
+            s.open_run_id(org.url, project.name, link.id);
+        });
         Ok(())
     }
 
     fn open_run_id(&mut self, org_url: String, project: String, id: i64) {
-        let key = format!("{org_url}|{project}|{id}");
-        let cached = self
-            .db
-            .cache_get(&format!("run|{key}"))
-            .ok()
-            .flatten()
-            .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
-        self.run_view = Some(RunView {
-            key: key.clone(),
-            detail: cached,
-            loading: true,
-            error: None,
-            log: None,
-            stage_overrides: HashMap::new(),
-            artifacts_expanded: false,
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            let key = format!("{org_url}|{project}|{id}");
+            let cached =
+                s.db.cache_get(&format!("run|{key}"))
+                    .ok()
+                    .flatten()
+                    .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
+            if let Some(detail) = &cached {
+                s.selected_pipeline = Some(format!(
+                    "{}|{}|{}",
+                    detail.run.org_url, detail.run.project, detail.run.pipeline_id
+                ));
+            }
+            s.selected_pipeline_run = Some(key.clone());
+            s.pipeline_detail_open = false;
+            s.pipeline_inspector_open = false;
+            s.pipeline_filters_open = false;
+            s.pipeline_tree_menu = false;
+            s.pipeline_run_menu = None;
+            s.reset_pipeline_inspector_disclosures();
+            s.run_view = Some(RunView {
+                key: key.clone(),
+                detail: cached,
+                loading: true,
+                error: None,
+                log: None,
+                stage_overrides: HashMap::new(),
+                artifacts_expanded: false,
+            });
+            s.run_detail_tab = RunDetailTab::Timeline;
+            s.run_detail_tab_user = false;
+            s.run_log_scroll_pending = false;
+            s.run_failed_scroll_pending = None;
+            s.next_run_refresh = None;
+            s.confirm_cancel = None;
+            s.confirm_run_approval = None;
+            s.auto_select_log();
+            s.load_run(&key, org_url, project, id);
+            s.request_focus(FocusTarget::RunDetail);
         });
-        self.next_run_refresh = None;
-        self.confirm_cancel = None;
-        self.confirm_run_approval = None;
-        self.auto_select_log();
-        self.load_run(&key, org_url, project, id);
     }
 
     fn show_repository_link(
@@ -10470,9 +10735,11 @@ impl State {
             self.open_link_in_browser(&link.web_url);
             return Ok(());
         }
-        self.set_screen(Screen::Repositories);
-        self.select_project(org.url, project.name);
-        self.select_repo(&repository);
+        self.navigation_batch(|s| {
+            s.set_screen(Screen::Repositories);
+            s.select_project(org.url, project.name);
+            s.select_repo(&repository);
+        });
         Ok(())
     }
 
@@ -11070,36 +11337,38 @@ impl State {
     /// Navigate through the same path a repository PR click uses: the repository workspace, the
     /// matching Open/Merged/Abandoned queue view, then the normal detail/policy/Jira selection.
     fn show_linked_pr(&mut self, link: &ResolvedAdoLink, pr: &PullRequest) {
-        self.pr_view = if pr.is_merged() {
-            PrView::Merged
-        } else {
-            PrView::Open
-        };
-        self.reset_pr_filters();
-        self.search = TextEdit::default();
-        self.repo_pr_search = TextEdit::default();
+        self.navigation_batch(|s| {
+            s.pr_view = if pr.is_merged() {
+                PrView::Merged
+            } else {
+                PrView::Open
+            };
+            s.reset_pr_filters();
+            s.search = TextEdit::default();
+            s.repo_pr_search = TextEdit::default();
 
-        let repository = self
-            .snapshot(&link.org.url, &link.project.name)
-            .and_then(|snapshot| {
-                snapshot
-                    .repos
-                    .iter()
-                    .find(|repo| repo.name.eq_ignore_ascii_case(&link.repository))
-            })
-            .cloned();
-        if let Some(repository) = repository {
-            self.set_screen(Screen::Repositories);
-            self.select_project(link.org.url.clone(), link.project.name.clone());
-            self.select_repo(&repository);
-            self.show_repo_pull_requests();
-            self.set_repo_pr_filter(RepoPrFilter::for_pr(pr));
-            self.pin_repo_pr_history_row(pr);
-        } else {
-            self.set_screen(Screen::PullRequests);
-            self.select_project(link.org.url.clone(), link.project.name.clone());
-        }
-        self.activate_pr(pr);
+            let repository = s
+                .snapshot(&link.org.url, &link.project.name)
+                .and_then(|snapshot| {
+                    snapshot
+                        .repos
+                        .iter()
+                        .find(|repo| repo.name.eq_ignore_ascii_case(&link.repository))
+                })
+                .cloned();
+            if let Some(repository) = repository {
+                s.set_screen(Screen::Repositories);
+                s.select_project(link.org.url.clone(), link.project.name.clone());
+                s.select_repo(&repository);
+                s.show_repo_pull_requests();
+                s.set_repo_pr_filter(RepoPrFilter::for_pr(pr));
+                s.pin_repo_pr_history_row(pr);
+            } else {
+                s.set_screen(Screen::PullRequests);
+                s.select_project(link.org.url.clone(), link.project.name.clone());
+            }
+            s.activate_pr(pr);
+        });
     }
 
     /// Insert a directly fetched pull request into the cached snapshot the Pull requests screen
@@ -11181,56 +11450,55 @@ impl State {
     /// Run a palette result through the same navigation methods a click uses, then close the
     /// palette. Navigation history is recorded by those methods, not here.
     pub fn execute_palette_item(&mut self, item: &PaletteItem, tx: &mut Tx) {
-        match item {
+        self.navigation_batch(|s| match item {
             PaletteItem::Command(command) => match command {
-                PaletteCommand::Dashboard => self.set_screen(Screen::Dashboard),
-                PaletteCommand::Repositories => self.set_screen(Screen::Repositories),
-                PaletteCommand::PullRequests => self.set_screen(Screen::PullRequests),
-                PaletteCommand::Pipelines => self.set_screen(Screen::Pipelines),
-                PaletteCommand::Releases => self.set_screen(Screen::Releases),
-                PaletteCommand::Settings => self.open_settings(),
-                PaletteCommand::RefreshAll => self.refresh_all(),
-                PaletteCommand::AddOrganization => self.open_org_form(),
-                PaletteCommand::CycleTheme => self.cycle_theme(tx),
-                PaletteCommand::Shortcuts => self.shortcuts_open = true,
+                PaletteCommand::Dashboard => s.set_screen(Screen::Dashboard),
+                PaletteCommand::Repositories => s.set_screen(Screen::Repositories),
+                PaletteCommand::PullRequests => s.set_screen(Screen::PullRequests),
+                PaletteCommand::Pipelines => s.set_screen(Screen::Pipelines),
+                PaletteCommand::Releases => s.set_screen(Screen::Releases),
+                PaletteCommand::Settings => s.open_settings(),
+                PaletteCommand::RefreshAll => s.refresh_all(),
+                PaletteCommand::AddOrganization => s.open_org_form(),
+                PaletteCommand::CycleTheme => s.cycle_theme(tx),
+                PaletteCommand::Shortcuts => s.shortcuts_open = true,
                 PaletteCommand::OpenAdoLink => {
-                    self.open_link_form();
+                    s.open_link_form();
                     tx.focus("ado-link-input", false);
                 }
             },
             PaletteItem::Repository(repo) => {
-                self.set_screen(Screen::Repositories);
-                self.select_project(repo.org_url.clone(), repo.project.clone());
-                self.select_repo(repo);
+                s.set_screen(Screen::Repositories);
+                s.select_project(repo.org_url.clone(), repo.project.clone());
+                s.select_repo(repo);
             }
-            PaletteItem::PullRequest(pr) => self.open_pr(pr),
+            PaletteItem::PullRequest(pr) => s.open_pr(pr),
             PaletteItem::Pipeline(pipeline) => {
-                self.set_screen(Screen::Pipelines);
-                self.select_project(pipeline.org_url.clone(), pipeline.project.clone());
-                self.select_pipeline(pipeline);
+                s.set_screen(Screen::Pipelines);
+                s.select_project(pipeline.org_url.clone(), pipeline.project.clone());
+                s.select_pipeline(pipeline);
             }
-        }
+        });
         self.close_palette();
     }
 
     /// Open a PR on the global Pull requests screen in the view that actually contains it.
     /// Shared by the command palette and the sidebar activity inbox.
     pub fn open_pr(&mut self, pr: &PullRequest) {
-        let stop_at_list = self.screen == Screen::PullRequests && self.selected_pr.is_none();
-        self.pending_pr_list_stop = Some(stop_at_list);
-        self.set_screen(Screen::PullRequests);
-        self.search = TextEdit::default();
-        self.select_project(pr.org_url.clone(), pr.project.clone());
-        // A merged PR only lists under its own view; open PRs return to the full open list so
-        // the detail pane and the list agree. Membership in a cached merged list is
-        // authoritative even if the row's status is absent or older.
-        let merged = pr.is_merged()
-            || self
-                .snapshots
-                .values()
-                .any(|snapshot| snapshot.prs_merged.iter().any(|row| row.key() == pr.key()));
-        self.pr_view = if merged { PrView::Merged } else { PrView::Open };
-        self.activate_pr(pr);
+        self.navigation_batch(|s| {
+            s.set_screen(Screen::PullRequests);
+            s.search = TextEdit::default();
+            s.select_project(pr.org_url.clone(), pr.project.clone());
+            // A merged PR only lists under its own view; open PRs return to the full open list so
+            // the detail pane and the list agree. Membership in a cached merged list is
+            // authoritative even if the row's status is absent or older.
+            let merged = pr.is_merged()
+                || s.snapshots
+                    .values()
+                    .any(|snapshot| snapshot.prs_merged.iter().any(|row| row.key() == pr.key()));
+            s.pr_view = if merged { PrView::Merged } else { PrView::Open };
+            s.activate_pr(pr);
+        });
     }
 
     pub fn is_favorite(&self, kind: &str, org_url: &str, project: &str, item_id: &str) -> bool {
@@ -11481,11 +11749,25 @@ impl State {
         {
             return;
         }
-        self.begin_navigation(false);
-        self.selected_release = Some(version.to_string());
-        self.reset_release_filters();
-        self.load_release_detail(version, false);
-        self.request_focus(FocusTarget::ReleaseDetail);
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.selected_release = Some(version.to_string());
+            s.reset_release_filters();
+            s.load_release_detail(version, false);
+            s.request_focus(FocusTarget::ReleaseDetail);
+        });
+    }
+
+    /// Select the release detail's Services or Jira tab. It is a location so Back/Forward
+    /// restores the same release tab.
+    pub fn set_release_detail_tab(&mut self, tab: ReleaseDetailTab) {
+        if self.release_detail_tab == tab {
+            return;
+        }
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.release_detail_tab = tab;
+        });
     }
 
     pub fn release_service_collapsed(
@@ -11524,18 +11806,20 @@ impl State {
         if self.selected_release.is_none() && self.release_detail.is_none() {
             return;
         }
-        self.begin_navigation(false);
-        self.selected_release = None;
-        self.release_detail = None;
-        self.reset_release_filters();
-        self.request_focus(FocusTarget::ReleaseList);
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.selected_release = None;
+            s.release_detail = None;
+            s.reset_release_filters();
+            s.request_focus(FocusTarget::ReleaseList);
+        });
     }
 
     /// Reset every detail-only filter when a release opens or closes. The release list's own
     /// search field is separate and intentionally untouched.
     fn reset_release_filters(&mut self) {
         // The list filter selects which release to open; it must not hide that release's
-        // evidence after the drill-down. The topbar field filters the detail once open.
+        // evidence after the drill-down. The content toolbar filters the detail once open.
         self.search = TextEdit::default();
         self.release_detail_tab = ReleaseDetailTab::Services;
         self.release_service_filter = ReleaseServiceFilter::All;
@@ -11881,6 +12165,12 @@ impl State {
     }
 
     pub fn set_screen(&mut self, screen: Screen) {
+        self.navigation_batch(|s| {
+            s.set_screen_inner(screen);
+        });
+    }
+
+    fn set_screen_inner(&mut self, screen: Screen) {
         self.close_sidebar_popovers();
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
@@ -11892,6 +12182,7 @@ impl State {
             if self.diff_view.is_some() || self.pr_tab == PrTab::Conflicts {
                 // Selecting the current section leaves the diff/conflicts workspace for its
                 // pull-request overview without stacking a duplicate history entry.
+                self.begin_navigation();
                 self.clear_diff_context();
                 self.pr_conflicts = None;
                 self.pr_tab = PrTab::Overview;
@@ -11899,7 +12190,7 @@ impl State {
             }
             return;
         }
-        self.begin_navigation(true);
+        self.begin_navigation();
         self.clear_diff_context();
         self.pr_conflicts = None;
         self.pr_tab = PrTab::Overview;
@@ -11913,6 +12204,7 @@ impl State {
         self.screen = screen;
         self.search = TextEdit::default();
         self.run_view = None;
+        self.next_run_refresh = None;
         self.trigger = None;
         self.confirm_cancel = None;
         self.confirm_run_approval = None;
@@ -11979,63 +12271,73 @@ impl State {
     }
 
     pub fn select_org(&mut self, org: Option<String>) {
-        self.begin_navigation(false);
-        self.clear_diff_context();
-        self.reset_open_pr_background();
-        self.scope_org = org;
-        self.scope_project = None;
-        self.reset_pr_filters();
-        self.pipeline_project = None;
-        self.selected_repo = None;
-        self.reset_repo_pr_history();
-        self.reset_pr_inbox_open_history();
-        self.repo_mode = RepoMode::Files;
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        self.selected_pipeline = None;
-        self.selected_pipeline_run = None;
-        self.selected_pr = None;
-        self.pr_detail = None;
-        self.pr_comments = None;
-        self.pr_review_sheet = None;
-        self.pr_tab = PrTab::Overview;
-        self.pr_commits = None;
-        self.pr_updates = None;
-        self.pr_conflicts = None;
-        self.run_view = None;
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.clear_diff_context();
+            s.reset_open_pr_background();
+            s.scope_org = org.clone();
+            s.scope_project = None;
+            s.reset_pr_filters();
+            s.pipeline_project = None;
+            s.selected_repo = None;
+            s.reset_repo_pr_history();
+            s.reset_pr_inbox_open_history();
+            s.repo_mode = RepoMode::Files;
+            s.repo_files_view = RepoFilesView::Browse;
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            s.selected_pipeline = None;
+            s.selected_pipeline_run = None;
+            s.pipeline_detail_open = false;
+            s.pipeline_inspector_open = false;
+            s.run_view = None;
+            s.selected_pr = None;
+            s.pr_detail = None;
+            s.pr_comments = None;
+            s.pr_review_sheet = None;
+            s.pr_tab = PrTab::Overview;
+            s.pr_commits = None;
+            s.pr_updates = None;
+            s.pr_conflicts = None;
+        });
     }
 
     pub fn select_project(&mut self, org_url: String, project: String) {
-        self.begin_navigation(false);
-        self.clear_diff_context();
-        self.reset_open_pr_background();
-        self.scope_org = Some(org_url);
-        self.scope_project = Some(project);
-        self.reset_pr_filters();
-        self.pipeline_project = None;
-        self.selected_repo = None;
-        self.reset_repo_pr_history();
-        self.reset_pr_inbox_open_history();
-        self.repo_mode = RepoMode::Files;
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        self.selected_pipeline = None;
-        self.selected_pipeline_run = None;
-        self.selected_pr = None;
-        self.pr_detail = None;
-        self.pr_comments = None;
-        self.pr_review_sheet = None;
-        self.pr_tab = PrTab::Overview;
-        self.pr_commits = None;
-        self.pr_updates = None;
-        self.pr_conflicts = None;
-        self.run_view = None;
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.clear_diff_context();
+            s.reset_open_pr_background();
+            s.scope_org = Some(org_url.clone());
+            s.scope_project = Some(project.clone());
+            s.reset_pr_filters();
+            s.pipeline_project = None;
+            s.selected_repo = None;
+            s.reset_repo_pr_history();
+            s.reset_pr_inbox_open_history();
+            s.repo_mode = RepoMode::Files;
+            s.repo_files_view = RepoFilesView::Browse;
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            s.selected_pipeline = None;
+            s.selected_pipeline_run = None;
+            s.pipeline_detail_open = false;
+            s.pipeline_inspector_open = false;
+            s.run_view = None;
+            s.selected_pr = None;
+            s.pr_detail = None;
+            s.pr_comments = None;
+            s.pr_review_sheet = None;
+            s.pr_tab = PrTab::Overview;
+            s.pr_commits = None;
+            s.pr_updates = None;
+            s.pr_conflicts = None;
+        });
     }
 
     pub fn probe_environment(&mut self) {
@@ -12636,14 +12938,18 @@ impl State {
         let key = pr.key();
         if self.diff_view.as_ref().is_some_and(|view| view.key == key) {
             if self.pr_tab != PrTab::Diff {
-                self.begin_navigation(false);
-                self.pr_tab = PrTab::Diff;
-                self.request_focus(FocusTarget::DiffView);
+                self.navigation_batch(|s| {
+                    s.begin_navigation();
+                    s.pr_tab = PrTab::Diff;
+                    s.request_focus(FocusTarget::DiffView);
+                });
             }
             return;
         }
-        self.begin_navigation(false);
-        self.enter_diff_view(pr);
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.enter_diff_view(pr);
+        });
     }
 
     /// Build the diff workspace for a PR without recording navigation. History restores and the
@@ -12869,29 +13175,37 @@ impl State {
     /// Switch to a non-diff PR tab. The loaded diff is released; the prefetch cache keeps a
     /// return to the Diff tab fast.
     pub fn show_pr_overview_tab(&mut self) {
-        self.show_pr_shell_tab(PrTab::Overview);
+        self.navigation_batch(|s| {
+            s.show_pr_shell_tab(PrTab::Overview);
+        });
     }
 
     pub fn show_pr_commits_tab(&mut self) {
-        self.show_pr_shell_tab(PrTab::Commits);
-        if let Some(pr) = self.selected_pr_ref().cloned() {
-            self.load_pr_commits(&pr, false);
-        }
+        self.navigation_batch(|s| {
+            s.show_pr_shell_tab(PrTab::Commits);
+            if let Some(pr) = s.selected_pr_ref().cloned() {
+                s.load_pr_commits(&pr, false);
+            }
+        });
     }
 
     pub fn show_pr_updates_tab(&mut self) {
-        self.show_pr_shell_tab(PrTab::Updates);
-        if let Some(pr) = self.selected_pr_ref().cloned() {
-            self.load_pr_updates(&pr, false);
-        }
+        self.navigation_batch(|s| {
+            s.show_pr_shell_tab(PrTab::Updates);
+            if let Some(pr) = s.selected_pr_ref().cloned() {
+                s.load_pr_updates(&pr, false);
+            }
+        });
     }
 
     pub fn show_pr_conflicts_tab(&mut self) {
         let Some(pr) = self.selected_pr_ref().cloned() else {
             return;
         };
-        self.show_pr_shell_tab(PrTab::Conflicts);
-        self.load_pr_conflicts(&pr, false);
+        self.navigation_batch(|s| {
+            s.show_pr_shell_tab(PrTab::Conflicts);
+            s.load_pr_conflicts(&pr, false);
+        });
     }
 
     fn show_pr_shell_tab(&mut self, tab: PrTab) {
@@ -12902,7 +13216,7 @@ impl State {
         if self.selected_pr.is_none() {
             return;
         }
-        self.begin_navigation(false);
+        self.begin_navigation();
         self.diff_view = None;
         self.pr_review_sheet = None;
         self.pr_tab = tab;
@@ -20630,26 +20944,28 @@ impl State {
     }
 
     fn finish_onboarding_connection(&mut self, org: &Org, project_count: usize) {
-        self.begin_navigation(true);
-        self.scope_org = Some(org.url.clone());
-        self.scope_project = None;
-        self.screen = Screen::Dashboard;
-        self.org_form = OrgForm::reset();
-        self.setup_step = SetupStep::SignIn;
-        self.setup_repos.clear();
-        self.setup_repo_tree = TreeModel::new().key("setup-repo-tree");
-        self.setup_repos_loading = false;
-        self.setup_repos_error = None;
-        self.toast(
-            format!("Monitoring {} project(s) in {}", project_count, org.name),
-            false,
-        );
-        if self.auth_method == AuthMethod::Pat && self.env.user.is_none() {
-            // A PAT saved before any organization existed could not identify the user. Now that
-            // there is an organization, fill in the identity used by "My pull requests".
-            self.probe_environment();
-        }
-        self.refresh_all();
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.scope_org = Some(org.url.clone());
+            s.scope_project = None;
+            s.screen = Screen::Dashboard;
+            s.org_form = OrgForm::reset();
+            s.setup_step = SetupStep::SignIn;
+            s.setup_repos.clear();
+            s.setup_repo_tree = TreeModel::new().key("setup-repo-tree");
+            s.setup_repos_loading = false;
+            s.setup_repos_error = None;
+            s.toast(
+                format!("Monitoring {} project(s) in {}", project_count, org.name),
+                false,
+            );
+            if s.auth_method == AuthMethod::Pat && s.env.user.is_none() {
+                // A PAT saved before any organization existed could not identify the user. Now
+                // that there is an organization, fill in the identity used by "My pull requests".
+                s.probe_environment();
+            }
+            s.refresh_all();
+        });
     }
 
     pub fn setup_back(&mut self) {
@@ -21107,6 +21423,10 @@ impl State {
             }
             return;
         }
+        if self.screen == Screen::Pipelines && self.run_view.is_some() {
+            self.reload_run();
+            return;
+        }
         if self.screen == Screen::Releases {
             self.refresh_releases();
             self.reload_release_detail();
@@ -21114,11 +21434,29 @@ impl State {
         } else {
             self.refresh_all();
             if self.screen == Screen::Repositories
-                && self.repo_mode == RepoMode::Files
-                && self.repo_files_view == RepoFilesView::Browse
-                && self.selected_pr.is_none()
+                && let Some(repo) = self.selected_repo_ref().cloned()
             {
-                self.reload_repo_readme();
+                match self.repo_mode {
+                    RepoMode::Files => match self.repo_files_view {
+                        RepoFilesView::Browse => {
+                            self.refresh_repo_explorer(&repo);
+                            self.load_repo_readme(&repo, true);
+                            let selected_file = self
+                                .repo_explorer(&repo)
+                                .filter(|explorer| !explorer.selected_is_folder)
+                                .and_then(|explorer| explorer.selected.clone());
+                            if let Some(path) = selected_file {
+                                self.reload_repo_explorer_file(&repo, &path);
+                            }
+                        }
+                        RepoFilesView::History => self.refresh_repo_commits(&repo),
+                        RepoFilesView::Refs => self.refresh_repo_branches(&repo),
+                    },
+                    RepoMode::PullRequests => {
+                        self.reset_repo_pr_history();
+                        self.ensure_repo_pr_history();
+                    }
+                }
             }
         }
     }
@@ -21580,41 +21918,43 @@ impl State {
             return;
         }
         let key = repo.key();
-        if let Some(previous) = self
-            .selected_repo
-            .clone()
-            .filter(|previous| previous != &key)
-            && let Some(state) = self.repo_explorer.get_mut(&previous)
-        {
-            // Switching repositories cancels a background walk for the one left behind.
-            state.cancel_search();
-            state.find.reset();
-        }
-        self.repo_mode = RepoMode::Files;
-        self.repo_files_view = RepoFilesView::Browse;
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        self.reset_open_pr_background();
-        self.selected_pr = None;
-        self.pr_detail = None;
-        self.pr_review_sheet = None;
-        // Commit history and branch stats belong to the repository that was open. Dropping the
-        // per-repository mode caches on a switch keeps the new workspace from showing stale rows.
-        self.repo_commits.clear();
-        self.repo_code_search.clear();
-        self.repo_create_form = None;
-        self.repo_delete_form = None;
-        self.repo_branch_lists.clear();
-        self.reset_repo_pr_history();
-        self.begin_navigation(false);
-        self.selected_repo = Some(key);
-        self.touch_recent("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
-        self.load_repo_explorer(repo);
-        self.load_repo_readme(repo, false);
-        self.request_focus(FocusTarget::RepositoryDetail);
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            if let Some(previous) = s.selected_repo.clone().filter(|previous| previous != &key)
+                && let Some(state) = s.repo_explorer.get_mut(&previous)
+            {
+                // Switching repositories cancels a background walk for the one left behind.
+                state.cancel_search();
+                state.find.reset();
+            }
+            s.repo_mode = RepoMode::Files;
+            s.repo_files_view = RepoFilesView::Browse;
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            s.reset_open_pr_background();
+            s.selected_pr = None;
+            s.pr_detail = None;
+            s.pr_review_sheet = None;
+            s.pr_tab = PrTab::Overview;
+            s.diff_view = None;
+            // Commit history and branch stats belong to the repository that was open. Dropping
+            // the per-repository mode caches on a switch keeps the new workspace from showing
+            // stale rows.
+            s.repo_commits.clear();
+            s.repo_code_search.clear();
+            s.repo_create_form = None;
+            s.repo_delete_form = None;
+            s.repo_branch_lists.clear();
+            s.reset_repo_pr_history();
+            s.selected_repo = Some(key.clone());
+            s.touch_recent("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
+            s.load_repo_explorer(repo);
+            s.load_repo_readme(repo, false);
+            s.request_focus(FocusTarget::RepositoryDetail);
+        });
     }
 
     /// Resolve a pull request's repository from the cached snapshot. Only repositories still
@@ -21634,67 +21974,59 @@ impl State {
         let Some(repo) = self.repo_for_pr(pr).cloned() else {
             return false;
         };
-        let stop_at_list = self.screen == Screen::Repositories
-            && self.repo_mode == RepoMode::PullRequests
-            && self.selected_pr.is_none();
-        self.pending_pr_list_stop = Some(stop_at_list);
-        self.set_screen(Screen::Repositories);
-        self.select_project(pr.org_url.clone(), pr.project.clone());
-        self.select_repo(&repo);
-        self.show_repo_pull_requests();
-        self.open_repo_pr(pr);
+        self.navigation_batch(|s| {
+            s.set_screen(Screen::Repositories);
+            s.select_project(pr.org_url.clone(), pr.project.clone());
+            s.select_repo(&repo);
+            s.show_repo_pull_requests();
+            s.open_repo_pr(pr);
+        });
         true
     }
 
-    /// Switch the repository workspace's topbar mode. The mode owns the single content surface;
-    /// there is no second repository tab row. Transient popovers close first.
+    /// Switch the repository workspace between its flat tab surfaces. The flat tab row is the
+    /// single source of mode changes; transient popovers close first.
     pub fn set_repo_mode(&mut self, mode: RepoMode) {
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        if self.repo_mode == mode {
-            if mode == RepoMode::PullRequests
-                && self.screen == Screen::Repositories
-                && self.selected_pr.is_none()
-            {
-                self.open_first_repo_pr_if_needed();
+        self.navigation_batch(|s| {
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            if s.repo_mode == mode {
+                if mode == RepoMode::PullRequests
+                    && s.screen == Screen::Repositories
+                    && s.selected_pr.is_none()
+                {
+                    s.open_first_repo_pr_if_needed();
+                }
+                return;
             }
-            return;
-        }
-        // Mode switches are real locations: Back/Forward and the browser-style history must
-        // restore the previous repository surface, not just the previous screen. An auto-opened
-        // first PR is the destination of the switch, so it does not add a throwaway list stop.
-        match mode {
-            RepoMode::Files => {
-                self.begin_navigation(false);
-                self.show_repo_files();
-            }
-            RepoMode::PullRequests => {
-                let first = self
-                    .first_repo_pr_in_queue()
-                    .filter(|_| self.selected_pr.is_none());
-                if let Some(pr) = first {
-                    // The mode switch + auto-opened first PR is one destination. Seed the
-                    // previous Files location when starting from an empty history, then merge
-                    // select_pr into that transaction so no intermediate list stop is stored.
-                    if !self.history_pending {
-                        self.begin_navigation(true);
+            s.begin_navigation();
+            match mode {
+                RepoMode::Files => {
+                    if s.selected_pr.is_some() {
+                        s.clear_open_pr_state();
                     }
-                    self.history_merge = true;
-                    self.show_repo_pull_requests();
-                    self.pending_pr_list_stop = Some(false);
-                    self.open_repo_pr(&pr);
-                    // The inner select_pr began a normal transaction; a later mode switch must
-                    // commit this PR detail instead of merging into it.
-                    self.history_merge = false;
-                } else {
-                    self.begin_navigation(false);
-                    self.show_repo_pull_requests();
+                    s.show_repo_files();
+                    s.request_focus(FocusTarget::RepositoryDetail);
+                }
+                RepoMode::PullRequests => {
+                    if s.selected_pr.is_some() {
+                        s.clear_open_pr_state();
+                    }
+                    let first = s
+                        .first_repo_pr_in_queue()
+                        .filter(|_| s.selected_pr.is_none());
+                    s.show_repo_pull_requests();
+                    if let Some(pr) = first {
+                        s.open_repo_pr(&pr);
+                    } else {
+                        s.request_focus(FocusTarget::RepoPrQueue);
+                    }
                 }
             }
-        }
+        });
     }
 
     /// First row in the repository PR queue's displayed order, or `None` when the current
@@ -21725,30 +22057,53 @@ impl State {
         let Some(pr) = self.first_repo_pr_in_queue() else {
             return false;
         };
-        self.pending_pr_list_stop = Some(false);
         self.open_repo_pr(&pr);
         true
     }
 
+    /// The current flat repository workspace tab.
+    pub fn repo_tab(&self) -> RepoTab {
+        RepoTab::from_parts(self.repo_mode, self.repo_files_view)
+    }
+
+    /// Select one of the repository workspace's flat tabs. All four tabs share this canonical
+    /// path so Back/Forward restore the exact tab and PR/diff workspace.
+    pub fn set_repo_tab(&mut self, tab: RepoTab) {
+        match tab {
+            RepoTab::Browse => self.set_repo_files_view(RepoFilesView::Browse),
+            RepoTab::History => self.set_repo_files_view(RepoFilesView::History),
+            RepoTab::Refs => self.set_repo_files_view(RepoFilesView::Refs),
+            RepoTab::PullRequests => self.set_repo_mode(RepoMode::PullRequests),
+        }
+    }
+
     /// Switch the Files sub-view. Browse keeps the current ref and tree; History and Refs use the
-    /// same explicit load paths their old topbar modes did. The switch is a location, so Back and
-    /// Forward restore it.
+    /// same explicit load paths they always used. The switch is a location, so Back and Forward
+    /// restore it, and leaving an open repository PR closes its detail surface first.
     pub fn set_repo_files_view(&mut self, view: RepoFilesView) {
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        if self.repo_mode == RepoMode::Files && self.repo_files_view == view {
-            return;
-        }
-        self.begin_navigation(false);
-        self.repo_files_view = view;
-        match view {
-            RepoFilesView::Browse => self.show_repo_files(),
-            RepoFilesView::History => self.show_repo_history(),
-            RepoFilesView::Refs => self.show_repo_refs(),
-        }
+        self.navigation_batch(|s| {
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            let leaving_pr = s.repo_mode == RepoMode::PullRequests || s.selected_pr.is_some();
+            if s.repo_mode == RepoMode::Files && s.repo_files_view == view && !leaving_pr {
+                return;
+            }
+            s.begin_navigation();
+            if leaving_pr {
+                s.clear_open_pr_state();
+            }
+            s.repo_mode = RepoMode::Files;
+            s.repo_files_view = view;
+            match view {
+                RepoFilesView::Browse => s.show_repo_files(),
+                RepoFilesView::History => s.show_repo_history(),
+                RepoFilesView::Refs => s.show_repo_refs(),
+            }
+            s.request_focus(FocusTarget::RepositoryDetail);
+        });
     }
 
     /// Open the repo-scoped pull-request workspace. This stays on the Repositories screen; the
@@ -21813,52 +22168,143 @@ impl State {
         self.load_repo_readme(&repo, false);
     }
 
-    /// Leave repository detail and return to the repository list.
-    pub fn close_repo_detail(&mut self) {
-        self.begin_navigation(false);
-        if let Some(previous) = self.selected_repo.clone()
-            && let Some(state) = self.repo_explorer.get_mut(&previous)
-        {
-            state.cancel_search();
-        }
-        self.selected_repo = None;
-        self.reset_open_pr_background();
-        self.selected_pr = None;
-        self.pr_detail = None;
-        self.pr_review_sheet = None;
-        self.repo_mode = RepoMode::Files;
-        self.reset_repo_pr_history();
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        self.repo_create_form = None;
-        self.repo_delete_form = None;
-    }
-
     /// Open a pull request inside the repository workspace rather than navigating globally.
     pub fn open_repo_pr(&mut self, pr: &PullRequest) {
-        self.repo_mode = RepoMode::PullRequests;
-        self.repo_actions_menu = false;
-        self.repo_refs_menu = false;
-        self.repo_commit_menu = None;
-        self.repo_ref_menu = None;
-        self.repo_search_scope_open = false;
-        let status = RepoPrStatus::for_pr(pr);
-        if !self.repo_pr_filter.includes(status) {
-            // Keep the explicitly opened row visible: an active PR widens to All, while a closed
-            // PR switches to the matching history filter and starts its bounded first page.
-            self.set_repo_pr_filter(match status {
-                RepoPrStatus::Open => RepoPrFilter::All,
-                _ => RepoPrFilter::for_pr(pr),
-            });
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.repo_mode = RepoMode::PullRequests;
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            let status = RepoPrStatus::for_pr(pr);
+            if !s.repo_pr_filter.includes(status) {
+                // Keep the explicitly opened row visible: an active PR widens to All, while a
+                // closed PR switches to the matching history filter and starts its bounded first
+                // page.
+                s.set_repo_pr_filter(match status {
+                    RepoPrStatus::Open => RepoPrFilter::All,
+                    _ => RepoPrFilter::for_pr(pr),
+                });
+            }
+            if status != RepoPrStatus::Open {
+                s.pin_repo_pr_history_row(pr);
+            }
+            s.select_pr(pr);
+            s.request_focus(FocusTarget::RepoPrDetail);
+        });
+    }
+
+    /// Navigate to one repository's Pull-request queue tab, keeping the repository and closing
+    /// any open detail. Shared by the repository PR breadcrumb ancestor.
+    pub fn open_repo_pr_queue(&mut self) {
+        if self.screen != Screen::Repositories || self.selected_repo.is_none() {
+            return;
         }
-        if status != RepoPrStatus::Open {
-            self.pin_repo_pr_history_row(pr);
+        if self.repo_mode == RepoMode::PullRequests && self.selected_pr.is_none() {
+            return;
         }
-        self.select_pr(pr);
-        self.request_focus(FocusTarget::RepoPrDetail);
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            if s.selected_pr.is_some() {
+                s.clear_open_pr_state();
+            }
+            s.show_repo_pull_requests();
+            s.request_focus(FocusTarget::RepoPrQueue);
+        });
+    }
+
+    /// Open a cached repository at a chosen workspace tab. Breadcrumb links resolve by key so
+    /// they never depend on the current screen's selection state.
+    pub fn open_repository_workspace(&mut self, repo_key: &str, tab: RepoTab) {
+        let Some(repo) = self.repo_for_repo_key(repo_key) else {
+            return;
+        };
+        self.navigation_batch(|s| {
+            let same =
+                s.screen == Screen::Repositories && s.selected_repo.as_deref() == Some(repo_key);
+            if same {
+                match tab {
+                    RepoTab::Browse => {
+                        if s.repo_mode == RepoMode::Files
+                            && s.repo_files_view == RepoFilesView::Browse
+                            && s.selected_pr.is_none()
+                        {
+                            return;
+                        }
+                        s.set_repo_tab(tab);
+                    }
+                    RepoTab::PullRequests => s.open_repo_pr_queue(),
+                    _ => s.set_repo_tab(tab),
+                }
+                return;
+            }
+            s.set_screen(Screen::Repositories);
+            s.select_project(repo.org_url.clone(), repo.project.clone());
+            s.select_repo(&repo);
+            match tab {
+                RepoTab::PullRequests => s.open_repo_pr_queue(),
+                RepoTab::Browse => {}
+                RepoTab::History | RepoTab::Refs => s.set_repo_tab(tab),
+            }
+        });
+    }
+
+    /// Open the Repositories list scoped to an organization/project, clearing any repository or
+    /// nested detail so breadcrumb ancestors land on a real parent surface.
+    pub fn open_repositories_scoped(&mut self, org_url: Option<String>, project: Option<String>) {
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.clear_diff_context();
+            s.reset_open_pr_background();
+            s.close_sidebar_popovers();
+            s.pr_action_menu = None;
+            s.pr_copy_link_menu = None;
+            s.pr_action = None;
+            s.pr_reviewers_form = None;
+            s.pr_review_sheet = None;
+            s.pr_row_menu = None;
+            s.repo_actions_menu = false;
+            s.repo_refs_menu = false;
+            s.repo_commit_menu = None;
+            s.repo_ref_menu = None;
+            s.repo_search_scope_open = false;
+            s.repo_create_form = None;
+            s.repo_delete_form = None;
+            s.scope_org = org_url;
+            s.scope_project = project;
+            s.reset_pr_filters();
+            s.pipeline_project = None;
+            s.selected_repo = None;
+            s.repo_mode = RepoMode::Files;
+            s.repo_files_view = RepoFilesView::Browse;
+            s.reset_repo_pr_history();
+            s.reset_pr_inbox_open_history();
+            s.selected_pipeline = None;
+            s.selected_pipeline_run = None;
+            s.pipeline_detail_open = false;
+            s.pipeline_inspector_open = false;
+            s.run_view = None;
+            s.next_run_refresh = None;
+            s.clear_open_pr_state();
+            s.screen = Screen::Repositories;
+            s.request_focus(FocusTarget::SidebarRepositories);
+        });
+    }
+
+    /// Open the pipeline definition for a cached pipeline key (breadcrumb run → pipeline).
+    pub fn open_pipeline_by_key(&mut self, key: &str) {
+        let Some(pipeline) = self
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.pipelines.iter())
+            .find(|pipeline| pipeline.key() == key)
+            .cloned()
+        else {
+            return;
+        };
+        self.select_pipeline(&pipeline);
     }
 
     pub fn load_repo_tags(&mut self, repo: &crate::model::Repo) {
@@ -24141,42 +24587,84 @@ impl State {
         self.set_repo_files_view(RepoFilesView::Browse);
     }
 
+    /// Root navigation for the Pipelines section: return to the overview from a pipeline
+    /// definition, compact inspector or run detail.
+    pub fn show_pipelines_overview(&mut self) {
+        if !self.pipeline_detail_open && !self.pipeline_inspector_open && self.run_view.is_none() {
+            return;
+        }
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            if s.run_view.is_some() {
+                s.leave_run_detail_untracked();
+            }
+            s.pipeline_detail_open = false;
+            s.pipeline_inspector_open = false;
+            s.reset_pipeline_inspector_disclosures();
+            s.pipeline_filters_open = false;
+            s.pipeline_tree_menu = false;
+            s.pipeline_run_menu = None;
+            s.request_focus(FocusTarget::PipelineList);
+        });
+    }
+
     /// Open the explicit pipeline definition surface (Run, Pin, metadata and recent runs). The
     /// overview keeps its selected preview run so returning restores the same context.
     pub fn select_pipeline(&mut self, pipeline: &Pipeline) {
-        self.begin_navigation(false);
-        self.selected_pipeline = Some(pipeline.key());
-        self.run_view = None;
-        self.pipeline_detail_open = true;
-        self.pipeline_inspector_open = false;
-        self.reset_pipeline_inspector_disclosures();
-        self.pipeline_filters_open = false;
-        self.pipeline_tree_menu = false;
-        self.pipeline_run_menu = None;
-        self.touch_recent(
-            "pipeline",
-            &pipeline.org_url,
-            &pipeline.project,
-            &pipeline.id.to_string(),
-            &pipeline.name,
-        );
-        self.request_focus(FocusTarget::PipelineDefinition);
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.selected_pipeline = Some(pipeline.key());
+            s.run_view = None;
+            s.next_run_refresh = None;
+            s.pipeline_detail_open = true;
+            s.pipeline_inspector_open = false;
+            s.reset_pipeline_inspector_disclosures();
+            s.pipeline_filters_open = false;
+            s.pipeline_tree_menu = false;
+            s.pipeline_run_menu = None;
+            s.touch_recent(
+                "pipeline",
+                &pipeline.org_url,
+                &pipeline.project,
+                &pipeline.id.to_string(),
+                &pipeline.name,
+            );
+            s.request_focus(FocusTarget::PipelineDefinition);
+        });
     }
 
     /// Primary run activation previews the run in the inspector. The full run detail is only
     /// opened from the explicit Open run action. On compact layouts the inspector is a dedicated
-    /// surface with its own Back control, so activation also opens that surface.
+    /// surface with no in-page Back control, so activation also opens that surface as a location.
     pub fn open_pipeline_inspector(&mut self, run: &PipelineRun, compact: bool) {
-        self.preview_pipeline_run(run);
-        self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = compact;
-        self.request_focus(FocusTarget::PipelineList);
+        if compact {
+            self.navigation_batch(|s| {
+                if !s.pipeline_inspector_open {
+                    s.begin_navigation();
+                }
+                s.preview_pipeline_run(run);
+                s.pipeline_detail_open = false;
+                s.pipeline_inspector_open = true;
+                s.request_focus(FocusTarget::PipelineList);
+            });
+        } else {
+            self.preview_pipeline_run(run);
+            self.pipeline_detail_open = false;
+            self.pipeline_inspector_open = false;
+            self.request_focus(FocusTarget::PipelineList);
+        }
     }
 
     /// Leave the compact inspector surface and return to the run list.
     pub fn close_pipeline_inspector(&mut self) {
-        self.pipeline_inspector_open = false;
-        self.request_focus(FocusTarget::PipelineList);
+        if !self.pipeline_inspector_open {
+            return;
+        }
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.pipeline_inspector_open = false;
+            s.request_focus(FocusTarget::PipelineList);
+        });
     }
 
     /// Whether the selected preview run still exists in the cached runs.
@@ -24193,9 +24681,11 @@ impl State {
     /// Open a pipeline from a favourite. The definition opens beside the run list, which keeps
     /// the run-first screen oriented instead of jumping straight into a run.
     pub fn select_pipeline_from_favourite(&mut self, pipeline: &Pipeline) {
-        self.select_pipeline(pipeline);
-        self.reveal_pipeline_in_overview(pipeline);
-        self.request_focus(FocusTarget::PipelineDefinition);
+        self.navigation_batch(|s| {
+            s.select_pipeline(pipeline);
+            s.reveal_pipeline_in_overview(pipeline);
+            s.request_focus(FocusTarget::PipelineDefinition);
+        });
     }
 
     /// Resolve the pull request behind a PR-triggered pipeline run to an id and repository.
@@ -24410,53 +24900,45 @@ impl State {
     }
 
     pub fn select_pr(&mut self, pr: &PullRequest) {
-        // Opening a PR from a list is a real stop: record the list location before the detail
-        // transaction starts so keyboard Back returns to the inbox/queue instead of skipping it.
-        // Dashboard-originated opens explicitly suppress this and stay one merged location.
-        let stop_at_list = self.pending_pr_list_stop.take().unwrap_or_else(|| {
-            self.selected_pr.is_none()
-                && (self.screen == Screen::PullRequests
-                    || (self.screen == Screen::Repositories
-                        && self.repo_mode == RepoMode::PullRequests))
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.clear_diff_context();
+            s.pr_action_menu = None;
+            s.pr_copy_link_menu = None;
+            s.pr_action = None;
+            s.pr_reviewers_form = None;
+            s.pr_review_sheet = None;
+            s.pr_row_menu = None;
+            if let Some(previous) = s.selected_pr.clone() {
+                s.cancel_pr_background(&previous);
+            }
+            s.pr_open_warm = None;
+            s.pr_cursor = Some(pr.key());
+            s.reset_jira_interaction();
+            s.pr_tab = PrTab::Overview;
+            s.pr_commits = None;
+            s.pr_updates = None;
+            s.pr_conflicts = None;
+            s.pr_thread_filter = PrThreadFilter::All;
+            // Opening the detail is the moment the user has actually seen this revision.
+            s.mark_pr_seen(pr);
+            s.open_pr_detail(pr);
         });
-        if stop_at_list && self.selected_pr.is_none() {
-            self.commit_navigation();
-        }
-        self.begin_navigation(false);
-        self.clear_diff_context();
-        self.pr_action_menu = None;
-        self.pr_copy_link_menu = None;
-        self.pr_action = None;
-        self.pr_reviewers_form = None;
-        self.pr_review_sheet = None;
-        self.pr_row_menu = None;
-        if let Some(previous) = self.selected_pr.clone() {
-            self.cancel_pr_background(&previous);
-        }
-        self.pr_open_warm = None;
-        self.pr_cursor = Some(pr.key());
-        self.reset_jira_interaction();
-        self.pr_tab = PrTab::Overview;
-        self.pr_commits = None;
-        self.pr_updates = None;
-        self.pr_conflicts = None;
-        self.pr_thread_filter = PrThreadFilter::All;
-        // Opening the detail is the moment the user has actually seen this revision.
-        self.mark_pr_seen(pr);
-        self.open_pr_detail(pr);
     }
 
     /// Open a PR from an explicit row activation (click or Return). List stepping uses
     /// [`Self::select_pr`] instead so arrow navigation never steals focus from the page filter.
     pub fn activate_pr(&mut self, pr: &PullRequest) {
-        self.select_pr(pr);
-        self.request_focus(
-            if self.screen == Screen::Repositories && self.selected_pr.is_some() {
-                FocusTarget::RepoPrDetail
-            } else {
-                FocusTarget::PrDetail
-            },
-        );
+        self.navigation_batch(|s| {
+            s.select_pr(pr);
+            s.request_focus(
+                if s.screen == Screen::Repositories && s.selected_pr.is_some() {
+                    FocusTarget::RepoPrDetail
+                } else {
+                    FocusTarget::PrDetail
+                },
+            );
+        });
     }
 
     /// Show a PR through the normal detail path (policy/Jira caches and loading) without
@@ -24769,6 +25251,20 @@ impl State {
     }
 
     pub fn close_pr(&mut self) {
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.clear_open_pr_state();
+            if s.screen == Screen::Repositories {
+                s.request_focus(FocusTarget::RepoPrQueue);
+            } else if s.screen == Screen::PullRequests {
+                s.request_focus(FocusTarget::PrList);
+            }
+        });
+    }
+
+    /// Drop the open pull-request selection and its transient surfaces without recording a
+    /// navigation entry. Public navigation methods wrap this in their own history action.
+    fn clear_open_pr_state(&mut self) {
         self.clear_diff_context();
         self.confirm_reject = None;
         self.pr_action_menu = None;
@@ -24792,11 +25288,6 @@ impl State {
         self.pr_commits = None;
         self.pr_updates = None;
         self.pr_conflicts = None;
-        if self.screen == Screen::Repositories {
-            self.request_focus(FocusTarget::RepoPrQueue);
-        } else if self.screen == Screen::PullRequests {
-            self.request_focus(FocusTarget::PrList);
-        }
     }
 
     fn policy_cache_key(pr: &PullRequest) -> String {
@@ -25166,6 +25657,16 @@ impl State {
     }
 
     pub fn select_run(&mut self, run: &PipelineRun) {
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.open_run_detail_untracked(run, None);
+            s.request_focus(FocusTarget::RunDetail);
+        });
+    }
+
+    /// Open the run detail view without recording a navigation entry. History restores and the
+    /// public `select_run` action both land here.
+    fn open_run_detail_untracked(&mut self, run: &PipelineRun, tab: Option<RunDetailTab>) {
         let key = run.key();
         if self.selected_pipeline_run.as_deref() != Some(key.as_str()) {
             self.reset_pipeline_inspector_disclosures();
@@ -25174,12 +25675,11 @@ impl State {
             "{}|{}|{}",
             run.org_url, run.project, run.pipeline_id
         ));
-        self.selected_pipeline_run = Some(key);
+        self.selected_pipeline_run = Some(key.clone());
         self.pipeline_detail_open = false;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
-        let key = run.key();
         self.touch_recent(
             "pipeline",
             &run.org_url,
@@ -25210,8 +25710,11 @@ impl State {
         self.confirm_cancel = None;
         self.confirm_run_approval = None;
         self.auto_select_log();
+        if let Some(tab) = tab {
+            self.run_detail_tab = tab;
+            self.run_detail_tab_user = true;
+        }
         self.load_run(&key, run.org_url.clone(), run.project.clone(), run.id);
-        self.request_focus(FocusTarget::RunDetail);
     }
 
     /// Open the run detail on its Evidence tab from an inspector hint, reusing the preview's
@@ -25227,31 +25730,44 @@ impl State {
     }
 
     fn open_pipeline_run_with_tab(&mut self, run: &PipelineRun, tab: RunDetailTab) {
-        let key = run.key();
-        let preview = self
-            .pipeline_preview
-            .as_ref()
-            .filter(|preview| preview.key == key)
-            .cloned();
-        self.select_run(run);
-        if let Some(preview) = preview
-            && let Some(view) = &mut self.run_view
-        {
-            if view.detail.is_none() {
-                view.detail = preview.detail;
-                view.loading = false;
-                view.error = None;
+        self.navigation_batch(|s| {
+            let key = run.key();
+            let preview = s
+                .pipeline_preview
+                .as_ref()
+                .filter(|preview| preview.key == key)
+                .cloned();
+            s.select_run(run);
+            if let Some(preview) = preview
+                && let Some(view) = &mut s.run_view
+            {
+                if view.detail.is_none() {
+                    view.detail = preview.detail;
+                    view.loading = false;
+                    view.error = None;
+                }
+                if view.log.is_none() {
+                    view.log = preview.log;
+                }
             }
-            if view.log.is_none() {
-                view.log = preview.log;
-            }
-        }
-        self.set_run_detail_tab(tab);
+            s.set_run_detail_tab(tab);
+        });
     }
 
     /// Leave the run detail. Background polling stops with it; the last loaded detail and log
     /// seed the overview inspector so returning keeps the selection, scroll and failure hint.
     pub fn close_run(&mut self) {
+        if self.run_view.is_none() {
+            return;
+        }
+        self.navigation_batch(|s| {
+            s.begin_navigation();
+            s.leave_run_detail_untracked();
+            s.request_focus(FocusTarget::PipelineList);
+        });
+    }
+
+    fn leave_run_detail_untracked(&mut self) {
         if let Some(view) = self.run_view.take() {
             self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
             let key = view.key.clone();
@@ -25289,7 +25805,6 @@ impl State {
         self.run_failed_scroll_pending = None;
         self.run_log_scroll_pending = false;
         self.confirm_run_approval = None;
-        self.request_focus(FocusTarget::PipelineList);
     }
 
     pub fn reload_run(&mut self) {
@@ -25373,10 +25888,22 @@ impl State {
         }
     }
 
-    /// Select the run detail's Timeline, Evidence or Log tab.
+    /// Select the run detail's Timeline, Evidence or Log tab. The tab is part of the location so
+    /// Back/Forward restores the same run view.
     pub fn set_run_detail_tab(&mut self, tab: RunDetailTab) {
-        self.run_detail_tab = tab;
-        self.run_detail_tab_user = true;
+        if self.run_detail_tab == tab {
+            return;
+        }
+        if self.run_view.is_some() {
+            self.navigation_batch(|s| {
+                s.begin_navigation();
+                s.run_detail_tab = tab;
+                s.run_detail_tab_user = true;
+            });
+        } else {
+            self.run_detail_tab = tab;
+            self.run_detail_tab_user = true;
+        }
     }
 
     /// Expand or collapse one timeline stage group.
@@ -32752,10 +33279,12 @@ mod tests {
         let mut state = State::init();
         seed(&mut state);
         state.set_screen(Screen::Dashboard);
+        state.commit_navigation();
         assert!(!state.can_go_back());
         assert!(!state.can_go_forward());
 
         state.set_screen(Screen::Repositories);
+        state.commit_navigation();
         let repo = state
             .snapshot(&org().url, "Platform")
             .expect("seeded snapshot")
@@ -32772,12 +33301,19 @@ mod tests {
             .cloned()
             .expect("seeded PR");
         let pr_key = pr.key();
-        state.set_screen(Screen::PullRequests);
-        state.select_project(org().url, "Platform".into());
-        state.pr_view = PrView::Review;
-        state.pr_repos = vec!["GatewayApi".into(), "Catalog".into()];
-        state.pr_authors = vec!["alex@contoso.com".into(), "marta@contoso.com".into()];
+        // Switch to the inbox and scope/filter the list as one location, then open the PR detail.
+        state.with_navigation_batch(|s| {
+            s.set_screen(Screen::PullRequests);
+            s.select_project(org().url, "Platform".into());
+            s.pr_view = PrView::Review;
+            s.pr_repos = vec!["GatewayApi".into(), "Catalog".into()];
+            s.pr_authors = vec!["alex@contoso.com".into(), "marta@contoso.com".into()];
+        });
+        state.commit_navigation();
+        assert_eq!(state.screen, Screen::PullRequests);
+        assert!(state.selected_pr.is_none());
         state.select_pr(&pr);
+        state.commit_navigation();
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
 
@@ -32904,6 +33440,229 @@ mod tests {
         assert!(state.can_go_back());
         assert!(!state.can_go_forward());
     }
+    #[test]
+    fn history_round_trips_repository_workspace_and_pull_request_tabs() {
+        let mut state = State::init();
+        crate::fixtures::repository_files(&mut state);
+        state.backend = None;
+        state.clear_history();
+        state.seed_history();
+        let repo_key = state.selected_repo.clone().expect("selected repo");
+        state.set_repo_tab(RepoTab::History);
+        state.commit_navigation();
+        assert_eq!(state.repo_tab(), RepoTab::History);
+        state.set_repo_tab(RepoTab::Refs);
+        state.commit_navigation();
+        assert_eq!(state.repo_tab(), RepoTab::Refs);
+        state.set_repo_mode(RepoMode::PullRequests);
+        state.commit_navigation();
+        assert_eq!(state.repo_mode, RepoMode::PullRequests);
+        let pr = state
+            .selected_pr_ref()
+            .cloned()
+            .expect("auto-opened repository PR");
+        let pr_key = pr.key();
+        state.open_diff_view(&pr);
+        state.commit_navigation();
+        assert!(state.diff_view_open());
+        assert_eq!(state.pr_tab, PrTab::Diff);
+        state.show_pr_conflicts_tab();
+        state.commit_navigation();
+        assert_eq!(state.pr_tab, PrTab::Conflicts);
+        assert!(state.conflicts_view_open());
+        assert!(state.diff_view.is_none());
+        assert_eq!(
+            state.pr_conflicts.as_ref().map(|item| item.key.as_str()),
+            Some(pr_key.as_str())
+        );
+        state.open_repo_pr_queue();
+        state.commit_navigation();
+        assert_eq!(state.screen, Screen::Repositories);
+        assert!(state.selected_pr.is_none());
+        assert_eq!(state.repo_mode, RepoMode::PullRequests);
+        assert!(state.diff_view.is_none());
+        assert!(state.pr_conflicts.is_none());
+
+        // Back through the queue restores Conflicts, Diff, the PR overview and Files tabs.
+        state.go_back();
+        assert_eq!(state.screen, Screen::Repositories);
+        assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
+        assert_eq!(state.pr_tab, PrTab::Conflicts);
+        assert!(state.conflicts_view_open());
+        assert!(state.diff_view.is_none());
+        assert_eq!(state.repo_mode, RepoMode::PullRequests);
+        assert_eq!(
+            state.pr_conflicts.as_ref().map(|item| item.key.as_str()),
+            Some(pr_key.as_str()),
+            "history restores conflicts data for the PR"
+        );
+        state.go_back();
+        assert!(state.diff_view_open());
+        assert_eq!(state.pr_tab, PrTab::Diff);
+        assert!(!state.conflicts_view_open());
+        state.go_back();
+        assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
+        assert_eq!(state.pr_tab, PrTab::Overview);
+        assert!(state.pr_detail.is_some());
+        assert!(state.diff_view.is_none());
+        assert!(!state.conflicts_view_open());
+        state.go_back();
+        assert_eq!(state.repo_tab(), RepoTab::Refs);
+        assert!(state.selected_pr.is_none());
+        assert!(state.pr_detail.is_none());
+        assert!(state.diff_view.is_none());
+        assert!(state.pr_conflicts.is_none());
+        assert_eq!(state.selected_repo.as_deref(), Some(repo_key.as_str()));
+        state.go_back();
+        assert_eq!(state.repo_tab(), RepoTab::History);
+        state.go_back();
+        assert_eq!(state.repo_tab(), RepoTab::Browse);
+        assert!(!state.can_go_back());
+
+        // Forward replays every tab and detail state without stale surfaces.
+        state.go_forward();
+        assert_eq!(state.repo_tab(), RepoTab::History);
+        state.go_forward();
+        assert_eq!(state.repo_tab(), RepoTab::Refs);
+        state.go_forward();
+        assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
+        assert_eq!(state.pr_tab, PrTab::Overview);
+        state.go_forward();
+        assert!(state.diff_view_open());
+        state.go_forward();
+        assert!(state.conflicts_view_open());
+        assert!(state.diff_view.is_none());
+        state.go_forward();
+        assert!(state.selected_pr.is_none());
+        assert_eq!(state.repo_mode, RepoMode::PullRequests);
+        assert!(!state.can_go_forward());
+    }
+
+    #[test]
+    fn history_round_trips_pipeline_definition_inspector_and_run_tabs() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        state.backend = None;
+        state.clear_history();
+        state.seed_history();
+        let pipeline = state
+            .all_pipelines()
+            .into_iter()
+            .find(|pipeline| pipeline.id == 102)
+            .cloned()
+            .expect("pipeline 102");
+        let run = state
+            .all_snapshots()
+            .into_iter()
+            .flat_map(|snapshot| snapshot.runs.iter())
+            .find(|run| run.pipeline_id == 102)
+            .cloned()
+            .expect("run for pipeline 102");
+        let run_key = run.key();
+        state.select_pipeline(&pipeline);
+        state.commit_navigation();
+        assert!(state.pipeline_detail_open);
+        assert!(state.run_view.is_none());
+        state.open_pipeline_inspector(&run, true);
+        state.commit_navigation();
+        assert!(state.pipeline_inspector_open);
+        assert!(!state.pipeline_detail_open);
+        assert!(state.run_view.is_none());
+        assert_eq!(
+            state.selected_pipeline_run.as_deref(),
+            Some(run_key.as_str())
+        );
+        state.select_run(&run);
+        state.commit_navigation();
+        assert!(state.run_view.is_some());
+        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
+        assert!(!state.pipeline_detail_open);
+        state.set_run_detail_tab(RunDetailTab::Evidence);
+        state.commit_navigation();
+        assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
+
+        state.go_back();
+        assert!(state.run_view.is_some());
+        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
+        state.go_back();
+        assert!(state.run_view.is_none());
+        assert!(state.pipeline_inspector_open);
+        assert!(!state.pipeline_detail_open);
+        assert_eq!(
+            state.selected_pipeline_run.as_deref(),
+            Some(run_key.as_str())
+        );
+        assert!(
+            state
+                .pipeline_preview
+                .as_ref()
+                .is_some_and(|preview| preview.key == run_key)
+        );
+        state.go_back();
+        assert!(state.pipeline_detail_open);
+        assert!(!state.pipeline_inspector_open);
+        assert!(state.run_view.is_none());
+        state.go_back();
+        assert!(!state.pipeline_detail_open);
+        assert!(!state.pipeline_inspector_open);
+        assert!(state.run_view.is_none());
+        assert!(!state.can_go_back());
+
+        state.go_forward();
+        assert!(state.pipeline_detail_open);
+        state.go_forward();
+        assert!(state.pipeline_inspector_open);
+        assert!(state.run_view.is_none());
+        state.go_forward();
+        assert!(state.run_view.is_some());
+        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
+        state.go_forward();
+        assert!(state.run_view.is_some());
+        assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
+        assert!(!state.can_go_forward());
+    }
+
+    #[test]
+    fn history_round_trips_release_detail_tabs_and_list() {
+        let mut state = State::init();
+        crate::fixtures::releases_detail(&mut state);
+        state.backend = None;
+        state.clear_history();
+        state.seed_history();
+        assert_eq!(state.selected_release.as_deref(), Some("2.9.0"));
+        state.set_release_detail_tab(ReleaseDetailTab::Jira);
+        state.commit_navigation();
+        assert_eq!(state.release_detail_tab, ReleaseDetailTab::Jira);
+        state.close_release();
+        state.commit_navigation();
+        assert!(state.selected_release.is_none());
+        assert!(state.release_detail.is_none());
+        assert_eq!(state.screen, Screen::Releases);
+
+        state.go_back();
+        assert_eq!(state.selected_release.as_deref(), Some("2.9.0"));
+        assert_eq!(state.release_detail_tab, ReleaseDetailTab::Jira);
+        assert_eq!(state.screen, Screen::Releases);
+        state.go_back();
+        assert_eq!(state.selected_release.as_deref(), Some("2.9.0"));
+        assert_eq!(state.release_detail_tab, ReleaseDetailTab::Services);
+        state.go_forward();
+        assert_eq!(state.release_detail_tab, ReleaseDetailTab::Jira);
+        state.go_forward();
+        assert!(state.selected_release.is_none());
+        assert!(state.release_detail.is_none());
+        assert!(!state.can_go_forward());
+
+        state.select_release("2.8.0");
+        state.commit_navigation();
+        assert_eq!(state.selected_release.as_deref(), Some("2.8.0"));
+        assert_eq!(state.release_detail_tab, ReleaseDetailTab::Services);
+        state.go_back();
+        assert!(state.selected_release.is_none());
+        state.go_forward();
+        assert_eq!(state.selected_release.as_deref(), Some("2.8.0"));
+    }
+
     #[test]
     fn ui_session_json_round_trips_and_stays_compact() {
         let session = UiSession {

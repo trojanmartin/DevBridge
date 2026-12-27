@@ -13,7 +13,7 @@ use crate::comments::CommentSide;
 use crate::find::{FindAnchor, FindHit};
 use crate::icons;
 use crate::model::{PipelineRun, Project, PullRequest, external_web_url};
-use crate::state::{MentionState, MentionSurface, Screen, State};
+use crate::state::{MentionState, MentionSurface, State};
 
 /// The hit target for an inline icon or text action inside a row or card header.
 pub const INLINE_TARGET: f32 = 20.0;
@@ -100,7 +100,7 @@ pub fn card_title(k: &Kit, label: &str) -> El {
         .color(k.c.text_base)
 }
 
-/// The shared container for a row of [`pill_tab`] controls.
+/// The shared container for a row of segmented choices.
 pub fn segmented(k: &Kit) -> El {
     row()
         .padding(3.0)
@@ -520,9 +520,9 @@ pub fn chip<S: 'static>(
     k.interactive(base)
 }
 
-/// A compact mutually exclusive choice for a [`segmented_compact`] group. It uses the same
-/// selected surface tokens as [`pill_tab`] but takes an explicit stable key and carries no count,
-/// so compact view controls can keep their test keys without inventing another visual style.
+/// A compact mutually exclusive choice for a [`segmented_compact`] group. It takes an explicit
+/// stable key and carries no count, so compact view controls can keep their test keys without
+/// inventing another visual style.
 pub fn segment_button<S: 'static>(
     k: &Kit,
     label: impl Into<String>,
@@ -653,53 +653,6 @@ pub fn chip_compact<S: 'static>(
     k.interactive(base)
 }
 
-pub fn pill_tab<S: 'static>(
-    k: &Kit,
-    label: impl Into<String>,
-    count: Option<usize>,
-    selected: bool,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let label = label.into();
-    let key = format!("tab-{label}");
-    let mut node = row()
-        .h(32.0)
-        .px(12.0)
-        .gap(7.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(if selected {
-            k.c.bg_base
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .child(text(label).font(k.ty.ui_medium).color(if selected {
-            k.c.text_base
-        } else {
-            k.c.text_muted
-        }));
-    if let Some(count) = count {
-        node = node.child(
-            text(count.to_string())
-                .font(k.ty.small_medium)
-                .color(if selected {
-                    k.c.text_faint
-                } else {
-                    k.c.text_faint.alpha(0.8)
-                }),
-        );
-    }
-    k.interactive(node).on_press(on_press).key(key)
-}
-
 /// The page-aligned container for a row of [`page_tab`] controls. A single hairline under the
 /// whole strip ties the tabs to the table grid instead of making them a floating capsule.
 pub fn page_tab_strip(k: &Kit) -> El {
@@ -711,7 +664,7 @@ pub fn page_tab_strip(k: &Kit) -> El {
 }
 
 /// A page-level tab with a text label, an optional count and a bottom active indicator. It stays
-/// in the page flow at the full content width and is lighter than the filled [`pill_tab`] capsule.
+/// in the page flow at the full content width and is lighter than a filled capsule.
 pub fn page_tab<S: 'static>(
     k: &Kit,
     label: impl Into<String>,
@@ -1841,16 +1794,5 @@ pub fn pr_state_label(pr: &PullRequest) -> &'static str {
         "Open"
     } else {
         "Closed"
-    }
-}
-
-pub fn screen_crumb(screen: Screen) -> &'static str {
-    match screen {
-        Screen::Dashboard => "Overview",
-        Screen::Repositories => "Code",
-        Screen::PullRequests => "Code review",
-        Screen::Pipelines => "Build & release",
-        Screen::Releases => "Release evidence",
-        Screen::Setup => "Connect",
     }
 }

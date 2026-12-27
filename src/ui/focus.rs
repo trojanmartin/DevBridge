@@ -74,7 +74,7 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         FocusTarget::PipelineList
             if compact && s.pipeline_inspector_open && s.pipeline_inspector_has_run() =>
         {
-            "pipeline-inspector-back".into()
+            "pipeline-open-run".into()
         }
         FocusTarget::PipelineList => super::pipeline_view::selected_run_row_key(s)
             .or_else(|| super::pipeline_view::first_run_row_key(s))
@@ -92,21 +92,20 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         FocusTarget::RunDetail => "run-again".into(),
         FocusTarget::ReleaseList if s.releases.releases.is_empty() => "screen-releases".into(),
         FocusTarget::ReleaseList => "release-list".into(),
-        FocusTarget::ReleaseDetail => "release-back".into(),
+        FocusTarget::ReleaseDetail
+            if s.release_detail_tab == crate::state::ReleaseDetailTab::Jira =>
+        {
+            "tab-Jira".into()
+        }
+        FocusTarget::ReleaseDetail => "tab-Services".into(),
     })
 }
 
-/// The definition is an explicit secondary surface with its own back control; otherwise the
-/// selected preview run keeps focus beside the overview.
-fn pipeline_definition_focus(s: &State, compact: bool) -> String {
+/// The definition is an explicit secondary surface; it focuses its primary Run action at every
+/// size now that the in-page Back chevron is gone.
+fn pipeline_definition_focus(s: &State, _compact: bool) -> String {
     if s.pipeline_detail_open && s.selected_pipeline.is_some() {
-        // Wide sizes keep the primary Run action focused; the compact surface focuses its
-        // visible back control first.
-        return if compact {
-            "pipeline-detail-back".into()
-        } else {
-            "pipeline-run".into()
-        };
+        return "pipeline-run".into();
     }
     if let Some(row) = super::pipeline_view::selected_run_row_key(s) {
         return row;

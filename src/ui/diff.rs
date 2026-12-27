@@ -850,16 +850,7 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, _pri
                     .color(k.c.text_faint),
             )
             .child(list_mode_controls(k, view))
-            .child(el().grow(1.0))
-            .child(
-                IconButton::new(&icons::REFRESH)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help("Reload the source tree at this commit")
-                    .on_press(|s: &mut State| s.refresh_diff_source())
-                    .build(k)
-                    .key("diff-source-refresh"),
-            );
+            .child(el().grow(1.0));
     }
     if show_back {
         title = title.child(
@@ -4564,15 +4555,7 @@ fn source_panel(
                 .color(k.c.text_faint),
         );
     if !is_folder {
-        header = header.child(diff_find_button(k)).child(
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload this source file")
-                .on_press(|s: &mut State| s.reload_diff_source_file())
-                .build(k)
-                .key("diff-source-file-reload"),
-        );
+        header = header.child(diff_find_button(k));
     }
     let header = header.child(view_controls(k, view, None, false, layers));
 
