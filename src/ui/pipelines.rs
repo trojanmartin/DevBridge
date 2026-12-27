@@ -8,9 +8,15 @@ use rune_kit::{
 };
 
 use super::components::*;
-use super::pipeline_view::{run_status_marker, timeline_status};
+use super::pipeline_view::{
+    approval_display_label, run_status_marker, test_summary_line, timeline_status,
+    unavailable_section_text,
+};
 use crate::icons;
-use crate::model::{PipelineRun, RunDetail, TimelineRecord, relative_time};
+use crate::model::{
+    ApprovalDecision, BuildArtifact, PipelineApproval, PipelineRun, RunDetail, TimelineRecord,
+    relative_time,
+};
 use crate::state::{RunDetailTab, RunLog, RunView, State, first_error_line};
 
 fn section_label(k: &Kit, label: &str) -> El {
@@ -223,6 +229,12 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             ));
         }
         page = page.child(meta_strip(k, s.show_system_run_parameters, &detail.run));
+        if let Some(section) = run_approvals_card(k, view) {
+            page = page.child(section);
+        }
+        if let Some(section) = run_evidence_card(k, view) {
+            page = page.child(section);
+        }
         if let Some(stepper) = stage_stepper(k, detail) {
             page = page.child(stepper);
         }
@@ -260,7 +272,7 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             row()
                 .w_full()
                 .grow(1.0)
-                .min_h(0.0)
+                .min_h(360.0)
                 .gap(14.0)
                 .child(
                     timeline_card(k, view, false)
@@ -326,6 +338,273 @@ fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
             "run-parameter",
             show_system,
         ))
+}
+
+fn run_approvals_card(k: &Kit, view: &RunView) -> Option<El> {
+    let detail = view.detail.as_ref()?;
+    let pending: Vec<&PipelineApproval> = detail.pending_approvals().collect();
+    if pending.is_empty() && detail.approvals_error.is_none() {
+        return None;
+    }
+    let run = detail.run.clone();
+    let mut card = padded_card(k).padding(12.0).gap(8.0).key("run-approvals");
+    let mut header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(card_title(k, "Approvals").grow(1.0));
+    if !pending.is_empty() {
+        header = header.child(badge(
+            k,
+            format!("{} pending", pending.len()),
+            Tone::Warning,
+        ));
+    }
+    card = card.child(header);
+    if let Some(error) = &detail.approvals_error {
+        card = card.child(unavailable_section_text(
+            k,
+            "Approvals unavailable",
+            error,
+            "run-approvals-unavailable".into(),
+        ));
+    }
+    for approval in pending {
+        let label = approval_display_label(detail, approval);
+        let approvers = approval.approver_names();
+        let approve = approval.clone();
+        let reject = approval.clone();
+        let approve_run = run.clone();
+        let reject_run = run.clone();
+        let item = row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .key(format!("run-approval-{}", approval.id))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(label)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child({
+                        let mut meta = col().w_full().gap(2.0);
+                        if !approval.instructions.trim().is_empty() {
+                            meta = meta.child(
+                                text(approval.instructions.trim().to_string())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap(),
+                            );
+                        }
+                        if !approvers.is_empty() {
+                            meta = meta.child(
+                                text(format!("Assigned to {}", approvers.join(", ")))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .wrap(),
+                            );
+                        }
+                        meta
+                    }),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new(ApprovalDecision::Approve.row_label())
+                            .variant(ButtonVariant::Outline)
+                            .icon(&icons::CHECK)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.request_run_approval(
+                                    &approve,
+                                    ApprovalDecision::Approve,
+                                    &approve_run,
+                                )
+                            })
+                            .build(k)
+                            .key(format!("run-approval-approve-{}", approval.id)),
+                    )
+                    .child(
+                        Button::new(ApprovalDecision::Reject.row_label())
+                            .variant(ButtonVariant::Danger)
+                            .icon(&icons::CLOSE)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.request_run_approval(
+                                    &reject,
+                                    ApprovalDecision::Reject,
+                                    &reject_run,
+                                )
+                            })
+                            .build(k)
+                            .key(format!("run-approval-reject-{}", approval.id)),
+                    ),
+            );
+        card = card.child(item);
+    }
+    Some(card)
+}
+
+const VISIBLE_ARTIFACTS: usize = 5;
+
+fn artifact_row(k: &Kit, index: usize, artifact: &BuildArtifact) -> El {
+    let mut meta = row().w_full().gap(8.0).center_y();
+    if !artifact.artifact_type.trim().is_empty() {
+        meta = meta.child(
+            text(artifact.artifact_type.trim().to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    if !artifact.source.trim().is_empty() {
+        meta = meta.child(
+            text(artifact.source.trim().to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate()
+                .help(format!("Produced by {}", artifact.source.trim())),
+        );
+    }
+    let name = if artifact.name.trim().is_empty() {
+        "Artifact".to_string()
+    } else {
+        artifact.name.trim().to_string()
+    };
+    let mut row_el = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .key(format!("run-artifact-{index}"))
+        .child(icon(&icons::FILE, 12.0).color(k.c.icon_faint))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(name.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .help(name),
+                )
+                .child(meta),
+        );
+    let mut actions = row().gap(6.0).center_y();
+    if !artifact.open_url.trim().is_empty() {
+        let url = artifact.open_url.clone();
+        actions = actions.child(
+            Button::new("Open artifact")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::EXTERNAL)
+                .control_size(ControlSize::Small)
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &url);
+                })
+                .build(k)
+                .key(format!("run-artifact-open-{index}")),
+        );
+    }
+    if !artifact.download_url.trim().is_empty() && artifact.download_url != artifact.open_url {
+        let url = artifact.download_url.clone();
+        actions = actions.child(
+            Button::new("Download artifact")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::DOWNLOAD)
+                .control_size(ControlSize::Small)
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &url);
+                })
+                .build(k)
+                .key(format!("run-artifact-download-{index}")),
+        );
+    }
+    row_el = row_el.child(actions);
+    row_el
+}
+
+fn run_evidence_card(k: &Kit, view: &RunView) -> Option<El> {
+    let detail = view.detail.as_ref()?;
+    let has_tests = detail
+        .tests
+        .as_ref()
+        .is_some_and(|summary| !summary.is_empty())
+        || detail.tests_error.is_some();
+    let has_artifacts = !detail.artifacts.is_empty() || detail.artifacts_error.is_some();
+    if !has_tests && !has_artifacts {
+        return None;
+    }
+    let mut card = padded_card(k).padding(12.0).gap(10.0).key("run-evidence");
+    if has_tests {
+        let mut block = col()
+            .w_full()
+            .gap(4.0)
+            .key("run-tests")
+            .child(section_label(k, "Tests"));
+        if let Some(summary) = &detail.tests
+            && !summary.is_empty()
+        {
+            block = block.child(test_summary_line(k, summary, "run-tests"));
+        }
+        if let Some(error) = &detail.tests_error {
+            block = block.child(unavailable_section_text(
+                k,
+                "Test results unavailable",
+                error,
+                "run-tests-unavailable".into(),
+            ));
+        }
+        card = card.child(block);
+    }
+    if has_artifacts {
+        let count = detail.artifacts.len();
+        let mut block = col()
+            .w_full()
+            .gap(6.0)
+            .key("run-artifacts")
+            .child(section_label(k, "Artifacts"));
+        if let Some(error) = &detail.artifacts_error {
+            block = block.child(unavailable_section_text(
+                k,
+                "Artifacts unavailable",
+                error,
+                "run-artifacts-unavailable".into(),
+            ));
+        }
+        let visible = if view.artifacts_expanded {
+            count
+        } else {
+            count.min(VISIBLE_ARTIFACTS)
+        };
+        for (index, artifact) in detail.artifacts.iter().take(visible).enumerate() {
+            block = block.child(artifact_row(k, index, artifact));
+        }
+        if count > VISIBLE_ARTIFACTS {
+            block = block.child(
+                text_action(
+                    k,
+                    if view.artifacts_expanded {
+                        "Show fewer artifacts"
+                    } else {
+                        "Show all artifacts"
+                    },
+                    k.c.text_accent,
+                    |s: &mut State| s.toggle_run_artifacts(),
+                )
+                .key("run-artifacts-toggle"),
+            );
+        }
+        card = card.child(block);
+    }
+    Some(card)
 }
 
 fn stage_records(detail: &RunDetail) -> Vec<&TimelineRecord> {
@@ -471,7 +750,9 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
         let row = rows[index];
         let record = row.record;
         let depth = row.depth;
-        if record.kind.eq_ignore_ascii_case("checkpoint") {
+        if record.kind.eq_ignore_ascii_case("checkpoint")
+            || record.kind.eq_ignore_ascii_case("checkpoint.approval")
+        {
             index += 1;
             continue;
         }
@@ -638,6 +919,16 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
             .or_else(|| failed_record(detail))
     });
     let selected_record_name = selected_record.map(|record| record.name.clone());
+    let log = view.log.as_ref();
+    let can_save = log.is_some_and(|log| {
+        !log.loading
+            && log.error.is_none()
+            && !log.lines.is_empty()
+            && !log.save.busy
+            && selected_record.and_then(|record| record.log_id).is_some()
+    });
+    let save_busy = log.is_some_and(|log| log.save.busy);
+    let log_spinner = log.is_some_and(|log| log.loading || log.save.busy);
     card = card.child(
         row()
             .w_full()
@@ -660,14 +951,48 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
                         .truncate(),
                     ),
             )
-            .child(if view.log.as_ref().is_some_and(|l| l.loading) {
+            .child(if log_spinner {
                 Spinner::new().size(12.0).build(k)
             } else {
                 el()
-            }),
+            })
+            .child(
+                Button::new(if save_busy { "Saving…" } else { "Save log" })
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::DOWNLOAD)
+                    .control_size(ControlSize::Small)
+                    .disabled(!can_save)
+                    .help("Save the selected task log as a text file")
+                    .on_press(|s: &mut State| s.request_save_run_log())
+                    .build(k)
+                    .key("run-log-save"),
+            ),
     );
-
-    let log = view.log.as_ref();
+    if let Some(log) = log {
+        if let Some(error) = &log.save.error {
+            card = card.child(
+                text(error.clone())
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap_anywhere()
+                    .key("run-log-save-error"),
+            );
+        }
+        if let Some(saved) = &log.save.saved_path {
+            let file_name = std::path::Path::new(saved)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(saved.as_str());
+            card = card.child(
+                text(format!("Saved {file_name}"))
+                    .font(k.ty.small)
+                    .color(tone_fg(k, Tone::Success))
+                    .truncate()
+                    .help(saved.clone())
+                    .key("run-log-save-saved"),
+            );
+        }
+    }
     if let Some(record) = selected_record {
         let error_line = log.and_then(|log| {
             first_error_line(&log.lines).and_then(|index| log.lines.get(index).cloned())

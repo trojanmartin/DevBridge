@@ -167,6 +167,24 @@ fn main() {
             ),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
+            ("pipelines-evidence", fixtures::pipelines_evidence),
+            (
+                "pipelines-approval-confirm",
+                fixtures::pipelines_approval_confirm,
+            ),
+            (
+                "pipelines-inspector-evidence",
+                fixtures::pipelines_inspector_evidence,
+            ),
+            ("pipelines-evidence", fixtures::pipelines_evidence),
+            (
+                "pipelines-approval-confirm",
+                fixtures::pipelines_approval_confirm,
+            ),
+            (
+                "pipelines-inspector-evidence",
+                fixtures::pipelines_inspector_evidence,
+            ),
             ("releases", fixtures::releases),
             ("releases-detail", fixtures::releases_detail),
             ("releases-detail-jira", fixtures::releases_detail_jira),
@@ -12324,6 +12342,7 @@ mod tests {
                     records: stage_less_records(true),
                     fetched_at: String::new(),
                     error: None,
+                    ..crate::model::RunDetail::default()
                 }),
                 loading: false,
                 error: None,
@@ -36539,5 +36558,327 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
+    }
+    #[test]
+    fn pipeline_evidence_scene_shows_approvals_artifacts_tests_and_modal_actions() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines_evidence, size);
+            let approval_id = runtime
+                .state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .and_then(|detail| detail.approvals.first())
+                .map(|approval| approval.id.clone())
+                .expect("fixture pending approval");
+            assert!(runtime.find("run-approvals").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .find(&format!("run-approval-{approval_id}"))
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find(&format!("run-approval-approve-{approval_id}"))
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find(&format!("run-approval-reject-{approval_id}"))
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(
+                has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
+                "{size:?}"
+            );
+            assert!(
+                has_text(
+                    &runtime,
+                    "Approve the production deployment after verifying the smoke tests."
+                ),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "1 pending"), "{size:?}");
+            assert!(runtime.find("run-evidence").is_some(), "{size:?}");
+            assert!(runtime.find("run-tests").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "3 failed"), "{size:?}");
+            assert!(has_text(&runtime, "142 tests"), "{size:?}");
+            assert!(has_text(&runtime, "139 passed"), "{size:?}");
+            assert!(runtime.find("run-artifacts").is_some(), "{size:?}");
+            assert!(runtime.find("run-artifact-0").is_some(), "{size:?}");
+            assert!(runtime.find("run-artifact-open-0").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-artifact-download-0").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("run-artifact-open-1").is_none(),
+                "{size:?} the download-only artifact offers only its download action"
+            );
+            assert!(
+                runtime.find("run-artifact-download-1").is_some(),
+                "{size:?}"
+            );
+            let problems = text_fit_problems(&runtime);
+            assert!(
+                problems.is_empty(),
+                "pipeline evidence clips at {size:?}: {problems:#?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+
+            click(&mut runtime, &format!("run-approval-approve-{approval_id}"));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Approve this check?"), "{size:?}");
+            assert!(has_text(&runtime, "Approve check"), "{size:?}");
+            assert!(runtime.find("run-approval-comment").is_some(), "{size:?}");
+            let problems = text_fit_problems(&runtime);
+            assert!(
+                problems.is_empty(),
+                "approval modal clips at {size:?}: {problems:#?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                runtime.state.confirm_run_approval.is_none(),
+                "{size:?} Escape closes a non-busy approval modal"
+            );
+
+            click(&mut runtime, &format!("run-approval-reject-{approval_id}"));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(has_text(&runtime, "Reject this check?"), "{size:?}");
+            assert!(has_text(&runtime, "Reject check"), "{size:?}");
+            click(&mut runtime, "run-approval-cancel");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.state.confirm_run_approval.is_none(), "{size:?}");
+
+            // Confirming without a provider stays local, keeps the modal open and shows the error.
+            click(&mut runtime, &format!("run-approval-approve-{approval_id}"));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            click(&mut runtime, "run-approval-confirm");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                runtime.state.confirm_run_approval.is_some(),
+                "{size:?} a failed approval keeps the modal open"
+            );
+            assert!(
+                runtime.find("run-approval-error").is_some(),
+                "{size:?} the modal reports the failure"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+            runtime.state.confirm_run_approval = None;
+        }
+    }
+
+    #[test]
+    fn pipeline_inspector_shows_pending_approval_and_test_summary() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines_inspector_evidence, size);
+            let approval_id = runtime
+                .state
+                .pipeline_preview
+                .as_ref()
+                .and_then(|preview| preview.detail.as_ref())
+                .and_then(|detail| detail.approvals.first())
+                .map(|approval| approval.id.clone())
+                .expect("fixture pending approval");
+            assert!(
+                runtime.find("pipeline-inspector-approvals").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
+                "{size:?}"
+            );
+            assert!(
+                has_text(
+                    &runtime,
+                    "Approve the production deployment after verifying the smoke tests."
+                ),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pipeline-inspector-tests").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "3 failed"), "{size:?}");
+            assert!(has_text(&runtime, "142 tests"), "{size:?}");
+            let problems = text_fit_problems(&runtime);
+            assert!(
+                problems.is_empty(),
+                "inspector evidence clips at {size:?}: {problems:#?}"
+            );
+            let reject_key = format!("pipeline-inspector-approval-reject-{approval_id}");
+            runtime.update(|_, tx| tx.scroll_into_view(reject_key.clone()));
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            click(&mut runtime, &reject_key);
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Reject this check?"), "{size:?}");
+            runtime.state.confirm_run_approval = None;
+            runtime.frame(0.0);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pipeline_evidence_unavailable_messages_are_concise() {
+        let mut runtime = render_sized(fixtures::pipelines_evidence, (1360.0, 860.0));
+        runtime.update(|state, _| {
+            let detail = state
+                .run_view
+                .as_mut()
+                .and_then(|view| view.detail.as_mut())
+                .expect("fixture detail");
+            detail.approvals.clear();
+            detail.approvals_error = Some("approval query failed".into());
+            detail.artifacts.clear();
+            detail.artifacts_error = Some("artifacts failed".into());
+            detail.tests = None;
+            detail.tests_error = Some("tests failed".into());
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("run-approvals-unavailable").is_some());
+        assert!(runtime.find("run-artifacts-unavailable").is_some());
+        assert!(runtime.find("run-tests-unavailable").is_some());
+        assert!(has_text(&runtime, "Approvals unavailable"));
+        assert!(has_text(&runtime, "Artifacts unavailable"));
+        assert!(has_text(&runtime, "Test results unavailable"));
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pipeline_evidence_caps_long_artifact_lists_with_show_all() {
+        let mut runtime = render_sized(fixtures::pipelines_evidence, (1360.0, 860.0));
+        runtime.update(|state, _| {
+            let detail = state
+                .run_view
+                .as_mut()
+                .and_then(|view| view.detail.as_mut())
+                .expect("fixture detail");
+            let template = detail.artifacts[0].clone();
+            for index in 4..9 {
+                let mut artifact = template.clone();
+                artifact.id = index;
+                artifact.name = format!("drop-{index}");
+                detail.artifacts.push(artifact);
+            }
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("run-artifact-4").is_some());
+        assert!(runtime.find("run-artifact-5").is_none());
+        assert!(runtime.find("run-artifacts-toggle").is_some());
+        assert!(has_text(&runtime, "Show all artifacts"));
+        runtime.update(|_, tx| tx.scroll_into_view("run-artifacts-toggle"));
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        click(&mut runtime, "run-artifacts-toggle");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-artifact-7").is_some());
+        assert!(has_text(&runtime, "Show fewer artifacts"));
+        assert!(runtime.state.shared.drain().is_empty());
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pipeline_run_log_save_uses_the_dialog_and_writes_the_full_log() {
+        let mut runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
+        assert!(runtime.find("run-log-save").is_some());
+        let key = runtime
+            .state
+            .run_view
+            .as_ref()
+            .map(|view| view.key.clone())
+            .expect("open run");
+        runtime.update(|state, _| {
+            let log = state
+                .run_view
+                .as_mut()
+                .and_then(|view| view.log.as_mut())
+                .expect("fixture log");
+            log.save.busy = true;
+            log.save.error = None;
+            assert!(state.apply(Msg::RunLogFull {
+                key,
+                record: "6".into(),
+                log_id: 1_640,
+                result: Ok(vec!["line one".into(), "line two".into()]),
+            }));
+        });
+        runtime.update(|state, tx| {
+            assert!(state.poll(0.1, tx));
+        });
+        let (kind, options) = runtime.file_dialog().expect("save dialog requested");
+        assert_eq!(kind, rune::FileDialogKind::Save);
+        assert_eq!(options.title, "Save log");
+        assert!(
+            options
+                .file_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with(".txt")),
+            "{:?}",
+            options.file_name
+        );
+        let path =
+            std::env::temp_dir().join(format!("devbridge-ui-log-save-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        runtime
+            .resolve_save_file_dialog(Some(rune::SaveFileChoice {
+                path: path.clone(),
+                filter_index: None,
+            }))
+            .expect("answer save dialog");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("written log file"),
+            "line one\nline two\n"
+        );
+        let _ = std::fs::remove_file(&path);
+        let log = runtime
+            .state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log stays selected");
+        assert!(!log.save.busy);
+        assert!(log.save.error.is_none());
+        assert_eq!(
+            log.save.saved_path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert!(runtime.find("run-log-save-saved").is_some());
+        assert!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| !toast.error && toast.text.starts_with("Log saved"))
+        );
+        assert!(runtime.state.shared.drain().is_empty());
     }
 }

@@ -649,6 +649,10 @@ pub struct PipelineRun {
     /// `refs/pull/{id}/...` source branch.
     #[serde(default)]
     pub pr_id: Option<i64>,
+    /// Azure DevOps' build URI (`vstfs:///Build/Build/{id}`), used by the fallback test-run
+    /// lookup. Older cached snapshots default to empty.
+    #[serde(default)]
+    pub build_uri: String,
 }
 
 /// Parse a pull-request id from Azure DevOps' `refs/pull/{id}/merge` / `head` build branch.
@@ -816,12 +820,341 @@ pub fn order_timeline(records: Vec<TimelineRecord>) -> Vec<TimelineRecord> {
     out
 }
 
+/// One identity assigned to an approval step. Azure DevOps returns `IdentityRef` objects with
+/// `displayName`, `uniqueName` and `id`; every field defaults so older/minimal payloads parse.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalIdentity {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub unique_name: String,
+}
+
+impl ApprovalIdentity {
+    pub fn label(&self) -> String {
+        let display = self.display_name.trim();
+        if !display.is_empty() {
+            return display.to_string();
+        }
+        let unique = self.unique_name.trim();
+        if !unique.is_empty() {
+            return unique.to_string();
+        }
+        self.id.trim().to_string()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.label().is_empty()
+    }
+}
+
+/// One approval step from Azure DevOps' Pipelines Approvals API (`steps` expansion).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalStep {
+    #[serde(default)]
+    pub assigned_approver: ApprovalIdentity,
+    #[serde(default)]
+    pub actual_approver: Option<ApprovalIdentity>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub order: i32,
+    #[serde(default)]
+    pub initiated_on: String,
+    #[serde(default)]
+    pub last_modified_on: String,
+}
+
+/// A pipeline approval/manual check returned by Azure DevOps' Pipelines Approvals API.
+///
+/// The documented `Approval` object does not carry a build id or pipeline id: Azure DevOps ties
+/// an approval to a run through the build timeline's `Checkpoint.Approval` record whose `id` is
+/// the approval id. Optional `build_id`/`pipeline_id` fields are parsed only when a server
+/// payload includes them; matching falls back to the timeline id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineApproval {
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub approval_type: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub created_on: String,
+    #[serde(default)]
+    pub last_modified_on: String,
+    #[serde(default)]
+    pub execution_order: String,
+    #[serde(default)]
+    pub min_required_approvers: u32,
+    #[serde(default)]
+    pub steps: Vec<ApprovalStep>,
+    #[serde(default)]
+    pub comments: Vec<String>,
+    #[serde(default)]
+    pub blocked_approvers: Vec<ApprovalIdentity>,
+    #[serde(default)]
+    pub build_id: Option<i64>,
+    #[serde(default)]
+    pub pipeline_id: Option<i64>,
+}
+
+impl PipelineApproval {
+    pub fn is_pending(&self) -> bool {
+        self.status.eq_ignore_ascii_case("pending")
+            || self.status.eq_ignore_ascii_case("uninitiated")
+    }
+
+    /// Assigned approver display names in step order, without duplicates or empties.
+    pub fn approver_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for step in &self.steps {
+            let name = step.assigned_approver.label();
+            if !name.is_empty()
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// All recorded comments (step comments and approval-level comments), without empties.
+    #[allow(dead_code)]
+    pub fn recorded_comments(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for comment in &self.comments {
+            let comment = comment.trim();
+            if !comment.is_empty() {
+                out.push(comment.to_string());
+            }
+        }
+        for step in &self.steps {
+            let comment = step.comment.trim();
+            if !comment.is_empty() && !out.iter().any(|existing| existing == comment) {
+                out.push(comment.to_string());
+            }
+        }
+        out
+    }
+}
+
+/// The explicit approve/reject choice sent to the Azure DevOps approvals PATCH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Reject,
+}
+
+impl ApprovalDecision {
+    pub fn api_status(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "approved",
+            ApprovalDecision::Reject => "rejected",
+        }
+    }
+
+    pub fn row_label(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "Approve",
+            ApprovalDecision::Reject => "Reject",
+        }
+    }
+
+    pub fn modal_title(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "Approve this check?",
+            ApprovalDecision::Reject => "Reject this check?",
+        }
+    }
+
+    pub fn confirm_label(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "Approve check",
+            ApprovalDecision::Reject => "Reject check",
+        }
+    }
+
+    pub fn busy_label(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "Approving…",
+            ApprovalDecision::Reject => "Rejecting…",
+        }
+    }
+
+    pub fn done_message(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "Approval approved",
+            ApprovalDecision::Reject => "Approval rejected",
+        }
+    }
+}
+
+/// A build artifact returned by Azure DevOps' Build Artifacts API. URLs are only populated when
+/// the server returned an http(s) URL; the app never constructs an artifact URL itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildArtifact {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub artifact_type: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub open_url: String,
+}
+
+/// Aggregated test counts for one build, parsed from Azure DevOps' Test Results summary (or a
+/// bounded fallback over its test runs). Counts are non-negative and `total` includes every
+/// bucket.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestSummary {
+    #[serde(default)]
+    pub total: i32,
+    #[serde(default)]
+    pub passed: i32,
+    #[serde(default)]
+    pub failed: i32,
+    #[serde(default)]
+    pub skipped: i32,
+    #[serde(default)]
+    pub other: i32,
+}
+
+impl TestSummary {
+    pub fn is_empty(&self) -> bool {
+        self.total <= 0
+            && self.passed <= 0
+            && self.failed <= 0
+            && self.skipped <= 0
+            && self.other <= 0
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.failed > 0
+    }
+}
+
+/// Match pending project approvals to one run using documented response fields only. Azure
+/// DevOps connects an approval to its build through the timeline record whose id is the approval
+/// id (typically a `Checkpoint.Approval` record); optional server `buildId`/`pipelineId` fields
+/// narrow the same check when present.
+pub fn approval_matches_run(
+    approval: &PipelineApproval,
+    run_id: i64,
+    pipeline_id: i64,
+    records: &[TimelineRecord],
+) -> bool {
+    if approval.build_id.is_some_and(|build_id| build_id != run_id) {
+        return false;
+    }
+    if approval
+        .pipeline_id
+        .is_some_and(|pipeline| pipeline != pipeline_id)
+    {
+        return false;
+    }
+    if approval.build_id == Some(run_id) {
+        return true;
+    }
+    let id = approval.id.trim();
+    !id.is_empty()
+        && records
+            .iter()
+            .any(|record| record.id.trim().eq_ignore_ascii_case(id))
+}
+
+/// Filter a project's pending approvals down to the approvals attached to this run's timeline.
+pub fn approvals_for_run(
+    approvals: impl IntoIterator<Item = PipelineApproval>,
+    run: &PipelineRun,
+    records: &[TimelineRecord],
+) -> Vec<PipelineApproval> {
+    approvals
+        .into_iter()
+        .filter(|approval| approval_matches_run(approval, run.id, run.pipeline_id, records))
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunDetail {
     pub run: PipelineRun,
     pub records: Vec<TimelineRecord>,
     pub fetched_at: String,
     pub error: Option<String>,
+    /// Pending/active approvals matched to this run. Defaults keep older cached detail JSON
+    /// readable after the field was introduced.
+    #[serde(default)]
+    pub approvals: Vec<PipelineApproval>,
+    /// Why approvals could not be loaded, when the approvals endpoint failed.
+    #[serde(default)]
+    pub approvals_error: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<BuildArtifact>,
+    #[serde(default)]
+    pub artifacts_error: Option<String>,
+    #[serde(default)]
+    pub tests: Option<TestSummary>,
+    #[serde(default)]
+    pub tests_error: Option<String>,
+}
+
+impl RunDetail {
+    pub fn has_pending_approvals(&self) -> bool {
+        self.approvals.iter().any(PipelineApproval::is_pending)
+    }
+
+    pub fn pending_approvals(&self) -> impl Iterator<Item = &PipelineApproval> {
+        self.approvals
+            .iter()
+            .filter(|approval| approval.is_pending())
+    }
+}
+
+/// Render selected log lines as a plain text file: one line per row, with a trailing newline.
+pub fn log_text(lines: &[String]) -> String {
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// A safe suggested filename for saving a run log, based on the build number and task name.
+pub fn suggested_log_file_name(build_number: &str, record_name: &str, log_id: i64) -> String {
+    fn component(value: &str) -> String {
+        let mut out = String::new();
+        for ch in value.trim().chars().take(48) {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                out.push(ch);
+            } else if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        out.trim_matches('-').to_string()
+    }
+    let mut parts = Vec::new();
+    let build = component(build_number);
+    if !build.is_empty() {
+        parts.push(build);
+    }
+    let record = component(record_name);
+    if !record.is_empty() {
+        parts.push(record);
+    }
+    parts.push(format!("log-{log_id}"));
+    format!("{}.txt", parts.join("-"))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1731,5 +2064,181 @@ mod tests {
             protected_branches(&scopes, "repo-1", "main", &branches),
             vec!["main".to_string(), "release/7.2".to_string()]
         );
+    }
+    #[test]
+    fn approval_matching_uses_timeline_ids_and_optional_build_ids() {
+        let record = TimelineRecord {
+            id: "approval-1".into(),
+            kind: "Checkpoint.Approval".into(),
+            name: "Approve production".into(),
+            ..TimelineRecord::default()
+        };
+        let run = PipelineRun {
+            id: 3120,
+            pipeline_id: 102,
+            ..PipelineRun::default()
+        };
+        let by_timeline = PipelineApproval {
+            id: "APPROVAL-1".into(),
+            status: "pending".into(),
+            ..PipelineApproval::default()
+        };
+        assert!(approval_matches_run(
+            &by_timeline,
+            run.id,
+            run.pipeline_id,
+            std::slice::from_ref(&record)
+        ));
+        let unrelated = PipelineApproval {
+            id: "approval-other".into(),
+            status: "pending".into(),
+            ..PipelineApproval::default()
+        };
+        assert!(!approval_matches_run(
+            &unrelated,
+            run.id,
+            run.pipeline_id,
+            std::slice::from_ref(&record)
+        ));
+        let by_build = PipelineApproval {
+            id: "approval-other".into(),
+            status: "pending".into(),
+            build_id: Some(3120),
+            ..PipelineApproval::default()
+        };
+        assert!(approval_matches_run(
+            &by_build,
+            run.id,
+            run.pipeline_id,
+            &[]
+        ));
+        let wrong_build = PipelineApproval {
+            id: "approval-1".into(),
+            status: "pending".into(),
+            build_id: Some(9999),
+            ..PipelineApproval::default()
+        };
+        assert!(!approval_matches_run(
+            &wrong_build,
+            run.id,
+            run.pipeline_id,
+            std::slice::from_ref(&record)
+        ));
+        let wrong_pipeline = PipelineApproval {
+            id: "approval-other".into(),
+            status: "pending".into(),
+            pipeline_id: Some(999),
+            ..PipelineApproval::default()
+        };
+        assert!(!approval_matches_run(
+            &wrong_pipeline,
+            run.id,
+            run.pipeline_id,
+            &[]
+        ));
+        let filtered = approvals_for_run(
+            vec![by_timeline.clone(), unrelated],
+            &run,
+            std::slice::from_ref(&record),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "APPROVAL-1");
+        assert!(by_timeline.is_pending());
+    }
+
+    #[test]
+    fn approval_model_lists_distinct_approvers_and_comments() {
+        let approval = PipelineApproval {
+            id: "a".into(),
+            status: "pending".into(),
+            steps: vec![
+                ApprovalStep {
+                    assigned_approver: ApprovalIdentity {
+                        display_name: "Marta Kovač".into(),
+                        unique_name: "marta@contoso.com".into(),
+                        ..ApprovalIdentity::default()
+                    },
+                    comment: "Ready".into(),
+                    ..ApprovalStep::default()
+                },
+                ApprovalStep {
+                    assigned_approver: ApprovalIdentity {
+                        display_name: "Marta Kovač".into(),
+                        ..ApprovalIdentity::default()
+                    },
+                    ..ApprovalStep::default()
+                },
+                ApprovalStep {
+                    assigned_approver: ApprovalIdentity {
+                        unique_name: "alex@contoso.com".into(),
+                        ..ApprovalIdentity::default()
+                    },
+                    ..ApprovalStep::default()
+                },
+            ],
+            comments: vec!["Looked at the logs".into(), "Ready".into(), " ".into()],
+            ..PipelineApproval::default()
+        };
+        assert_eq!(
+            approval.approver_names(),
+            vec!["Marta Kovač".to_string(), "alex@contoso.com".to_string()]
+        );
+        assert_eq!(
+            approval.recorded_comments(),
+            vec!["Looked at the logs".to_string(), "Ready".to_string()]
+        );
+        assert_eq!(ApprovalDecision::Approve.api_status(), "approved");
+        assert_eq!(ApprovalDecision::Reject.api_status(), "rejected");
+        assert_eq!(ApprovalDecision::Approve.row_label(), "Approve");
+        assert_eq!(ApprovalDecision::Reject.modal_title(), "Reject this check?");
+    }
+
+    #[test]
+    fn log_text_and_suggested_file_names_are_plain_and_bounded() {
+        assert_eq!(log_text(&[]), "");
+        assert_eq!(
+            log_text(&["first".into(), "second".into()]),
+            "first\nsecond\n"
+        );
+        assert_eq!(
+            suggested_log_file_name("20261129.11", "Build solution", 1640),
+            "20261129-11-Build-solution-log-1640.txt"
+        );
+        assert_eq!(suggested_log_file_name("", "../", 7), "log-7.txt");
+        let long = "a".repeat(300);
+        let name = suggested_log_file_name(&long, &long, 1);
+        assert!(name.len() < 160, "{name}");
+        assert!(name.ends_with("-log-1.txt"));
+    }
+
+    #[test]
+    fn legacy_run_detail_json_defaults_new_evidence_fields() {
+        let mut legacy = serde_json::to_value(RunDetail::default()).expect("run detail JSON");
+        let object = legacy.as_object_mut().expect("detail object");
+        for field in [
+            "approvals",
+            "approvals_error",
+            "artifacts",
+            "artifacts_error",
+            "tests",
+            "tests_error",
+        ] {
+            object.remove(field);
+        }
+        let parsed: RunDetail = serde_json::from_value(legacy).expect("older cached detail JSON");
+        assert!(parsed.approvals.is_empty());
+        assert!(parsed.approvals_error.is_none());
+        assert!(parsed.artifacts.is_empty());
+        assert!(parsed.artifacts_error.is_none());
+        assert!(parsed.tests.is_none());
+        assert!(parsed.tests_error.is_none());
+        assert!(!parsed.has_pending_approvals());
+        let mut run_json = serde_json::to_value(PipelineRun::default()).expect("run JSON");
+        run_json
+            .as_object_mut()
+            .expect("run object")
+            .remove("build_uri");
+        let run: PipelineRun = serde_json::from_value(run_json).expect("older cached run JSON");
+        assert!(run.build_uri.is_empty());
     }
 }

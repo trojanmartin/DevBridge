@@ -514,6 +514,7 @@ fn run(
         web_url: crate::model::run_web_url(org_url, project, id),
         parameters,
         pr_id: None,
+        build_uri: format!("vstfs:///Build/Build/{id}"),
     }
 }
 
@@ -1133,6 +1134,7 @@ fn running_run_detail() -> RunDetail {
         records: order_timeline(records),
         fetched_at: ago(1),
         error: None,
+        ..RunDetail::default()
     }
 }
 
@@ -1230,7 +1232,151 @@ fn failed_run_detail() -> RunDetail {
         records: order_timeline(records),
         fetched_at: ago(22),
         error: None,
+        ..RunDetail::default()
     }
+}
+
+const EVIDENCE_APPROVAL_ID: &str = "a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b";
+
+fn evidence_run_detail() -> RunDetail {
+    let mut detail = failed_run_detail();
+    let approval = crate::model::PipelineApproval {
+        id: EVIDENCE_APPROVAL_ID.into(),
+        status: "pending".into(),
+        approval_type: "".into(),
+        instructions: "Approve the production deployment after verifying the smoke tests.".into(),
+        created_on: ago(18),
+        last_modified_on: ago(12),
+        execution_order: "anyOrder".into(),
+        min_required_approvers: 1,
+        steps: vec![
+            crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-marta".into(),
+                    display_name: "Marta Kovač".into(),
+                    unique_name: "marta.kovac@contoso.com".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            },
+            crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-alex".into(),
+                    display_name: "Alex Morgan".into(),
+                    unique_name: "alex@contoso.com".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            },
+        ],
+        ..crate::model::PipelineApproval::default()
+    };
+    detail.records.push(record(
+        EVIDENCE_APPROVAL_ID,
+        Some("10"),
+        "Checkpoint.Approval",
+        "Approve production deployment",
+        "",
+        "",
+        0,
+        9.5,
+    ));
+    detail.records = order_timeline(detail.records);
+    detail.approvals = vec![approval];
+    detail.artifacts = vec![
+        crate::model::BuildArtifact {
+            id: 1,
+            name: "drop".into(),
+            artifact_type: "Container".into(),
+            source: "Publish artifacts".into(),
+            download_url: "https://example.test/artifacts/drop/download".into(),
+            open_url: "https://example.test/artifacts/drop".into(),
+        },
+        crate::model::BuildArtifact {
+            id: 2,
+            name: "GatewayApi.zip".into(),
+            artifact_type: "PipelineArtifact".into(),
+            source: "Publish artifacts".into(),
+            download_url: "https://example.test/artifacts/gateway/download".into(),
+            open_url: String::new(),
+        },
+        crate::model::BuildArtifact {
+            id: 3,
+            name: "test-results".into(),
+            artifact_type: "Container".into(),
+            source: "Run tests".into(),
+            download_url: "https://example.test/artifacts/tests/download".into(),
+            open_url: "https://example.test/artifacts/tests".into(),
+        },
+    ];
+    detail.tests = Some(crate::model::TestSummary {
+        total: 142,
+        passed: 139,
+        failed: 3,
+        skipped: 0,
+        other: 0,
+    });
+    detail
+}
+
+/// Failed run detail with a pending approval, artifacts and a failing test summary.
+pub fn pipelines_evidence(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    if let Some(pipeline) = pipeline_data().into_iter().find(|p| p.id == 102) {
+        s.selected_pipeline = Some(pipeline.key());
+    }
+    let detail = evidence_run_detail();
+    s.selected_pipeline_run = Some(detail.run.key());
+    s.run_detail_tab = crate::state::RunDetailTab::Timeline;
+    s.run_view = Some(RunView {
+        key: detail.run.key(),
+        detail: Some(detail),
+        loading: false,
+        error: None,
+        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
+        stage_overrides: std::collections::HashMap::new(),
+        artifacts_expanded: false,
+    });
+}
+
+/// Run detail with the approve confirmation open for the pending approval.
+pub fn pipelines_approval_confirm(s: &mut State) {
+    pipelines_evidence(s);
+    let approval = s
+        .run_view
+        .as_ref()
+        .and_then(|view| view.detail.as_ref())
+        .and_then(|detail| detail.approvals.first())
+        .cloned();
+    let run = s
+        .run_view
+        .as_ref()
+        .and_then(|view| view.detail.as_ref())
+        .map(|detail| detail.run.clone());
+    if let (Some(approval), Some(run)) = (approval, run) {
+        s.request_run_approval(&approval, crate::model::ApprovalDecision::Approve, &run);
+    }
+}
+
+/// Overview inspector previewing the failed run with approvals and test evidence.
+pub fn pipelines_inspector_evidence(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    s.pipeline_inspector_open = true;
+    let detail = evidence_run_detail();
+    let key = detail.run.key();
+    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|102".into());
+    s.selected_pipeline_run = Some(key.clone());
+    s.pipeline_preview = Some(crate::state::RunPreview {
+        key,
+        detail: Some(detail),
+        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
+        loading: false,
+        error: None,
+        request: 1,
+        ..crate::state::RunPreview::default()
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2810,6 +2956,7 @@ pub fn pipelines(s: &mut State) {
         error: None,
         log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
         stage_overrides: std::collections::HashMap::new(),
+        artifacts_expanded: false,
     });
 }
 
@@ -4795,6 +4942,7 @@ pub fn live_run(s: &mut State) {
                         error: None,
                         log: None,
                         stage_overrides: Default::default(),
+                        artifacts_expanded: false,
                     });
                 }
                 Err(err) => {
