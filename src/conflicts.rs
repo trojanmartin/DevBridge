@@ -40,9 +40,10 @@ pub enum ConflictType {
 pub enum ConflictKind {
     /// Three-way text merge with per-region choices or manual editing.
     TextMerge,
-    /// Pick which side to keep (one side deleted/renamed the file).
+    /// Pick which side to keep (one side deleted/renamed/added the file, or rename variants
+    /// that resolve as a whole-file target/source choice).
     PickOne,
-    /// Exotic path conflicts (directory/file, rename variants): resolve in Azure DevOps.
+    /// Directory/file path conflicts: resolve in Azure DevOps.
     Unsupported,
 }
 
@@ -157,11 +158,17 @@ impl ConflictType {
             ConflictType::AddAdd | ConflictType::EditEdit | ConflictType::RenameRename => {
                 ConflictKind::TextMerge
             }
-            ConflictType::DeleteEdit
-            | ConflictType::EditDelete
+            ConflictType::AddRename
+            | ConflictType::DeleteEdit
             | ConflictType::DeleteRename
+            | ConflictType::EditDelete
+            | ConflictType::Rename1to2
+            | ConflictType::Rename2to1
+            | ConflictType::RenameAdd
             | ConflictType::RenameDelete => ConflictKind::PickOne,
-            _ => ConflictKind::Unsupported,
+            ConflictType::DirectoryChild
+            | ConflictType::DirectoryFile
+            | ConflictType::FileDirectory => ConflictKind::Unsupported,
         }
     }
 }
@@ -327,6 +334,16 @@ impl PrConflict {
             }
             Some(ConflictType::RenameDelete) => {
                 "Source deleted this file while Target renamed it. Choose which side to keep."
+                    .into()
+            }
+            Some(ConflictType::AddRename) => {
+                "Target added this file while Source renamed it. Choose which side to keep.".into()
+            }
+            Some(ConflictType::RenameAdd) => {
+                "Target renamed this file while Source added it. Choose which side to keep.".into()
+            }
+            Some(ConflictType::Rename1to2) | Some(ConflictType::Rename2to1) => {
+                "Target and Source renamed this file to different paths. Choose which side to keep."
                     .into()
             }
             Some(kind) if kind.kind() == ConflictKind::Unsupported => format!(
@@ -1316,11 +1333,51 @@ mod tests {
         assert_eq!(ConflictType::DeleteEdit.kind(), ConflictKind::PickOne);
         assert_eq!(ConflictType::RenameDelete.kind(), ConflictKind::PickOne);
         assert_eq!(ConflictType::DeleteRename.kind(), ConflictKind::PickOne);
-        assert_eq!(
-            ConflictType::DirectoryFile.kind(),
-            ConflictKind::Unsupported
-        );
-        assert_eq!(ConflictType::Rename1to2.kind(), ConflictKind::Unsupported);
+        assert_eq!(ConflictType::AddRename.kind(), ConflictKind::PickOne);
+        assert_eq!(ConflictType::Rename1to2.kind(), ConflictKind::PickOne);
+        assert_eq!(ConflictType::Rename2to1.kind(), ConflictKind::PickOne);
+        assert_eq!(ConflictType::RenameAdd.kind(), ConflictKind::PickOne);
+        for kind in [
+            ConflictType::DirectoryFile,
+            ConflictType::DirectoryChild,
+            ConflictType::FileDirectory,
+        ] {
+            assert_eq!(kind.kind(), ConflictKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn rename_and_add_conflict_types_are_safe_pick_one_choices() {
+        for kind in [
+            ConflictType::AddRename,
+            ConflictType::Rename1to2,
+            ConflictType::Rename2to1,
+            ConflictType::RenameAdd,
+        ] {
+            let conflict = parse_conflict(&raw_conflict(kind.api_value(), 21)).unwrap();
+            assert_eq!(conflict.kind(), ConflictKind::PickOne);
+            let explanation = conflict.explanation();
+            assert!(
+                explanation.contains("Choose which side to keep"),
+                "{explanation}"
+            );
+            assert!(!explanation.contains("Azure DevOps"), "{explanation}");
+            let target = resolution_body(&conflict, &ConflictResolutionInput::TakeTarget, "user-1")
+                .expect("take target");
+            assert_eq!(target["resolution"]["action"], json!(2));
+            let source = resolution_body(&conflict, &ConflictResolutionInput::TakeSource, "user-1")
+                .expect("take source");
+            assert_eq!(source["resolution"]["action"], json!(1));
+            assert!(
+                resolution_body(
+                    &conflict,
+                    &ConflictResolutionInput::UserMerged("x".into()),
+                    "user-1"
+                )
+                .is_err(),
+                "rename/add pick-one conflicts reject user-merged content"
+            );
+        }
     }
 
     fn region_text(result: &MergeResult, index: usize) -> (&str, &str, &str) {
@@ -1597,10 +1654,6 @@ mod tests {
             ConflictType::DirectoryFile,
             ConflictType::DirectoryChild,
             ConflictType::FileDirectory,
-            ConflictType::Rename1to2,
-            ConflictType::Rename2to1,
-            ConflictType::RenameAdd,
-            ConflictType::AddRename,
         ] {
             let conflict = parse_conflict(&raw_conflict(kind.api_value(), 5)).unwrap();
             assert_eq!(conflict.kind(), ConflictKind::Unsupported);

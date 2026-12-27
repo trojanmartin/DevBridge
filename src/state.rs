@@ -1762,8 +1762,12 @@ pub enum JiraFollowupSurface {
 pub struct JiraFollowupDraft {
     /// Linked issue keys opted into a workflow transition.
     pub transition: HashSet<String>,
+    /// Optional per-issue target override; unset issues use the type default.
+    pub targets: HashMap<String, JiraFollowupTarget>,
     /// Linked issue keys opted into a Jira worklog.
     pub log_work: HashSet<String>,
+    /// Post a concise comment with the pull request title and link to every linked issue.
+    pub pr_comment: bool,
     pub time_spent: TextEdit,
     pub comment: TextEdit,
     /// Validation or follow-up preparation error shown inside the Jira section.
@@ -1773,11 +1777,18 @@ pub struct JiraFollowupDraft {
 impl JiraFollowupDraft {
     /// Whether any issue is opted into a Jira action at all. Empty selections never write Jira.
     pub fn wants_jira(&self) -> bool {
-        !self.transition.is_empty() || !self.log_work.is_empty()
+        !self.transition.is_empty() || !self.log_work.is_empty() || self.pr_comment
     }
 
     pub fn has_log_work_for(&self, keys: &[String]) -> bool {
         keys.iter().any(|key| self.log_work.contains(key))
+    }
+
+    pub fn target_for(&self, key: &str, issue: &JiraIssue) -> Option<JiraFollowupTarget> {
+        self.targets
+            .get(key)
+            .copied()
+            .or_else(|| JiraFollowupTarget::for_issue(issue))
     }
 }
 
@@ -1827,6 +1838,9 @@ impl JiraFollowupReport {
                             item.key, self.plan.time_spent
                         ));
                     }
+                    if item.comment {
+                        lines.push(format!("{} comment (waiting)", item.key));
+                    }
                 }
             }
             (Some(results), _) => {
@@ -1854,6 +1868,15 @@ impl JiraFollowupReport {
                                 format!("{} worklog failed: {error}", item.key)
                             }
                             None => format!("{} worklog has no result", item.key),
+                        });
+                    }
+                    if item.comment {
+                        lines.push(match result.and_then(|result| result.comment.as_ref()) {
+                            Some(Ok(())) => {
+                                format!("{} commented with the pull request link", item.key)
+                            }
+                            Some(Err(error)) => format!("{} comment failed: {error}", item.key),
+                            None => format!("{} comment has no result", item.key),
                         });
                     }
                 }
@@ -2173,7 +2196,7 @@ pub enum ReviewerChange {
 }
 
 /// The inline Jira link search never shows more than this many results.
-pub const JIRA_LINK_RESULT_LIMIT: usize = 5;
+pub const JIRA_LINK_RESULT_LIMIT: usize = 25;
 
 /// The bounded Jira issue-link autocomplete and explicit title-save state. The search is rendered
 /// inline in the linked-issues card; there is no modal form to open or close.
@@ -3113,6 +3136,16 @@ fn apply_comment_edit_result(
             Some(false)
         }
     }
+}
+
+/// Fetch/decode state of one image referenced by a pull-request description or comment. The
+/// map is keyed by the normalized Markdown image URL and only populated by poll-driven workers
+/// or deterministic fixtures; render only reads it.
+#[derive(Clone, Debug)]
+pub enum PrInlineImageState {
+    Loading { request: u64 },
+    Ready { image: rune::Image, bytes: usize },
+    Error(String),
 }
 
 /// The pull-request detail's comment surface. The diff keeps its own copy for inline placement,
@@ -5018,6 +5051,12 @@ pub enum Msg {
         path: String,
         result: Result<crate::diff::PrImageSides, String>,
     },
+    /// One bounded authenticated read of an image attached to the selected pull request.
+    PrInlineImage {
+        url: String,
+        request: u64,
+        result: Result<crate::diff::ImageFetch, String>,
+    },
     DiffSourceTree {
         key: String,
         generation: u64,
@@ -5747,6 +5786,11 @@ pub struct State {
     pub diff_stats: HashMap<String, DiffStats>,
     /// Pull-request detail comment surface for the selected PR.
     pub pr_comments: Option<PrComments>,
+    /// Bounded inline image previews referenced by the selected PR's description and comments,
+    /// keyed by normalized Markdown image URL. Populated by poll-driven workers only.
+    pub pr_inline_images: HashMap<String, PrInlineImageState>,
+    pr_inline_image_pr: Option<String>,
+    pr_inline_image_seq: u64,
     /// Automatic Azure DevOps activity threads are hidden in the PR Overview by default.
     pub pr_comments_show_system: bool,
     /// All / Unresolved / Mine filter for the Overview comment threads.
@@ -6597,6 +6641,9 @@ impl State {
             diff_image_viewer: DiffImageViewer::default(),
             diff_stats: HashMap::new(),
             pr_comments: None,
+            pr_inline_images: HashMap::new(),
+            pr_inline_image_pr: None,
+            pr_inline_image_seq: 0,
             pr_comments_show_system: false,
             pr_thread_filter: PrThreadFilter::All,
             pr_tab: PrTab::Overview,
@@ -18981,13 +19028,7 @@ impl State {
         let Some(issue) = self.jira_issues.get(key) else {
             return false;
         };
-        let Some(target) = JiraFollowupTarget::for_issue(issue) else {
-            return false;
-        };
-        !issue
-            .status
-            .trim()
-            .eq_ignore_ascii_case(target.status_name())
+        JiraFollowupTarget::for_issue(issue).is_some()
     }
 
     fn jira_followup_log_allowed(&self, pr: &PullRequest, key: &str) -> bool {
@@ -19024,6 +19065,77 @@ impl State {
             if !draft.transition.remove(key) {
                 draft.transition.insert(key.to_string());
             }
+        }
+    }
+
+    /// Opt one linked issue into a transition with an explicit target status. Local draft state
+    /// only; used by the target selector and the alternate-target action for issues already at
+    /// their default status.
+    pub fn set_jira_followup_target(
+        &mut self,
+        surface: JiraFollowupSurface,
+        key: &str,
+        target: JiraFollowupTarget,
+    ) {
+        let allowed = match surface {
+            JiraFollowupSurface::AutoComplete => self.pr_action.as_ref().is_some_and(|action| {
+                !action.busy
+                    && matches!(action.kind, PrActionKind::AutoComplete { .. })
+                    && self.jira_followup_transition_allowed(&action.pr, key)
+            }),
+            JiraFollowupSurface::Complete => self.merge_form.as_ref().is_some_and(|form| {
+                !form.busy && self.jira_followup_transition_allowed(&form.pr, key)
+            }),
+        };
+        if !allowed {
+            return;
+        }
+        let Some(issue) = self.jira_issues.get(key) else {
+            return;
+        };
+        if issue
+            .status
+            .trim()
+            .eq_ignore_ascii_case(target.status_name())
+        {
+            return;
+        }
+        let draft = match surface {
+            JiraFollowupSurface::AutoComplete => self
+                .pr_action
+                .as_mut()
+                .map(|action| &mut action.jira_followup),
+            JiraFollowupSurface::Complete => {
+                self.merge_form.as_mut().map(|form| &mut form.jira_followup)
+            }
+        };
+        if let Some(draft) = draft {
+            draft.error = None;
+            draft.targets.insert(key.to_string(), target);
+            draft.transition.insert(key.to_string());
+        }
+    }
+
+    /// Toggle the shared explicit option to comment on every linked issue with the pull request
+    /// title and canonical Azure DevOps URL. Local draft state only.
+    pub fn toggle_jira_followup_pr_comment(&mut self, surface: JiraFollowupSurface) {
+        let draft = match surface {
+            JiraFollowupSurface::AutoComplete => self
+                .pr_action
+                .as_mut()
+                .filter(|action| {
+                    !action.busy && matches!(action.kind, PrActionKind::AutoComplete { .. })
+                })
+                .map(|action| &mut action.jira_followup),
+            JiraFollowupSurface::Complete => self
+                .merge_form
+                .as_mut()
+                .filter(|form| !form.busy)
+                .map(|form| &mut form.jira_followup),
+        };
+        if let Some(draft) = draft {
+            draft.error = None;
+            draft.pr_comment = !draft.pr_comment;
         }
     }
 
@@ -19081,13 +19193,16 @@ impl State {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut any_log = false;
+        let mut any_comment = false;
+        let pr_url = crate::model::canonical_web_url(&pr.web_url);
         for key in self.linked_jira_keys(pr) {
             if !seen.insert(key.clone()) {
                 continue;
             }
             let transition_selected = draft.transition.contains(&key);
             let log_selected = draft.log_work.contains(&key);
-            if !transition_selected && !log_selected {
+            let comment_selected = draft.pr_comment;
+            if !transition_selected && !log_selected && !comment_selected {
                 continue;
             }
             let transition = if transition_selected {
@@ -19096,11 +19211,12 @@ impl State {
                         "Jira issue details for {key} are not loaded yet. Wait for them or clear its transition."
                     ));
                 };
-                let Some(target) = JiraFollowupTarget::for_issue(issue) else {
+                let Some(default_target) = JiraFollowupTarget::for_issue(issue) else {
                     return Err(format!(
-                        "{key} is not a Task, Story or Bug, so DevBridge cannot choose a transition for it."
+                        "{key} has no Jira issue type, so DevBridge cannot choose a transition for it."
                     ));
                 };
+                let target = draft.target_for(&key, issue).unwrap_or(default_target);
                 if issue
                     .status
                     .trim()
@@ -19115,10 +19231,14 @@ impl State {
             if log_selected {
                 any_log = true;
             }
+            if comment_selected {
+                any_comment = true;
+            }
             items.push(JiraCompletionItem {
                 key,
                 transition,
                 log_work: log_selected,
+                comment: comment_selected,
             });
         }
         if items.is_empty() {
@@ -19133,6 +19253,9 @@ impl State {
         } else {
             (String::new(), String::new())
         };
+        if any_comment {
+            jira::followup_comment_text(&pr.title, &pr_url).map_err(|err| err.message())?;
+        }
         if self.jira_client().is_none() {
             return Err(
                 "Jira is not configured or its token is unavailable. Check Settings.".into(),
@@ -19141,6 +19264,8 @@ impl State {
         Ok(Some(JiraCompletionPlan {
             time_spent,
             comment,
+            pr_title: pr.title.clone(),
+            pr_url,
             items,
         }))
     }
@@ -23594,6 +23719,89 @@ impl State {
         true
     }
 
+    /// Start bounded authenticated image reads for the selected pull request's description and
+    /// cached review threads. Poll owns this; render never starts work and unsupported external
+    /// image URLs are skipped. Each URL is requested at most once per open PR, and stale replies
+    /// are ignored by request id.
+    fn poll_pr_inline_images(&mut self) -> bool {
+        if !pr_inline_image_network_enabled() {
+            return false;
+        }
+        if !matches!(self.screen, Screen::PullRequests | Screen::Repositories) {
+            return false;
+        }
+        let Some(pr) = self.selected_pr_ref().cloned() else {
+            return false;
+        };
+        let key = pr.key();
+        if self.pr_inline_image_pr.as_deref() != Some(key.as_str()) {
+            self.pr_inline_image_pr = Some(key);
+            self.pr_inline_images.clear();
+        }
+        let threads: Vec<PrThread> = self
+            .pr_comments
+            .as_ref()
+            .filter(|comments| comments.key == pr.key())
+            .map(|comments| comments.threads.threads().cloned().collect())
+            .or_else(|| {
+                self.pr_threads_cache
+                    .get(&pr.key())
+                    .map(|cached| cached.threads.clone())
+            })
+            .unwrap_or_default();
+        let thread_refs: Vec<&PrThread> = threads.iter().collect();
+        let targets = crate::pr_media::collect_pr_attachments(&pr, &thread_refs);
+        if targets.is_empty() {
+            return false;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return false;
+        };
+        let shared = Arc::clone(&self.shared);
+        let mut started = false;
+        for target in targets {
+            if self.pr_inline_images.contains_key(&target.url) {
+                continue;
+            }
+            self.pr_inline_image_seq = self.pr_inline_image_seq.wrapping_add(1).max(1);
+            let request = self.pr_inline_image_seq;
+            let url = target.url.clone();
+            self.pr_inline_images
+                .insert(url.clone(), PrInlineImageState::Loading { request });
+            let org_url = pr.org_url.clone();
+            let worker_url = url.clone();
+            let worker_backend = backend.clone();
+            let worker_shared = Arc::clone(&shared);
+            let spawned = thread::Builder::new()
+                .name("devbridge-pr-inline-image".into())
+                .spawn(move || {
+                    let result = worker_backend
+                        .pr_attachment_image(
+                            &org_url,
+                            &target.project,
+                            &target.repository,
+                            target.pull_request_id,
+                            &target.file_name,
+                        )
+                        .map_err(|err| err.message());
+                    worker_shared.post(Msg::PrInlineImage {
+                        url: worker_url,
+                        request,
+                        result,
+                    });
+                });
+            if spawned.is_err() {
+                self.pr_inline_images.insert(
+                    url,
+                    PrInlineImageState::Error("Could not start the image worker.".into()),
+                );
+            } else {
+                started = true;
+            }
+        }
+        started
+    }
+
     fn load_open_pr_background(&mut self, pr: &PullRequest) {
         let key = pr.key();
         let detail_needs_load = self
@@ -27511,6 +27719,42 @@ impl State {
                 self.sync_diff_image_viewer();
                 true
             }
+            Msg::PrInlineImage {
+                url,
+                request,
+                result,
+            } => {
+                let current = self
+                    .pr_inline_images
+                    .get(&url)
+                    .is_some_and(|state| {
+                        matches!(state, PrInlineImageState::Loading { request: current } if *current == request)
+                    });
+                if !current {
+                    return false;
+                }
+                let state = match result {
+                    Ok(crate::diff::ImageFetch::Bytes(image)) => {
+                        let bytes = image.bytes.len();
+                        match self.image_cache.as_ref() {
+                            Some(cache) => PrInlineImageState::Ready {
+                                image: cache.load(image.bytes),
+                                bytes,
+                            },
+                            None => PrInlineImageState::Error(
+                                "Image preview is unavailable because the image cache was not initialized."
+                                    .into(),
+                            ),
+                        }
+                    }
+                    Ok(crate::diff::ImageFetch::Missing) => {
+                        PrInlineImageState::Error("Image not available.".into())
+                    }
+                    Err(error) => PrInlineImageState::Error(error),
+                };
+                self.pr_inline_images.insert(url, state);
+                true
+            }
             Msg::RepoCommits {
                 repo_key,
                 request,
@@ -28368,6 +28612,7 @@ impl State {
             changed |= self.apply(msg);
         }
         changed |= self.poll_open_pr_background();
+        changed |= self.poll_pr_inline_images();
         changed |= self.poll_pipeline_preview();
         changed |= self.start_pending_log_save(tx);
         if self.screen == Screen::Pipelines && self.run_view.is_some() {
@@ -28614,6 +28859,12 @@ fn release_network_enabled() -> bool {
 /// Tests must never touch Jira or the OS credential store; the explicit Settings and welcome
 /// saves remain available in the real app.
 fn jira_network_enabled() -> bool {
+    !cfg!(test)
+}
+
+/// Tests never start authenticated attachment image reads; deterministic fixtures place image
+/// state directly and unit tests inject `Msg::PrInlineImage` replies.
+fn pr_inline_image_network_enabled() -> bool {
     !cfg!(test)
 }
 
@@ -35534,7 +35785,7 @@ stages:
         );
     }
     #[test]
-    fn jira_link_search_is_capped_at_five_results() {
+    fn jira_link_search_is_capped_at_twenty_five_results() {
         let mut state = State::init();
         crate::fixtures::jira_prs(&mut state);
         state.backend = None;
@@ -35552,10 +35803,10 @@ stages:
             key: pr.key(),
             request: 4,
             query: "catalog".into(),
-            result: Ok(vec![issue; 8]),
+            result: Ok(vec![issue; 40]),
         }));
         assert_eq!(state.jira_link.results.len(), JIRA_LINK_RESULT_LIMIT);
-        assert_eq!(state.jira_link.results.len(), 5);
+        assert_eq!(state.jira_link.results.len(), 25);
     }
     #[test]
     fn pr_detail_and_diff_share_thread_cache_and_in_flight_reads() {
@@ -41708,16 +41959,16 @@ stages:
     }
     fn followup_plan_results(
         plan: &JiraCompletionPlan,
-        fails: &[(&str, bool, bool)],
+        fails: &[(&str, bool, bool, bool)],
     ) -> Vec<JiraFollowupResult> {
         plan.items
             .iter()
             .map(|item| {
-                let (_, transition_fail, worklog_fail) = fails
+                let (_, transition_fail, worklog_fail, comment_fail) = fails
                     .iter()
-                    .find(|(key, _, _)| *key == item.key)
+                    .find(|(key, _, _, _)| *key == item.key)
                     .copied()
-                    .unwrap_or(("", false, false));
+                    .unwrap_or(("", false, false, false));
                 JiraFollowupResult {
                     key: item.key.clone(),
                     transition: item.transition.map(|_| {
@@ -41730,6 +41981,13 @@ stages:
                     worklog: item.log_work.then(|| {
                         if worklog_fail {
                             Err("Jira rejected the worklog".into())
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                    comment: item.comment.then(|| {
+                        if comment_fail {
+                            Err("Jira rejected the comment".into())
                         } else {
                             Ok(())
                         }
@@ -41823,12 +42081,54 @@ stages:
             .unwrap_err();
         assert!(error.contains("already Done"), "{error}");
 
-        // Unsupported or unknown issue types withhold the transition instead of guessing.
-        state.jira_issues.get_mut("PROJ-41851").unwrap().issue_type = "Epic".into();
+        // Epic and custom issue types default to Done like any non-Bug type, and an explicit
+        // per-issue target override wins over that default.
+        let epic = state.jira_issues.get_mut("PROJ-41851").unwrap();
+        epic.issue_type = "Epic".into();
+        epic.status = "In Progress".into();
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &transition_only)
+            .unwrap()
+            .expect("Epic transition plan");
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Done));
+        let mut override_draft = transition_only.clone();
+        override_draft
+            .targets
+            .insert("PROJ-41851".into(), JiraFollowupTarget::Fixed);
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &override_draft)
+            .unwrap()
+            .expect("overridden target plan");
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Fixed));
+        state.jira_issues.get_mut("PROJ-41851").unwrap().issue_type = "Custom Type".into();
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &transition_only)
+            .unwrap()
+            .expect("custom type transition plan");
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Done));
+
+        // An observation comment posts to every linked issue with the pull request title and
+        // canonical URL, without requiring another action on that issue.
+        let comment_only = JiraFollowupDraft {
+            pr_comment: true,
+            ..JiraFollowupDraft::default()
+        };
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &comment_only)
+            .unwrap()
+            .expect("comment-only plan");
+        assert_eq!(plan.items.len(), 2);
+        assert!(plan.items.iter().all(|item| item.comment));
+        assert!(plan.items.iter().all(|item| item.transition.is_none()));
+        assert_eq!(plan.pr_title, pr.title);
+        assert_eq!(plan.pr_url, pr.web_url);
+
+        // Unknown issue details and empty issue types still reject transitions explicitly.
+        state.jira_issues.get_mut("PROJ-41851").unwrap().issue_type = String::new();
         let error = state
             .prepare_jira_followup_plan(&pr, &transition_only)
             .unwrap_err();
-        assert!(error.contains("Task, Story or Bug"), "{error}");
+        assert!(error.contains("no Jira issue type"), "{error}");
         state.jira_issues.remove("PROJ-41851");
         let error = state
             .prepare_jira_followup_plan(&pr, &transition_only)
@@ -41852,15 +42152,113 @@ stages:
         );
     }
     #[test]
+    fn jira_followup_target_and_comment_toggles_are_local_and_busy_guarded() {
+        let (mut state, pr) = jira_followup_state();
+        state.open_pr_auto_complete(&pr);
+        state.set_jira_followup_target(
+            JiraFollowupSurface::AutoComplete,
+            "PROJ-41851",
+            JiraFollowupTarget::Fixed,
+        );
+        let action = state.pr_action.as_ref().expect("auto-complete modal");
+        assert!(action.jira_followup.transition.contains("PROJ-41851"));
+        assert_eq!(
+            action.jira_followup.targets.get("PROJ-41851"),
+            Some(&JiraFollowupTarget::Fixed)
+        );
+        state.toggle_jira_followup_pr_comment(JiraFollowupSurface::AutoComplete);
+        let action = state.pr_action.as_ref().expect("auto-complete modal");
+        assert!(action.jira_followup.pr_comment);
+        let plan = state
+            .prepare_jira_followup_plan(&pr, &action.jira_followup)
+            .unwrap()
+            .expect("plan");
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.items[0].transition, Some(JiraFollowupTarget::Fixed));
+        assert!(plan.items.iter().all(|item| item.comment));
+
+        // Busy modals ignore target/comment changes.
+        if let Some(action) = state.pr_action.as_mut() {
+            action.busy = true;
+        }
+        state.set_jira_followup_target(
+            JiraFollowupSurface::AutoComplete,
+            "PROJ-41851",
+            JiraFollowupTarget::Done,
+        );
+        state.toggle_jira_followup_pr_comment(JiraFollowupSurface::AutoComplete);
+        let action = state.pr_action.as_ref().expect("auto-complete modal");
+        assert_eq!(
+            action.jira_followup.targets.get("PROJ-41851"),
+            Some(&JiraFollowupTarget::Fixed)
+        );
+        assert!(action.jira_followup.pr_comment);
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn pr_inline_image_messages_decode_and_ignore_stale_replies() {
+        let mut state = State::init();
+        crate::fixtures::pr_images(&mut state);
+        let loading_url = "https://dev.azure.com/contoso/proj-platform/_apis/git/repositories/Catalog/pullRequests/31915/attachments/retry-state.png";
+        let request = match state.pr_inline_images.get(loading_url) {
+            Some(PrInlineImageState::Loading { request }) => *request,
+            other => panic!("fixture loading state: {other:?}"),
+        };
+        assert!(!state.apply(Msg::PrInlineImage {
+            url: loading_url.into(),
+            request: request + 1,
+            result: Ok(crate::diff::ImageFetch::Missing),
+        }));
+        assert!(matches!(
+            state.pr_inline_images.get(loading_url),
+            Some(PrInlineImageState::Loading { .. })
+        ));
+        assert!(state.apply(Msg::PrInlineImage {
+            url: loading_url.into(),
+            request,
+            result: Err("Azure DevOps returned HTTP 404".into()),
+        }));
+        assert!(matches!(
+            state.pr_inline_images.get(loading_url),
+            Some(PrInlineImageState::Error(error)) if error.contains("404")
+        ));
+
+        let ready_url = "https://dev.azure.com/contoso/proj-platform/_apis/git/repositories/Catalog/pullRequests/31915/attachments/new.png";
+        state
+            .pr_inline_images
+            .insert(ready_url.into(), PrInlineImageState::Loading { request: 9 });
+        let bytes = crate::fixtures::fixture_image_bytes(crate::fixtures::FIXTURE_IMAGE_TINY_B64);
+        assert!(state.apply(Msg::PrInlineImage {
+            url: ready_url.into(),
+            request: 9,
+            result: Ok(crate::diff::ImageFetch::Bytes(crate::diff::ImageBytes {
+                bytes: bytes.clone(),
+                content_type: Some("image/png".into()),
+            })),
+        }));
+        match state.pr_inline_images.get(ready_url) {
+            Some(PrInlineImageState::Ready { image, bytes: size }) => {
+                assert_eq!(*size, bytes.len());
+                assert_eq!(image.wait(), Ok([2, 2]));
+            }
+            other => panic!("decoded image state: {other:?}"),
+        }
+    }
+
+    #[test]
     fn jira_followup_on_auto_complete_runs_only_after_success_and_ignores_stale_replies() {
         let (mut state, pr) = jira_followup_state();
         let plan = JiraCompletionPlan {
             time_spent: "30m".into(),
             comment: "done".into(),
+            pr_title: "feat: PROJ-41851 catalog pagination".into(),
+            pr_url: "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915".into(),
             items: vec![JiraCompletionItem {
                 key: "PROJ-41851".into(),
                 transition: Some(JiraFollowupTarget::Done),
                 log_work: true,
+                comment: true,
             }],
         };
         state.open_pr_auto_complete(&pr);
@@ -41977,16 +42375,20 @@ stages:
         let plan = JiraCompletionPlan {
             time_spent: "45m".into(),
             comment: String::new(),
+            pr_title: "feat: PROJ-41851 catalog pagination".into(),
+            pr_url: "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915".into(),
             items: vec![
                 JiraCompletionItem {
                     key: "PROJ-41851".into(),
                     transition: Some(JiraFollowupTarget::Done),
                     log_work: true,
+                    comment: true,
                 },
                 JiraCompletionItem {
                     key: "PROJ-41053".into(),
                     transition: Some(JiraFollowupTarget::Fixed),
                     log_work: false,
+                    comment: false,
                 },
             ],
         };
@@ -42061,7 +42463,7 @@ stages:
 
         // Partial failure: PROJ-41851 transition succeeds, its worklog fails, PROJ-41053 moves
         // to Fixed. The report stays visible and retry contains only the failed worklog.
-        let partial = followup_plan_results(&plan, &[("PROJ-41851", false, true)]);
+        let partial = followup_plan_results(&plan, &[("PROJ-41851", false, true, true)]);
         assert!(state.apply(Msg::JiraFollowupDone {
             request: first_request,
             pr_key: pr.key(),
@@ -42069,14 +42471,35 @@ stages:
         }));
         let report = state.jira_followup_report.as_ref().expect("report");
         assert!(!report.running);
-        assert_eq!(report.failure_count(), 1);
+        assert_eq!(report.failure_count(), 2);
         assert!(report.has_failures());
-        let retry = report.retry_plan().expect("failed worklog retry");
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line.contains("PROJ-41851 comment failed")),
+            "failed comment is reported: {:?}",
+            report.detail_lines()
+        );
+        assert!(
+            report
+                .detail_lines()
+                .iter()
+                .any(|line| line.contains("PROJ-41053 moved to Fixed")),
+            "other issue transition is reported: {:?}",
+            report.detail_lines()
+        );
+        let retry = report
+            .retry_plan()
+            .expect("failed worklog and comment retry");
         assert_eq!(retry.items.len(), 1);
         assert_eq!(retry.items[0].key, "PROJ-41851");
         assert!(retry.items[0].transition.is_none());
         assert!(retry.items[0].log_work);
+        assert!(retry.items[0].comment);
         assert_eq!(retry.time_spent, "45m");
+        assert_eq!(retry.pr_title, plan.pr_title);
+        assert_eq!(retry.pr_url, plan.pr_url);
         assert_eq!(
             state
                 .jira_issues
@@ -42109,6 +42532,7 @@ stages:
             assert!(report.request > first_request);
             assert_eq!(report.plan.items.len(), 1);
             assert!(report.plan.items[0].log_work);
+            assert!(report.plan.items[0].comment);
             assert!(report.plan.items[0].transition.is_none());
             (report.request, followup_plan_results(&report.plan, &[]))
         };
