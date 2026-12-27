@@ -1065,7 +1065,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             + mine_open_history,
         open.iter()
             .chain(open_history.iter())
-            .filter(|p| p.awaiting_my_review(me))
+            .filter(|p| s.pr_awaiting_my_review(p))
             .count(),
         open.len() + merged.len() + history_only.len() + open_history.len(),
     ];
@@ -5174,7 +5174,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
 
 /// Reviewer approvals belong to the same readiness story as policy checks, so they render inside
 /// the Checks & policies card instead of as a separate block in the description card.
-fn reviewers_section(k: &Kit, pr: &PullRequest) -> El {
+fn reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
     let approved = pr.approvals();
     let total_reviewers = pr.reviewers.len();
     let mut section = col()
@@ -5245,9 +5245,81 @@ fn reviewers_section(k: &Kit, pr: &PullRequest) -> El {
     }
     let mut reviewers = col().w_full().min_w(0.0).gap(2.0);
     for (index, reviewer) in pr.reviewers.iter().enumerate() {
-        reviewers = reviewers.child(reviewer_row(k, reviewer, index));
+        reviewers = reviewers.child(reviewer_row(s, k, &pr.org_url, reviewer, index));
     }
     section.child(reviewers)
+}
+
+/// Member summary for one group reviewer. Loading, unavailable and empty states stay plain muted
+/// text; the full member list or error detail lives in the tooltip.
+pub(super) fn group_members_summary(
+    s: &State,
+    org_url: &str,
+    reviewer: &crate::model::Reviewer,
+) -> (String, String) {
+    let Some(entry) = s.reviewer_group_entry(org_url, reviewer) else {
+        return (
+            "Members not loaded".into(),
+            "Group members load when this pull request opens.".into(),
+        );
+    };
+    if entry.loading {
+        return (
+            "Loading members…".into(),
+            "Loading group members from Azure DevOps.".into(),
+        );
+    }
+    if let Some(error) = &entry.error {
+        return ("Could not load members".into(), error.clone());
+    }
+    if !entry.loaded {
+        return (
+            "Members not loaded".into(),
+            "Group members have not been loaded yet.".into(),
+        );
+    }
+    let names: Vec<String> = entry
+        .members
+        .iter()
+        .map(crate::model::GroupMember::label)
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return (
+            "No members".into(),
+            "Azure DevOps returned no members for this group.".into(),
+        );
+    }
+    let count = names.len();
+    let count_label = if count == 1 {
+        "1 member".to_string()
+    } else {
+        format!("{count} members")
+    };
+    let full = names.join(", ");
+    let summary = if count <= 3 {
+        format!("{count_label}: {full}")
+    } else {
+        format!(
+            "{count_label}: {}, +{} more",
+            names[..3].join(", "),
+            count - 3
+        )
+    };
+    (summary, full)
+}
+
+pub(super) fn reviewer_key_part(reviewer: &crate::model::Reviewer) -> String {
+    let unique = reviewer.unique_name.trim();
+    if !unique.is_empty() {
+        return unique.to_string();
+    }
+    let id = reviewer.id.trim();
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    reviewer.descriptor.trim().to_string()
 }
 
 fn open_in_ado_button(k: &Kit, pr: &PullRequest) -> El {
@@ -5496,7 +5568,7 @@ fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
         None => {}
     }
     panel = panel.child(divider(k));
-    panel = panel.child(reviewers_section(k, pr));
+    panel = panel.child(reviewers_section(s, k, pr));
     if !pr.web_url.is_empty() {
         panel = panel.child(
             row().w_full().child(el().grow(1.0)).child(
@@ -6645,7 +6717,7 @@ pub(crate) fn jira_pr_details(s: &State, k: &Kit, pr: &PullRequest) -> Option<El
     Some(el().w_full().scroll_x().child(line))
 }
 
-fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
+fn reviewer_row(s: &State, k: &Kit, org_url: &str, reviewer: &Reviewer, index: usize) -> El {
     let reapprove = reviewer.requires_reapproval();
     let tone = if reapprove {
         Tone::Warning
@@ -6669,7 +6741,34 @@ fn reviewer_row(k: &Kit, reviewer: &Reviewer, index: usize) -> El {
             .help(reviewer.name.clone())
             .key(format!("pr-reviewer-name-{index}")),
     ));
-    if reviewer.required {
+    if reviewer.is_container {
+        name_col = name_col.child(selectable_text(
+            k,
+            text(if reviewer.required {
+                "Required group"
+            } else {
+                "Group"
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .w_full()
+            .min_w(0.0)
+            .truncate()
+            .key(format!("pr-reviewer-role-{index}")),
+        ));
+        let (summary, help) = group_members_summary(s, org_url, reviewer);
+        name_col = name_col.child(selectable_text(
+            k,
+            text(summary)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .help(help)
+                .key(format!("pr-reviewer-group-members-{index}")),
+        ));
+    } else if reviewer.required {
         name_col = name_col.child(selectable_text(
             k,
             text("Required reviewer")

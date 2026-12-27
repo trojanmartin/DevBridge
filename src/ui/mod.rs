@@ -678,8 +678,7 @@ fn topbar_heading(s: &State) -> TopbarHeading {
         Screen::PullRequests => {
             let (open, merged) = s.all_prs();
             let history_only = s.pr_inbox_history_rows_for_view();
-            let me = s.env.user.as_ref();
-            let awaiting = open.iter().filter(|pr| pr.awaiting_my_review(me)).count();
+            let awaiting = open.iter().filter(|pr| s.pr_awaiting_my_review(pr)).count();
             let context = if let Some(pr) = s.selected_pr_ref() {
                 format!(
                     "#{} in {}, {} / {}",

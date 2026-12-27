@@ -234,6 +234,12 @@ fn parse_connection_user(value: &Value) -> Option<Me> {
         return None;
     }
     Some(Me {
+        id: user
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
         display_name,
         unique_name,
     })

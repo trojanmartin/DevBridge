@@ -71,6 +71,67 @@ pub struct Reviewer {
     /// Newer responses and snapshots carry it; older cached reviewers default to false.
     #[serde(default)]
     pub is_reapprove: bool,
+    /// Azure DevOps' `IdentityRef.isContainer` flag: groups and teams assigned as reviewers carry
+    /// it. Older cached snapshots default to an individual reviewer.
+    #[serde(default)]
+    pub is_container: bool,
+    /// Graph subject descriptor from the reviewer payload when present. Used to expand group
+    /// members; older cached snapshots and individual identities leave it empty.
+    #[serde(default)]
+    pub descriptor: String,
+}
+
+/// One direct or nested member of an Azure DevOps reviewer group, resolved through the Graph
+/// API. Fields default so partial payloads still render.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub unique_name: String,
+    /// Mail address reported by Graph when it differs from the principal name.
+    #[serde(default)]
+    pub mail: String,
+}
+
+impl GroupMember {
+    /// The member's display name, falling back to the principal name or id.
+    pub fn label(&self) -> String {
+        let display = self.display_name.trim();
+        if !display.is_empty() {
+            return display.to_string();
+        }
+        let unique = self.unique_name.trim();
+        if !unique.is_empty() {
+            return unique.to_string();
+        }
+        self.mail.trim().to_string()
+    }
+
+    /// Whether this group member is the signed-in user. Matches Azure DevOps id, unique name or
+    /// email (mail address or principal name).
+    pub fn matches_me(&self, me: &Me) -> bool {
+        let id_match = !me.id.trim().is_empty()
+            && !self.id.trim().is_empty()
+            && self.id.trim().eq_ignore_ascii_case(me.id.trim());
+        let unique = me.unique_name.trim();
+        let email_match = !unique.is_empty()
+            && ((!self.unique_name.trim().is_empty()
+                && self.unique_name.trim().eq_ignore_ascii_case(unique))
+                || (!self.mail.trim().is_empty() && self.mail.trim().eq_ignore_ascii_case(unique)));
+        let fallback_name = unique.is_empty()
+            && self.unique_name.trim().is_empty()
+            && self.mail.trim().is_empty()
+            && !me.display_name.trim().is_empty()
+            && !self.display_name.trim().is_empty()
+            && self
+                .display_name
+                .trim()
+                .eq_ignore_ascii_case(me.display_name.trim());
+        id_match || email_match || fallback_name
+    }
 }
 
 impl Reviewer {
@@ -109,6 +170,27 @@ impl Reviewer {
         } else {
             self.vote_label()
         }
+    }
+
+    /// Whether this individual reviewer row is the signed-in user. Group rows are matched
+    /// through their resolved members instead.
+    pub fn matches_me(&self, me: &Me) -> bool {
+        let id_match = !me.id.trim().is_empty()
+            && !self.id.trim().is_empty()
+            && self.id.trim().eq_ignore_ascii_case(me.id.trim());
+        let unique_match = !me.unique_name.trim().is_empty()
+            && !self.unique_name.trim().is_empty()
+            && self
+                .unique_name
+                .trim()
+                .eq_ignore_ascii_case(me.unique_name.trim());
+        let name_match = !me.display_name.trim().is_empty()
+            && !self.name.trim().is_empty()
+            && self
+                .name
+                .trim()
+                .eq_ignore_ascii_case(me.display_name.trim());
+        id_match || unique_match || name_match
     }
 }
 
@@ -500,13 +582,29 @@ impl PullRequest {
         })
     }
 
+    /// Whether the signed-in user is an individual reviewer who still needs to act (or must
+    /// reapprove after newer changes). Group reviewers are handled by
+    /// [`Self::awaiting_my_review_with`] once their members are resolved.
+    #[allow(dead_code)]
     pub fn awaiting_my_review(&self, me: Option<&Me>) -> bool {
+        self.awaiting_my_review_with(me, |_| false)
+    }
+
+    /// Group-aware variant: `is_group_member` answers whether the signed-in user is a member of
+    /// the given group reviewer. Individual reviewer matches keep their existing behavior.
+    pub fn awaiting_my_review_with(
+        &self,
+        me: Option<&Me>,
+        is_group_member: impl Fn(&Reviewer) -> bool,
+    ) -> bool {
         let Some(me) = me else { return false };
-        let mine = me.unique_name.to_ascii_lowercase();
-        self.reviewers.iter().any(|r| {
-            let them = r.unique_name.to_ascii_lowercase();
-            (them == mine || r.name.eq_ignore_ascii_case(&me.display_name))
-                && (r.vote <= 0 || r.requires_reapproval())
+        self.reviewers.iter().any(|reviewer| {
+            let matches = if reviewer.is_container {
+                is_group_member(reviewer)
+            } else {
+                reviewer.matches_me(me)
+            };
+            matches && (reviewer.vote <= 0 || reviewer.requires_reapproval())
         })
     }
 
@@ -1256,6 +1354,10 @@ impl Snapshot {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Me {
+    /// Azure DevOps identity id when known. Older cached environments and CLI sign-in leave it
+    /// empty; PAT sign-in can read it from the connection response.
+    #[serde(default)]
+    pub id: String,
     pub display_name: String,
     pub unique_name: String,
 }
@@ -1645,6 +1747,7 @@ mod tests {
                     vote: 10,
                     required: false,
                     is_reapprove: false,
+                    ..Reviewer::default()
                 },
                 Reviewer {
                     id: "id-alex".into(),
@@ -1653,6 +1756,7 @@ mod tests {
                     vote: 0,
                     required: true,
                     is_reapprove: false,
+                    ..Reviewer::default()
                 },
             ],
             web_url: "https://example.test/pr/31931".into(),
