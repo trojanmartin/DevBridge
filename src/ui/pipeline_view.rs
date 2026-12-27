@@ -2,6 +2,7 @@
 //! pipeline definition. Run detail (timeline/logs) stays in `pipelines.rs`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
@@ -11,8 +12,8 @@ use rune_kit::{
 use super::components::*;
 use crate::icons;
 use crate::model::{
-    Pipeline, PipelineApproval, PipelineRun, Project, RunDetail, RunParameter, TestSummary,
-    TimelineRecord, normalize_pipeline_folder, relative_time,
+    ApprovalDecision, Pipeline, PipelineApproval, PipelineRun, Project, RunDetail, RunParameter,
+    TestSummary, TimelineRecord, normalize_pipeline_folder, relative_time,
 };
 use crate::state::{PipelineStatusFilter, State, first_error_line};
 
@@ -354,7 +355,7 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
         && s.pipeline_inspector_open
         && let Some(selected) = selected_run_row(s, &pipelines, &runs)
     {
-        return inspector_surface(s, k, &pipelines, &runs, selected);
+        return inspector_surface(s, k, &pipelines, selected);
     }
     let visible: Vec<RunRow<'_>> = scoped
         .iter()
@@ -406,7 +407,7 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
                         .min_h(0.0),
                 )
                 .child(
-                    run_inspector(s, k, &pipelines, &runs, &scoped, selected)
+                    run_inspector(s, k, &pipelines, selected)
                         .w(360.0)
                         .h_full()
                         .min_h(0.0),
@@ -418,13 +419,7 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
 
 /// Compact layout's dedicated inspector surface, opened by activating a run row. It keeps the
 /// overview out of a cramped split while still previewing the run before the explicit Open run.
-fn inspector_surface<'a>(
-    s: &State,
-    k: &Kit,
-    pipelines: &[&Pipeline],
-    runs: &[&'a PipelineRun],
-    selected: RunRow<'a>,
-) -> El {
+fn inspector_surface<'a>(s: &State, k: &Kit, pipelines: &[&Pipeline], selected: RunRow<'a>) -> El {
     let header = row()
         .w_full()
         .gap(8.0)
@@ -451,20 +446,7 @@ fn inspector_surface<'a>(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(
-                    col()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(ScrollSpec::default())
-                        .child(
-                            inspector_run(s, k, selected, pipelines, runs)
-                                .w_full()
-                                .padding(12.0)
-                                .gap(10.0),
-                        )
-                        .scroll_bar(k),
-                ),
+                .child(inspector_run(s, k, selected, pipelines).w_full()),
         )
 }
 
@@ -1868,204 +1850,161 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Right inspector: default attention list or the selected/previewed run.
+// Right inspector: the selected/previewed run briefing, or a quiet empty state.
 
-fn run_inspector(
-    s: &State,
+fn run_inspector(s: &State, k: &Kit, pipelines: &[&Pipeline], selected: Option<RunRow<'_>>) -> El {
+    let card = card(k).h_full().key("pipeline-inspector");
+    match selected {
+        Some(row) => card.child(
+            inspector_run(s, k, row, pipelines)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        ),
+        None => card.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(inspector_default(k).w_full())
+                .scroll_bar(k),
+        ),
+    }
+}
+
+fn inspector_default(k: &Kit) -> El {
+    col()
+        .w_full()
+        .key("pipeline-inspector-default")
+        .padding(14.0)
+        .gap(4.0)
+        .child(
+            text("Select a run")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            text("See its status, actions and stages here.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+}
+
+fn inspector_disclosure_row(
     k: &Kit,
-    pipelines: &[&Pipeline],
-    runs: &[&PipelineRun],
-    scoped: &[RunRow<'_>],
-    selected: Option<RunRow<'_>>,
+    key: &str,
+    label: &str,
+    expanded: bool,
+    on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let mut card = card(k).h_full().key("pipeline-inspector");
-    card = card.child(
-        row()
-            .w_full()
-            .h(36.0)
-            .px(12.0)
-            .gap(8.0)
-            .center_y()
-            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(card_title(k, "Inspector").grow(1.0)),
-    );
-    let body = match selected {
-        Some(row) => inspector_run(s, k, row, pipelines, runs),
-        None => inspector_default(s, k, pipelines, runs, scoped),
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
+    let help = if expanded {
+        format!("Hide {label}")
+    } else {
+        format!("Show {label}")
     };
-    card.child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .child(body.w_full().padding(12.0).gap(10.0))
-            .scroll_bar(k),
-    )
-}
-
-fn inspector_default(
-    s: &State,
-    k: &Kit,
-    pipelines: &[&Pipeline],
-    runs: &[&PipelineRun],
-    scoped: &[RunRow<'_>],
-) -> El {
-    let mut body = col().w_full().gap(10.0).key("pipeline-inspector-default");
-    let attention: Vec<&RunRow<'_>> = scoped
-        .iter()
-        .filter(|row| row.run.failed() || row.run.running())
-        .take(4)
-        .collect();
-    body = body.child(section_label(k, "Needs attention"));
-    if attention.is_empty() {
-        body = body.child(
-            text("No failed or running runs right now.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap(),
-        );
-    } else {
-        for row in &attention {
-            body = body.child(inspector_run_link(
-                s,
-                k,
-                row,
-                "pipeline-inspector-attention",
-            ));
-        }
-    }
-    let pinned = pinned_pipelines(s, pipelines);
-    body = body.child(section_label(k, "Pinned pipelines").pt(4.0));
-    if pinned.is_empty() {
-        body = body.child(
-            text("Pin a pipeline from its details or the star to keep it here.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap(),
-        );
-    } else {
-        for pipeline in pinned {
-            let tone = s
-                .pipeline_latest_run(pipeline)
-                .map(run_tone)
-                .unwrap_or(Tone::Muted);
-            let select = pipeline.clone();
-            body = body.child(
-                k.interactive(
-                    row()
-                        .w_full()
-                        .min_h(32.0)
-                        .px(6.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(k.radius.sm)
-                        .hover(k.c.layer_02)
-                        .child(icon(&icons::STAR, 11.0).color(k.c.icon_muted))
-                        .child(dot(k, tone, 5.0))
-                        .child(
-                            text(pipeline.name.clone())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(k.c.icon_faint)),
-                )
-                .on_press(move |s: &mut State| s.select_pipeline(&select))
-                .key(format!("pipeline-inspector-pinned-{}", pipeline.id))
-                .focusable(true)
-                .focus_fill(k.c.hover)
-                .no_focus_ring()
-                .help("Open this pipeline's definition and actions"),
-            );
-        }
-    }
-    let attention_ids: Vec<i64> = attention.iter().map(|row| row.run.id).collect();
-    let recent: Vec<&PipelineRun> = runs
-        .iter()
-        .copied()
-        .filter(|run| run.failed() && !attention_ids.contains(&run.id))
-        .take(4)
-        .collect();
-    if !recent.is_empty() {
-        body = body.child(section_label(k, "Recent failures").pt(4.0));
-        for run in recent {
-            let pipeline = pipelines.iter().copied().find(|pipeline| {
-                pipeline.org_url == run.org_url
-                    && pipeline.project == run.project
-                    && pipeline.id == run.pipeline_id
-            });
-            let data = RunRow { run, pipeline };
-            body = body.child(inspector_run_link(
-                s,
-                k,
-                &data,
-                "pipeline-inspector-failure-run",
-            ));
-        }
-    }
-    body
-}
-
-fn inspector_run_link(s: &State, k: &Kit, data: &RunRow<'_>, key_prefix: &str) -> El {
-    let run = data.run;
-    let tone = run_tone(run);
-    let preview_run = run.clone();
-    let age = run
-        .finish_time
-        .as_deref()
-        .map(relative_time)
-        .unwrap_or_else(|| relative_time(&run.queue_time));
-    let _ = s;
     k.interactive(
         row()
             .w_full()
-            .min_h(42.0)
-            .px(6.0)
-            .py(5.0)
-            .gap(8.0)
+            .h(34.0)
+            .gap(6.0)
             .center_y()
-            .radius(k.radius.md)
-            .hover(k.c.layer_02)
-            .child(dot(k, tone, 6.0))
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
             .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(data.name().to_string())
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base)
-                            .truncate(),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(4.0)
-                            .center_y()
-                            .child(
-                                text(format!("#{}", run.build_number))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_faint),
-                            )
-                            .child(
-                                text(run_label(run))
-                                    .font(k.ty.small)
-                                    .color(tone_fg(k, tone)),
-                            ),
-                    ),
+                text(label.to_string())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .grow(1.0),
             )
-            .child(text(age).font(k.ty.small).color(k.c.text_faint)),
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    10.0,
+                )
+                .color(k.c.icon_faint),
+            ),
     )
-    .on_press(move |s: &mut State| s.open_pipeline_inspector(&preview_run, false))
-    .key(format!("{key_prefix}-{}", run.id))
+    .on_press(move |s: &mut State| pointer(s))
+    .key(key)
+    .label(label)
     .focusable(true)
     .focus_fill(k.c.hover)
     .no_focus_ring()
-    .help("Preview this run in the inspector")
+    .role("button")
+    .expanded(expanded)
+    .help(help)
+    .on_key(
+        move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
+fn skeleton_bar(k: &Kit, width: f32, height: f32) -> El {
+    el().w(width)
+        .h(height)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+}
+
+/// One quiet skeleton matching the stage summary and collapsed disclosures of the briefing.
+fn inspector_loading_skeleton(k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(10.0)
+        .key("pipeline-inspector-loading")
+        .label("Loading run summary…")
+        .help("Loading run summary…")
+        .child(
+            col()
+                .w_full()
+                .gap(7.0)
+                .child(skeleton_bar(k, 38.0, 7.0))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(skeleton_bar(k, 58.0, 8.0))
+                        .child(skeleton_bar(k, 48.0, 8.0))
+                        .child(skeleton_bar(k, 62.0, 8.0)),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(0.0)
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.0)
+                        .center_y()
+                        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+                        .child(skeleton_bar(k, 58.0, 8.0)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.0)
+                        .center_y()
+                        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+                        .child(skeleton_bar(k, 70.0, 8.0)),
+                ),
+        )
 }
 
 /// The timeline record name attached to an approval, or a plain fallback when the record has no
@@ -2132,13 +2071,7 @@ pub(super) fn unavailable_section_text(k: &Kit, label: &str, error: &str, key: S
         .key(key)
 }
 
-fn inspector_run(
-    s: &State,
-    k: &Kit,
-    data: RunRow<'_>,
-    pipelines: &[&Pipeline],
-    runs: &[&PipelineRun],
-) -> El {
+fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) -> El {
     let run = data.run;
     let key = run.key();
     let tone = run_tone(run);
@@ -2168,283 +2101,142 @@ fn inspector_run(
         .is_some_and(|preview| preview.key == key && preview.loading && preview.detail.is_none());
 
     let pipeline_path = format!("{} / {} / {}", run.project, data.folder(), run.repo);
-    let mut body = col().w_full().gap(10.0).key("pipeline-inspector-run");
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_start()
-            .child(dot(k, tone, 8.0))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        text(data.name().to_string())
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .help(data.name().to_string()),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .center_y()
-                            .wrap()
-                            .child(run_status_marker(k, run))
-                            .child(
-                                text(format!("#{}", run.build_number))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted),
-                            )
-                            .child(
-                                row()
-                                    .gap(3.0)
-                                    .center_y()
-                                    .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
-                                    .child(
-                                        text(run.source_branch.clone())
-                                            .font(k.ty.small)
-                                            .color(k.c.text_muted),
-                                    )
-                                    .help(run.source_branch.clone()),
-                            ),
-                    ),
-            ),
-    );
-    body = body.child(
-        row()
-            .w_full()
-            .gap(5.0)
-            .center_y()
-            .child(icon(&icons::PIPELINE, 10.0).color(k.c.icon_faint))
-            .child(
-                text(pipeline_path.clone())
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .help(pipeline_path),
-            ),
-    );
+    let mut root = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .key("pipeline-inspector-run");
 
-    let pending_approvals = detail.map_or(0, |detail| detail.pending_approvals().count());
-    if pending_approvals > 0 {
-        let open_evidence = run.clone();
-        body = body.child(
-            row().w_full().child(
-                text_action(
-                    k,
-                    &format!(
-                        "Review {pending_approvals} pending approval{}",
-                        if pending_approvals == 1 { "" } else { "s" }
-                    ),
-                    k.c.text_accent,
-                    move |s: &mut State| s.open_pipeline_run_evidence(&open_evidence),
-                )
-                .key("pipeline-inspector-pending-approvals")
-                .help("Open the run detail to review pending approvals"),
-            ),
-        );
-    }
-
-    let open_run = run.clone();
-    let mut primary_actions = row().gap(6.0).center_y().wrap();
-    primary_actions = primary_actions.child(
-        Button::new("Open run details")
-            .variant(ButtonVariant::Submit)
-            .icon(&icons::CLOCK)
-            .control_size(ControlSize::Small)
-            .help("Open this run's full timeline and logs")
-            .on_press(move |s: &mut State| s.select_run(&open_run))
-            .build(k)
-            .key("pipeline-open-run"),
-    );
-    if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
-        let pr_run = run.clone();
-        primary_actions = primary_actions.child(
-            Button::new(format!("Pull request #{pr_id}"))
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::PULL_REQUEST)
-                .control_size(ControlSize::Small)
-                .help(format!("Open pull request #{pr_id} in DevBridge"))
-                .on_press(move |s: &mut State| {
-                    s.open_pipeline_run_pr(&pr_run);
-                })
-                .build(k)
-                .key("pipeline-inspector-open-pr"),
-        );
-    }
-    let mut secondary_actions = row().gap(6.0).center_y().wrap();
-    let rerun = run.clone();
-    secondary_actions = secondary_actions.child(
-        Button::new("Run again")
-            .variant(ButtonVariant::Outline)
-            .icon(&icons::PLAY)
-            .control_size(ControlSize::Small)
-            .help("Open the trigger form prefilled from this run")
-            .on_press(move |s: &mut State| s.rerun_run(&rerun))
-            .build(k)
-            .key("pipeline-inspector-rerun"),
-    );
-    if run.running() {
-        let cancel_run = run.clone();
-        secondary_actions = secondary_actions.child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Danger)
-                .icon(&icons::STOP)
-                .control_size(ControlSize::Small)
-                .help("Cancel this running run")
-                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
-                .build(k)
-                .key("pipeline-inspector-cancel"),
-        );
-    }
-    let open_url = run.web_url.clone();
-    secondary_actions = secondary_actions.child(
-        Button::new("Open in Azure DevOps")
-            .variant(ButtonVariant::GhostMuted)
-            .icon(&icons::EXTERNAL)
-            .control_size(ControlSize::Small)
-            .help("Open this run in Azure DevOps in the default browser")
-            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                open_external(tx, &open_url);
-            })
-            .build(k)
-            .key("pipeline-inspector-open-ado"),
-    );
-    body = body.child(
-        col()
-            .w_full()
-            .gap(6.0)
-            .key("pipeline-inspector-actions")
-            .child(primary_actions)
-            .child(secondary_actions),
-    );
-
-    body = body.child(
-        col()
-            .w_full()
-            .key("pipeline-inspector-facts")
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .child(detail_meta(
-                        k,
-                        "Requested by",
-                        Some(run.requested_by.clone()),
-                    ))
-                    .child(detail_meta(k, "Duration", Some(run.duration()))),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .child(detail_meta(k, "Queued", Some(queued)))
-                    .child(detail_meta(k, "Run ID", Some(run.id.to_string()))),
-            ),
-    );
-    if preview_loading {
-        body = body.child(
-            col()
+    let header = col()
+        .w_full()
+        .px(14.0)
+        .pt(12.0)
+        .pb(10.0)
+        .gap(6.0)
+        .key("pipeline-inspector-header")
+        .child(
+            row()
                 .w_full()
-                .gap(7.0)
-                .key("pipeline-inspector-loading")
-                .label("Loading run summary…")
-                .help("Loading run summary…")
-                .child(loading_line(k, 10.0, 42.0))
-                .child(loading_line(k, 10.0, 68.0)),
-        );
-    }
-    if let Some(detail) = detail {
-        let stages: Vec<&TimelineRecord> = detail
-            .records
-            .iter()
-            .filter(|record| record.is_defined_stage())
-            .collect();
-        if !stages.is_empty() {
-            let mut stage_row = row().w_full().gap(5.0).center_y().wrap();
-            for stage in stages {
-                let (label, tone) = timeline_status(stage);
-                let fg = tone_fg(k, tone);
-                let stage_icon = match tone {
-                    Tone::Danger => &icons::ERROR,
-                    Tone::Success => &icons::CHECK,
-                    Tone::Info => &icons::CLOCK,
-                    _ => &icons::STOP,
-                };
-                stage_row = stage_row.child(
-                    row()
-                        .h(24.0)
-                        .gap(4.0)
-                        .center_y()
-                        .child(icon(stage_icon, 10.0).color(fg))
-                        .child(
-                            text(stage.name.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_base),
-                        )
-                        .child(text(label).font(k.ty.small_medium).color(fg)),
-                );
-            }
-            body = body.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .key("pipeline-inspector-stages")
-                    .child(section_label(k, "Stages"))
-                    .child(stage_row),
-            );
-        }
-    }
-    if run.failed() {
-        let hint = failure_hint(s, &key);
-        let (task, error) = match hint {
-            Some((task, error)) => (task, error),
-            None => (
-                "Run failed".to_string(),
-                Some("Open the run to inspect the failure".to_string()),
-            ),
-        };
-        body = body.child(
-            col()
-                .w_full()
-                .key("pipeline-inspector-failure")
-                .padding(9.0)
-                .gap(3.0)
-                .radius(k.radius.md)
-                .fill(k.c.danger.fg.alpha(0.08))
+                .gap(8.0)
+                .items_start()
+                .child(dot(k, tone, 8.0))
                 .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon(&icons::ERROR, 12.0).color(k.c.danger.fg))
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
                         .child(
-                            text(task)
-                                .font(k.ty.small_medium)
+                            text(data.name().to_string())
+                                .font(k.ty.ui_medium)
                                 .color(k.c.text_base)
                                 .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
+                                .help(data.name().to_string()),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(run_status_marker(k, run))
+                                .child(
+                                    text(format!("#{}", run.build_number))
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted),
+                                )
+                                .child(
+                                    row()
+                                        .gap(3.0)
+                                        .center_y()
+                                        .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
+                                        .child(
+                                            text(run.source_branch.clone())
+                                                .font(k.ty.small)
+                                                .color(k.c.text_muted),
+                                        )
+                                        .help(run.source_branch.clone()),
+                                ),
                         ),
-                )
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .center_y()
+                .child(icon(&icons::PIPELINE, 10.0).color(k.c.icon_faint))
                 .child(
-                    text(error.unwrap_or_else(|| "Open the run to inspect the failure".into()))
+                    text(pipeline_path.clone())
                         .font(k.ty.small)
-                        .color(k.c.danger.fg)
-                        .wrap_anywhere(),
+                        .color(k.c.text_faint)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .help(pipeline_path),
+                ),
+        );
+    root = root.child(header);
+
+    let mut content = col().w_full().gap(10.0);
+
+    let mut attention = col().w_full().gap(8.0).key("pipeline-inspector-attention");
+    let mut has_attention = false;
+    if run.failed() {
+        has_attention = true;
+        let hint = failure_hint(s, &key);
+        let (title, error) = match hint {
+            Some((task, error)) => (
+                if task.to_ascii_lowercase().ends_with("failed") {
+                    task
+                } else {
+                    format!("{task} failed")
+                },
+                error,
+            ),
+            None => ("Run failed".to_string(), None),
+        };
+        let inspect_run = run.clone();
+        let mut text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(title)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap_anywhere(),
+        );
+        if let Some(error) = error {
+            text_col = text_col.child(
+                text(error)
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap_anywhere(),
+            );
+        }
+        attention = attention.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .padding(10.0)
+                .radius(k.radius.md)
+                .fill(k.c.danger.fg.alpha(0.08))
+                .key("pipeline-inspector-failure")
+                .child(
+                    row().w_full().gap(8.0).center_y().child(text_col).child(
+                        Button::new("Inspect failure")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .help("Open this run's detail on the Log tab")
+                            .on_press(move |s: &mut State| {
+                                s.open_pipeline_run_log(&inspect_run);
+                            })
+                            .build(k)
+                            .key("pipeline-inspector-inspect-failure"),
+                    ),
                 ),
         );
     } else if run.running() {
+        has_attention = true;
         let progress = running_progress(s, &key)
             .unwrap_or_else(|| "Open the run for the live timeline".into());
-        body = body.child(
+        attention = attention.child(
             col()
                 .w_full()
                 .key("pipeline-inspector-progress")
@@ -2467,6 +2259,299 @@ fn inspector_run(
                 .child(text(progress).font(k.ty.small).color(k.c.info.fg).wrap()),
         );
     }
+    if let Some(detail) = detail {
+        let pending: Vec<&PipelineApproval> = detail.pending_approvals().collect();
+        if !pending.is_empty() {
+            has_attention = true;
+            let count = pending.len();
+            let title = format!(
+                "{count} pending approval{}",
+                if count == 1 { "" } else { "s" }
+            );
+            let evidence_run = run.clone();
+            let mut block = col()
+                .w_full()
+                .gap(6.0)
+                .padding(10.0)
+                .radius(k.radius.md)
+                .fill(k.c.warning.fg.alpha(0.08))
+                .key("pipeline-inspector-approval")
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(title)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text_action(
+                                k,
+                                "View evidence",
+                                k.c.text_accent,
+                                move |s: &mut State| {
+                                    s.open_pipeline_run_evidence(&evidence_run);
+                                },
+                            )
+                            .key("pipeline-inspector-pending-approvals")
+                            .help("Open the run detail to review pending approvals"),
+                        ),
+                );
+            for approval in pending {
+                let label = approval_display_label(detail, approval);
+                let approve = approval.clone();
+                let reject = approval.clone();
+                let approve_run = run.clone();
+                let reject_run = run.clone();
+                let approve_key = format!("pipeline-inspector-approve-{}", approval.id);
+                let reject_key = format!("pipeline-inspector-reject-{}", approval.id);
+                block = block.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(label.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .help(label),
+                        )
+                        .child(
+                            Button::new(ApprovalDecision::Approve.row_label())
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut State| {
+                                    s.request_run_approval(
+                                        &approve,
+                                        ApprovalDecision::Approve,
+                                        &approve_run,
+                                    );
+                                })
+                                .build(k)
+                                .key(approve_key),
+                        )
+                        .child(
+                            Button::new(ApprovalDecision::Reject.row_label())
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut State| {
+                                    s.request_run_approval(
+                                        &reject,
+                                        ApprovalDecision::Reject,
+                                        &reject_run,
+                                    );
+                                })
+                                .build(k)
+                                .key(reject_key),
+                        ),
+                );
+            }
+            attention = attention.child(block);
+        }
+    }
+    if has_attention {
+        content = content.child(attention);
+    }
+
+    let mut primary_actions = row().w_full().gap(6.0).center_y().flex_wrap();
+    let open_run = run.clone();
+    primary_actions = primary_actions.child(
+        Button::new("Open run details")
+            .variant(ButtonVariant::Submit)
+            .icon(&icons::CLOCK)
+            .control_size(ControlSize::Small)
+            .help("Open this run's full timeline and logs")
+            .on_press(move |s: &mut State| s.select_run(&open_run))
+            .build(k)
+            .key("pipeline-open-run"),
+    );
+    let rerun = run.clone();
+    primary_actions = primary_actions.child(
+        Button::new("Run again")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::PLAY)
+            .control_size(ControlSize::Small)
+            .help("Open the trigger form prefilled from this run")
+            .on_press(move |s: &mut State| s.rerun_run(&rerun))
+            .build(k)
+            .key("pipeline-inspector-rerun"),
+    );
+    if run.running() {
+        let cancel_run = run.clone();
+        primary_actions = primary_actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Danger)
+                .icon(&icons::STOP)
+                .control_size(ControlSize::Small)
+                .help("Cancel this running run")
+                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
+                .build(k)
+                .key("pipeline-inspector-cancel"),
+        );
+    }
+    let mut secondary_actions = row().w_full().gap(6.0).center_y().flex_wrap();
+    let open_url = run.web_url.clone();
+    secondary_actions = secondary_actions.child(
+        Button::new("Open in Azure DevOps")
+            .variant(ButtonVariant::GhostMuted)
+            .icon(&icons::EXTERNAL)
+            .control_size(ControlSize::Small)
+            .help("Open this run in Azure DevOps in the default browser")
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                open_external(tx, &open_url);
+            })
+            .build(k)
+            .key("pipeline-inspector-open-ado"),
+    );
+    if let Some((pr_id, _)) = s.pipeline_run_pr_target(run) {
+        let pr_run = run.clone();
+        secondary_actions = secondary_actions.child(
+            Button::new(format!("Pull request #{pr_id}"))
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::PULL_REQUEST)
+                .control_size(ControlSize::Small)
+                .help(format!("Open pull request #{pr_id} in DevBridge"))
+                .on_press(move |s: &mut State| {
+                    s.open_pipeline_run_pr(&pr_run);
+                })
+                .build(k)
+                .key("pipeline-inspector-open-pr"),
+        );
+    }
+    content = content.child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .key("pipeline-inspector-actions")
+            .child(primary_actions)
+            .child(secondary_actions),
+    );
+
+    if preview_loading {
+        content = content.child(inspector_loading_skeleton(k));
+    } else {
+        if let Some(detail) = detail {
+            let stages: Vec<&TimelineRecord> = detail
+                .records
+                .iter()
+                .filter(|record| record.is_defined_stage())
+                .collect();
+            if !stages.is_empty() {
+                let mut stage_row = row().w_full().gap(8.0).center_y().flex_wrap();
+                for stage in stages {
+                    let (label, tone) = timeline_status(stage);
+                    let fg = tone_fg(k, tone);
+                    let stage_icon = match tone {
+                        Tone::Danger => &icons::ERROR,
+                        Tone::Success => &icons::CHECK,
+                        Tone::Info => &icons::CLOCK,
+                        _ => &icons::STOP,
+                    };
+                    stage_row = stage_row.child(
+                        row()
+                            .h(22.0)
+                            .gap(4.0)
+                            .center_y()
+                            .child(icon(stage_icon, 10.0).color(fg))
+                            .child(
+                                text(stage.name.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_base),
+                            )
+                            .child(text(label).font(k.ty.small_medium).color(fg)),
+                    );
+                }
+                content = content.child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .key("pipeline-inspector-stages")
+                        .child(section_label(k, "Stages"))
+                        .child(stage_row),
+                );
+            }
+        }
+        let details_open = s.pipeline_inspector_details_open;
+        let parameters_open = s.pipeline_inspector_parameters_open;
+        let mut disclosures = col()
+            .w_full()
+            .gap(0.0)
+            .key("pipeline-inspector-disclosures");
+        disclosures = disclosures.child(inspector_disclosure_row(
+            k,
+            "pipeline-inspector-run-details-toggle",
+            "Run details",
+            details_open,
+            |s: &mut State| s.toggle_pipeline_inspector_details(),
+        ));
+        if details_open {
+            disclosures = disclosures.child(
+                col()
+                    .w_full()
+                    .key("pipeline-inspector-facts")
+                    .gap(8.0)
+                    .pt(2.0)
+                    .pb(10.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .child(detail_meta(
+                                k,
+                                "Requested by",
+                                Some(run.requested_by.clone()),
+                            ))
+                            .child(detail_meta(k, "Duration", Some(run.duration()))),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .child(detail_meta(k, "Queued", Some(queued)))
+                            .child(detail_meta(k, "Run ID", Some(run.id.to_string()))),
+                    ),
+            );
+        }
+        if !parameters.is_empty() {
+            disclosures = disclosures.child(inspector_disclosure_row(
+                k,
+                "pipeline-inspector-parameters-toggle",
+                "Parameters",
+                parameters_open,
+                |s: &mut State| s.toggle_pipeline_inspector_parameters(),
+            ));
+            if parameters_open {
+                disclosures =
+                    disclosures.child(col().w_full().pt(2.0).pb(10.0).child(run_parameters_block(
+                        k,
+                        parameters,
+                        "pipeline-inspector-parameters",
+                        "pipeline-inspector-parameter",
+                        s.show_system_run_parameters,
+                        false,
+                    )));
+            }
+        }
+        content = content.child(disclosures);
+    }
+
+    root = root.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .key("pipeline-inspector-body")
+            .scroll(ScrollSpec::default())
+            .child(content.px(14.0).pb(12.0))
+            .scroll_bar(k),
+    );
 
     if let Some(pipeline) = pipeline {
         let favourite = s.is_favorite(
@@ -2483,100 +2568,69 @@ fn inspector_run(
         let run_pipeline = pipeline.clone();
         let pin_pipeline = pipeline.clone();
         let view_pipeline = pipeline.clone();
-        body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .key("pipeline-inspector-pipeline")
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(section_label(k, "Pipeline").grow(1.0))
-                        .child(
-                            IconButton::new(&icons::STAR)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Small)
-                                .help(if favourite {
-                                    "Unpin this pipeline"
-                                } else {
-                                    "Pin this pipeline in the tree and sidebar"
-                                })
-                                .on_press(move |s: &mut State| {
-                                    s.toggle_favorite(
-                                        "pipeline",
-                                        &pin_pipeline.org_url,
-                                        &pin_pipeline.project,
-                                        &pin_pipeline.id.to_string(),
-                                        &pin_pipeline.name,
-                                    );
-                                })
-                                .build(k)
-                                .key("pipeline-inspector-pin"),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon_el(&icons::PIPELINE, 12.0, favourite_tone))
-                        .child(
-                            text(pipeline.name.clone())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .help(pipeline.name.clone()),
-                        )
-                        .child(if pipeline.disabled {
-                            badge(k, "Disabled", Tone::Muted)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .wrap()
-                        .child(
-                            Button::new("Run pipeline")
-                                .variant(ButtonVariant::Outline)
-                                .icon(&icons::PLAY)
-                                .control_size(ControlSize::Small)
-                                .disabled(!s.ready() || pipeline.disabled)
-                                .on_press(move |s: &mut State| s.begin_trigger(&run_pipeline))
-                                .build(k)
-                                .key("pipeline-run"),
-                        )
-                        .child(
-                            Button::new("Pipeline details")
-                                .variant(ButtonVariant::GhostMuted)
-                                .icon(&icons::INFO)
-                                .control_size(ControlSize::Small)
-                                .help("Open this pipeline's definition and recent runs")
-                                .on_press(move |s: &mut State| s.select_pipeline(&view_pipeline))
-                                .build(k)
-                                .key("pipeline-inspector-view-pipeline"),
-                        ),
-                ),
+        let mut footer = row()
+            .w_full()
+            .px(14.0)
+            .py(8.0)
+            .gap(6.0)
+            .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+            .key("pipeline-inspector-pipeline")
+            .child(icon_el(&icons::PIPELINE, 12.0, favourite_tone))
+            .child(
+                text(pipeline.name.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .help(pipeline.name.clone()),
+            );
+        if pipeline.disabled {
+            footer = footer.child(text("Disabled").font(k.ty.small).color(k.c.text_faint));
+        }
+        footer = footer.child(
+            IconButton::new(&icons::STAR)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(if favourite {
+                    "Unpin this pipeline"
+                } else {
+                    "Pin this pipeline in the tree and sidebar"
+                })
+                .on_press(move |s: &mut State| {
+                    s.toggle_favorite(
+                        "pipeline",
+                        &pin_pipeline.org_url,
+                        &pin_pipeline.project,
+                        &pin_pipeline.id.to_string(),
+                        &pin_pipeline.name,
+                    );
+                })
+                .build(k)
+                .key("pipeline-inspector-pin"),
         );
+        footer = footer.child(
+            Button::new("Run pipeline")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(!s.ready() || pipeline.disabled)
+                .on_press(move |s: &mut State| s.begin_trigger(&run_pipeline))
+                .build(k)
+                .key("pipeline-run"),
+        );
+        footer = footer.child(
+            Button::new("Pipeline details")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Open this pipeline's definition and recent runs")
+                .on_press(move |s: &mut State| s.select_pipeline(&view_pipeline))
+                .build(k)
+                .key("pipeline-inspector-view-pipeline"),
+        );
+        root = root.child(footer);
     }
-    if !parameters.is_empty() {
-        body = body.child(run_parameters_block(
-            k,
-            parameters,
-            "pipeline-inspector-parameters",
-            "pipeline-inspector-parameter",
-            s.show_system_run_parameters,
-        ));
-    }
-    let _ = runs;
-    body
+    root
 }
 
 /// The parameters recorded on a run, as a labelled key/value list shared by the inspector and
@@ -2588,6 +2642,7 @@ pub(super) fn run_parameters_block(
     container_key: &str,
     row_prefix: &str,
     show_system: bool,
+    show_heading: bool,
 ) -> El {
     let system_count = parameters
         .iter()
@@ -2597,32 +2652,34 @@ pub(super) fn run_parameters_block(
         .iter()
         .filter(|parameter| show_system || !parameter.is_system())
         .collect();
-    let mut header = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(section_label(k, "Parameters"))
-        .child(el().grow(1.0));
-    if system_count > 0 {
-        header = header.child(
-            Button::new(if show_system {
-                format!("Hide system ({system_count})")
-            } else {
-                format!("Show system ({system_count})")
-            })
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut State| s.toggle_system_run_parameters())
-            .build(k)
-            .key(format!("{container_key}-system-toggle"))
-            .help(if show_system {
-                "Hide Azure DevOps system parameters from run parameter lists"
-            } else {
-                "Include Azure DevOps system parameters in run parameter lists"
-            }),
-        );
+    let mut block = col().w_full().gap(4.0).key(container_key);
+    if show_heading || system_count > 0 {
+        let mut header = row().w_full().gap(6.0).center_y();
+        if show_heading {
+            header = header.child(section_label(k, "Parameters"));
+        }
+        header = header.child(el().grow(1.0));
+        if system_count > 0 {
+            header = header.child(
+                Button::new(if show_system {
+                    format!("Hide system ({system_count})")
+                } else {
+                    format!("Show system ({system_count})")
+                })
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.toggle_system_run_parameters())
+                .build(k)
+                .key(format!("{container_key}-system-toggle"))
+                .help(if show_system {
+                    "Hide Azure DevOps system parameters from run parameter lists"
+                } else {
+                    "Include Azure DevOps system parameters in run parameter lists"
+                }),
+            );
+        }
+        block = block.child(header);
     }
-    let block = col().w_full().gap(4.0).key(container_key).child(header);
     if parameters.is_empty() {
         return block.child(
             text("No runtime parameters")
