@@ -2397,6 +2397,94 @@ pub struct RepoTagState {
     pub error: Option<String>,
 }
 
+/// Which Git ref a repository write form creates or deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoWriteKind {
+    Branch,
+    Tag,
+}
+
+impl RepoWriteKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "Branch",
+            RepoWriteKind::Tag => "Tag",
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "branch",
+            RepoWriteKind::Tag => "tag",
+        }
+    }
+
+    pub fn ref_kind(self) -> RepoRefKind {
+        match self {
+            RepoWriteKind::Branch => RepoRefKind::Branch,
+            RepoWriteKind::Tag => RepoRefKind::Tag,
+        }
+    }
+
+    pub fn new_action(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "New branch",
+            RepoWriteKind::Tag => "New tag",
+        }
+    }
+
+    pub fn create_action(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "Create branch",
+            RepoWriteKind::Tag => "Create tag",
+        }
+    }
+
+    pub fn delete_action(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "Delete branch",
+            RepoWriteKind::Tag => "Delete tag",
+        }
+    }
+}
+
+/// One cached ref the create form can use as a real commit source. The value encodes the kind
+/// and name so the picker reply resolves through the same caches that drew the option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoSourceOption {
+    pub value: String,
+    pub label: String,
+    pub detail: String,
+    pub commit: String,
+}
+
+/// The explicit New branch/New tag form. Nothing is written until Submit.
+#[derive(Clone, Debug)]
+pub struct RepoCreateForm {
+    pub repo: Repo,
+    pub kind: RepoWriteKind,
+    pub name: TextEdit,
+    pub source: String,
+    pub source_picker: ComboboxState,
+    pub commit: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub request: u64,
+}
+
+/// The explicit Delete branch/Delete tag confirmation. The object id is resolved from cached
+/// refs when the dialog opens so the request never invents a commit.
+#[derive(Clone, Debug)]
+pub struct RepoDeleteForm {
+    pub repo: Repo,
+    pub kind: RepoWriteKind,
+    pub name: String,
+    pub object_id: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub request: u64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RepoTagCache {
     fetched_at: String,
@@ -2406,6 +2494,9 @@ struct RepoTagCache {
 #[derive(Clone, Debug, Default)]
 pub struct BranchState {
     pub branches: Vec<String>,
+    /// Branch names mapped to their cached full tip commit ids, read from the same refs
+    /// response as the names. Writes resolve source and delete ids from here, never by guessing.
+    pub commits: HashMap<String, String>,
     /// Branch names protected by enabled Azure DevOps branch policies. Only meaningful when
     /// `protection_loaded` is true.
     pub protected: HashSet<String>,
@@ -2462,6 +2553,8 @@ struct BranchCache {
     fetched_at: String,
     branches: Vec<String>,
     #[serde(default)]
+    commits: HashMap<String, String>,
+    #[serde(default)]
     protected: Vec<String>,
     #[serde(default)]
     protection_loaded: bool,
@@ -2471,6 +2564,7 @@ struct BranchCache {
 /// while leaving protection unknown for the safe completion defaults.
 pub struct BranchLoad {
     pub branches: Vec<String>,
+    pub commits: HashMap<String, String>,
     pub protected: Vec<String>,
     pub protection_loaded: bool,
 }
@@ -5088,6 +5182,20 @@ pub enum Msg {
         skip: usize,
         result: Result<RepoCodeSearchPage, RepoCodeSearchFailure>,
     },
+    /// Reply for an explicit Create branch/tag form submission.
+    RepoRefCreated {
+        repo_key: String,
+        request: u64,
+        kind: RepoWriteKind,
+        result: Result<(), String>,
+    },
+    /// Reply for an explicit Delete branch/tag confirmation.
+    RepoRefDeleted {
+        repo_key: String,
+        request: u64,
+        kind: RepoWriteKind,
+        result: Result<(), String>,
+    },
     Releases(Result<Vec<ReleaseManifest>, String>),
     ReleaseTrackerChecked(Result<usize, String>),
     ReleaseDetail {
@@ -5391,6 +5499,10 @@ pub struct State {
     /// Files/Code mode, debounced query and bounded code-search results per repository, keyed by
     /// `Repo::key()`. Memory only; a ref or repository switch clears the list.
     pub repo_code_search: HashMap<String, RepoCodeSearchState>,
+    /// Explicit create/delete ref form for the selected repository. Memory only.
+    pub repo_create_form: Option<RepoCreateForm>,
+    pub repo_delete_form: Option<RepoDeleteForm>,
+    repo_write_seq: u64,
     /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
     /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
     pub repo_branch_lists: HashMap<String, RepoBranchesState>,
@@ -6297,6 +6409,9 @@ impl State {
             repo_image_viewer: RepoImageViewer::default(),
             repo_commits: HashMap::new(),
             repo_code_search: HashMap::new(),
+            repo_create_form: None,
+            repo_delete_form: None,
+            repo_write_seq: 0,
             repo_branch_lists: HashMap::new(),
             repo_mode: RepoMode::Files,
             repo_files_view: RepoFilesView::Browse,
@@ -7437,6 +7552,8 @@ impl State {
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
         self.sidebar_menu = None;
         self.workspace_menu = false;
         self.jira_issue_menu = None;
@@ -11122,6 +11239,8 @@ impl State {
             || self.sidebar_menu.is_some()
             || self.pr_action.is_some()
             || self.pr_create.is_some()
+            || self.repo_create_form.is_some()
+            || self.repo_delete_form.is_some()
             || self.jira_create.is_some()
             || self.pr_reviewers_form.is_some()
             || self.merge_form.is_some()
@@ -18516,6 +18635,8 @@ impl State {
         self.repo_explorer.clear();
         self.repo_commits.clear();
         self.repo_code_search.clear();
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
         self.repo_branch_lists.clear();
         self.repo_readme.clear();
         self.expanded_projects.clear();
@@ -20460,6 +20581,8 @@ impl State {
         // per-repository mode caches on a switch keeps the new workspace from showing stale rows.
         self.repo_commits.clear();
         self.repo_code_search.clear();
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
         self.repo_branch_lists.clear();
         self.reset_repo_pr_history();
         self.begin_navigation(false);
@@ -20670,6 +20793,8 @@ impl State {
         self.reset_repo_pr_history();
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
     }
 
     /// Open a pull request inside the repository workspace rather than navigating globally.
@@ -20788,6 +20913,7 @@ impl State {
             key.clone(),
             BranchState {
                 branches: cache.branches,
+                commits: cache.commits,
                 protected: cache.protected.into_iter().collect(),
                 protection_loaded: cache.protection_loaded,
                 loading: false,
@@ -20808,7 +20934,10 @@ impl State {
         }
         let key = branch_key(org_url, project, repository);
         if let Some(existing) = self.repo_branches.get(&key)
-            && (existing.loading || (existing.error.is_none() && existing.protection_loaded))
+            && (existing.loading
+                || (existing.error.is_none()
+                    && existing.protection_loaded
+                    && (existing.branches.is_empty() || !existing.commits.is_empty())))
         {
             return;
         }
@@ -20825,6 +20954,7 @@ impl State {
         });
         if let Some(cache) = cached {
             let branches = cache.branches;
+            let commits = cache.commits;
             let protected: HashSet<String> = cache.protected.into_iter().collect();
             let protection_loaded = cache.protection_loaded;
             if fresh {
@@ -20832,6 +20962,7 @@ impl State {
                     key,
                     BranchState {
                         branches,
+                        commits,
                         protected,
                         protection_loaded,
                         ..BranchState::default()
@@ -20844,6 +20975,7 @@ impl State {
                 key.clone(),
                 BranchState {
                     branches,
+                    commits,
                     protected,
                     protection_loaded,
                     loading: true,
@@ -20872,12 +21004,16 @@ impl State {
             .name("devbridge-repo-branches".into())
             .spawn(move || {
                 let result = backend
-                    .branches(&org_url, &project, &repository)
+                    .branch_refs(&org_url, &project, &repository)
                     .map_err(|err| err.message())
-                    .map(|branches| {
+                    .map(|refs| {
+                        let branches: Vec<String> =
+                            refs.iter().map(|(name, _)| name.clone()).collect();
+                        let commits: HashMap<String, String> = refs.into_iter().collect();
                         if repository_id.trim().is_empty() {
                             return BranchLoad {
                                 branches,
+                                commits,
                                 protected: Vec::new(),
                                 protection_loaded: false,
                             };
@@ -20891,10 +21027,12 @@ impl State {
                                     &branches,
                                 ),
                                 branches,
+                                commits,
                                 protection_loaded: true,
                             },
                             Err(_) => BranchLoad {
                                 branches,
+                                commits,
                                 protected: Vec::new(),
                                 protection_loaded: false,
                             },
@@ -21630,6 +21768,7 @@ impl State {
         state.set_mode(mode);
         if mode == RepoCodeSearchMode::Files {
             state.cancel_pending();
+            state.cancel_in_flight();
         }
     }
 
@@ -21716,7 +21855,7 @@ impl State {
     fn start_repo_code_search(&mut self, repo: &crate::model::Repo, skip: usize) {
         let key = repo.key();
         let backend = self.backend.clone();
-        let (request, query, reference) = {
+        let (request, query, reference, cancel) = {
             let state = self.ensure_repo_code_search(repo);
             let Some(request) = state.begin_load(skip) else {
                 return;
@@ -21726,7 +21865,12 @@ impl State {
                 state.error = Some("Choose a branch or tag to search code.".into());
                 return;
             };
-            (request, state.active_query.clone(), reference)
+            (
+                request,
+                state.active_query.clone(),
+                reference,
+                state.cancellation_token(),
+            )
         };
         let Some(backend) = backend else {
             if let Some(state) = self.repo_code_search.get_mut(&key) {
@@ -21748,23 +21892,31 @@ impl State {
         let spawn = thread::Builder::new()
             .name("devbridge-repo-code-search".into())
             .spawn(move || {
-                let result = backend
-                    .code_search(crate::az_rest::RepoCodeSearchRequest {
-                        org_url: &org_url,
-                        project: &project,
-                        repository: &repository,
-                        reference: &reference_name,
-                        query: &query,
-                        top: CODE_SEARCH_PAGE_SIZE as u32,
-                        skip: skip as u32,
-                    })
-                    .map_err(|error| {
-                        if error.code_search_unavailable() {
-                            RepoCodeSearchFailure::Unavailable(error.message())
-                        } else {
-                            RepoCodeSearchFailure::Error(error.message())
-                        }
-                    });
+                let search_request = crate::az_rest::RepoCodeSearchRequest {
+                    org_url: &org_url,
+                    project: &project,
+                    repository: &repository,
+                    reference: &reference_name,
+                    reference_kind: reference.kind,
+                    query: &query,
+                    top: CODE_SEARCH_PAGE_SIZE as u32,
+                    skip: skip as u32,
+                };
+                let result = match backend.code_search(search_request) {
+                    Ok(page) => Ok(page),
+                    Err(error) if error.code_search_unavailable() => {
+                        let message = error.message();
+                        backend
+                            .local_code_search(search_request, cancel)
+                            .map(|mut page| {
+                                page.local = true;
+                                page.unavailable_message = Some(message);
+                                page
+                            })
+                            .map_err(|error| RepoCodeSearchFailure::Error(error.message()))
+                    }
+                    Err(error) => Err(RepoCodeSearchFailure::Error(error.message())),
+                };
                 shared.post(Msg::RepoCodeSearch {
                     repo_key: msg_key,
                     request,
@@ -22309,6 +22461,537 @@ impl State {
         self.repo_branches.remove(&key);
         self.repo_tags.remove(&repo.key());
         self.enter_repo_branches(repo);
+    }
+
+    /// The cached full tip commit id for a branch, if the refs response has loaded it.
+    fn repo_branch_commit(&self, repo: &crate::model::Repo, name: &str) -> Option<String> {
+        let state = self.branch_state(&repo.org_url, &repo.project, &repo.name)?;
+        state
+            .commits
+            .get(name.trim())
+            .cloned()
+            .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
+    }
+
+    fn repo_tag_commit(&self, repo: &crate::model::Repo, name: &str) -> Option<String> {
+        let tags = self.repo_tags.get(&repo.key())?;
+        let tag = tags.tags.iter().find(|tag| tag.name == name.trim())?;
+        let src = if tag.commit_id.trim().is_empty() {
+            &tag.object_id
+        } else {
+            &tag.commit_id
+        };
+        crate::az_rest::validate_git_object_id(src).ok()
+    }
+
+    fn repo_tag_object_id(&self, repo: &crate::model::Repo, name: &str) -> Option<String> {
+        let tags = self.repo_tags.get(&repo.key())?;
+        let tag = tags.tags.iter().find(|tag| tag.name == name.trim())?;
+        let src = if tag.object_id.trim().is_empty() {
+            &tag.commit_id
+        } else {
+            &tag.object_id
+        };
+        crate::az_rest::validate_git_object_id(src).ok()
+    }
+
+    /// Cached branches and tags that can seed a create form, each with its real full commit id.
+    pub fn repo_create_sources(&self, repo: &crate::model::Repo) -> Vec<RepoSourceOption> {
+        let mut out = Vec::new();
+        if let Some(state) = self.branch_state(&repo.org_url, &repo.project, &repo.name) {
+            let default = repo.default_branch.trim();
+            let mut ordered = state.ordered_branches(default);
+            if let Some(index) = ordered
+                .iter()
+                .position(|branch| branch.trim() == default && !default.is_empty())
+            {
+                let branch = ordered.remove(index);
+                ordered.insert(0, branch);
+            }
+            for branch in ordered {
+                let Some(commit) = state
+                    .commits
+                    .get(branch.trim())
+                    .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
+                else {
+                    continue;
+                };
+                let is_default = !default.is_empty() && branch.trim() == default;
+                out.push(RepoSourceOption {
+                    value: format!("branch|{}", branch.trim()),
+                    label: branch.trim().to_string(),
+                    detail: if is_default {
+                        "Default branch".into()
+                    } else {
+                        "Branch".into()
+                    },
+                    commit: commit.clone(),
+                });
+            }
+        }
+        if let Some(tags) = self.repo_tags.get(&repo.key()) {
+            for tag in &tags.tags {
+                let src = if tag.commit_id.trim().is_empty() {
+                    &tag.object_id
+                } else {
+                    &tag.commit_id
+                };
+                let Ok(commit) = crate::az_rest::validate_git_object_id(src) else {
+                    continue;
+                };
+                out.push(RepoSourceOption {
+                    value: format!("tag|{}", tag.name.trim()),
+                    label: tag.name.clone(),
+                    detail: "Tag".into(),
+                    commit,
+                });
+            }
+        }
+        out
+    }
+
+    fn resolve_repo_source(&self, repo: &crate::model::Repo, value: &str) -> Option<String> {
+        if let Some(name) = value.strip_prefix("branch|") {
+            self.repo_branch_commit(repo, name)
+        } else if let Some(name) = value.strip_prefix("tag|") {
+            self.repo_tag_commit(repo, name)
+        } else {
+            None
+        }
+    }
+
+    /// Open the New branch/New tag form. A commit row passes its full id; the Refs toolbar
+    /// leaves it empty so the form seeds from the cached default branch when its commit is known.
+    pub fn open_repo_create_form(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        commit: Option<&str>,
+    ) -> bool {
+        self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
+        self.repo_delete_form = None;
+        let default = repo.default_branch.trim();
+        let missing_default_commit = commit.map(str::trim).is_none_or(str::is_empty)
+            && !default.is_empty()
+            && self.repo_branch_commit(repo, default).is_none();
+        self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        self.load_repo_tags(repo);
+        if missing_default_commit && self.backend.is_some() {
+            // Older caches may not have the full commit ids; one explicit refresh fills them
+            // so the form never invents a source commit.
+            self.refresh_repo_branches(repo);
+        }
+        let mut form = RepoCreateForm {
+            repo: repo.clone(),
+            kind,
+            name: TextEdit::default(),
+            source: String::new(),
+            source_picker: ComboboxState::default(),
+            commit: TextEdit::default(),
+            busy: false,
+            error: None,
+            request: 0,
+        };
+        if let Some(commit) = commit.map(str::trim).filter(|value| !value.is_empty()) {
+            form.commit = TextEdit::new(commit);
+        } else if !default.is_empty() {
+            form.source = format!("branch|{default}");
+            if let Some(commit) = self.repo_branch_commit(repo, default) {
+                form.commit = TextEdit::new(commit);
+            }
+        }
+        self.repo_create_form = Some(form);
+        true
+    }
+
+    /// Choose a cached branch/tag in the create form and fill the real commit id it points to.
+    pub fn set_repo_create_source(&mut self, value: &str) {
+        let Some(repo) = self.repo_create_form.as_ref().map(|form| form.repo.clone()) else {
+            return;
+        };
+        let commit = self.resolve_repo_source(&repo, value);
+        let Some(form) = self.repo_create_form.as_mut() else {
+            return;
+        };
+        form.source = value.to_string();
+        form.error = None;
+        if let Some(commit) = commit {
+            form.commit = TextEdit::new(commit);
+        }
+    }
+
+    /// Clear an inline form error while the reader edits the name or commit.
+    pub fn clear_repo_create_error(&mut self) {
+        if let Some(form) = self.repo_create_form.as_mut() {
+            form.error = None;
+        }
+    }
+
+    pub fn close_repo_create_form(&mut self) -> bool {
+        if self.repo_create_form.as_ref().is_some_and(|form| form.busy) {
+            return false;
+        }
+        self.repo_create_form.is_some() && {
+            self.repo_create_form = None;
+            true
+        }
+    }
+
+    /// Validate and send the explicit Create branch/tag request on a worker thread.
+    pub fn submit_repo_create_form(&mut self) {
+        let Some(form) = self.repo_create_form.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let repo = form.repo.clone();
+        let kind = form.kind;
+        let raw_name = form.name.text.clone();
+        let raw_commit = form.commit.text.clone();
+        let source = form.source.clone();
+        let name = match crate::az_rest::validate_git_ref_name(kind.ref_kind(), &raw_name) {
+            Ok(name) => name,
+            Err(error) => {
+                if let Some(form) = self.repo_create_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let duplicate = match kind {
+            RepoWriteKind::Branch => self
+                .repo_branches
+                .get(&Self::repo_branch_key(&repo))
+                .is_some_and(|state| {
+                    state
+                        .branches
+                        .iter()
+                        .any(|branch| branch.eq_ignore_ascii_case(&name))
+                        || state
+                            .commits
+                            .keys()
+                            .any(|branch| branch.eq_ignore_ascii_case(&name))
+                }),
+            RepoWriteKind::Tag => self.repo_tags.get(&repo.key()).is_some_and(|state| {
+                state
+                    .tags
+                    .iter()
+                    .any(|tag| tag.name.eq_ignore_ascii_case(&name))
+            }),
+        };
+        if duplicate {
+            if let Some(form) = self.repo_create_form.as_mut() {
+                form.error = Some(format!("A {} named “{name}” already exists.", kind.noun()));
+            }
+            return;
+        }
+        if let Some(form) = self.repo_create_form.as_mut() {
+            form.name = TextEdit::new(&name);
+        }
+        let commit_input = if raw_commit.trim().is_empty() && !source.is_empty() {
+            self.resolve_repo_source(&repo, &source).unwrap_or_default()
+        } else {
+            raw_commit
+        };
+        let commit = match crate::az_rest::validate_git_object_id(&commit_input) {
+            Ok(commit) => commit,
+            Err(error) => {
+                if let Some(form) = self.repo_create_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(form) = self.repo_create_form.as_mut() {
+                form.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        self.repo_write_seq = self.repo_write_seq.wrapping_add(1).max(1);
+        let request = self.repo_write_seq;
+        if let Some(form) = self.repo_create_form.as_mut() {
+            form.busy = true;
+            form.error = None;
+            form.name = TextEdit::new(&name);
+            form.commit = TextEdit::new(&commit);
+            form.request = request;
+        }
+        let key = repo.key();
+        let org_url = repo.org_url.clone();
+        let project = repo.project.clone();
+        let repository = repo.name.clone();
+        let worker_name = name.clone();
+        let worker_commit = commit.clone();
+        let shared = Arc::clone(&self.shared);
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-ref-create".into())
+            .spawn(move || {
+                let result = match kind {
+                    RepoWriteKind::Branch => backend.create_branch(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_commit,
+                    ),
+                    RepoWriteKind::Tag => backend.create_tag(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_commit,
+                    ),
+                }
+                .map_err(|error| error.message());
+                shared.post(Msg::RepoRefCreated {
+                    repo_key: key,
+                    request,
+                    kind,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(form) = self.repo_create_form.as_mut()
+        {
+            form.busy = false;
+            form.error = Some("Could not start the ref worker.".into());
+        }
+    }
+
+    /// Open the Delete branch/tag confirmation. Default branch deletion is refused; otherwise
+    /// the cached current object id is captured so the delete request names a real ref state.
+    pub fn open_repo_delete_form(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        name: &str,
+    ) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if kind == RepoWriteKind::Branch
+            && !repo.default_branch.trim().is_empty()
+            && name == repo.default_branch.trim()
+        {
+            self.toast("The default branch cannot be deleted.", true);
+            return false;
+        }
+        let name = match crate::az_rest::validate_git_ref_name(kind.ref_kind(), name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.toast(error, true);
+                return false;
+            }
+        };
+        let object_id = match kind {
+            RepoWriteKind::Branch => self.repo_branch_commit(repo, &name),
+            RepoWriteKind::Tag => self.repo_tag_object_id(repo, &name),
+        };
+        let Some(object_id) = object_id else {
+            self.toast(
+                format!(
+                    "Refresh branches and tags to load the current {} commit before deleting it.",
+                    kind.noun()
+                ),
+                true,
+            );
+            return false;
+        };
+        self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = Some(RepoDeleteForm {
+            repo: repo.clone(),
+            kind,
+            name,
+            object_id,
+            busy: false,
+            error: None,
+            request: 0,
+        });
+        true
+    }
+
+    pub fn close_repo_delete_form(&mut self) -> bool {
+        if self.repo_delete_form.as_ref().is_some_and(|form| form.busy) {
+            return false;
+        }
+        self.repo_delete_form.is_some() && {
+            self.repo_delete_form = None;
+            true
+        }
+    }
+
+    /// Send the confirmed delete request on a worker thread.
+    pub fn submit_repo_delete_form(&mut self) {
+        let Some(form) = self.repo_delete_form.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let repo = form.repo.clone();
+        let kind = form.kind;
+        let name = form.name.clone();
+        let object_id = form.object_id.clone();
+        if kind == RepoWriteKind::Branch
+            && !repo.default_branch.trim().is_empty()
+            && name == repo.default_branch.trim()
+        {
+            if let Some(form) = self.repo_delete_form.as_mut() {
+                form.error = Some("The default branch cannot be deleted.".into());
+            }
+            return;
+        }
+        let name = match crate::az_rest::validate_git_ref_name(kind.ref_kind(), &name) {
+            Ok(name) => name,
+            Err(error) => {
+                if let Some(form) = self.repo_delete_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let object_id = match crate::az_rest::validate_git_object_id(&object_id) {
+            Ok(object_id) => object_id,
+            Err(error) => {
+                if let Some(form) = self.repo_delete_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(form) = self.repo_delete_form.as_mut() {
+                form.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        self.repo_write_seq = self.repo_write_seq.wrapping_add(1).max(1);
+        let request = self.repo_write_seq;
+        if let Some(form) = self.repo_delete_form.as_mut() {
+            form.busy = true;
+            form.error = None;
+            form.request = request;
+        }
+        let key = repo.key();
+        let org_url = repo.org_url.clone();
+        let project = repo.project.clone();
+        let repository = repo.name.clone();
+        let worker_name = name.clone();
+        let worker_object = object_id.clone();
+        let shared = Arc::clone(&self.shared);
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-ref-delete".into())
+            .spawn(move || {
+                let result = match kind {
+                    RepoWriteKind::Branch => backend.delete_branch(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_object,
+                    ),
+                    RepoWriteKind::Tag => backend.delete_tag(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_object,
+                    ),
+                }
+                .map_err(|error| error.message());
+                shared.post(Msg::RepoRefDeleted {
+                    repo_key: key,
+                    request,
+                    kind,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(form) = self.repo_delete_form.as_mut()
+        {
+            form.busy = false;
+            form.error = Some("Could not start the ref worker.".into());
+        }
+    }
+
+    fn record_repo_ref_created(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        name: &str,
+        commit: &str,
+    ) {
+        match kind {
+            RepoWriteKind::Branch => {
+                let state = self
+                    .repo_branches
+                    .entry(Self::repo_branch_key(repo))
+                    .or_default();
+                if !state.branches.iter().any(|branch| branch == name) {
+                    state.branches.push(name.to_string());
+                }
+                state
+                    .branches
+                    .sort_by_key(|branch| branch.to_ascii_lowercase());
+                state.commits.insert(name.to_string(), commit.to_string());
+            }
+            RepoWriteKind::Tag => {
+                let state = self.repo_tags.entry(repo.key()).or_default();
+                state.tags.retain(|tag| tag.name != name);
+                state.tags.push(RepoTag {
+                    name: name.to_string(),
+                    commit: commit.chars().take(8).collect(),
+                    object_id: commit.to_string(),
+                    commit_id: commit.to_string(),
+                });
+                sort_tags_newest_first(&mut state.tags);
+            }
+        }
+        self.sync_repo_branch_list(repo);
+    }
+
+    fn record_repo_ref_deleted(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        name: &str,
+    ) {
+        let selected_ref = self
+            .repo_explorer
+            .get(&repo.key())
+            .and_then(|explorer| explorer.reference.clone());
+        match kind {
+            RepoWriteKind::Branch => {
+                let state = self
+                    .repo_branches
+                    .entry(Self::repo_branch_key(repo))
+                    .or_default();
+                state.branches.retain(|branch| branch != name);
+                state.commits.remove(name);
+                state.protected.remove(name);
+            }
+            RepoWriteKind::Tag => {
+                let state = self.repo_tags.entry(repo.key()).or_default();
+                state.tags.retain(|tag| tag.name != name);
+            }
+        }
+        self.sync_repo_branch_list(repo);
+        let deleted_selected = selected_ref.is_some_and(|reference| match kind {
+            RepoWriteKind::Branch => {
+                reference.kind == RepoRefKind::Branch && reference.name == name
+            }
+            RepoWriteKind::Tag => reference.kind == RepoRefKind::Tag && reference.name == name,
+        });
+        let default_branch = repo.default_branch.trim();
+        if deleted_selected && !default_branch.is_empty() {
+            self.select_repo_explorer_ref(repo, RepoRefKind::Branch, default_branch);
+        }
     }
 
     /// Raise the ahead/behind target by one explicit batch and start the next requests.
@@ -26153,12 +26836,14 @@ impl State {
                 match result {
                     Ok(load) => {
                         state.branches = load.branches;
+                        state.commits = load.commits;
                         state.protected = load.protected.into_iter().collect();
                         state.protection_loaded = load.protection_loaded;
                         state.error = None;
                         if let Ok(payload) = serde_json::to_string(&BranchCache {
                             fetched_at: now_iso(),
                             branches: state.branches.clone(),
+                            commits: state.commits.clone(),
                             protected: state.protected.iter().cloned().collect(),
                             protection_loaded: state.protection_loaded,
                         }) {
@@ -26395,6 +27080,79 @@ impl State {
                 match result {
                     Ok(page) => state.apply_page(request, skip, page),
                     Err(failure) => state.apply_failure(request, failure),
+                }
+            }
+            Msg::RepoRefCreated {
+                repo_key,
+                request,
+                kind,
+                result,
+            } => {
+                let Some(form) = self.repo_create_form.as_ref().filter(|form| {
+                    form.repo.key() == repo_key && form.request == request && form.kind == kind
+                }) else {
+                    return false;
+                };
+                let repo = form.repo.clone();
+                let name = form.name.text.trim().to_string();
+                let commit = form.commit.text.trim().to_ascii_lowercase();
+                match result {
+                    Ok(()) => {
+                        self.repo_create_form = None;
+                        self.toast(format!("{} created", kind.label()), false);
+                        self.record_repo_ref_created(&repo, kind, &name, &commit);
+                        if self.backend.is_some() {
+                            self.refresh_repo_branches(&repo);
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        if let Some(form) = self.repo_create_form.as_mut()
+                            && form.repo.key() == repo_key
+                            && form.request == request
+                            && form.kind == kind
+                        {
+                            form.busy = false;
+                            form.error = Some(error);
+                        }
+                        true
+                    }
+                }
+            }
+            Msg::RepoRefDeleted {
+                repo_key,
+                request,
+                kind,
+                result,
+            } => {
+                let Some(form) = self.repo_delete_form.as_ref().filter(|form| {
+                    form.repo.key() == repo_key && form.request == request && form.kind == kind
+                }) else {
+                    return false;
+                };
+                let repo = form.repo.clone();
+                let name = form.name.clone();
+                match result {
+                    Ok(()) => {
+                        self.repo_delete_form = None;
+                        self.toast(format!("{} deleted", kind.label()), false);
+                        self.record_repo_ref_deleted(&repo, kind, &name);
+                        if self.backend.is_some() {
+                            self.refresh_repo_branches(&repo);
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        if let Some(form) = self.repo_delete_form.as_mut()
+                            && form.repo.key() == repo_key
+                            && form.request == request
+                            && form.kind == kind
+                        {
+                            form.busy = false;
+                            form.error = Some(error);
+                        }
+                        true
+                    }
                 }
             }
             Msg::AdoLink { request, result } => {
@@ -28550,6 +29308,8 @@ mod tests {
                 .collect(),
             total,
             info: None,
+            local: false,
+            unavailable_message: None,
         }
     }
 
@@ -31128,6 +31888,10 @@ mod tests {
         let cache = BranchCache {
             fetched_at: now_iso(),
             branches: vec!["main".into(), "feature/login".into()],
+            commits: HashMap::from([(
+                "main".to_string(),
+                "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a".to_string(),
+            )]),
             protected: vec!["main".into()],
             protection_loaded: true,
         };
@@ -31163,6 +31927,10 @@ mod tests {
         let cache = BranchCache {
             fetched_at: "2000-01-01T00:00:00Z".into(),
             branches: vec!["main".into(), "release/1.0".into()],
+            commits: HashMap::from([(
+                "main".to_string(),
+                "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a".to_string(),
+            )]),
             protected: vec!["main".into()],
             protection_loaded: true,
         };
@@ -31386,6 +32154,7 @@ mod tests {
             key,
             result: Ok(BranchLoad {
                 branches: vec!["alpha".into(), "main".into(), "release/1.0".into()],
+                commits: HashMap::new(),
                 protected: vec!["main".into(), "release/1.0".into()],
                 protection_loaded: true,
             }),
@@ -34651,6 +35420,7 @@ stages:
                 &serde_json::to_string(&BranchCache {
                     fetched_at: now_iso(),
                     branches: vec!["main".into(), "feature/background".into()],
+                    commits: HashMap::new(),
                     protected: vec!["main".into()],
                     protection_loaded: true,
                 })
@@ -36950,6 +37720,7 @@ stages:
             key,
             result: Ok(BranchLoad {
                 branches: vec!["main".into(), pr.source.clone()],
+                commits: HashMap::new(),
                 protected: vec!["main".into()],
                 protection_loaded: true,
             }),
@@ -41219,6 +41990,475 @@ stages:
         assert_eq!(
             state.diff_view.as_ref().map(|view| view.thread_filter),
             Some(PrThreadFilter::All)
+        );
+    }
+
+    fn repo_search_page(
+        local: bool,
+        paths: &[(&str, usize)],
+        info: Option<&str>,
+    ) -> crate::explorer::RepoCodeSearchPage {
+        crate::explorer::RepoCodeSearchPage {
+            matches: paths
+                .iter()
+                .map(|(path, hits)| crate::explorer::RepoCodeMatch {
+                    path: (*path).into(),
+                    name: path.rsplit('/').next().unwrap_or(path).into(),
+                    project: "Platform".into(),
+                    repository: "Catalog".into(),
+                    branch: "main".into(),
+                    matches: *hits,
+                })
+                .collect(),
+            total: paths.len(),
+            info: info.map(str::to_string),
+            local,
+            unavailable_message: local.then(|| "Search is off for this organization.".into()),
+        }
+    }
+
+    #[test]
+    fn local_code_fallback_lands_as_a_local_page_and_ignores_stale_replies() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let mut code = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        code.set_mode(RepoCodeSearchMode::Code);
+        code.query = TextEdit::new("health");
+        code.query_changed(0.0);
+        let request = code.begin_load(0).expect("first page");
+        let old_token = code.cancellation_token();
+        state.repo_code_search.insert(repo.key(), code);
+
+        assert!(state.apply(Msg::RepoCodeSearch {
+            repo_key: repo.key(),
+            request,
+            skip: 0,
+            result: Ok(repo_search_page(
+                true,
+                &[("/src/Startup.cs", 2), ("/docs/health.md", 1)],
+                Some("Local search stopped after checking 2 files."),
+            )),
+        }));
+        let code = state.repo_code_search(&repo).expect("code");
+        assert!(code.unavailable);
+        assert!(code.local);
+        assert!(code.loaded);
+        assert!(!code.loading);
+        assert_eq!(code.results.len(), 2);
+        assert_eq!(
+            code.unavailable_message.as_deref(),
+            Some("Search is off for this organization.")
+        );
+        assert_eq!(
+            code.note.as_deref(),
+            Some("Local search stopped after checking 2 files.")
+        );
+
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.query = TextEdit::new("health-check");
+        code.query_changed(1.0);
+        assert!(old_token.load(std::sync::atomic::Ordering::SeqCst));
+        let newer = code.begin_load(0).expect("newer page");
+        assert!(
+            !state.apply(Msg::RepoCodeSearch {
+                repo_key: repo.key(),
+                request,
+                skip: 0,
+                result: Ok(repo_search_page(true, &[("/src/old.rs", 1)], None)),
+            }),
+            "an old generation is ignored"
+        );
+        assert!(
+            state
+                .repo_code_search(&repo)
+                .expect("code")
+                .results
+                .is_empty()
+        );
+        assert!(state.apply(Msg::RepoCodeSearch {
+            repo_key: repo.key(),
+            request: newer,
+            skip: 0,
+            result: Ok(repo_search_page(true, &[("/src/new.rs", 1)], None)),
+        }));
+        assert_eq!(
+            state.repo_code_search(&repo).unwrap().results[0].path,
+            "/src/new.rs"
+        );
+    }
+
+    #[test]
+    fn local_code_fallback_cancels_on_query_ref_scope_and_retry_changes() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_code_search(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.query_changed(0.0);
+        assert!(code.begin_load(0).is_some());
+        let token = code.cancellation_token();
+
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Files);
+        assert!(token.load(std::sync::atomic::Ordering::SeqCst));
+        let code = state.repo_code_search(&repo).unwrap();
+        assert!(!code.loading, "leaving Code stops the in-flight page");
+
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Code);
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.due = Some(1.0);
+        code.query_changed(0.0);
+        let before_ref = code.cancellation_token();
+        code.query = TextEdit::new("health");
+        code.query_changed(0.0);
+        assert!(before_ref.load(std::sync::atomic::Ordering::SeqCst));
+        let token = code.cancellation_token();
+        code.set_reference(Some(RepoRef::new(RepoRefKind::Tag, "v2.4.0")));
+        assert!(token.load(std::sync::atomic::Ordering::SeqCst));
+
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.unavailable = true;
+        code.local = true;
+        code.unavailable_message = Some("Search is off.".into());
+        state.retry_repo_code_search(&repo);
+        let code = state.repo_code_search(&repo).unwrap();
+        assert!(!code.unavailable);
+        assert!(!code.local);
+        assert!(
+            code.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "retry goes back through the worker path and reports the missing provider"
+        );
+    }
+
+    #[test]
+    fn repo_create_form_validates_names_duplicates_commits_and_sources() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Branch, None));
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert_eq!(form.source, "branch|main");
+        assert_eq!(
+            form.commit.text, "9f2c4e1a00000000000000000000000000000000",
+            "default branch source uses the cached full commit id"
+        );
+        let sources = state.repo_create_sources(&repo);
+        assert_eq!(sources[0].label, "main");
+        assert_eq!(sources[0].detail, "Default branch");
+        assert!(sources.iter().any(|source| source.value == "tag|v2.4.0"));
+        assert!(sources.iter().all(|source| source.commit.len() == 40));
+
+        state.set_repo_create_source("tag|v2.4.0");
+        assert_eq!(
+            state.repo_create_form.as_ref().unwrap().commit.text,
+            "9f2c4e1a00000000000000000000000000000000"
+        );
+        state.repo_create_form.as_mut().unwrap().name = TextEdit::new("  main  ");
+        state.submit_repo_create_form();
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert!(!form.busy);
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("already exists")),
+            "{:?}",
+            form.error
+        );
+        state.shared.drain();
+
+        state.repo_create_form.as_mut().unwrap().name = TextEdit::new("bad..name");
+        state.submit_repo_create_form();
+        assert!(
+            state
+                .repo_create_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("two dots"))
+        );
+
+        let form = state.repo_create_form.as_mut().unwrap();
+        form.name = TextEdit::new("  feature/new-branch  ");
+        form.commit = TextEdit::new("short");
+        state.submit_repo_create_form();
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert_eq!(form.name.text, "feature/new-branch", "inputs are trimmed");
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("40-character")),
+            "a short commit is refused instead of padded"
+        );
+
+        let form = state.repo_create_form.as_mut().unwrap();
+        form.commit = TextEdit::new("a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5");
+        state.submit_repo_create_form();
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Duplicate tags are refused too, and tag names accept valid versions.
+        state.repo_create_form = None;
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Tag, None));
+        state.repo_create_form.as_mut().unwrap().name = TextEdit::new("v2.4.0");
+        state.submit_repo_create_form();
+        assert!(
+            state
+                .repo_create_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("already exists"))
+        );
+    }
+
+    #[test]
+    fn repo_create_success_updates_caches_toasts_and_surfaces_server_errors_inline() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5";
+
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Branch, Some(commit)));
+        {
+            let form = state.repo_create_form.as_mut().unwrap();
+            form.name = TextEdit::new("feature/local-search");
+            form.request = 7;
+            form.busy = true;
+        }
+        assert!(!state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 6,
+            kind: RepoWriteKind::Branch,
+            result: Ok(()),
+        }));
+        assert!(
+            state
+                .repo_create_form
+                .as_ref()
+                .is_some_and(|form| form.busy),
+            "a stale reply leaves the busy form alone"
+        );
+        assert!(state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 7,
+            kind: RepoWriteKind::Branch,
+            result: Ok(()),
+        }));
+        assert!(state.repo_create_form.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Branch created")
+        );
+        let branches = state
+            .branch_state(&repo.org_url, &repo.project, &repo.name)
+            .unwrap();
+        assert!(
+            branches
+                .branches
+                .iter()
+                .any(|branch| branch == "feature/local-search")
+        );
+        assert_eq!(
+            branches
+                .commits
+                .get("feature/local-search")
+                .map(String::as_str),
+            Some(commit)
+        );
+        assert!(state.repo_branch_list(&repo).is_some_and(|list| {
+            list.branches
+                .iter()
+                .any(|branch| branch == "feature/local-search")
+        }));
+
+        // Server rejection stays inline with busy cleared.
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Tag, Some(commit)));
+        {
+            let form = state.repo_create_form.as_mut().unwrap();
+            form.name = TextEdit::new("v9.0.0");
+            form.request = 8;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 8,
+            kind: RepoWriteKind::Tag,
+            result: Err("Azure DevOps rejected the update (rejectedByPolicy).".into()),
+        }));
+        let form = state
+            .repo_create_form
+            .as_ref()
+            .expect("rejected form stays open");
+        assert!(!form.busy);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Azure DevOps rejected the update (rejectedByPolicy).")
+        );
+
+        {
+            let form = state.repo_create_form.as_mut().unwrap();
+            form.busy = true;
+            form.request = 9;
+            form.error = None;
+        }
+        assert!(state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 9,
+            kind: RepoWriteKind::Tag,
+            result: Ok(()),
+        }));
+        let tags = state.repo_tags.get(&repo.key()).unwrap();
+        let tag = tags
+            .tags
+            .iter()
+            .find(|tag| tag.name == "v9.0.0")
+            .expect("new tag");
+        assert_eq!(tag.commit_id, commit);
+        assert_eq!(tag.object_id, commit);
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Tag created")
+        );
+    }
+
+    #[test]
+    fn repo_delete_refuses_the_default_branch_and_confirms_other_refs() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+
+        assert!(!state.open_repo_delete_form(&repo, RepoWriteKind::Branch, "main"));
+        assert!(state.repo_delete_form.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("default branch"))
+        );
+
+        assert!(state.open_repo_delete_form(&repo, RepoWriteKind::Branch, "feature/catalog-cache"));
+        let form = state.repo_delete_form.as_ref().unwrap();
+        assert_eq!(form.object_id, "4c1d9a2e00000000000000000000000000000000");
+        state.submit_repo_delete_form();
+        let form = state.repo_delete_form.as_ref().unwrap();
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // A crafted default-branch form is refused again at submit.
+        state.repo_delete_form = Some(RepoDeleteForm {
+            repo: repo.clone(),
+            kind: RepoWriteKind::Branch,
+            name: "main".into(),
+            object_id: "9f2c4e1a00000000000000000000000000000000".into(),
+            busy: false,
+            error: None,
+            request: 0,
+        });
+        state.submit_repo_delete_form();
+        assert!(
+            state
+                .repo_delete_form
+                .as_ref()
+                .and_then(|form| form.error.as_deref())
+                .is_some_and(|error| error.contains("default branch"))
+        );
+
+        state.repo_delete_form = None;
+        assert!(state.open_repo_delete_form(&repo, RepoWriteKind::Branch, "feature/catalog-cache"));
+        {
+            let form = state.repo_delete_form.as_mut().unwrap();
+            form.request = 11;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefDeleted {
+            repo_key: repo.key(),
+            request: 11,
+            kind: RepoWriteKind::Branch,
+            result: Ok(()),
+        }));
+        assert!(state.repo_delete_form.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Branch deleted")
+        );
+        let branches = state
+            .branch_state(&repo.org_url, &repo.project, &repo.name)
+            .unwrap();
+        assert!(
+            !branches
+                .branches
+                .iter()
+                .any(|branch| branch == "feature/catalog-cache")
+        );
+        assert!(!branches.commits.contains_key("feature/catalog-cache"));
+        assert!(state.repo_branch_list(&repo).is_some_and(|list| {
+            !list
+                .branches
+                .iter()
+                .any(|branch| branch == "feature/catalog-cache")
+        }));
+
+        assert!(state.open_repo_delete_form(&repo, RepoWriteKind::Tag, "v2.4.0"));
+        let object_id = state.repo_delete_form.as_ref().unwrap().object_id.clone();
+        assert_eq!(object_id, "9f2c4e1a00000000000000000000000000000000");
+        {
+            let form = state.repo_delete_form.as_mut().unwrap();
+            form.request = 12;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefDeleted {
+            repo_key: repo.key(),
+            request: 12,
+            kind: RepoWriteKind::Tag,
+            result: Err("Azure DevOps rejected the ref update (staleOldObjectId).".into()),
+        }));
+        let form = state.repo_delete_form.as_ref().unwrap();
+        assert!(!form.busy);
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("staleOldObjectId"))
+        );
+        state.submit_repo_delete_form();
+        {
+            let form = state.repo_delete_form.as_mut().unwrap();
+            form.request = 13;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefDeleted {
+            repo_key: repo.key(),
+            request: 13,
+            kind: RepoWriteKind::Tag,
+            result: Ok(()),
+        }));
+        assert!(state.repo_delete_form.is_none());
+        assert!(
+            state
+                .repo_tags
+                .get(&repo.key())
+                .is_some_and(|state| !state.tags.iter().any(|tag| tag.name == "v2.4.0"))
         );
     }
 }

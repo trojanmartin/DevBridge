@@ -15,6 +15,8 @@ use crate::model::{
     BranchPolicyScope, IdentityRef, MergeStrategy, NewPullRequest, Org, PipelineRun, Policy,
     Project, PullRequest, Repo, RepoTag, Reviewer, RunDetail, Snapshot,
 };
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone)]
 pub struct Backend {
@@ -208,6 +210,7 @@ impl Backend {
     }
 
     /// Branch names for a repository, used by the pipeline branch picker and the file explorer.
+    #[allow(dead_code)]
     pub fn branches(
         &self,
         org_url: &str,
@@ -215,6 +218,68 @@ impl Backend {
         repository: &str,
     ) -> Result<Vec<String>, AzRestError> {
         self.rest.branches(org_url, project, repository)
+    }
+
+    /// Branch names with their cached tip commit ids, used by ref forms and delete guards.
+    pub fn branch_refs(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<(String, String)>, AzRestError> {
+        self.rest.branch_refs(org_url, project, repository)
+    }
+
+    /// Mutating. Only reached from the explicit Create branch form.
+    pub fn create_branch(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        commit: &str,
+    ) -> Result<(), AzRestError> {
+        self.rest
+            .create_branch(org_url, project, repository, name, commit)
+    }
+
+    /// Mutating. Only reached from the explicit Create tag form.
+    pub fn create_tag(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        commit: &str,
+    ) -> Result<(), AzRestError> {
+        self.rest
+            .create_tag(org_url, project, repository, name, commit)
+    }
+
+    /// Mutating. Only reached from the explicit Delete branch confirmation.
+    pub fn delete_branch(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        old_commit: &str,
+    ) -> Result<(), AzRestError> {
+        self.rest
+            .delete_branch(org_url, project, repository, name, old_commit)
+    }
+
+    /// Mutating. Only reached from the explicit Delete tag confirmation.
+    pub fn delete_tag(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        old_object_id: &str,
+    ) -> Result<(), AzRestError> {
+        self.rest
+            .delete_tag(org_url, project, repository, name, old_object_id)
     }
 
     /// Enabled branch-policy scopes for the repository; read-only metadata for protection badges
@@ -306,6 +371,52 @@ impl Backend {
         request: RepoCodeSearchRequest<'_>,
     ) -> Result<RepoCodeSearchPage, AzRestError> {
         self.rest.code_search(request)
+    }
+
+    /// Bounded local content search over the repository tree when the Search service is
+    /// unavailable. Uses the same read-only Git Items endpoints the explorer uses.
+    pub fn local_code_search(
+        &self,
+        request: RepoCodeSearchRequest<'_>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<RepoCodeSearchPage, AzRestError> {
+        let scope = crate::explorer::LocalCodeSearchScope {
+            project: request.project,
+            repository: request.repository,
+            branch: request.reference,
+        };
+        let reference = request.reference;
+        let kind = request.reference_kind;
+        let skip = request.skip as usize;
+        crate::explorer::local_code_search(
+            scope,
+            request.query,
+            skip,
+            || cancel.load(std::sync::atomic::Ordering::SeqCst),
+            |scope_path| {
+                self.repo_tree(
+                    request.org_url,
+                    request.project,
+                    request.repository,
+                    scope_path,
+                    reference,
+                    kind,
+                )
+                .map_err(|error| error.message())
+            },
+            |path| {
+                self.repo_file_content(
+                    request.org_url,
+                    request.project,
+                    request.repository,
+                    path,
+                    reference,
+                    kind,
+                )
+                .map_err(|error| error.message())
+            },
+        )
+        .map_err(AzRestError::Command)
     }
 
     /// Forget a remembered "code search unavailable" answer before an explicit retry.

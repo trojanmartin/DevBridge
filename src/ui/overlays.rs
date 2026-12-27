@@ -16,8 +16,8 @@ use crate::model::{
     MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url,
 };
 use crate::state::{
-    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, Screen, SidebarMenu, State, TriggerForm,
-    UpdatePhase,
+    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoWriteKind, Screen, SidebarMenu,
+    State, TriggerForm, UpdatePhase,
 };
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
@@ -57,6 +57,12 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     }
     if s.pr_create.is_some() {
         out.push(pr_create_modal(s, k, popover_layers));
+    }
+    if s.repo_create_form.is_some() {
+        out.push(repo_create_modal(s, k, popover_layers));
+    }
+    if s.repo_delete_form.is_some() {
+        out.push(repo_delete_modal(s, k));
     }
     if s.jira_create.is_some() && s.selected_pr.is_some() {
         out.push(super::prs::jira_create_modal(s, k, popover_layers));
@@ -3467,6 +3473,231 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     );
     modal_frame(k, "pr-create-modal", 620.0, content, |s: &mut State| {
         s.close_pr_create_form()
+    })
+}
+
+fn repo_create_picker(s: &mut State) -> &mut ComboboxState {
+    &mut s
+        .repo_create_form
+        .as_mut()
+        .expect("repo create form")
+        .source_picker
+}
+
+fn repo_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
+    let Some(form) = &s.repo_create_form else {
+        return el();
+    };
+    let busy = form.busy;
+    let kind = form.kind;
+    let mut content = col().w_full().gap(12.0).child(modal_header(
+        k,
+        kind.new_action(),
+        &form.repo.name,
+        |s: &mut State| {
+            s.close_repo_create_form();
+        },
+    ));
+    if let Some(error) = &form.error {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                &format!("Could not create the {}", kind.noun()),
+                error,
+                None,
+            )
+            .key("repo-create-error"),
+        );
+    }
+    let name_field = TextInput::new(&form.name)
+        .label(match kind {
+            RepoWriteKind::Branch => "Branch name",
+            RepoWriteKind::Tag => "Tag name",
+        })
+        .placeholder(match kind {
+            RepoWriteKind::Branch => "feature/catalog-cache",
+            RepoWriteKind::Tag => "v2.5.0",
+        })
+        .width(None)
+        .disabled(busy)
+        .on_edit(|s: &mut State| &mut s.repo_create_form.as_mut().expect("repo create form").name)
+        .on_change(|s: &mut State, _: &mut rune::Tx| s.clear_repo_create_error())
+        .build(k)
+        .key("repo-create-name");
+    content = content.child(
+        Field::new()
+            .label(match kind {
+                RepoWriteKind::Branch => "Branch name",
+                RepoWriteKind::Tag => "Tag name",
+            })
+            .control(name_field)
+            .build(k),
+    );
+
+    let options: Vec<ComboboxOption> = s
+        .repo_create_sources(&form.repo)
+        .into_iter()
+        .map(|option| {
+            let mut combo = ComboboxOption::new(option.value, option.label);
+            combo.detail = option.detail;
+            combo
+        })
+        .collect();
+    let current = s
+        .repo_create_sources(&form.repo)
+        .into_iter()
+        .find(|option| option.value == form.source)
+        .map(|option| option.label);
+    let mut source_field = col().w_full().gap(8.0).key("repo-create-source");
+    if !options.is_empty() {
+        let combo = Combobox::new(
+            "repo-create-source-picker",
+            &form.source_picker,
+            &options,
+            repo_create_picker,
+        )
+        .label("Source ref")
+        .current(current.as_deref())
+        .placeholder("Choose a branch or tag")
+        .search_placeholder("Search cached branches and tags…")
+        .empty_message("No cached ref matches")
+        .width(240.0)
+        .max_height(220.0)
+        .disabled(busy)
+        .on_choose(|s: &mut State, value: &str, _| s.set_repo_create_source(value))
+        .build(k, popover_layers);
+        source_field = source_field.child(Field::new().label("Source ref").control(combo).build(k));
+    }
+    let commit_field = TextInput::new(&form.commit)
+        .label("Commit")
+        .placeholder("Full commit id")
+        .width(None)
+        .disabled(busy)
+        .on_edit(|s: &mut State| {
+            &mut s
+                .repo_create_form
+                .as_mut()
+                .expect("repo create form")
+                .commit
+        })
+        .on_change(|s: &mut State, _: &mut rune::Tx| s.clear_repo_create_error())
+        .build(k)
+        .key("repo-create-commit");
+    source_field = source_field.child(Field::new().label("Commit").control(commit_field).build(k));
+    content = content.child(source_field);
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if busy {
+                "Creating…".to_string()
+            } else {
+                kind.create_action().to_string()
+            })
+            .variant(ButtonVariant::Submit)
+            .disabled(busy)
+            .on_press(|s: &mut State| s.submit_repo_create_form())
+            .build(k)
+            .key("repo-create-submit"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| {
+                    s.close_repo_create_form();
+                })
+                .build(k)
+                .key("repo-create-cancel"),
+        );
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .max_h(520.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(content)
+        .child(actions);
+    modal_frame(k, "repo-create-modal", 520.0, content, |s: &mut State| {
+        s.close_repo_create_form();
+    })
+}
+
+fn repo_delete_modal(s: &State, k: &Kit) -> El {
+    let Some(form) = &s.repo_delete_form else {
+        return el();
+    };
+    let busy = form.busy;
+    let kind = form.kind;
+    let mut content = col().w_full().gap(12.0).child(modal_header(
+        k,
+        kind.delete_action(),
+        &form.repo.name,
+        |s: &mut State| {
+            s.close_repo_delete_form();
+        },
+    ));
+    if let Some(error) = &form.error {
+        content = content.child(
+            banner(
+                k,
+                Tone::Danger,
+                &format!("Could not delete the {}", kind.noun()),
+                error,
+                None,
+            )
+            .key("repo-delete-error"),
+        );
+    }
+    let consequence = match kind {
+        RepoWriteKind::Branch => format!(
+            "Deletes branch {}. Commits that other branches reach stay in the repository.",
+            form.name
+        ),
+        RepoWriteKind::Tag => format!(
+            "Deletes tag {}. The commits it points to stay in the repository.",
+            form.name
+        ),
+    };
+    content = content.child(
+        text(consequence)
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap()
+            .key("repo-delete-consequence"),
+    );
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if busy {
+                "Deleting…".to_string()
+            } else {
+                kind.delete_action().to_string()
+            })
+            .variant(ButtonVariant::Danger)
+            .disabled(busy)
+            .on_press(|s: &mut State| s.submit_repo_delete_form())
+            .build(k)
+            .key("repo-delete-confirm"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| {
+                    s.close_repo_delete_form();
+                })
+                .build(k)
+                .key("repo-delete-cancel"),
+        );
+    content = content.child(actions);
+    modal_frame(k, "repo-delete-modal", 460.0, content, |s: &mut State| {
+        s.close_repo_delete_form();
     })
 }
 

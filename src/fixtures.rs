@@ -962,9 +962,14 @@ fn install(s: &mut State) {
         };
         let mut tags: Vec<RepoTag> = versions
             .iter()
-            .map(|(name, commit)| RepoTag {
-                name: (*name).into(),
-                commit: (*commit).into(),
+            .map(|(name, commit)| {
+                let full = format!("{commit}{}", "0".repeat(32));
+                RepoTag {
+                    name: (*name).into(),
+                    commit: (*commit).into(),
+                    object_id: full.clone(),
+                    commit_id: full,
+                }
             })
             .collect();
         sort_tags_newest_first(&mut tags);
@@ -986,10 +991,21 @@ fn install(s: &mut State) {
             "feature/proj-41851-catalog".into(),
             "feature/login-redirect".into(),
         ];
+        let commits = branches
+            .iter()
+            .enumerate()
+            .map(|(index, branch)| {
+                (
+                    branch.clone(),
+                    format!("{:040x}", 0x1000_u64 + index as u64),
+                )
+            })
+            .collect();
         s.repo_branches.insert(
             crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
             BranchState {
                 branches,
+                commits,
                 protected: [repo.default_branch.clone(), "release/7.2".to_string()]
                     .into_iter()
                     .collect(),
@@ -2277,6 +2293,85 @@ fn change(path: &str, change_type: &str, is_folder: bool) -> RepoCommitChange {
     }
 }
 
+/// Code mode after the Search service reported unavailable and the bounded local walk landed
+/// matches with a cap note. The fixture is deterministic and starts no worker.
+pub fn repository_code_search_local(s: &mut State) {
+    repository_code_search(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    if let Some(code) = s.repo_code_search.get_mut(&repo.key()) {
+        code.unavailable = true;
+        code.local = true;
+        code.unavailable_message = Some("Code search is unavailable for this organization.".into());
+        code.note = Some("Local search stopped after checking 42 files.".into());
+        code.loaded = true;
+        code.exhausted = true;
+        code.total = code.results.len();
+    }
+}
+
+/// New branch form opened from the Refs toolbar with the cached default branch commit source.
+pub fn repo_create_branch(s: &mut State) {
+    repository_branches(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    s.open_repo_create_form(&repo, crate::state::RepoWriteKind::Branch, None);
+    if let Some(form) = s.repo_create_form.as_mut() {
+        form.name = rune::TextEdit::new("feature/local-search");
+    }
+}
+
+/// New tag form opened from a commit row, prefilled with the selected commit id.
+pub fn repo_create_tag_from_commit(s: &mut State) {
+    repository_commits(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let Some(commit) = s
+        .repo_commits(&repo)
+        .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
+    else {
+        return;
+    };
+    s.open_repo_create_form(&repo, crate::state::RepoWriteKind::Tag, Some(&commit));
+    if let Some(form) = s.repo_create_form.as_mut() {
+        form.name = rune::TextEdit::new("v2.5.0");
+    }
+}
+
+/// Delete branch confirmation for a non-default cached branch.
+pub fn repo_delete_branch(s: &mut State) {
+    repository_branches(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    s.open_repo_delete_form(
+        &repo,
+        crate::state::RepoWriteKind::Branch,
+        "feature/catalog-cache",
+    );
+}
+
+/// Delete tag confirmation for a cached tag.
+pub fn repo_delete_tag(s: &mut State) {
+    repository_branches(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    s.open_repo_delete_form(&repo, crate::state::RepoWriteKind::Tag, "v2.4.0");
+}
+
+/// New branch form with its inline duplicate-name error shown.
+pub fn repo_create_error(s: &mut State) {
+    repo_create_branch(s);
+    if let Some(form) = s.repo_create_form.as_mut() {
+        form.name = rune::TextEdit::new("main");
+    }
+    s.submit_repo_create_form();
+}
+
 /// Branches and tags with realistic ahead/behind stats, a default branch and a long branch name
 /// that must truncate rather than overflow at the 1040x680 minimum.
 pub fn repository_branches(s: &mut State) {
@@ -2325,29 +2420,47 @@ pub fn repository_branches(s: &mut State) {
             },
         );
     }
+    let full_id = |short: &str| format!("{short}00000000000000000000000000000000");
     let mut tags = vec![
         RepoTag {
             name: "v2.4.0".into(),
             commit: "9f2c4e1a".into(),
+            object_id: full_id("9f2c4e1a"),
+            commit_id: full_id("9f2c4e1a"),
         },
         RepoTag {
             name: "v2.4.0-beta.2".into(),
             commit: "4c1d9a2e".into(),
+            object_id: full_id("4c1d9a2e"),
+            commit_id: full_id("4c1d9a2e"),
         },
         RepoTag {
             name: "v2.3.1".into(),
             commit: "6b0e8f4a".into(),
+            object_id: full_id("6b0e8f4a"),
+            commit_id: full_id("6b0e8f4a"),
         },
         RepoTag {
             name: "v2.3.0".into(),
             commit: "a1b2c3d4".into(),
+            object_id: full_id("a1b2c3d4"),
+            commit_id: full_id("a1b2c3d4"),
         },
     ];
     sort_tags_newest_first(&mut tags);
+    let branch_shorts: [&str; 7] = [
+        "9f2c4e1a", "4c1d9a2e", "6b0e8f4a", "a1b2c3d4", "d4c3b2a1", "0f1e2d3c", "55667788",
+    ];
+    let commits = names
+        .iter()
+        .zip(branch_shorts)
+        .map(|(name, short)| (name.clone(), full_id(short)))
+        .collect();
     s.repo_branches.insert(
         crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
         BranchState {
             branches: names.clone(),
+            commits,
             protected: ["main".to_string(), "release/2.4".to_string()]
                 .into_iter()
                 .collect(),

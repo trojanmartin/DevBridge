@@ -138,6 +138,18 @@ fn main() {
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
             ("repository-code-search", fixtures::repository_code_search),
+            (
+                "repository-code-search-local",
+                fixtures::repository_code_search_local,
+            ),
+            ("repo-create-branch", fixtures::repo_create_branch),
+            (
+                "repo-create-tag-from-commit",
+                fixtures::repo_create_tag_from_commit,
+            ),
+            ("repo-delete-branch", fixtures::repo_delete_branch),
+            ("repo-delete-tag", fixtures::repo_delete_tag),
+            ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -2469,6 +2481,18 @@ mod tests {
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
             ("repository-code-search", fixtures::repository_code_search),
+            (
+                "repository-code-search-local",
+                fixtures::repository_code_search_local,
+            ),
+            ("repo-create-branch", fixtures::repo_create_branch),
+            (
+                "repo-create-tag-from-commit",
+                fixtures::repo_create_tag_from_commit,
+            ),
+            ("repo-delete-branch", fixtures::repo_delete_branch),
+            ("repo-delete-tag", fixtures::repo_delete_tag),
+            ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -26287,6 +26311,7 @@ mod tests {
                             "release/7.2".into(),
                             "main".into(),
                         ],
+                        commits: std::collections::HashMap::new(),
                         protected: vec!["main".into(), "release/7.2".into()],
                         protection_loaded: true,
                     }),
@@ -27403,6 +27428,7 @@ mod tests {
                     key: branch_key.clone(),
                     result: Ok(state::BranchLoad {
                         branches: vec!["main".into(), "release/7.2".into()],
+                        commits: std::collections::HashMap::new(),
                         protected: vec!["release/7.2".into()],
                         protection_loaded: true,
                     }),
@@ -36538,6 +36564,259 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_code_search_local_fallback_states_fit_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_code_search_local, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let results = keyed_rect(&runtime, "repo-code-results");
+            let notice = keyed_rect(&runtime, "repo-code-local-notice");
+            assert!(
+                notice[0] >= card[0] - 1.0
+                    && notice[0] + notice[2] <= card[0] + card[2] + 1.0
+                    && notice[1] >= 0.0,
+                "local notice fits the card at {size:?}: {notice:?} vs {card:?}"
+            );
+            assert!(
+                results[0] >= card[0] - 1.0
+                    && results[0] + results[2] <= card[0] + card[2] + 1.0
+                    && results[1] + results[3] <= card[1] + card[3] + 1.0,
+                "local results fit the card at {size:?}: {results:?} vs {card:?}"
+            );
+            assert!(runtime.find("repo-code-note").is_some());
+            assert!(runtime.find("repo-code-unavailable").is_none());
+            assert!(
+                runtime
+                    .find("repo-code-match-/src/Catalog.Api/Startup.cs")
+                    .is_some(),
+                "local matches use the shared result rows at {size:?}"
+            );
+            let code = runtime.state.repo_code_search(&repo).expect("code");
+            assert!(code.unavailable && code.local);
+
+            runtime.update(|state, _| {
+                let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+                code.results.clear();
+                code.loaded = false;
+                code.loading = true;
+                code.note = None;
+                code.exhausted = false;
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("repo-code-local-notice").is_some());
+            assert!(runtime.find("repo-code-loading").is_some());
+
+            runtime.update(|state, _| {
+                let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+                code.loading = false;
+                code.loaded = true;
+                code.results.clear();
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("repo-code-local-notice").is_some());
+            assert!(runtime.find("repo-code-empty").is_some());
+
+            runtime.update(|state, _| {
+                let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+                code.error = Some("Could not read the repository tree.".into());
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("repo-code-local-notice").is_some());
+            assert!(runtime.find("repo-code-error").is_some());
+            assert!(runtime.find("repo-code-retry").is_some());
+        }
+    }
+
+    #[test]
+    fn repository_ref_create_and_delete_modals_fit_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (scene, modal) in [
+                (
+                    fixtures::repo_create_branch as fn(&mut State),
+                    "repo-create-modal",
+                ),
+                (fixtures::repo_create_tag_from_commit, "repo-create-modal"),
+            ] {
+                let runtime = render_sized(scene, size);
+                let frame = keyed_rect(&runtime, modal);
+                assert!(
+                    frame[0] >= 0.0
+                        && frame[1] >= 0.0
+                        && frame[0] + frame[2] <= size.0 + 1.0
+                        && frame[1] + frame[3] <= size.1 + 1.0,
+                    "{modal} fits the window at {size:?}: {frame:?}"
+                );
+                for key in [
+                    "repo-create-name",
+                    "repo-create-commit",
+                    "repo-create-submit",
+                    "repo-create-cancel",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= frame[0] - 1.0 && rect[0] + rect[2] <= frame[0] + frame[2] + 1.0,
+                        "{key} stays in the create modal at {size:?}: {rect:?} vs {frame:?}"
+                    );
+                }
+            }
+            let create = render_sized(fixtures::repo_create_branch, size);
+            assert_eq!(
+                create
+                    .state
+                    .repo_create_form
+                    .as_ref()
+                    .map(|form| form.commit.text.as_str()),
+                Some("9f2c4e1a00000000000000000000000000000000")
+            );
+            assert!(create.find("repo-create-source-picker-trigger").is_some());
+            assert!(
+                create
+                    .elements()
+                    .iter()
+                    .any(|element| element.text.as_deref() == Some("Create branch")),
+                "the create submit names the exact action at {size:?}"
+            );
+            let error = render_sized(fixtures::repo_create_error, size);
+            assert!(error.find("repo-create-error").is_some());
+
+            for (scene, modal, consequence) in [
+                (
+                    fixtures::repo_delete_branch as fn(&mut State),
+                    "repo-delete-modal",
+                    "Deletes branch feature/catalog-cache",
+                ),
+                (
+                    fixtures::repo_delete_tag,
+                    "repo-delete-modal",
+                    "Deletes tag v2.4.0",
+                ),
+            ] {
+                let runtime = render_sized(scene, size);
+                let frame = keyed_rect(&runtime, modal);
+                assert!(
+                    frame[0] >= 0.0
+                        && frame[1] >= 0.0
+                        && frame[0] + frame[2] <= size.0 + 1.0
+                        && frame[1] + frame[3] <= size.1 + 1.0,
+                    "{modal} fits the window at {size:?}: {frame:?}"
+                );
+                for key in ["repo-delete-confirm", "repo-delete-cancel"] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= frame[0] - 1.0 && rect[0] + rect[2] <= frame[0] + frame[2] + 1.0,
+                        "{key} stays in the delete modal at {size:?}: {rect:?} vs {frame:?}"
+                    );
+                }
+                let text = element_text(&runtime, "repo-delete-consequence").unwrap_or_default();
+                assert!(
+                    text.contains(consequence),
+                    "delete consequence explains the action at {size:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_ref_actions_open_prefilled_forms_and_confirm_deletes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_branches, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+
+            click(&mut runtime, "repo-branch-new");
+            assert!(runtime.find("repo-create-modal").is_some());
+            let form = runtime
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("branch form");
+            assert_eq!(form.kind, state::RepoWriteKind::Branch);
+            assert_eq!(form.source, "branch|main");
+            assert_eq!(form.commit.text, "9f2c4e1a00000000000000000000000000000000");
+            assert!(runtime.state.shared.drain().is_empty());
+            click(&mut runtime, "repo-create-cancel");
+            assert!(runtime.state.repo_create_form.is_none());
+
+            click(&mut runtime, "repo-tag-new");
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_create_form
+                    .as_ref()
+                    .map(|form| form.kind),
+                Some(state::RepoWriteKind::Tag)
+            );
+            click(&mut runtime, "repo-create-cancel");
+
+            click(&mut runtime, "repo-branch-delete-main");
+            assert!(
+                runtime.find("repo-delete-modal").is_none(),
+                "the default branch delete action is refused at {size:?}"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.error && toast.text.contains("default branch"))
+            );
+
+            click(&mut runtime, "repo-branch-delete-feature/catalog-cache");
+            assert!(runtime.find("repo-delete-modal").is_some());
+            click(&mut runtime, "repo-delete-confirm");
+            let form = runtime
+                .state
+                .repo_delete_form
+                .as_ref()
+                .expect("delete form");
+            assert!(form.error.is_some());
+            assert!(!form.busy);
+            assert!(
+                runtime.find("repo-delete-modal").is_some(),
+                "a failed delete keeps the confirmation open at {size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+            click(&mut runtime, "repo-delete-cancel");
+            assert!(runtime.state.repo_delete_form.is_none());
+
+            // A tag row also confirms deletion with its cached object id.
+            click(&mut runtime, "repo-branches-tab-tags");
+            click(&mut runtime, "repo-tag-delete-v2.4.0");
+            let form = runtime.state.repo_delete_form.as_ref().expect("tag delete");
+            assert_eq!(form.kind, state::RepoWriteKind::Tag);
+            assert_eq!(form.object_id, "9f2c4e1a00000000000000000000000000000000");
+            click(&mut runtime, "repo-delete-cancel");
+
+            // History commit row actions prefill that commit id.
+            let mut history = render_sized(fixtures::repository_commits, size);
+            let selected_id = history
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
+                .expect("selected commit");
+            click(
+                &mut history,
+                &format!("repo-commit-new-branch-{selected_id}"),
+            );
+            let form = history
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("commit branch form");
+            assert_eq!(form.kind, state::RepoWriteKind::Branch);
+            assert_eq!(form.commit.text, selected_id);
+            click(&mut history, "repo-create-cancel");
+            click(&mut history, &format!("repo-commit-new-tag-{selected_id}"));
+            let form = history
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("commit tag form");
+            assert_eq!(form.kind, state::RepoWriteKind::Tag);
+            assert_eq!(form.commit.text, selected_id);
         }
     }
 }

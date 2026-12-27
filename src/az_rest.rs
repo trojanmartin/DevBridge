@@ -307,6 +307,7 @@ pub struct RepoCodeSearchRequest<'a> {
     pub project: &'a str,
     pub repository: &'a str,
     pub reference: &'a str,
+    pub reference_kind: RepoRefKind,
     pub query: &'a str,
     pub top: u32,
     pub skip: u32,
@@ -524,12 +525,28 @@ impl AzRest {
         Ok(parse_tags(&value))
     }
 
+    #[allow(dead_code)]
     pub fn branches(
         &self,
         org_url: &str,
         project: &str,
         repository: &str,
     ) -> Result<Vec<String>, AzRestError> {
+        Ok(self
+            .branch_refs(org_url, project, repository)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    /// Branch names with their full tip commit ids. The same refs read backs both the branch
+    /// picker and write forms that need a real source commit without guessing.
+    pub fn branch_refs(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Result<Vec<(String, String)>, AzRestError> {
         let url = project_api(
             org_url,
             project,
@@ -539,7 +556,90 @@ impl AzRest {
             ),
         );
         let value = self.request(Method::GET, &url, None)?;
-        Ok(parse_branches(&value))
+        Ok(parse_branch_refs(&value))
+    }
+
+    /// Create a branch at an existing commit through the documented Refs - Update API.
+    pub fn create_branch(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        commit: &str,
+    ) -> Result<(), AzRestError> {
+        self.update_git_ref(
+            org_url,
+            project,
+            repository,
+            create_ref_body(RepoRefKind::Branch, name, commit)?,
+        )
+    }
+
+    /// Create a tag at an existing commit through the documented Refs - Update API.
+    pub fn create_tag(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        commit: &str,
+    ) -> Result<(), AzRestError> {
+        self.update_git_ref(
+            org_url,
+            project,
+            repository,
+            create_ref_body(RepoRefKind::Tag, name, commit)?,
+        )
+    }
+
+    /// Delete a branch by moving its ref from the cached current commit to the zero object id.
+    pub fn delete_branch(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        old_commit: &str,
+    ) -> Result<(), AzRestError> {
+        self.update_git_ref(
+            org_url,
+            project,
+            repository,
+            delete_ref_body(RepoRefKind::Branch, name, old_commit)?,
+        )
+    }
+
+    /// Delete a tag by moving its ref from the cached object id to the zero object id.
+    pub fn delete_tag(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        name: &str,
+        old_object_id: &str,
+    ) -> Result<(), AzRestError> {
+        self.update_git_ref(
+            org_url,
+            project,
+            repository,
+            delete_ref_body(RepoRefKind::Tag, name, old_object_id)?,
+        )
+    }
+
+    fn update_git_ref(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        body: Value,
+    ) -> Result<(), AzRestError> {
+        let url = git_ref_update_url(org_url, project, repository);
+        let value = self.request(Method::POST, &url, Some(&body))?;
+        match parse_ref_update_result(&value)? {
+            Some(error) => Err(AzRestError::Command(error)),
+            None => Ok(()),
+        }
     }
 
     /// Enabled branch-policy scopes for a repository. Read-only; used to mark protected
@@ -2618,7 +2718,208 @@ fn parse_code_search(value: &Value) -> RepoCodeSearchPage {
         matches,
         total,
         info,
+        local: false,
+        unavailable_message: None,
     }
+}
+
+/// The all-zero object id Azure DevOps' Refs - Update API uses when creating a ref or deleting
+/// one. It is a literal protocol constant, never a guessed commit.
+pub const ZERO_GIT_OBJECT_ID: &str = "0000000000000000000000000000000000000000";
+/// A Git ref leaf name is capped independently of the full `refs/heads/...` path so a pasted
+/// multi-kilobyte string is rejected before any request is built.
+pub const MAX_GIT_REF_NAME_CHARS: usize = 200;
+
+/// Validate and trim a branch/tag leaf name with the documented Git ref rules. The `refs/heads/`
+/// or `refs/tags/` prefix is accepted and stripped when it matches the chosen kind; any other
+/// `refs/` prefix is rejected so a branch form can never create a tag or an arbitrary ref.
+pub fn validate_git_ref_name(kind: RepoRefKind, raw: &str) -> Result<String, String> {
+    let label = match kind {
+        RepoRefKind::Tag => "tag",
+        _ => "branch",
+    };
+    let trimmed = raw.trim();
+    let prefix = match kind {
+        RepoRefKind::Tag => "refs/tags/",
+        _ => "refs/heads/",
+    };
+    if trimmed.is_empty() {
+        return Err(format!("Enter a {label} name."));
+    }
+    if trimmed.starts_with("refs/") && !trimmed.starts_with(prefix) {
+        return Err(format!("Use a {label} name, not another ref."));
+    }
+    let name = trimmed.strip_prefix(prefix).unwrap_or(trimmed);
+    if name.is_empty() {
+        return Err(format!("Enter a {label} name."));
+    }
+    if name.chars().count() > MAX_GIT_REF_NAME_CHARS {
+        return Err(format!(
+            "The {label} name is longer than {MAX_GIT_REF_NAME_CHARS} characters."
+        ));
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err(format!(
+            "The {label} name cannot start or end with a slash."
+        ));
+    }
+    if name.contains("//") {
+        return Err(format!(
+            "The {label} name cannot contain an empty path part."
+        ));
+    }
+    if name == "@" {
+        return Err(format!("“@” is not a valid {label} name."));
+    }
+    if name.contains("..") {
+        return Err(format!(
+            "The {label} name cannot contain two dots in a row."
+        ));
+    }
+    if name.contains("@{") {
+        return Err(format!("The {label} name cannot contain “@{{”."));
+    }
+    for ch in name.chars() {
+        if ch.is_whitespace() {
+            return Err(format!("The {label} name cannot contain spaces."));
+        }
+        if ch.is_control() || ch == '\u{7f}' {
+            return Err(format!(
+                "The {label} name cannot contain control characters."
+            ));
+        }
+        if matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\') {
+            return Err(format!("The {label} name cannot contain “{ch}”."));
+        }
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+            return Err(format!(
+                "The {label} name cannot have a part that starts with a dot."
+            ));
+        }
+        if part.ends_with(".lock") {
+            return Err(format!(
+                "The {label} name cannot have a part ending in “.lock”."
+            ));
+        }
+        if part.ends_with('.') {
+            return Err(format!(
+                "The {label} name cannot have a part ending with a dot."
+            ));
+        }
+    }
+    Ok(name.to_string())
+}
+
+/// Validate a full commit/ref object id from cached refs or a typed commit form. Short or empty
+/// ids are rejected instead of being padded or invented.
+pub fn validate_git_object_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err("Enter the full commit id.".into());
+    }
+    if id.len() != 40 && id.len() != 64 {
+        return Err("Enter the full 40-character commit id.".into());
+    }
+    if !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("A commit id only contains hexadecimal characters.".into());
+    }
+    if id.bytes().all(|byte| byte == b'0') {
+        return Err("A commit id cannot be all zeros.".into());
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
+fn full_git_ref_name(kind: RepoRefKind, name: &str) -> String {
+    match kind {
+        RepoRefKind::Tag => format!("refs/tags/{name}"),
+        _ => format!("refs/heads/{name}"),
+    }
+}
+
+/// The documented Refs - Update request body for creating a branch or tag at a real commit.
+pub fn create_ref_body(kind: RepoRefKind, name: &str, commit: &str) -> Result<Value, AzRestError> {
+    let name = validate_git_ref_name(kind, name).map_err(AzRestError::Command)?;
+    let commit = validate_git_object_id(commit).map_err(AzRestError::Command)?;
+    Ok(json!([{
+        "name": full_git_ref_name(kind, &name),
+        "oldObjectId": ZERO_GIT_OBJECT_ID,
+        "newObjectId": commit,
+    }]))
+}
+
+/// The documented Refs - Update request body for deleting a branch or tag by moving its cached
+/// current object id to the all-zero object id.
+pub fn delete_ref_body(
+    kind: RepoRefKind,
+    name: &str,
+    old_object_id: &str,
+) -> Result<Value, AzRestError> {
+    let name = validate_git_ref_name(kind, name).map_err(AzRestError::Command)?;
+    let old_object_id = validate_git_object_id(old_object_id).map_err(AzRestError::Command)?;
+    Ok(json!([{
+        "name": full_git_ref_name(kind, &name),
+        "oldObjectId": old_object_id,
+        "newObjectId": ZERO_GIT_OBJECT_ID,
+    }]))
+}
+
+/// The documented repository Refs - Update URL (7.1).
+fn git_ref_update_url(org_url: &str, project: &str, repository: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/refs?api-version=7.1",
+            encode_component(repository)
+        ),
+    )
+}
+
+/// Parse a Refs - Update response. Azure DevOps returns an array (sometimes wrapped in `value`)
+/// of update results with `success`, `updateStatus` and `customMessage`; a rejected update is
+/// surfaced as a concise inline error instead of looking like success.
+fn parse_ref_update_result(value: &Value) -> Result<Option<String>, AzRestError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let items = if let Some(items) = value.as_array() {
+        items.as_slice()
+    } else if let Some(items) = value.get("value").and_then(Value::as_array) {
+        items.as_slice()
+    } else {
+        return Err(AzRestError::Malformed(
+            "Azure DevOps returned an unexpected ref update response.".into(),
+        ));
+    };
+    for item in items {
+        let success = item.get("success").and_then(Value::as_bool);
+        let status = s(item, "updateStatus");
+        let failed =
+            success == Some(false) || (!status.is_empty() && !status.eq_ignore_ascii_case("ok"));
+        if !failed {
+            continue;
+        }
+        let custom = s(item, "customMessage");
+        let message = if !custom.trim().is_empty() {
+            custom.trim().to_string()
+        } else {
+            match status.as_str() {
+                "staleOldObjectId" => {
+                    "The ref changed on the server. Refresh and try again.".into()
+                }
+                "rejectedByPolicy" => {
+                    "Azure DevOps rejected the update because of branch policies.".into()
+                }
+                "invalidRefName" => "Azure DevOps rejected the ref name.".into(),
+                "" => "Azure DevOps rejected the ref update.".into(),
+                other => format!("Azure DevOps rejected the ref update ({other})."),
+            }
+        };
+        return Ok(Some(message));
+    }
+    Ok(None)
 }
 
 /// The rendered README for a root listing. README.md wins, then other Markdown variants, then a
@@ -2909,14 +3210,22 @@ fn parse_tags(value: &Value) -> Vec<RepoTag> {
                 return None;
             }
             let peeled = s(item, "peeledObjectId");
+            let raw_object = s(item, "objectId");
             let object = if peeled.is_empty() {
-                s(item, "objectId")
+                raw_object.clone()
             } else {
-                peeled
+                peeled.clone()
+            };
+            let object_id = if raw_object.is_empty() {
+                object.clone()
+            } else {
+                raw_object
             };
             Some(RepoTag {
                 name: name.to_string(),
                 commit: object.chars().take(8).collect(),
+                object_id,
+                commit_id: object,
             })
         })
         .collect();
@@ -2924,8 +3233,16 @@ fn parse_tags(value: &Value) -> Vec<RepoTag> {
     tags
 }
 
+#[allow(dead_code)]
 fn parse_branches(value: &Value) -> Vec<String> {
-    let mut out = Vec::new();
+    parse_branch_refs(value)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn parse_branch_refs(value: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
     for item in array_items(value) {
         let reference = s(item, "name");
         let Some(branch) = reference
@@ -2935,10 +3252,11 @@ fn parse_branches(value: &Value) -> Vec<String> {
         else {
             continue;
         };
-        out.push(branch.to_string());
+        let object_id = s(item, "objectId");
+        out.push((branch.to_string(), object_id));
     }
-    out.sort_by_key(|branch| branch.to_ascii_lowercase());
-    out.dedup();
+    out.sort_by_key(|(branch, _)| branch.to_ascii_lowercase());
+    out.dedup_by(|(a, _), (b, _)| a == b);
     out
 }
 
@@ -6458,6 +6776,7 @@ mod tests {
             project: "Platform",
             repository: "Catalog",
             reference: "release/2.4",
+            reference_kind: RepoRefKind::Branch,
             query: "  health  ",
             top: 50,
             skip: 100,
@@ -6594,6 +6913,170 @@ mod tests {
         assert!(
             !rest.code_search_is_off("contoso"),
             "an explicit retry forgets the answer"
+        );
+    }
+
+    #[test]
+    fn git_ref_name_validation_trims_accepts_prefixes_and_rejects_bad_refs() {
+        assert_eq!(
+            validate_git_ref_name(RepoRefKind::Branch, "  feature/Catalog-Cache  ").unwrap(),
+            "feature/Catalog-Cache"
+        );
+        assert_eq!(
+            validate_git_ref_name(RepoRefKind::Branch, "refs/heads/release/2.4").unwrap(),
+            "release/2.4"
+        );
+        assert_eq!(
+            validate_git_ref_name(RepoRefKind::Tag, "refs/tags/v2.4.0-beta.2").unwrap(),
+            "v2.4.0-beta.2"
+        );
+        for bad in [
+            "",
+            "   ",
+            "bad name",
+            "bad\nname",
+            "a..b",
+            "a@{b",
+            "/leading",
+            "trailing/",
+            "a//b",
+            "a.lock",
+            "a/.hidden",
+            "a.",
+            "a~b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "@",
+        ] {
+            assert!(
+                validate_git_ref_name(RepoRefKind::Branch, bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(validate_git_ref_name(RepoRefKind::Branch, "refs/tags/v1").is_err());
+        assert!(validate_git_ref_name(RepoRefKind::Tag, "refs/heads/main").is_err());
+        assert!(validate_git_ref_name(RepoRefKind::Tag, &"a".repeat(201)).is_err());
+        assert!(validate_git_object_id("abc").is_err());
+        assert!(validate_git_object_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+        assert!(validate_git_object_id(ZERO_GIT_OBJECT_ID).is_err());
+        assert_eq!(
+            validate_git_object_id(" 9F2C4E1A7B8D3C5F6A0E2D4B8C1F3A5E7D9B0C2A ").unwrap(),
+            "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a"
+        );
+    }
+
+    #[test]
+    fn ref_update_bodies_use_the_documented_refs_update_shape() {
+        let commit = "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a";
+        let body = create_ref_body(RepoRefKind::Branch, " feature/new ", commit).unwrap();
+        assert_eq!(
+            body,
+            json!([{
+                "name": "refs/heads/feature/new",
+                "oldObjectId": ZERO_GIT_OBJECT_ID,
+                "newObjectId": commit,
+            }])
+        );
+        let body = create_ref_body(RepoRefKind::Tag, "v2.5.0", commit).unwrap();
+        assert_eq!(body[0]["name"], "refs/tags/v2.5.0");
+        let body = delete_ref_body(RepoRefKind::Branch, "feature/new", commit).unwrap();
+        assert_eq!(
+            body,
+            json!([{
+                "name": "refs/heads/feature/new",
+                "oldObjectId": commit,
+                "newObjectId": ZERO_GIT_OBJECT_ID,
+            }])
+        );
+        let body = delete_ref_body(RepoRefKind::Tag, "v2.5.0", commit).unwrap();
+        assert_eq!(body[0]["name"], "refs/tags/v2.5.0");
+        assert!(create_ref_body(RepoRefKind::Branch, "bad..name", commit).is_err());
+        assert!(create_ref_body(RepoRefKind::Branch, "ok", "short").is_err());
+        assert!(delete_ref_body(RepoRefKind::Tag, "v1", ZERO_GIT_OBJECT_ID).is_err());
+    }
+
+    #[test]
+    fn ref_update_url_encodes_org_project_repository_and_version() {
+        let url = git_ref_update_url("https://dev.azure.com/Contoso/", "Catalog Api", "repo/one");
+        assert_eq!(
+            url,
+            "https://dev.azure.com/Contoso/Catalog%20Api/_apis/git/repositories/repo%2Fone/refs?api-version=7.1"
+        );
+    }
+
+    #[test]
+    fn ref_update_parser_accepts_ok_and_surfaces_rejections() {
+        assert_eq!(
+            parse_ref_update_result(&json!([
+                { "name": "refs/heads/x", "success": true, "updateStatus": "ok" }
+            ]))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_ref_update_result(&json!({
+                "count": 1,
+                "value": [{ "success": true, "updateStatus": "ok" }]
+            }))
+            .unwrap(),
+            None
+        );
+        let message = parse_ref_update_result(&json!({
+            "value": [{
+                "success": false,
+                "updateStatus": "rejectedByPolicy",
+                "customMessage": "Policy blocks this branch."
+            }]
+        }))
+        .unwrap()
+        .expect("rejection message");
+        assert_eq!(message, "Policy blocks this branch.");
+        let message = parse_ref_update_result(&json!([{
+            "success": false,
+            "updateStatus": "staleOldObjectId"
+        }]))
+        .unwrap()
+        .expect("stale message");
+        assert!(message.contains("Refresh"));
+        assert!(parse_ref_update_result(&json!("unexpected")).is_err());
+        assert_eq!(parse_ref_update_result(&json!(null)).unwrap(), None);
+    }
+
+    #[test]
+    fn parse_tags_keeps_raw_object_id_and_peeled_commit_id() {
+        let value = json!({
+            "value": [
+                {
+                    "name": "refs/tags/v2.4.0",
+                    "objectId": "1111111111111111111111111111111111111111",
+                    "peeledObjectId": "2222222222222222222222222222222222222222"
+                },
+                {
+                    "name": "refs/tags/v2.3.0",
+                    "objectId": "3333333333333333333333333333333333333333"
+                }
+            ]
+        });
+        let tags = parse_tags(&value);
+        let annotated = tags.iter().find(|tag| tag.name == "v2.4.0").unwrap();
+        assert_eq!(
+            annotated.object_id,
+            "1111111111111111111111111111111111111111"
+        );
+        assert_eq!(
+            annotated.commit_id,
+            "2222222222222222222222222222222222222222"
+        );
+        assert_eq!(annotated.commit, "22222222");
+        let lightweight = tags.iter().find(|tag| tag.name == "v2.3.0").unwrap();
+        assert_eq!(lightweight.object_id, lightweight.commit_id);
+        assert_eq!(
+            lightweight.commit_id,
+            "3333333333333333333333333333333333333333"
         );
     }
 }
