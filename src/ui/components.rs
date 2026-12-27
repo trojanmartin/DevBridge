@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::comments::CommentSide;
 use crate::find::{FindAnchor, FindHit};
 use crate::icons;
-use crate::model::{PipelineRun, Project, PullRequest, external_web_url};
+use crate::model::{PipelineRun, Project, PullRequest, RunOutcome, external_web_url};
 use crate::state::{MentionState, MentionSurface, State};
 
 /// The hit target for an inline icon or text action inside a row or card header.
@@ -1812,33 +1812,16 @@ pub fn offline_banner<S: 'static>(k: &Kit, error: &str, retry: impl Fn(&mut S) +
 }
 
 pub fn run_tone(run: &PipelineRun) -> Tone {
-    if run.running() {
-        Tone::Info
-    } else if run.failed() {
-        Tone::Danger
-    } else if run.succeeded() {
-        Tone::Success
-    } else {
-        Tone::Muted
+    match run.outcome() {
+        RunOutcome::Running | RunOutcome::Queued | RunOutcome::Cancelling => Tone::Info,
+        RunOutcome::Failed => Tone::Danger,
+        RunOutcome::Succeeded => Tone::Success,
+        RunOutcome::Canceled | RunOutcome::Completed => Tone::Muted,
     }
 }
 
 pub fn run_label(run: &PipelineRun) -> &'static str {
-    if run.status.eq_ignore_ascii_case("inprogress") {
-        "Running"
-    } else if run.status.eq_ignore_ascii_case("cancelling") {
-        "Cancelling"
-    } else if run.status.eq_ignore_ascii_case("notstarted") {
-        "Queued"
-    } else if run.failed() {
-        "Failed"
-    } else if run.succeeded() {
-        "Succeeded"
-    } else if run.result.eq_ignore_ascii_case("canceled") {
-        "Canceled"
-    } else {
-        "Completed"
-    }
+    run.outcome().label()
 }
 
 pub fn pr_tone(pr: &PullRequest) -> Tone {

@@ -770,6 +770,39 @@ pub fn pull_request_id_from_ref(value: &str) -> Option<i64> {
     number.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
+/// The mutually exclusive status group a run shows as, shared by row labels and status facets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    Running,
+    Queued,
+    Cancelling,
+    Failed,
+    Succeeded,
+    Canceled,
+    Completed,
+}
+
+impl RunOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            RunOutcome::Running => "Running",
+            RunOutcome::Queued => "Queued",
+            RunOutcome::Cancelling => "Cancelling",
+            RunOutcome::Failed => "Failed",
+            RunOutcome::Succeeded => "Succeeded",
+            RunOutcome::Canceled => "Canceled",
+            RunOutcome::Completed => "Completed",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            RunOutcome::Running | RunOutcome::Queued | RunOutcome::Cancelling
+        )
+    }
+}
+
 impl PipelineRun {
     pub fn key(&self) -> String {
         format!("{}|{}|{}", self.org_url, self.project, self.id)
@@ -788,6 +821,28 @@ impl PipelineRun {
             self.status.to_ascii_lowercase().as_str(),
             "inprogress" | "cancelling" | "notstarted" | "postponed"
         )
+    }
+
+    /// The single display and status-filter category for this run. Facets use these categories
+    /// exactly, so every row belongs to one status group and the counts partition All.
+    pub fn outcome(&self) -> RunOutcome {
+        if self.status.eq_ignore_ascii_case("inprogress") {
+            RunOutcome::Running
+        } else if self.status.eq_ignore_ascii_case("cancelling") {
+            RunOutcome::Cancelling
+        } else if self.status.eq_ignore_ascii_case("notstarted")
+            || self.status.eq_ignore_ascii_case("postponed")
+        {
+            RunOutcome::Queued
+        } else if self.failed() {
+            RunOutcome::Failed
+        } else if self.succeeded() {
+            RunOutcome::Succeeded
+        } else if self.result.eq_ignore_ascii_case("canceled") {
+            RunOutcome::Canceled
+        } else {
+            RunOutcome::Completed
+        }
     }
 
     pub fn failed(&self) -> bool {
