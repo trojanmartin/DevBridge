@@ -1255,6 +1255,73 @@ fn failed_run_detail() -> RunDetail {
     }
 }
 
+fn succeeded_run_detail() -> RunDetail {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.id == 551)
+        .expect("fixture run");
+    let records = vec![
+        record(
+            "1",
+            None,
+            "Stage",
+            "Build",
+            "completed",
+            "succeeded",
+            0,
+            0.0,
+        ),
+        record(
+            "2",
+            Some("1"),
+            "Job",
+            "Agent job 1",
+            "completed",
+            "succeeded",
+            25,
+            1.0,
+        ),
+        record("3", None, "Stage", "Test", "completed", "succeeded", 0, 2.0),
+        record(
+            "4",
+            Some("3"),
+            "Job",
+            "Agent job 2",
+            "completed",
+            "succeeded",
+            26,
+            3.0,
+        ),
+        record(
+            "5",
+            None,
+            "Stage",
+            "Deploy",
+            "completed",
+            "succeeded",
+            0,
+            4.0,
+        ),
+        record(
+            "6",
+            Some("5"),
+            "Job",
+            "Agent job 3",
+            "completed",
+            "succeeded",
+            27,
+            5.0,
+        ),
+    ];
+    RunDetail {
+        run,
+        records: order_timeline(records),
+        fetched_at: ago(30),
+        error: None,
+        ..RunDetail::default()
+    }
+}
+
 const EVIDENCE_APPROVAL_ID: &str = "a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b";
 
 fn evidence_run_detail() -> RunDetail {
@@ -1393,6 +1460,86 @@ pub fn pipelines_inspector_evidence(s: &mut State) {
         log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
         loading: false,
         error: None,
+        request: 1,
+        ..crate::state::RunPreview::default()
+    });
+}
+
+/// Inspector approval confirmation opened from the pending approval block.
+pub fn pipelines_inspector_approval_confirm(s: &mut State) {
+    pipelines_inspector_evidence(s);
+    let approval = s
+        .pipeline_preview
+        .as_ref()
+        .and_then(|preview| preview.detail.as_ref())
+        .and_then(|detail| detail.approvals.first())
+        .cloned();
+    let run = s
+        .pipeline_preview
+        .as_ref()
+        .and_then(|preview| preview.detail.as_ref())
+        .map(|detail| detail.run.clone());
+    if let (Some(approval), Some(run)) = (approval, run) {
+        s.request_run_approval(&approval, crate::model::ApprovalDecision::Approve, &run);
+    }
+}
+
+/// Inspector briefing with both disclosures expanded for layout and scroll checks.
+pub fn pipelines_inspector_expanded(s: &mut State) {
+    pipelines_inspector_evidence(s);
+    s.pipeline_inspector_details_open = true;
+    s.pipeline_inspector_parameters_open = true;
+}
+
+/// Overview inspector previewing a running run with live progress and Cancel.
+pub fn pipelines_inspector_running(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    s.pipeline_inspector_open = true;
+    let detail = running_run_detail();
+    let key = detail.run.key();
+    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|101".into());
+    s.selected_pipeline_run = Some(key.clone());
+    s.pipeline_preview = Some(crate::state::RunPreview {
+        key,
+        detail: Some(detail),
+        loading: false,
+        error: None,
+        request: 1,
+        ..crate::state::RunPreview::default()
+    });
+}
+
+/// Overview inspector previewing a healthy succeeded run with no attention block.
+pub fn pipelines_inspector_succeeded(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    s.pipeline_inspector_open = true;
+    let detail = succeeded_run_detail();
+    let key = detail.run.key();
+    s.selected_pipeline = Some("https://dev.azure.com/contoso|Web|201".into());
+    s.selected_pipeline_run = Some(key.clone());
+    s.pipeline_preview = Some(crate::state::RunPreview {
+        key,
+        detail: Some(detail),
+        loading: false,
+        error: None,
+        request: 1,
+        ..crate::state::RunPreview::default()
+    });
+}
+
+/// Overview inspector in its single quiet loading skeleton state.
+pub fn pipelines_inspector_loading(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    s.pipeline_inspector_open = true;
+    let key = format!("{CONTOSO}|Platform|3120");
+    s.selected_pipeline = Some(format!("{CONTOSO}|Platform|102"));
+    s.selected_pipeline_run = Some(key.clone());
+    s.pipeline_preview = Some(crate::state::RunPreview {
+        key,
+        loading: true,
         request: 1,
         ..crate::state::RunPreview::default()
     });

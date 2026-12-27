@@ -193,6 +193,26 @@ fn main() {
                 "pipelines-inspector-evidence",
                 fixtures::pipelines_inspector_evidence,
             ),
+            (
+                "pipelines-inspector-approval-confirm",
+                fixtures::pipelines_inspector_approval_confirm,
+            ),
+            (
+                "pipelines-inspector-expanded",
+                fixtures::pipelines_inspector_expanded,
+            ),
+            (
+                "pipelines-inspector-running",
+                fixtures::pipelines_inspector_running,
+            ),
+            (
+                "pipelines-inspector-succeeded",
+                fixtures::pipelines_inspector_succeeded,
+            ),
+            (
+                "pipelines-inspector-loading",
+                fixtures::pipelines_inspector_loading,
+            ),
             ("releases", fixtures::releases),
             ("releases-detail", fixtures::releases_detail),
             ("releases-detail-jira", fixtures::releases_detail_jira),
@@ -2527,6 +2547,26 @@ mod tests {
             (
                 "pipelines-inspector-evidence",
                 fixtures::pipelines_inspector_evidence,
+            ),
+            (
+                "pipelines-inspector-approval-confirm",
+                fixtures::pipelines_inspector_approval_confirm,
+            ),
+            (
+                "pipelines-inspector-expanded",
+                fixtures::pipelines_inspector_expanded,
+            ),
+            (
+                "pipelines-inspector-running",
+                fixtures::pipelines_inspector_running,
+            ),
+            (
+                "pipelines-inspector-succeeded",
+                fixtures::pipelines_inspector_succeeded,
+            ),
+            (
+                "pipelines-inspector-loading",
+                fixtures::pipelines_inspector_loading,
             ),
             ("releases", fixtures::releases),
             ("releases-detail", fixtures::releases_detail),
@@ -11621,7 +11661,7 @@ mod tests {
         }
     }
     #[test]
-    fn pipeline_inspector_default_lists_attention_and_pinned_without_fetch() {
+    fn pipeline_inspector_empty_state_is_quiet_without_fetch() {
         let mut runtime = render(fixtures::pipelines_overview);
         runtime.update(|state, _| {
             state.selected_pipeline_run = None;
@@ -11632,79 +11672,385 @@ mod tests {
             runtime.frame(1.0 / 60.0);
         }
         assert!(runtime.find("pipeline-inspector-default").is_some());
+        assert!(has_text(&runtime, "Select a run"));
+        assert!(has_text(
+            &runtime,
+            "See its status, actions and stages here."
+        ));
+        assert!(runtime.find("pipeline-inspector-run").is_none());
         assert!(
-            runtime.find("pipeline-inspector-attention-3120").is_some(),
-            "the default inspector leads with a failed run"
+            keys_with_prefix(&runtime, "pipeline-inspector-attention").is_empty(),
+            "the empty inspector no longer mirrors the run list"
         );
-        assert!(runtime.find("pipeline-inspector-attention-8842").is_some());
-        assert!(runtime.find("pipeline-inspector-pinned-101").is_some());
-        assert!(runtime.find("pipeline-inspector-pinned-301").is_some());
-        assert!(!has_text(&runtime, "Select a run"));
+        assert!(
+            keys_with_prefix(&runtime, "pipeline-inspector-pinned").is_empty(),
+            "pinned pipelines stay in the tree, not the inspector"
+        );
         assert!(
             runtime.state.shared.drain().is_empty(),
             "the default inspector starts no worker work"
         );
 
-        click(&mut runtime, "pipeline-inspector-attention-8842");
+        let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
+        click(&mut runtime, &gateway);
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
         assert!(
             runtime.state.run_view.is_none(),
-            "an attention link previews the run in the inspector rather than opening detail"
+            "selecting a run previews it in the inspector rather than opening detail"
         );
         assert!(runtime.find("pipeline-inspector-run").is_some());
         assert!(runtime.find("pipeline-open-run").is_some());
     }
     #[test]
-    fn pipeline_inspector_groups_run_info_actions_pipeline_and_parameters() {
-        let runtime = render(fixtures::pipelines_overview);
+    fn pipeline_inspector_briefs_failed_run_with_actions_stages_and_collapsed_disclosures() {
+        let mut runtime = render(fixtures::pipelines_overview);
         for key in [
-            "pipeline-inspector-facts",
-            "pipeline-inspector-stages",
+            "pipeline-inspector-header",
+            "pipeline-inspector-attention",
+            "pipeline-inspector-failure",
+            "pipeline-inspector-inspect-failure",
             "pipeline-inspector-actions",
+            "pipeline-inspector-stages",
             "pipeline-inspector-pipeline",
-            "pipeline-inspector-parameters",
+            "pipeline-inspector-run-details-toggle",
+            "pipeline-inspector-parameters-toggle",
         ] {
             assert!(runtime.find(key).is_some(), "missing {key}");
         }
-        for label in ["Requested by", "Duration", "Queued", "Run ID"] {
-            assert!(has_text(&runtime, label), "missing inspector fact {label}");
+        for key in ["pipeline-inspector-facts", "pipeline-inspector-parameters"] {
+            assert!(
+                runtime.find(key).is_none(),
+                "{key} starts collapsed in the briefing"
+            );
         }
-        assert!(
-            !has_text(&runtime, "AGE")
-                && !has_text(&runtime, "BUILD")
-                && !has_text(&runtime, "BRANCH"),
-            "inspector facts do not repeat the build number or branch already shown in the header"
-        );
+        for label in [
+            "Requested by",
+            "Duration",
+            "Queued",
+            "Run ID",
+            "deployRegion",
+        ] {
+            assert!(
+                !has_text(&runtime, label),
+                "{label} stays hidden until its disclosure opens"
+            );
+        }
+        assert!(has_text(&runtime, "Build solution failed"));
+        assert!(has_text(&runtime, "Build FAILED."));
         assert!(runtime.find("pipeline-open-run").is_some());
         assert!(runtime.find("pipeline-inspector-rerun").is_some());
         assert!(runtime.find("pipeline-inspector-open-ado").is_some());
+        assert!(runtime.find("pipeline-inspector-cancel").is_none());
         assert!(runtime.find("pipeline-run").is_some());
         assert!(runtime.find("pipeline-inspector-view-pipeline").is_some());
         assert!(runtime.find("pipeline-inspector-pin").is_some());
+        let header_y = keyed_rect(&runtime, "pipeline-inspector-header")[1];
+        let failure_y = keyed_rect(&runtime, "pipeline-inspector-failure")[1];
         let actions_y = keyed_rect(&runtime, "pipeline-inspector-actions")[1];
-        let facts_y = keyed_rect(&runtime, "pipeline-inspector-facts")[1];
+        let stages_y = keyed_rect(&runtime, "pipeline-inspector-stages")[1];
+        let details_y = keyed_rect(&runtime, "pipeline-inspector-run-details-toggle")[1];
+        let parameters_y = keyed_rect(&runtime, "pipeline-inspector-parameters-toggle")[1];
         let pipeline_y = keyed_rect(&runtime, "pipeline-inspector-pipeline")[1];
-        let parameters_y = keyed_rect(&runtime, "pipeline-inspector-parameters")[1];
         assert!(
-            actions_y < facts_y && facts_y < pipeline_y && pipeline_y < parameters_y,
-            "actions sit at the top of the inspector before facts, pipeline and parameters"
+            header_y < failure_y
+                && failure_y < actions_y
+                && actions_y < stages_y
+                && stages_y < details_y
+                && details_y < parameters_y
+                && parameters_y < pipeline_y,
+            "the briefing leads with identity, attention, actions, stages, disclosures and the footer"
         );
 
-        let mut running = render(fixtures::pipelines_overview);
-        let catalog = run_in_list_key(&running.state, "Platform", 8842);
-        click(&mut running, &catalog);
-        assert!(running.find("pipeline-inspector-progress").is_some());
-        assert!(running.find("pipeline-inspector-cancel").is_some());
+        click(&mut runtime, "pipeline-inspector-run-details-toggle");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-inspector-facts").is_some());
+        for label in ["Requested by", "Duration", "Queued", "Run ID"] {
+            assert!(has_text(&runtime, label), "missing inspector fact {label}");
+        }
+        click(&mut runtime, "pipeline-inspector-run-details-toggle");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("pipeline-inspector-facts").is_none());
 
-        let mut compact = render_sized(fixtures::pipelines_overview, (1040.0, 680.0));
-        let catalog = run_in_list_key(&compact.state, "Platform", 8842);
-        click(&mut compact, &catalog);
+        let mut compact = render_sized(fixtures::pipelines_inspector_evidence, (1040.0, 680.0));
         assert!(compact.find("screen-pipeline-inspector").is_some());
-        assert!(compact.find("pipeline-inspector-facts").is_some());
+        assert!(compact.find("pipeline-inspector-header").is_some());
         assert!(compact.find("pipeline-inspector-actions").is_some());
         assert!(compact.find("pipeline-open-run").is_some());
+        assert!(compact.find("pipeline-inspector-facts").is_none());
+        click(&mut compact, "pipeline-inspector-run-details-toggle");
+        for _ in 0..3 {
+            compact.frame(1.0 / 60.0);
+        }
+        assert!(compact.find("pipeline-inspector-facts").is_some());
+        assert!(
+            text_fit_problems(&compact).is_empty(),
+            "compact inspector clips: {:#?}",
+            text_fit_problems(&compact)
+        );
+    }
+    #[test]
+    fn pipeline_inspector_running_failed_and_succeeded_attention_states() {
+        // Running: progress + Cancel open the existing cancel confirmation.
+        let mut running = render(fixtures::pipelines_inspector_running);
+        for key in [
+            "pipeline-inspector-progress",
+            "pipeline-inspector-cancel",
+            "pipeline-inspector-stages",
+            "pipeline-open-run",
+        ] {
+            assert!(running.find(key).is_some(), "missing running key {key}");
+        }
+        assert!(running.find("pipeline-inspector-failure").is_none());
+        assert!(running.find("pipeline-inspector-approval").is_none());
+        assert!(has_text(&running, "In progress"));
+        assert!(has_text(&running, "Build: 2/4 tasks"));
+        click(&mut running, "pipeline-inspector-cancel");
+        assert!(
+            running
+                .state
+                .confirm_cancel
+                .as_ref()
+                .is_some_and(|run| run.id == 8842)
+        );
+        assert!(running.find("cancel-modal").is_some());
+        press(&mut running, plain_key(rune::Key::Escape));
+        assert!(running.state.confirm_cancel.is_none());
+
+        // Healthy succeeded: no attention block at all.
+        let succeeded = render(fixtures::pipelines_inspector_succeeded);
+        assert!(succeeded.find("pipeline-inspector-attention").is_none());
+        assert!(succeeded.find("pipeline-inspector-failure").is_none());
+        assert!(succeeded.find("pipeline-inspector-progress").is_none());
+        assert!(succeeded.find("pipeline-inspector-approval").is_none());
+        assert!(succeeded.find("pipeline-inspector-stages").is_some());
+        assert!(succeeded.find("pipeline-inspector-actions").is_some());
+        assert!(
+            succeeded
+                .find("pipeline-inspector-run-details-toggle")
+                .is_some()
+        );
+        assert!(
+            succeeded
+                .find("pipeline-inspector-parameters-toggle")
+                .is_none()
+        );
+
+        // Loading: one quiet skeleton matches the briefing structure.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let loading = render_sized(fixtures::pipelines_inspector_loading, size);
+            assert!(
+                loading.find("pipeline-inspector-loading").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                loading.find("pipeline-inspector-stages").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                loading.find("pipeline-inspector-facts").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                loading.find("pipeline-inspector-parameters").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                keys_with_prefix(&loading, "pipeline-inspector-loading").len() == 1,
+                "one skeleton composition, not a chain at {size:?}"
+            );
+            assert!(
+                text_fit_problems(&loading).is_empty(),
+                "loading inspector clips at {size:?}: {:#?}",
+                text_fit_problems(&loading)
+            );
+        }
+    }
+    #[test]
+    fn pipeline_inspector_failure_hint_opens_detail_on_log_and_reuses_preview() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines_overview, size);
+            if size.0 < 1180.0 {
+                let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
+                click(&mut runtime, &gateway);
+                for _ in 0..3 {
+                    runtime.frame(1.0 / 60.0);
+                }
+            }
+            click(&mut runtime, "pipeline-inspector-inspect-failure");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("screen-run").is_some(), "{size:?}");
+            assert_eq!(
+                runtime.state.run_detail_tab,
+                state::RunDetailTab::Log,
+                "{size:?} Inspect failure lands directly on Log"
+            );
+            assert!(runtime.find("run-log").is_some(), "{size:?}");
+            assert!(
+                runtime.state.run_view.as_ref().is_some_and(|view| {
+                    !view.loading
+                        && view.error.is_none()
+                        && view
+                            .detail
+                            .as_ref()
+                            .is_some_and(|detail| detail.run.id == 3120)
+                }),
+                "{size:?} the preview detail is reused immediately"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
+    fn pipeline_inspector_disclosures_reset_when_selection_changes_and_keys_toggle() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        assert!(!runtime.state.pipeline_inspector_details_open);
+        assert!(!runtime.state.pipeline_inspector_parameters_open);
+        runtime.update(|_, tx| tx.focus("pipeline-inspector-run-details-toggle", false));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(runtime.state.pipeline_inspector_details_open);
+        assert!(runtime.find("pipeline-inspector-facts").is_some());
+        runtime.update(|_, tx| tx.focus("pipeline-inspector-parameters-toggle", false));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert!(runtime.state.pipeline_inspector_parameters_open);
+        assert!(runtime.find("pipeline-inspector-parameters").is_some());
+
+        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
+        runtime.update(|_, tx| tx.focus(&catalog, false));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.pipeline_inspector_details_open);
+        assert!(!runtime.state.pipeline_inspector_parameters_open);
+        assert!(runtime.find("pipeline-inspector-facts").is_none());
+        assert!(runtime.find("pipeline-inspector-parameters").is_none());
+    }
+    #[test]
+    fn pipeline_inspector_briefing_fits_both_themes_and_sizes_and_footer_actions_work() {
+        for (name, scene) in [
+            ("overview", fixtures::pipelines_overview as fn(&mut State)),
+            ("evidence", fixtures::pipelines_inspector_evidence),
+            ("expanded", fixtures::pipelines_inspector_expanded),
+            ("running", fixtures::pipelines_inspector_running),
+            ("succeeded", fixtures::pipelines_inspector_succeeded),
+            ("loading", fixtures::pipelines_inspector_loading),
+        ] {
+            for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+                for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                    let runtime = render_sized_theme(scene, size, theme);
+                    if name != "overview" || size.0 >= 1180.0 {
+                        assert!(
+                            runtime.find("pipeline-inspector").is_some(),
+                            "{name} shows the inspector for {theme:?} at {size:?}"
+                        );
+                    }
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "{name} clips for {theme:?} at {size:?}: {problems:#?}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{name} starts no work for {theme:?} at {size:?}"
+                    );
+                }
+            }
+        }
+
+        let mut runtime = render(fixtures::pipelines_overview);
+        click(&mut runtime, "pipeline-run");
+        assert_eq!(
+            runtime.state.trigger.as_ref().map(|form| form.pipeline_id),
+            Some(102),
+            "the footer Run pipeline opens the existing trigger dialog"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.trigger.is_none());
+
+        let pinned_before = runtime.state.is_favorite(
+            "pipeline",
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "102",
+        );
+        click(&mut runtime, "pipeline-inspector-pin");
+        assert_ne!(
+            runtime.state.is_favorite(
+                "pipeline",
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "102",
+            ),
+            pinned_before,
+            "the footer star toggles the pipeline pin"
+        );
+
+        click(&mut runtime, "pipeline-inspector-view-pipeline");
+        assert!(
+            runtime.find("pipeline-detail").is_some(),
+            "the footer Pipeline details action opens the definition surface"
+        );
+    }
+    #[test]
+    fn pipeline_inspector_keeps_identity_and_footer_pinned_while_body_scrolls() {
+        let mut runtime = render_sized(fixtures::pipelines_inspector_evidence, (1360.0, 500.0));
+        click(&mut runtime, "pipeline-inspector-run-details-toggle");
+        click(&mut runtime, "pipeline-inspector-parameters-toggle");
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let card = keyed_rect(&runtime, "pipeline-inspector");
+        let body = keyed_rect(&runtime, "pipeline-inspector-body");
+        let header_before = keyed_rect(&runtime, "pipeline-inspector-header");
+        let footer_before = keyed_rect(&runtime, "pipeline-inspector-pipeline");
+        let details_before = keyed_rect(&runtime, "pipeline-inspector-run-details-toggle");
+        assert!(
+            header_before[1] >= card[1] && header_before[1] < body[1],
+            "identity header sits above the scroll body: {header_before:?} {body:?}"
+        );
+        assert!(
+            footer_before[1] + footer_before[3] <= card[1] + card[3] + 0.5,
+            "pipeline footer stays inside the inspector: {footer_before:?} {card:?}"
+        );
+
+        let x = body[0] + body[2] / 2.0;
+        let y = body[1] + body[3] / 2.0;
+        runtime.pointer_move(x, y);
+        runtime.wheel(x, y, -220.0);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let header_after = keyed_rect(&runtime, "pipeline-inspector-header");
+        let footer_after = keyed_rect(&runtime, "pipeline-inspector-pipeline");
+        let details_after = keyed_rect(&runtime, "pipeline-inspector-run-details-toggle");
+        assert!(
+            (header_after[1] - header_before[1]).abs() < 0.5,
+            "identity header stays put while the body scrolls: {header_before:?} -> {header_after:?}"
+        );
+        assert!(
+            (footer_after[1] - footer_before[1]).abs() < 0.5,
+            "pipeline footer stays pinned while the body scrolls: {footer_before:?} -> {footer_after:?}"
+        );
+        assert!(
+            details_after[1] < details_before[1] - 10.0,
+            "the lower body scrolls inside the inspector: {details_before:?} -> {details_after:?}"
+        );
     }
     #[test]
     fn pipeline_runs_associated_with_a_pr_navigate_to_it() {
@@ -11787,7 +12133,10 @@ mod tests {
                 "inspector exposes its PR at {size:?}"
             );
             let inspector_urls = click_and_take_urls(&mut inspector, "pipeline-inspector-open-pr");
-            assert!(inspector_urls.is_empty(), "{size:?}");
+            assert!(
+                inspector_urls.is_empty(),
+                "{size:?} inspector PR should navigate internally: {inspector_urls:?}"
+            );
             assert_eq!(inspector.state.screen, Screen::Repositories, "{size:?}");
             assert_eq!(
                 inspector.state.selected_pr_ref().map(|pr| pr.id),
@@ -11822,6 +12171,19 @@ mod tests {
     #[test]
     fn pipeline_inspector_and_run_detail_show_run_parameters() {
         let mut overview = render(fixtures::pipelines_overview);
+        assert!(
+            overview
+                .find("pipeline-inspector-parameters-toggle")
+                .is_some()
+        );
+        assert!(
+            overview.find("pipeline-inspector-parameters").is_none(),
+            "parameters start collapsed in the inspector"
+        );
+        click(&mut overview, "pipeline-inspector-parameters-toggle");
+        for _ in 0..3 {
+            overview.frame(1.0 / 60.0);
+        }
         assert!(overview.find("pipeline-inspector-parameters").is_some());
         assert!(text_in_keyed_row(
             &overview,
@@ -12492,7 +12854,7 @@ mod tests {
             "the inspector omits Stages when only the synthetic default stage exists"
         );
         assert!(overview.find("pipeline-inspector-failure").is_some());
-        assert!(has_text(&overview, "Build solution"));
+        assert!(has_text(&overview, "Build solution failed"));
         assert!(!has_default_text(&overview));
 
         let mut running = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
@@ -37441,7 +37803,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn pipeline_inspector_shows_pending_approval_and_test_summary() {
+    fn pipeline_inspector_shows_pending_approval_actions_and_evidence_link() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pipelines_inspector_evidence, size);
             let approval_id = runtime
@@ -37453,12 +37815,24 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .map(|approval| approval.id.clone())
                 .expect("fixture pending approval");
             assert!(
+                runtime.find("pipeline-inspector-approval").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "1 pending approval"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Approve production deployment"),
+                "{size:?}"
+            );
+            let approve_key = format!("pipeline-inspector-approve-{approval_id}");
+            let reject_key = format!("pipeline-inspector-reject-{approval_id}");
+            assert!(runtime.find(&approve_key).is_some(), "{size:?}");
+            assert!(runtime.find(&reject_key).is_some(), "{size:?}");
+            assert!(
                 runtime
                     .find("pipeline-inspector-pending-approvals")
                     .is_some(),
-                "{size:?}"
+                "{size:?} the approval block keeps a way into evidence"
             );
-            assert!(has_text(&runtime, "Review 1 pending approval"), "{size:?}");
             assert!(
                 runtime.find("pipeline-inspector-approvals").is_none(),
                 "{size:?} the inspector no longer duplicates approval cards"
@@ -37483,6 +37857,51 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 problems.is_empty(),
                 "inspector evidence clips at {size:?}: {problems:#?}"
             );
+
+            // Inline Approve opens the shared approval confirmation without fetching.
+            click(&mut runtime, &approve_key);
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Approve this check?"), "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .confirm_run_approval
+                    .as_ref()
+                    .map(|modal| modal.decision),
+                Some(crate::model::ApprovalDecision::Approve),
+                "{size:?}"
+            );
+            click(&mut runtime, "run-approval-confirm");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                runtime.state.confirm_run_approval.is_some(),
+                "{size:?} a failed approval keeps the modal open"
+            );
+            assert!(runtime.find("run-approval-error").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.state.confirm_run_approval.is_none(), "{size:?}");
+
+            // Inline Reject uses the same modal and cancels without writing.
+            click(&mut runtime, &reject_key);
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(has_text(&runtime, "Reject this check?"), "{size:?}");
+            click(&mut runtime, "run-approval-cancel");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.state.confirm_run_approval.is_none(), "{size:?}");
+
             click(&mut runtime, "pipeline-inspector-pending-approvals");
             for _ in 0..3 {
                 runtime.frame(1.0 / 60.0);

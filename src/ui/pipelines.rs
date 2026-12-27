@@ -428,6 +428,7 @@ fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
             "run-parameters",
             "run-parameter",
             show_system,
+            true,
         ))
 }
 

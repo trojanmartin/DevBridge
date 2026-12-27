@@ -5800,6 +5800,10 @@ pub struct State {
     /// Compact layout's run inspector surface, opened by activating a run row. Clicking a run
     /// previews it here; the full run detail only opens from an explicit Open run action.
     pub pipeline_inspector_open: bool,
+    /// Transient disclosures in the run inspector. Both start closed and reset when the
+    /// inspected run changes.
+    pub pipeline_inspector_details_open: bool,
+    pub pipeline_inspector_parameters_open: bool,
     /// Transient Pipelines filter popover, tree overflow menu and run-row action menu.
     pub pipeline_filters_open: bool,
     pub pipeline_tree_menu: bool,
@@ -6702,6 +6706,8 @@ impl State {
             show_system_run_parameters,
             pipeline_detail_open: false,
             pipeline_inspector_open: false,
+            pipeline_inspector_details_open: false,
+            pipeline_inspector_parameters_open: false,
             pipeline_filters_open: false,
             pipeline_tree_menu: false,
             pipeline_run_menu: None,
@@ -8820,6 +8826,21 @@ impl State {
         let _ = self.db.set_pref(PIPELINE_ONLY_PROBLEMS_PREF, "0");
     }
 
+    /// Toggle the inspector's collapsed Run details facts.
+    pub fn toggle_pipeline_inspector_details(&mut self) {
+        self.pipeline_inspector_details_open = !self.pipeline_inspector_details_open;
+    }
+
+    /// Toggle the inspector's collapsed parameter list.
+    pub fn toggle_pipeline_inspector_parameters(&mut self) {
+        self.pipeline_inspector_parameters_open = !self.pipeline_inspector_parameters_open;
+    }
+
+    fn reset_pipeline_inspector_disclosures(&mut self) {
+        self.pipeline_inspector_details_open = false;
+        self.pipeline_inspector_parameters_open = false;
+    }
+
     /// Include or hide Azure DevOps `system.*` run parameters. Local display preference only;
     /// it never fetches or mutates anything in Azure DevOps.
     pub fn toggle_system_run_parameters(&mut self) {
@@ -8844,6 +8865,7 @@ impl State {
         self.run_view = None;
         self.pipeline_detail_open = false;
         self.pipeline_inspector_open = false;
+        self.reset_pipeline_inspector_disclosures();
         self.pipeline_run_menu = None;
         self.pipeline_tree_menu = false;
         self.pipeline_preview = None;
@@ -8878,13 +8900,14 @@ impl State {
     }
 
     /// Escape from the definition returns to the overview; Escape again clears the selected
-    /// preview run so the inspector shows its default attention list.
+    /// preview run so the inspector shows its quiet empty state.
     pub fn clear_pipeline_selection(&mut self) {
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
         self.pipeline_inspector_open = false;
+        self.reset_pipeline_inspector_disclosures();
         self.pipeline_preview = None;
         self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.pipeline_run_menu = None;
@@ -11898,6 +11921,7 @@ impl State {
         self.pipeline_run_menu = None;
         self.pipeline_detail_open = false;
         self.pipeline_inspector_open = false;
+        self.reset_pipeline_inspector_disclosures();
         if screen == Screen::Setup {
             self.clear_history();
         }
@@ -24125,6 +24149,7 @@ impl State {
         self.run_view = None;
         self.pipeline_detail_open = true;
         self.pipeline_inspector_open = false;
+        self.reset_pipeline_inspector_disclosures();
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
@@ -24212,6 +24237,9 @@ impl State {
         {
             self.selected_pipeline = Some(pipeline_key);
             return;
+        }
+        if self.selected_pipeline_run.as_deref() != Some(key.as_str()) {
+            self.reset_pipeline_inspector_disclosures();
         }
         self.selected_pipeline = Some(pipeline_key);
         self.selected_pipeline_run = Some(key.clone());
@@ -25138,11 +25166,15 @@ impl State {
     }
 
     pub fn select_run(&mut self, run: &PipelineRun) {
+        let key = run.key();
+        if self.selected_pipeline_run.as_deref() != Some(key.as_str()) {
+            self.reset_pipeline_inspector_disclosures();
+        }
         self.selected_pipeline = Some(format!(
             "{}|{}|{}",
             run.org_url, run.project, run.pipeline_id
         ));
-        self.selected_pipeline_run = Some(run.key());
+        self.selected_pipeline_run = Some(key);
         self.pipeline_detail_open = false;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
@@ -25185,6 +25217,16 @@ impl State {
     /// Open the run detail on its Evidence tab from an inspector hint, reusing the preview's
     /// already loaded detail/log instead of showing an empty shell while a refresh runs.
     pub fn open_pipeline_run_evidence(&mut self, run: &PipelineRun) {
+        self.open_pipeline_run_with_tab(run, RunDetailTab::Evidence);
+    }
+
+    /// Open the run detail directly on its Log tab from the inspector's failure hint, reusing
+    /// the preview's loaded detail/log when it already holds this run.
+    pub fn open_pipeline_run_log(&mut self, run: &PipelineRun) {
+        self.open_pipeline_run_with_tab(run, RunDetailTab::Log);
+    }
+
+    fn open_pipeline_run_with_tab(&mut self, run: &PipelineRun, tab: RunDetailTab) {
         let key = run.key();
         let preview = self
             .pipeline_preview
@@ -25204,7 +25246,7 @@ impl State {
                 view.log = preview.log;
             }
         }
-        self.set_run_detail_tab(RunDetailTab::Evidence);
+        self.set_run_detail_tab(tab);
     }
 
     /// Leave the run detail. Background polling stops with it; the last loaded detail and log
@@ -45278,6 +45320,44 @@ stages:
                 .and_then(|view| view.detail.as_ref())
                 .is_some_and(|detail| detail.has_pending_approvals()),
             "the preview's evidence is reused immediately"
+        );
+        assert!(
+            !state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.loading || view.error.is_some())
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn inspector_failure_hint_opens_the_run_on_log_without_a_fetch() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        let run = state
+            .pipeline_preview
+            .as_ref()
+            .and_then(|preview| preview.detail.as_ref())
+            .map(|detail| detail.run.clone())
+            .expect("previewed run");
+        state.open_pipeline_run_log(&run);
+        assert_eq!(state.run_detail_tab, RunDetailTab::Log);
+        assert_eq!(state.run_detail_tab.slug(), "log");
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .is_some_and(|detail| detail.run.id == 3120),
+            "the preview's detail is reused immediately"
+        );
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| !log.lines.is_empty()),
+            "the preview's failed log is already selected"
         );
         assert!(
             !state
