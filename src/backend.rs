@@ -4,7 +4,10 @@
 //! used by [`AzRest`] to mint a short-lived OAuth bearer token. A saved personal access token is
 //! the alternate credential.
 
-use crate::az_rest::{AzRest, AzRestError, RepoCodeSearchRequest, RepoCommitsRequest};
+use crate::az_rest::{
+    AzRest, AzRestError, RepoCodeSearchRequest, RepoCommitsRequest, RepoFilePushError,
+    RepoFilePushOutcome,
+};
 use crate::comments::{self, PrThread, ThreadStatus, ThreadTarget};
 use crate::conflicts::{self, ConflictBlob, PrConflict};
 use crate::diff::{FileContent, FileDiff, FileSide, PrChange, PrCommit, PrDiffFiles, PrIteration};
@@ -255,6 +258,31 @@ impl Backend {
     ) -> Result<(), AzRestError> {
         self.rest
             .create_tag(org_url, project, repository, name, commit)
+    }
+
+    /// Mutating. Only reached from the explicit Commit changes sheet after local validation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_repo_file(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        content: &str,
+        target_branch: &str,
+        old_commit: &str,
+        message: &str,
+    ) -> Result<RepoFilePushOutcome, RepoFilePushError> {
+        self.rest.push_file_change(
+            org_url,
+            project,
+            repository,
+            path,
+            content,
+            target_branch,
+            old_commit,
+            message,
+        )
     }
 
     /// Mutating. Only reached from the explicit Delete branch confirmation.

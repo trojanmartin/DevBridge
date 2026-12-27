@@ -2370,6 +2370,94 @@ pub fn repository_files(s: &mut State) {
     s.repo_explorer.insert(repo.key(), explorer);
 }
 
+/// The in-place editor open on the selected C# file with a real unsaved edit.
+pub fn repo_file_edit(s: &mut State) {
+    repository_files(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    s.begin_repo_file_edit(&repo);
+    if let Some(edit) = s.repo_file_edit.as_mut() {
+        edit.text = rune::TextEdit::new(edit.original.replacen(
+            "services.AddControllers();",
+            "services.AddControllers();\nservices.AddSwaggerGen();",
+            1,
+        ));
+    }
+}
+
+/// Editing the rendered README landing as Markdown source.
+pub fn repo_file_edit_readme(s: &mut State) {
+    repositories(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    s.begin_repo_readme_edit(&repo);
+    if let Some(edit) = s.repo_file_edit.as_mut() {
+        edit.text = rune::TextEdit::new(edit.original.replace(
+            "The catalog service owns products, pricing and availability for every storefront.",
+            "The catalog service owns products, pricing and availability for every storefront, including seasonal pricing.",
+        ));
+    }
+}
+
+/// The Commit changes sheet for the protected default branch: create branch only.
+pub fn repo_file_commit(s: &mut State) {
+    repo_file_edit(s);
+    s.open_repo_file_commit_form();
+}
+
+/// The Commit changes sheet on an unprotected branch, where direct commit is available.
+pub fn repo_file_commit_unprotected(s: &mut State) {
+    repo_file_edit(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    if let Some(explorer) = s.repo_explorer.get_mut(&repo.key()) {
+        explorer.reference = Some(RepoRef::new(RepoRefKind::Branch, "feature/login-redirect"));
+    }
+    s.repo_file_edit = None;
+    s.begin_repo_file_edit(&repo);
+    if let Some(edit) = s.repo_file_edit.as_mut() {
+        edit.text = rune::TextEdit::new(edit.original.replacen(
+            "services.AddControllers();",
+            "services.AddControllers();\nservices.AddSwaggerGen();",
+            1,
+        ));
+    }
+    s.open_repo_file_commit_form();
+    s.set_repo_file_commit_mode("direct");
+}
+
+/// The Commit changes sheet after a stale branch-tip error, with the typed content preserved.
+pub fn repo_file_commit_error(s: &mut State) {
+    repo_file_edit(s);
+    s.open_repo_file_commit_form();
+    if let Some(form) = s.repo_file_commit.as_mut() {
+        form.error = Some(crate::az_rest::RepoFilePushError::Stale(
+            "The branch changed since you opened this file. Reload the file before trying again."
+                .into(),
+        ));
+    }
+}
+
+/// The unsaved-changes confirmation raised by leaving the dirty editor.
+pub fn repo_file_edit_discard(s: &mut State) {
+    repo_file_edit(s);
+    s.request_repo_file_edit_cancel();
+}
+
+/// Light-theme variants for visual review.
+pub fn repo_file_edit_light(s: &mut State) {
+    repo_file_edit(s);
+    s.theme = ThemeChoice::Light;
+}
+
+pub fn repo_file_commit_light(s: &mut State) {
+    repo_file_commit(s);
+    s.theme = ThemeChoice::Light;
+}
+
 /// The Files toolbar in Code mode with a completed, matched code search. The results and the
 /// seeded in-file find are populated directly so rendering never calls Azure DevOps.
 pub fn repository_code_search(s: &mut State) {

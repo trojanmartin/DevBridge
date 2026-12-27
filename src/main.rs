@@ -141,6 +141,17 @@ fn main() {
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
+            ("repo-file-edit", fixtures::repo_file_edit),
+            ("repo-file-edit-readme", fixtures::repo_file_edit_readme),
+            ("repo-file-commit", fixtures::repo_file_commit),
+            (
+                "repo-file-commit-unprotected",
+                fixtures::repo_file_commit_unprotected,
+            ),
+            ("repo-file-commit-error", fixtures::repo_file_commit_error),
+            ("repo-file-edit-discard", fixtures::repo_file_edit_discard),
+            ("repo-file-edit-light", fixtures::repo_file_edit_light),
+            ("repo-file-commit-light", fixtures::repo_file_commit_light),
             ("repository-image", fixtures::repository_image),
             ("repository-code-search", fixtures::repository_code_search),
             (
@@ -568,13 +579,16 @@ mod tests {
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
-    const A11Y_SCENES: [(&str, Scene); 13] = [
+    const A11Y_SCENES: [(&str, Scene); 16] = [
         ("dashboard", fixtures::dashboard),
         ("pull-requests-inbox", fixtures::pull_requests_inbox),
         ("pull-requests", fixtures::pull_requests),
         ("diff-viewer", fixtures::diff_viewer),
         ("pr-conflicts", fixtures::pr_conflicts),
         ("repository-files", fixtures::repository_files),
+        ("repo-file-edit", fixtures::repo_file_edit),
+        ("repo-file-commit", fixtures::repo_file_commit),
+        ("repo-file-edit-discard", fixtures::repo_file_edit_discard),
         ("pipelines", fixtures::pipelines),
         ("pipelines-overview", fixtures::pipelines_overview),
         ("releases", fixtures::releases),
@@ -804,6 +818,12 @@ mod tests {
             .elements()
             .iter()
             .any(|element| element.text.as_deref() == Some(text))
+    }
+    fn has_text_containing(runtime: &Runtime<State>, text: &str) -> bool {
+        runtime
+            .elements()
+            .iter()
+            .any(|element| element.text.as_deref().is_some_and(|t| t.contains(text)))
     }
     fn expand_service_filters(runtime: &mut Runtime<State>) {
         if runtime.find("release-service-filter-all").is_none() {
@@ -2503,6 +2523,17 @@ mod tests {
             ("repositories", fixtures::repositories),
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
+            ("repo-file-edit", fixtures::repo_file_edit),
+            ("repo-file-edit-readme", fixtures::repo_file_edit_readme),
+            ("repo-file-commit", fixtures::repo_file_commit),
+            (
+                "repo-file-commit-unprotected",
+                fixtures::repo_file_commit_unprotected,
+            ),
+            ("repo-file-commit-error", fixtures::repo_file_commit_error),
+            ("repo-file-edit-discard", fixtures::repo_file_edit_discard),
+            ("repo-file-edit-light", fixtures::repo_file_edit_light),
+            ("repo-file-commit-light", fixtures::repo_file_commit_light),
             ("repository-image", fixtures::repository_image),
             ("repository-code-search", fixtures::repository_code_search),
             (
@@ -29655,6 +29686,519 @@ mod tests {
             );
         }
     }
+    fn assert_repository_file_edit_entry(size: (f32, f32)) {
+        let mut runtime = render_sized(fixtures::repository_files, size);
+        assert!(runtime.find("repo-file-edit-open").is_some(), "{size:?}");
+        assert!(runtime.find("repo-explorer-preview-text").is_some());
+        click(&mut runtime, "repo-file-edit-open");
+        assert!(runtime.state.repo_file_edit.is_some(), "{size:?}");
+        for key in [
+            "repo-file-edit-header",
+            "repo-file-editor-input",
+            "repo-file-edit-cancel",
+            "repo-file-edit-save",
+            "repo-explorer-tree",
+            "repo-files-toolbar",
+        ] {
+            assert!(
+                runtime.find(key).is_some(),
+                "edit mode keeps {key} at {size:?}"
+            );
+        }
+        assert!(runtime.find("repo-explorer-preview-text").is_none());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("repo-file-editor-input"),
+            "opening the editor focuses the text input at {size:?}"
+        );
+        assert_eq!(
+            element_role(&runtime, "repo-file-editor-input"),
+            Some("textbox")
+        );
+        assert_eq!(
+            element_label(&runtime, "repo-file-editor-input").as_deref(),
+            Some("File content")
+        );
+        assert!(runtime.find("repo-file-edit-dirty").is_none());
+        // Clean Cancel exits immediately without a confirmation.
+        click(&mut runtime, "repo-file-edit-cancel");
+        assert!(runtime.state.repo_file_edit.is_none(), "{size:?}");
+        assert!(runtime.state.repo_edit_discard.is_none(), "{size:?}");
+        assert!(runtime.find("repo-explorer-preview-text").is_some());
+
+        // The rendered README landing edits Markdown source and Cancel returns to the README.
+        let mut readme = render_sized(fixtures::repositories, size);
+        assert!(readme.find("repo-readme-edit").is_some(), "{size:?}");
+        assert!(readme.find("repo-readme-body").is_some());
+        click(&mut readme, "repo-readme-edit");
+        assert_eq!(
+            readme
+                .state
+                .repo_file_edit
+                .as_ref()
+                .map(|edit| edit.path.as_str()),
+            Some("/README.md")
+        );
+        assert!(readme.find("repo-readme-body").is_none());
+        click(&mut readme, "repo-file-edit-cancel");
+        assert!(readme.state.repo_file_edit.is_none());
+        assert!(readme.find("repo-readme-body").is_some(), "{size:?}");
+
+        // Dirty README Cancel asks, then returns to the rendered landing on discard.
+        let mut dirty = render_sized(fixtures::repo_file_edit_readme, size);
+        assert!(dirty.find("repo-readme-body").is_none());
+        click(&mut dirty, "repo-file-edit-cancel");
+        assert!(dirty.find("repo-edit-discard-modal").is_some(), "{size:?}");
+        click(&mut dirty, "repo-edit-discard-confirm");
+        assert!(dirty.state.repo_file_edit.is_none(), "{size:?}");
+        assert!(dirty.find("repo-readme-body").is_some(), "{size:?}");
+    }
+
+    fn assert_repository_file_edit_hidden_states() {
+        // Binary, oversized, missing and loading files hide Edit file.
+        let mut base = State::init();
+        fixtures::repository_files(&mut base);
+        let repo = base.selected_repo_ref().expect("repo").clone();
+        for content in [
+            crate::diff::FileContent::binary(),
+            crate::diff::FileContent::too_large("too large"),
+            crate::diff::FileContent::missing(),
+        ] {
+            let mut hidden = State::init();
+            fixtures::repository_files(&mut hidden);
+            hidden
+                .repo_explorer
+                .get_mut(&repo.key())
+                .unwrap()
+                .files
+                .insert("/src/Catalog.Api/Startup.cs".into(), Arc::new(content));
+            let runtime = render_state(hidden, (1360.0, 860.0));
+            assert!(runtime.find("repo-file-edit-open").is_none());
+        }
+        let mut hidden = State::init();
+        fixtures::repository_files(&mut hidden);
+        hidden
+            .repo_explorer
+            .get_mut(&repo.key())
+            .unwrap()
+            .loading_files
+            .insert("/src/Catalog.Api/Startup.cs".into());
+        assert!(
+            render_state(hidden, (1360.0, 860.0))
+                .find("repo-file-edit-open")
+                .is_none()
+        );
+        let mut hidden = State::init();
+        fixtures::repository_files(&mut hidden);
+        hidden.repo_explorer.get_mut(&repo.key()).unwrap().reference = Some(
+            crate::explorer::RepoRef::new(crate::explorer::RepoRefKind::Tag, "v2.4.0"),
+        );
+        let tag = render_state(hidden, (1360.0, 860.0));
+        assert!(tag.find("repo-file-edit-open").is_none());
+        let history = render_sized(fixtures::repository_commits, (1040.0, 680.0));
+        assert!(history.find("repo-file-edit-open").is_none());
+        assert!(history.find("repo-readme-edit").is_none());
+        let refs = render_sized(fixtures::repository_branches, (1040.0, 680.0));
+        assert!(refs.find("repo-file-edit-open").is_none());
+        assert!(refs.find("repo-readme-edit").is_none());
+
+        let mut loading_readme = State::init();
+        fixtures::repositories(&mut loading_readme);
+        let repo = loading_readme.selected_repo_ref().expect("repo").clone();
+        loading_readme
+            .repo_readme
+            .get_mut(&repo.key())
+            .unwrap()
+            .loading = true;
+        assert!(
+            render_state(loading_readme, (1360.0, 860.0))
+                .find("repo-readme-edit")
+                .is_none()
+        );
+        let empty = render_sized(fixtures::repository_readme_empty, (1360.0, 860.0));
+        assert!(empty.find("repo-readme-edit").is_none());
+        let error = render_sized(fixtures::repository_readme_error, (1360.0, 860.0));
+        assert!(error.find("repo-readme-edit").is_none());
+    }
+
+    #[test]
+    fn repository_file_edit_entry_visibility_and_readme_cancel() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            assert_repository_file_edit_entry(size);
+        }
+        assert_repository_file_edit_hidden_states();
+    }
+
+    fn assert_edit_guard(size: (f32, f32), name: &str, run: impl FnOnce(&mut Runtime<State>)) {
+        let mut guarded = render_sized(fixtures::repo_file_edit, size);
+        run(&mut guarded);
+        assert!(
+            guarded.find("repo-edit-discard-modal").is_some(),
+            "{name} should ask before leaving dirty edits at {size:?}"
+        );
+        assert!(guarded.state.repo_file_edit.is_some(), "{name} at {size:?}");
+        click(&mut guarded, "repo-edit-discard-cancel");
+        assert!(guarded.state.repo_file_edit.is_some(), "{name} at {size:?}");
+    }
+
+    #[test]
+    fn repository_file_edit_dirty_state_shortcuts_and_unsaved_guard() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_file_edit, size);
+            assert!(runtime.find("repo-file-edit-dirty").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Unsaved changes"));
+            assert!(runtime.state.repo_file_edit_dirty());
+            let before = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .unwrap()
+                .text
+                .text
+                .clone();
+            // Normal text entry still reaches the focused editor.
+            runtime.frame(0.0);
+            type_text(&mut runtime, "x");
+            let after = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .unwrap()
+                .text
+                .text
+                .clone();
+            assert_ne!(after, before, "typing edits the file at {size:?}");
+            assert!(after.contains('x'));
+            assert!(runtime.state.repo_file_commit.is_none());
+
+            // Cmd/Ctrl+S opens the commit sheet and is consumed by the editor.
+            press(&mut runtime, mod_s_key());
+            assert!(runtime.find("repo-commit-modal").is_some(), "{size:?}");
+            assert!(runtime.find("repo-commit-sheet").is_some());
+            assert!(runtime.state.repo_file_edit.is_some());
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("repo-commit-modal").is_none());
+            assert!(
+                runtime.state.repo_file_edit.is_some(),
+                "closing the commit sheet keeps the editor at {size:?}"
+            );
+
+            // Escape on dirty edits asks; Keep editing preserves the typed content.
+            let kept = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .unwrap()
+                .text
+                .text
+                .clone();
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.find("repo-edit-discard-modal").is_some(),
+                "{size:?}"
+            );
+            click(&mut runtime, "repo-edit-discard-cancel");
+            assert!(runtime.find("repo-edit-discard-modal").is_none());
+            assert!(runtime.state.repo_file_edit.is_some());
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                kept
+            );
+
+            // Tree switch is guarded; Discard completes the attempted file switch.
+            click(&mut runtime, "repo-explorer-file-/README.md");
+            assert!(
+                runtime.find("repo-edit-discard-modal").is_some(),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_explorer(runtime.state.selected_repo_ref().unwrap())
+                    .and_then(|explorer| explorer.selected.clone())
+                    .as_deref(),
+                Some("/src/Catalog.Api/Startup.cs")
+            );
+            click(&mut runtime, "repo-edit-discard-confirm");
+            assert!(runtime.state.repo_file_edit.is_none(), "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_explorer(runtime.state.selected_repo_ref().unwrap())
+                    .and_then(|explorer| explorer.selected.clone())
+                    .as_deref(),
+                Some("/README.md")
+            );
+            assert!(runtime.find("repo-explorer-preview-text").is_some());
+
+            // Branch picker, sub-view, PR mode and sidebar screen all guard dirty edits.
+            assert_edit_guard(size, "branch", |rt| {
+                click(rt, "repo-explorer-ref-toggle");
+                click(rt, "repo-explorer-branch-feature/login-redirect");
+            });
+            assert_edit_guard(size, "subview", |rt| click(rt, "repo-files-view-history"));
+            assert_edit_guard(size, "mode", |rt| click(rt, "repo-mode-prs"));
+            assert_edit_guard(size, "screen", |rt| click(rt, "nav-Dashboard"));
+        }
+    }
+
+    #[test]
+    fn repository_file_commit_sheet_choices_validation_errors_and_loading() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_file_commit, size);
+            assert!(runtime.find("repo-commit-modal").is_some(), "{size:?}");
+            let sheet = keyed_rect(&runtime, "repo-commit-sheet");
+            assert!(sheet[0] + sheet[2] <= size.0 + 1.0, "{size:?}");
+            assert!(has_text(&runtime, "Commit changes"));
+            assert!(runtime.find("repo-commit-branch-name").is_some());
+            assert!(runtime.find("repo-commit-message").is_some());
+            assert!(runtime.find("repo-commit-open-pr").is_some());
+            assert!(runtime.find("repo-commit-cancel").is_some());
+            assert!(runtime.find("repo-commit-submit").is_some());
+            let form = runtime.state.repo_file_commit.as_ref().unwrap();
+            assert_eq!(form.mode, state::RepoFileCommitMode::NewBranch);
+            assert_eq!(form.branch_name.text, "edit/startup");
+            assert_eq!(form.message.text, "Update Startup.cs");
+            assert!(form.open_pr);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("input"),
+                "opening the commit sheet moves focus off the editor into the sheet at {size:?}"
+            );
+            assert_eq!(element_role(&runtime, "repo-commit-sheet"), Some("dialog"));
+            assert_eq!(
+                element_label(&runtime, "repo-commit-sheet").as_deref(),
+                Some("Commit changes")
+            );
+            // Protected default branch offers only Create branch, not direct commit.
+            click(&mut runtime, "repo-commit-branch-picker-trigger");
+            assert!(
+                runtime
+                    .find("repo-commit-branch-picker-option-new")
+                    .is_some()
+            );
+            assert!(
+                runtime
+                    .find("repo-commit-branch-picker-option-direct")
+                    .is_none()
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+
+            // Branch-name and message errors appear inline and keep the sheet open.
+            runtime.update(|state, _| {
+                state.repo_file_commit.as_mut().unwrap().branch_name = rune::TextEdit::new("main");
+            });
+            runtime.frame(0.0);
+            click(&mut runtime, "repo-commit-submit");
+            assert!(runtime.state.repo_file_commit.is_some());
+            assert!(has_text_containing(&runtime, "already exists"), "{size:?}");
+            runtime.update(|state, _| {
+                let form = state.repo_file_commit.as_mut().unwrap();
+                form.branch_name = rune::TextEdit::new("bad..name");
+            });
+            runtime.frame(0.0);
+            click(&mut runtime, "repo-commit-submit");
+            assert!(has_text_containing(&runtime, "two dots"), "{size:?}");
+            runtime.update(|state, _| {
+                let form = state.repo_file_commit.as_mut().unwrap();
+                form.branch_name = rune::TextEdit::new("edit/startup");
+                form.message = rune::TextEdit::new("   ");
+            });
+            runtime.frame(0.0);
+            click(&mut runtime, "repo-commit-submit");
+            assert!(
+                has_text_containing(&runtime, "Enter a commit message."),
+                "{size:?}"
+            );
+            runtime.update(|state, _| {
+                state.repo_file_commit.as_mut().unwrap().message =
+                    rune::TextEdit::new("Update Startup.cs");
+            });
+            runtime.frame(0.0);
+            click(&mut runtime, "repo-commit-submit");
+            assert!(runtime.find("repo-commit-error").is_some());
+            assert!(has_text_containing(
+                &runtime,
+                "No Azure DevOps provider is available."
+            ));
+
+            // Checkbox toggles and busy state stays open against all dismissal paths.
+            click(&mut runtime, "repo-commit-open-pr");
+            assert!(!runtime.state.repo_file_commit.as_ref().unwrap().open_pr);
+            click(&mut runtime, "repo-commit-open-pr");
+            assert!(runtime.state.repo_file_commit.as_ref().unwrap().open_pr);
+            runtime.update(|state, _| {
+                let form = state.repo_file_commit.as_mut().unwrap();
+                form.busy = true;
+                form.error = None;
+            });
+            runtime.frame(0.0);
+            assert!(has_text(&runtime, "Committing…"), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            let sheet = keyed_rect(&runtime, "repo-commit-sheet");
+            click_at(&mut runtime, (sheet[0] / 2.0, size.1 / 2.0));
+            click(&mut runtime, "repo-commit-cancel");
+            click(&mut runtime, "repo-commit-submit");
+            assert!(runtime.state.repo_file_commit.is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            // Unprotected branch offers direct commit and hides the branch-name field.
+            let mut direct = render_sized(fixtures::repo_file_commit_unprotected, size);
+            let form = direct.state.repo_file_commit.as_ref().unwrap();
+            assert_eq!(form.mode, state::RepoFileCommitMode::Direct);
+            assert!(direct.find("repo-commit-branch-name").is_none());
+            click(&mut direct, "repo-commit-branch-picker-trigger");
+            assert!(
+                direct
+                    .find("repo-commit-branch-picker-option-new")
+                    .is_some()
+            );
+            assert!(
+                direct
+                    .find("repo-commit-branch-picker-option-direct")
+                    .is_some()
+            );
+            click(&mut direct, "repo-commit-branch-picker-option-new");
+            assert!(direct.find("repo-commit-branch-name").is_some());
+            assert_eq!(
+                direct.state.repo_file_commit.as_ref().unwrap().mode,
+                state::RepoFileCommitMode::NewBranch
+            );
+
+            // Stale error keeps typed content and offers the reload path.
+            let mut stale = render_sized(fixtures::repo_file_commit_error, size);
+            assert!(stale.find("repo-commit-error").is_some());
+            assert!(stale.find("repo-commit-reload").is_some());
+            assert!(has_text_containing(
+                &stale,
+                "Reload the file before trying again."
+            ));
+            assert!(stale.state.repo_file_edit.is_some());
+            click(&mut stale, "repo-commit-reload");
+            assert!(stale.state.repo_file_commit.is_none());
+            assert!(stale.state.repo_file_edit.is_none());
+
+            // Permission failures explain Code (write) permission instead of raw HTTP.
+            let mut denied = render_sized(fixtures::repo_file_commit_error, size);
+            denied.update(|state, _| {
+                state.repo_file_commit.as_mut().unwrap().error = Some(
+                    crate::az_rest::RepoFilePushError::Permission(
+                        "Your Azure DevOps account does not have permission to save file changes in this repository. Ask a repository administrator for Code (write) permission."
+                            .into(),
+                    ),
+                );
+            });
+            denied.frame(0.0);
+            assert!(has_text_containing(&denied, "Permission needed"));
+            assert!(has_text_containing(&denied, "Code (write) permission"));
+            assert!(denied.find("repo-commit-reload").is_none());
+        }
+    }
+
+    #[test]
+    fn repository_file_commit_success_opens_prefilled_pr_without_auto_creating() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_file_commit, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            runtime.update(|state, _| {
+                let form = state.repo_file_commit.as_mut().unwrap();
+                form.busy = true;
+                form.request = 21;
+            });
+            runtime.frame(0.0);
+            let commit_id = "beef67802b97da2a274df88855065b110f232973f";
+            runtime.update(|state, _| {
+                assert!(state.apply(state::Msg::RepoFileCommitted {
+                    repo_key: repo.key(),
+                    request: 21,
+                    result: Ok(crate::az_rest::RepoFilePushOutcome {
+                        commit_id: commit_id.into(),
+                        new_object_id: commit_id.into(),
+                        ref_name: "refs/heads/edit/startup".into(),
+                    }),
+                }));
+            });
+            runtime.frame(0.0);
+            assert!(runtime.state.repo_file_edit.is_none(), "{size:?}");
+            assert!(runtime.find("repo-commit-modal").is_none(), "{size:?}");
+            assert!(runtime.find("pr-create-modal").is_some(), "{size:?}");
+            let pr = runtime.state.pr_create.as_ref().expect("prefilled PR form");
+            assert_eq!(pr.source.text, "edit/startup");
+            assert_eq!(pr.target.text, "main");
+            assert_eq!(pr.title.text, "Update Startup.cs");
+            assert!(runtime.state.selected_pr.is_none());
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "opening the prefilled PR form does not submit it at {size:?}"
+            );
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_explorer(&repo)
+                    .unwrap()
+                    .reference
+                    .as_ref()
+                    .map(|reference| reference.name.as_str()),
+                Some("edit/startup")
+            );
+            assert_eq!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .map(|toast| toast.text.as_str()),
+                Some("Committed changes to edit/startup")
+            );
+            // Cancel stays on the committed branch and displays the committed content.
+            click(&mut runtime, "pr-create-cancel");
+            assert!(runtime.find("pr-create-modal").is_none());
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_explorer(&repo)
+                    .and_then(|explorer| explorer.selected.clone())
+                    .as_deref(),
+                Some("/src/Catalog.Api/Startup.cs")
+            );
+            assert!(runtime.find("repo-explorer-preview-text").is_some());
+        }
+    }
+
+    #[test]
+    fn repository_file_edit_scenes_fit_both_themes_sizes_and_text_scales() {
+        for scene in [
+            fixtures::repo_file_edit as fn(&mut State),
+            fixtures::repo_file_edit_readme,
+            fixtures::repo_file_commit,
+            fixtures::repo_file_commit_unprotected,
+            fixtures::repo_file_commit_error,
+            fixtures::repo_file_edit_discard,
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+                    let runtime = render_a11y(scene, size, 1.0, false, theme);
+                    assert!(
+                        runtime.find("repo-explorer").is_some(),
+                        "repository workspace remains visible at {size:?} {theme:?}"
+                    );
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "file edit scene clips text at {size:?} {theme:?}: {problems:#?}"
+                    );
+                }
+            }
+            let light = render_a11y(
+                scene,
+                (1360.0, 860.0),
+                1.0,
+                false,
+                state::ThemeChoice::Light,
+            );
+            assert!(light.find("repo-explorer").is_some());
+        }
+    }
+
     #[test]
     fn repository_files_toolbar_owns_the_branch_picker_and_search() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -31368,6 +31912,19 @@ mod tests {
         } else {
             rune::KeyEvent {
                 key: rune::Key::Text("r".into()),
+                mods: rune::Mods {
+                    ctrl: true,
+                    ..rune::Mods::default()
+                },
+            }
+        }
+    }
+    fn mod_s_key() -> rune::KeyEvent {
+        if cfg!(target_os = "macos") {
+            command_key('s')
+        } else {
+            rune::KeyEvent {
+                key: rune::Key::Text("s".into()),
                 mods: rune::Mods {
                     ctrl: true,
                     ..rune::Mods::default()

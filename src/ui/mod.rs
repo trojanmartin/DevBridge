@@ -28,9 +28,7 @@ use rune_kit::{
 
 use crate::icons;
 use crate::model::Favorite;
-use crate::state::{
-    DiffView, FocusTarget, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label,
-};
+use crate::state::{DiffView, PrTab, RepoFilesView, RepoMode, Screen, State, sync_label};
 use components::*;
 #[cfg(test)]
 pub(crate) use components::{LOOK_UP_MENU_ID, TRANSLATE_MENU_ID};
@@ -406,6 +404,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .is_some_and(|explorer| !explorer.search.text.is_empty())
         {
             s.clear_repo_explorer_search(&repo);
+            tx.blur();
+            return true;
+        }
+        if !pr_nav_blocked(s) && repo_editor_key(s, ev, tx) {
             tx.blur();
             return true;
         }
@@ -1161,27 +1163,7 @@ fn activate_sidebar_row(s: &mut State, key: &str) -> bool {
 }
 
 pub(crate) fn open_favorite(s: &mut State, fav: &Favorite) {
-    if fav.kind == "pipeline" {
-        s.set_screen(Screen::Pipelines);
-        s.select_project(fav.org_url.clone(), fav.project.clone());
-        if let Ok(id) = fav.item_id.parse::<i64>()
-            && let Some(pipeline) = s
-                .snapshot(&fav.org_url, &fav.project)
-                .and_then(|snap| snap.pipelines.iter().find(|p| p.id == id))
-                .cloned()
-        {
-            s.select_pipeline_from_favourite(&pipeline);
-        } else {
-            // A stale favourite has no row to land on, but it must still hand focus out of the
-            // sidebar. The overview focuses its first row, or its filter when there are none.
-            s.request_focus(FocusTarget::PipelineList);
-        }
-    } else {
-        s.set_screen(Screen::Repositories);
-        s.select_project(fav.org_url.clone(), fav.project.clone());
-        s.selected_repo = Some(format!("{}|{}|{}", fav.org_url, fav.project, fav.item_id));
-        s.touch_recent("repo", &fav.org_url, &fav.project, &fav.item_id, &fav.name);
-    }
+    s.open_favorite(fav);
 }
 
 /// One titled section of the shortcut sheet.
@@ -1318,6 +1300,28 @@ static DIFF_PREV_CHANGE: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("alt+shift+up").expect("valid chord"));
 static DIFF_NEXT_CHANGE: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("alt+shift+down").expect("valid chord"));
+static REPO_EDIT_SAVE: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+s").expect("valid chord"));
+
+/// Keys owned by the in-place repository file editor: Cmd/Ctrl+S opens the commit sheet and
+/// Escape asks before leaving dirty edits (or exits a clean editor). Other keys stay with the
+/// text input.
+pub(crate) fn repo_editor_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.repo_file_commit.is_some() || s.repo_edit_discard.is_some() {
+        return false;
+    }
+    if s.repo_file_edit.is_none() {
+        return false;
+    }
+    if REPO_EDIT_SAVE.matches_tx(ev, tx) {
+        s.open_repo_file_commit_form();
+        return true;
+    }
+    if ev.key == rune::Key::Escape {
+        return s.request_repo_file_edit_escape();
+    }
+    false
+}
 
 /// Toggle the sidebar from a global chord. The chord needs the platform's command modifier, so
 /// a plain `b` typed into a focused field is never consumed; when the call came from a field,
@@ -1677,6 +1681,26 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+
+    if s.repo_file_commit.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.close_repo_file_commit_form();
+            return true;
+        }
+        return false;
+    }
+
+    if s.repo_edit_discard.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.keep_repo_editing();
+            return true;
+        }
+        return false;
+    }
+
+    if !pr_nav_blocked(s) && repo_editor_key(s, ev, tx) {
+        return true;
     }
 
     // Find owns Escape before any screen or diff Escape handling. Closing it never leaves the
