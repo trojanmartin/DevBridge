@@ -29708,8 +29708,8 @@ mod tests {
         assert!(runtime.find("repo-explorer-preview-text").is_none());
         assert_eq!(
             runtime.presented_focus_key(),
-            Some("repo-file-editor-input"),
-            "opening the editor focuses the text input at {size:?}"
+            Some("input"),
+            "opening the editor focuses the CodeEditor input at {size:?}"
         );
         assert_eq!(
             element_role(&runtime, "repo-file-editor-input"),
@@ -30161,6 +30161,342 @@ mod tests {
                 Some("/src/Catalog.Api/Startup.cs")
             );
             assert!(runtime.find("repo-explorer-preview-text").is_some());
+        }
+    }
+
+    fn expected_line_numbers(text: &str) -> String {
+        (1..=text.split('\n').count())
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn editor_glyph_has_color(
+        runtime: &Runtime<State>,
+        editor_key: &str,
+        expected: rune::Color,
+    ) -> bool {
+        let rect = keyed_rect(runtime, editor_key);
+        runtime.instances().iter().any(|instance| {
+            let cx = instance.rect[0] + instance.rect[2] * 0.5;
+            let cy = instance.rect[1] + instance.rect[3] * 0.5;
+            instance.params[1] == rune::render::KIND_GLYPH
+                && cx >= rect[0]
+                && cx <= rect[0] + rect[2]
+                && cy >= rect[1]
+                && cy <= rect[1] + rect[3]
+                && (instance.fill[0] - expected.r).abs() < 0.02
+                && (instance.fill[1] - expected.g).abs() < 0.02
+                && (instance.fill[2] - expected.b).abs() < 0.02
+        })
+    }
+
+    #[test]
+    fn repository_file_editor_renders_code_editor_gutter_and_syntax_in_both_themes() {
+        for (theme, dark) in [
+            (state::ThemeChoice::Dark, true),
+            (state::ThemeChoice::Light, false),
+        ] {
+            let mut runtime =
+                render_a11y(fixtures::repo_file_edit, (1360.0, 860.0), 1.0, false, theme);
+            let source = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .expect("editor")
+                .text
+                .text
+                .clone();
+            assert_eq!(
+                element_text(&runtime, "gutter-numbers").as_deref(),
+                Some(expected_line_numbers(&source).as_str()),
+                "editor gutter numbers under {theme:?}"
+            );
+            let code_active = keyed_rect(&runtime, "active-line");
+            let gutter_active = keyed_rect(&runtime, "gutter-active-line");
+            assert!(
+                (code_active[1] - gutter_active[1]).abs() < 0.5
+                    && (code_active[3] - gutter_active[3]).abs() < 0.5,
+                "active line matches the gutter row under {theme:?}: \
+                 {code_active:?} vs {gutter_active:?}"
+            );
+
+            runtime.set_srgb_blend(false);
+            runtime.frame(0.0);
+            let kit =
+                rune::theme::with_blend(false, || rune_kit::Kit::neutral(dark).legible_text());
+            let syntax = rune_kit::syntax::SyntaxTheme::from_kit(&kit);
+            let keyword = syntax.color(rune_kit::syntax::Syntax::Keyword);
+            let type_color = syntax.color(rune_kit::syntax::Syntax::Type);
+            let function = syntax.color(rune_kit::syntax::Syntax::Function);
+            assert!(
+                editor_glyph_has_color(&runtime, "repo-file-editor-input", keyword),
+                "C# keywords use the syntax keyword colour under {theme:?}"
+            );
+            assert!(
+                editor_glyph_has_color(&runtime, "repo-file-editor-input", type_color)
+                    || editor_glyph_has_color(&runtime, "repo-file-editor-input", function),
+                "C# types or functions use syntax colours under {theme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_file_editor_gutter_tracks_inserted_and_removed_lines() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_file_edit, size);
+            runtime.update(|state, _| {
+                let edit = &mut state
+                    .repo_file_edit
+                    .as_mut()
+                    .expect("repo file editor")
+                    .text;
+                edit.replace_text("one\ntwo");
+                edit.set_caret(edit.text.len());
+            });
+            runtime.frame(0.0);
+            assert_eq!(
+                element_text(&runtime, "gutter-numbers").as_deref(),
+                Some("1\n2"),
+                "{size:?}"
+            );
+
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "one\ntwo\n",
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "gutter-numbers").as_deref(),
+                Some("1\n2\n3"),
+                "inserted line adds a gutter row at {size:?}"
+            );
+
+            press(&mut runtime, plain_key(rune::Key::Backspace));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "one\ntwo",
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "gutter-numbers").as_deref(),
+                Some("1\n2"),
+                "removed line drops its gutter row at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_file_editor_typing_marks_dirty_saves_and_guards_discard() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            click(&mut runtime, "repo-file-edit-open");
+            assert!(!runtime.state.repo_file_edit_dirty(), "{size:?}");
+            assert!(runtime.find("repo-file-edit-dirty").is_none(), "{size:?}");
+            assert!(disabled(&runtime, "repo-file-edit-save"), "{size:?}");
+
+            // Clicking anywhere in the editorial area — even the gutter — focuses the editor.
+            runtime.update(|_, tx| tx.blur());
+            runtime.frame(0.0);
+            assert_eq!(runtime.presented_focus_key(), None, "{size:?}");
+            let scroll = keyed_rect(&runtime, "repo-file-editor-scroll");
+            runtime.pointer_down(scroll[0] + 12.0, scroll[1] + 16.0);
+            runtime.pointer_up(scroll[0] + 12.0, scroll[1] + 16.0);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("input"),
+                "clicking the editor gutter focuses the CodeEditor input at {size:?}"
+            );
+
+            let before = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .unwrap()
+                .text
+                .text
+                .clone();
+            type_text(&mut runtime, "x");
+            let after = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .unwrap()
+                .text
+                .text
+                .clone();
+            assert_ne!(after, before, "typing edits the file at {size:?}");
+            assert!(runtime.state.repo_file_edit_dirty(), "{size:?}");
+            assert!(runtime.find("repo-file-edit-dirty").is_some(), "{size:?}");
+            assert!(
+                !disabled(&runtime, "repo-file-edit-save"),
+                "typing enables Save changes at {size:?}"
+            );
+
+            click(&mut runtime, "repo-file-edit-save");
+            assert!(runtime.find("repo-commit-sheet").is_some(), "{size:?}");
+            assert!(runtime.state.repo_file_edit.is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.repo_file_commit.is_none(), "{size:?}");
+            assert!(runtime.state.repo_file_edit.is_some(), "{size:?}");
+
+            press(&mut runtime, mod_s_key());
+            assert!(runtime.find("repo-commit-sheet").is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.repo_file_commit.is_none(), "{size:?}");
+
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.find("repo-edit-discard-modal").is_some(),
+                "Escape on dirty edits asks before discarding at {size:?}"
+            );
+            click(&mut runtime, "repo-edit-discard-cancel");
+            assert!(runtime.state.repo_file_edit.is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_file_editor_tab_enter_and_auto_indent_stay_in_editor() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_file_edit, size);
+            runtime.update(|state, _| {
+                let edit = &mut state
+                    .repo_file_edit
+                    .as_mut()
+                    .expect("repo file editor")
+                    .text;
+                edit.replace_text("a\nb");
+                edit.set_selection(0, 3);
+            });
+            runtime.frame(0.0);
+
+            press(&mut runtime, plain_key(rune::Key::Tab));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "    a\n    b",
+                "Tab indents selected lines at {size:?}"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("input"),
+                "Tab keeps focus in the editor at {size:?}"
+            );
+            assert_eq!(runtime.state.screen, Screen::Repositories);
+            assert!(runtime.state.repo_file_commit.is_none(), "{size:?}");
+            assert!(runtime.state.repo_edit_discard.is_none(), "{size:?}");
+
+            press(
+                &mut runtime,
+                rune::KeyEvent {
+                    key: rune::Key::Tab,
+                    mods: rune::Mods {
+                        shift: true,
+                        ..rune::Mods::default()
+                    },
+                },
+            );
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "a\nb",
+                "Shift+Tab outdents selected lines at {size:?}"
+            );
+
+            runtime.update(|state, _| {
+                let edit = &mut state
+                    .repo_file_edit
+                    .as_mut()
+                    .expect("repo file editor")
+                    .text;
+                edit.replace_text("    let x = 1;");
+                edit.set_caret(edit.text.len());
+            });
+            runtime.frame(0.0);
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "    let x = 1;\n    ",
+                "Enter preserves and auto-indents at {size:?}"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("input"),
+                "Enter keeps focus in the editor at {size:?}"
+            );
+            assert_eq!(runtime.state.screen, Screen::Repositories);
+            assert!(runtime.state.repo_file_commit.is_none(), "{size:?}");
+            assert!(runtime.state.repo_edit_discard.is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_file_editor_readme_source_has_line_numbers_and_markdown_highlighting() {
+        for (theme, dark) in [
+            (state::ThemeChoice::Dark, true),
+            (state::ThemeChoice::Light, false),
+        ] {
+            let mut runtime = render_a11y(
+                fixtures::repo_file_edit_readme,
+                (1360.0, 860.0),
+                1.0,
+                false,
+                theme,
+            );
+            let source = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .expect("README editor")
+                .text
+                .text
+                .clone();
+            assert_eq!(
+                element_text(&runtime, "gutter-numbers").as_deref(),
+                Some(expected_line_numbers(&source).as_str()),
+                "README source gutter numbers under {theme:?}"
+            );
+            runtime.set_srgb_blend(false);
+            runtime.frame(0.0);
+            let kit =
+                rune::theme::with_blend(false, || rune_kit::Kit::neutral(dark).legible_text());
+            let heading = rune_kit::syntax::SyntaxTheme::from_kit(&kit)
+                .color(rune_kit::syntax::Syntax::Heading);
+            assert!(
+                editor_glyph_has_color(&runtime, "repo-file-editor-input", heading),
+                "Markdown headings use the syntax heading colour under {theme:?}"
+            );
+        }
+
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repositories, size);
+            click(&mut runtime, "repo-readme-edit");
+            let source = runtime
+                .state
+                .repo_file_edit
+                .as_ref()
+                .expect("README editor")
+                .text
+                .text
+                .clone();
+            assert_eq!(
+                element_text(&runtime, "gutter-numbers").as_deref(),
+                Some(expected_line_numbers(&source).as_str()),
+                "README editor renders source lines at {size:?}"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("input"),
+                "README editor input is focused at {size:?}"
+            );
+            assert!(disabled(&runtime, "repo-file-edit-save"), "{size:?}");
+            runtime.frame(0.0);
+            type_text(&mut runtime, "x");
+            assert!(runtime.state.repo_file_edit_dirty(), "{size:?}");
+            assert!(runtime.find("repo-file-edit-dirty").is_some(), "{size:?}");
+            assert!(
+                !disabled(&runtime, "repo-file-edit-save"),
+                "editing the README source enables Save changes at {size:?}"
+            );
         }
     }
 

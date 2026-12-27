@@ -3,8 +3,8 @@
 use rune::{Color, Cursor, Drag, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::syntax::lang_for_path;
 use rune_kit::{
-    Button, ButtonVariant, CodeView, ControlSize, CopyButton, IconButton, IconButtonVariant, Kit,
-    ScrollBar, Spinner, SplitPane, TextInput,
+    Button, ButtonVariant, CodeEditor, CodeView, ControlSize, CopyButton, IconButton,
+    IconButtonVariant, Kit, ScrollBar, Spinner, SplitPane, TextInput,
 };
 
 use super::components::*;
@@ -2062,22 +2062,24 @@ fn repo_file_editor_preview(k: &Kit, edit: &crate::state::RepoFileEditor) -> El 
                 .build(k)
                 .key("repo-file-edit-save"),
         );
-    let input = rune::text_input(&edit.text, k.ty.mono)
+    let input = CodeEditor::new(&edit.text)
+        .language_opt(lang_for_path(&edit.path).map(str::to_string))
+        .label("File content")
+        .description("Edit the file contents. Save changes or press the save shortcut to commit.")
+        .gutter_width(REPO_PREVIEW_GUTTER)
+        .wrap(true)
+        .wrap_anywhere(true)
+        .padding(4.0, 6.0)
+        .plain()
+        .internal_scroll(false)
+        .on_edit(|s: &mut State| &mut s.repo_file_edit.as_mut().expect("repo file editor").text)
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            super::repo_editor_key(s, ev, tx)
+        })
+        .build(k)
         .key("repo-file-editor-input")
         .label("File content")
         .description("Edit the file contents. Save changes or press the save shortcut to commit.")
-        .color(k.c.text_base)
-        .caret(k.c.text_base, k.selection())
-        .return_inserts_newline(true)
-        .line_home_end(true)
-        .spellcheck(false)
-        .smart_quotes(false)
-        .smart_dashes(false)
-        .text_substitutions(rune::TextSubstitutions::NONE)
-        .on_edit(|s: &mut State| &mut s.repo_file_edit.as_mut().expect("repo file editor").text)
-        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
-            super::repo_editor_key(s, ev, tx)
-        })
         .on_mount(|_: &mut State, tx: &mut rune::Tx| {
             tx.focus("repo-file-editor-input", false);
         });
@@ -2098,12 +2100,7 @@ fn repo_file_editor_preview(k: &Kit, edit: &crate::state::RepoFileEditor) -> El 
                 .on_press(|_: &mut State, tx: &mut rune::Tx| {
                     tx.focus("repo-file-editor-input", false);
                 })
-                .child(
-                    col()
-                        .w_full()
-                        .padding(6.0)
-                        .child(input.w_full().min_h(240.0)),
-                )
+                .child(input.w_full().min_h(240.0))
                 .key("repo-file-editor-scroll")
                 .scroll_bar_styled(
                     rune_kit::ScrollBarStyle::from_kit(k)
