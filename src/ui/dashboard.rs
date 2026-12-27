@@ -1,4 +1,4 @@
-//! Minimal overview: active releases, favourites and the current user's pull requests.
+//! Action-first overview: what needs attention, the current user's pull requests and favourites.
 
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Spinner};
@@ -7,15 +7,15 @@ use super::components::*;
 use super::open_favorite;
 use super::releases::is_rc_warning;
 use crate::icons;
-use crate::model::{Favorite, PullRequest, contains_ignore_ascii_case};
+use crate::model::{Favorite, PullRequest, contains_ignore_ascii_case, relative_time};
 use crate::release_tracker::ReleaseManifest;
-use crate::state::{DASHBOARD_PR_LIMIT, DashboardChecks, PrView, Screen, State};
+use crate::state::{DASHBOARD_PR_LIMIT, DashboardChecks, PrAttention, PrView, Screen, State};
 
 /// The Dashboard stays scannable even when a section has a long tail; the section footer opens
 /// the full screen when more rows exist.
 const RELEASE_LIMIT: usize = 4;
 
-pub fn view(s: &State, k: &Kit, compact: bool) -> El {
+pub fn view(s: &State, k: &Kit, _compact: bool) -> El {
     let projects = s.selected_projects();
 
     if projects.is_empty() {
@@ -43,33 +43,19 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
     }
 
-    let releases = active_releases_card(s, k, query);
-    let favourites = favourites_card(s, k, query);
-    let pull_requests = my_pull_requests_card(s, k, query);
-
-    let body = if compact {
-        col()
-            .w_full()
-            .gap(16.0)
-            .child(pull_requests)
-            .child(favourites)
-    } else {
-        row()
-            .w_full()
-            .gap(16.0)
-            .items_start()
-            .child(pull_requests.grow(2.0).min_w(0.0))
-            .child(favourites.grow(1.0).min_w(280.0))
-    };
+    let needs_attention = needs_attention_section(s, k, query);
+    let your_work = your_work_section(s, k, query);
+    let favourites = favourites_section(s, k, query);
 
     highlight_filter_matches(
         page.child(
             focus_list(
-                col().w_full().gap(16.0).key("dashboard-focus"),
-                "Active releases, favourites and my pull requests",
+                col().w_full().gap(24.0).key("dashboard-focus"),
+                "Needs attention, your work and favourites",
             )
-            .child(releases)
-            .child(body),
+            .child(needs_attention)
+            .child(your_work)
+            .child(favourites),
         ),
         k,
         &[query],
@@ -77,9 +63,37 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     )
 }
 
-fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {
+fn section_heading(k: &Kit, label: &str, key: &str) -> El {
+    row().w_full().px(8.0).key(key).child(
+        text(label)
+            .font(k.text(ts(15.0, 600.0, 20.0)))
+            .color(k.c.text_base),
+    )
+}
+
+fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
+    let attention = s.dashboard_attention_prs();
+    let filtered_attention: Vec<(&PullRequest, PrAttention)> = attention
+        .iter()
+        .copied()
+        .filter(|(pr, reason)| {
+            matches_query(
+                query,
+                &[
+                    &pr.title,
+                    &pr.repo,
+                    &pr.project,
+                    &pr.author,
+                    &pr.source,
+                    pr_state_label(pr),
+                    reason.label(),
+                    reason.help(),
+                ],
+            )
+        })
+        .collect();
     let active = s.dashboard_active_releases();
-    let filtered: Vec<&ReleaseManifest> = active
+    let filtered_releases: Vec<&ReleaseManifest> = active
         .iter()
         .copied()
         .filter(|release| {
@@ -90,25 +104,35 @@ fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {
             )
         })
         .collect();
-    let mut card = padded_card(k)
-        .key("dashboard-active-releases")
-        .child(card_title(k, "Active releases"));
+    let any_attention_match = !filtered_attention.is_empty();
 
+    let mut section = col()
+        .w_full()
+        .gap(8.0)
+        .key("dashboard-needs-attention")
+        .child(section_heading(
+            k,
+            "Needs attention",
+            "dashboard-needs-attention-heading",
+        ));
+    for (pr, reason) in filtered_attention.iter().take(DASHBOARD_PR_LIMIT) {
+        section = section.child(attention_pull_request_row(s, k, pr, *reason));
+    }
+
+    let mut releases = col().w_full().gap(2.0).key("dashboard-active-releases");
     if s.releases.loading && s.releases.releases.is_empty() {
-        return card.child(section_loading(
+        releases = releases.child(section_loading(
             k,
             "Loading active releases…",
             "dashboard-releases-loading",
         ));
-    }
-
-    if s.releases.releases.is_empty()
+    } else if s.releases.releases.is_empty()
         && let Some(error) = &s.releases.error
     {
-        return card.child(
+        releases = releases.child(
             col()
                 .w_full()
-                .padding(14.0)
+                .padding(8.0)
                 .gap(6.0)
                 .key("dashboard-releases-error")
                 .child(
@@ -129,55 +153,134 @@ fn active_releases_card(s: &State, k: &Kit, query: &str) -> El {
                     .key("dashboard-releases-retry"),
                 ),
         );
-    }
-
-    if active.is_empty() {
-        let body = if s.releases.releases.is_empty() {
-            "Active releases will appear here once the release list loads."
-        } else {
-            "No release candidate is newer than the latest stable release."
-        };
-        return card.child(
-            col()
-                .w_full()
-                .padding(14.0)
-                .gap(6.0)
-                .key("dashboard-releases-empty")
-                .child(text(body).font(k.ty.ui).color(k.c.text_muted))
-                .child(
-                    text_action(k, "Review releases", k.c.text_accent, |s: &mut State| {
-                        s.set_screen(Screen::Releases);
-                    })
-                    .key("dashboard-releases-open"),
-                ),
-        );
-    }
-
-    if filtered.is_empty() {
-        return card.child(section_empty(
+    } else if active.is_empty() {
+        if !any_attention_match {
+            let body = if s.releases.releases.is_empty() {
+                "Active releases will appear here once the release list loads."
+            } else {
+                "No release candidate is newer than the latest stable release."
+            };
+            releases = releases.child(
+                col()
+                    .w_full()
+                    .padding(8.0)
+                    .gap(6.0)
+                    .key("dashboard-releases-empty")
+                    .child(text(body).font(k.ty.ui).color(k.c.text_muted))
+                    .child(
+                        text_action(k, "Review releases", k.c.text_accent, |s: &mut State| {
+                            s.set_screen(Screen::Releases);
+                        })
+                        .key("dashboard-releases-open"),
+                    ),
+            );
+        }
+    } else if filtered_releases.is_empty() && !any_attention_match {
+        releases = releases.child(section_empty(
             k,
             &icons::TAG,
-            "No active releases match this filter",
-            "Clear the page filter to see every active release.",
+            "No attention items match this filter",
+            "Clear the page filter to see active releases and pull requests that need attention.",
             "dashboard-releases-no-match",
         ));
+    } else {
+        for release in filtered_releases.iter().take(RELEASE_LIMIT) {
+            releases = releases.child(release_row(k, release));
+        }
+        if filtered_releases.len() > RELEASE_LIMIT {
+            releases = releases.child(
+                text_action(
+                    k,
+                    &format!("View all {} active releases", filtered_releases.len()),
+                    k.c.text_accent,
+                    |s: &mut State| s.set_screen(Screen::Releases),
+                )
+                .key("dashboard-releases-view-all"),
+            );
+        }
+    }
+    section.child(releases)
+}
+
+fn attention_pull_request_row(s: &State, k: &Kit, pr: &PullRequest, reason: PrAttention) -> El {
+    let repo_available = s.repo_for_pr(pr).is_some();
+    let tone = match reason {
+        PrAttention::Conflicts => Tone::Warning,
+        PrAttention::BuildFailed
+        | PrAttention::ChecksFailed
+        | PrAttention::BlockedByPolicy
+        | PrAttention::MergeBlocked => Tone::Danger,
+    };
+    let fg = tone_fg(k, tone);
+    let meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            text(pr.project.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+        .child(
+            text(pr.repo.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        );
+    let reason_badge = badge(k, reason.label(), tone)
+        .key(format!("dashboard-attention-pr-reason-{}", pr.key()))
+        .help(reason.help());
+
+    let mut body = row()
+        .w_full()
+        .padding(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .child(icon_tile(28.0, &icons::WARNING, 14.0, fg, fg.alpha(0.12)))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(pr.title.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .child(meta),
+        )
+        .child(reason_badge);
+    if repo_available {
+        body = body.child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
     }
 
-    for release in filtered.iter().take(RELEASE_LIMIT) {
-        card = card.child(release_row(k, release));
-    }
-    if filtered.len() > RELEASE_LIMIT {
-        card = card.child(
-            text_action(
-                k,
-                &format!("View all {} active releases", filtered.len()),
-                k.c.text_accent,
-                |s: &mut State| s.set_screen(Screen::Releases),
+    let mut node = body
+        .key(format!("dashboard-attention-pr-{}", pr.key()))
+        .help(if repo_available {
+            format!("Open {} in the repository. {}", pr.title, reason.help())
+        } else {
+            format!(
+                "{} is not available in the cached repository data. {}",
+                pr.title,
+                reason.help()
             )
-            .key("dashboard-releases-view-all"),
-        );
+        });
+    if repo_available {
+        let target = pr.clone();
+        node = k
+            .interactive(node)
+            .on_press(move |s: &mut State| {
+                s.open_pr_in_repository(&target);
+            })
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .no_focus_ring();
     }
-    card
+    node
 }
 
 fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
@@ -274,7 +377,95 @@ fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
     .no_focus_ring()
 }
 
-fn favourites_card(s: &State, k: &Kit, query: &str) -> El {
+fn your_work_section(s: &State, k: &Kit, query: &str) -> El {
+    let mine = s.dashboard_my_pull_requests();
+    let filtered: Vec<&PullRequest> = mine
+        .iter()
+        .copied()
+        .filter(|pr| {
+            matches_query(
+                query,
+                &[
+                    &pr.title,
+                    &pr.repo,
+                    &pr.project,
+                    &pr.author,
+                    &pr.source,
+                    pr_state_label(pr),
+                ],
+            )
+        })
+        .collect();
+    let section = col()
+        .w_full()
+        .gap(8.0)
+        .key("dashboard-your-work")
+        .child(section_heading(
+            k,
+            "Your work",
+            "dashboard-your-work-heading",
+        ));
+    let mut body = col().w_full().gap(2.0).key("dashboard-my-prs");
+
+    if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
+        return section.child(body.child(section_loading(
+            k,
+            "Loading pull requests…",
+            "dashboard-my-prs-loading",
+        )));
+    }
+
+    if s.env.user.is_none() {
+        return section.child(body.child(section_empty(
+            k,
+            &icons::PULL_REQUEST,
+            "Your Azure DevOps identity is unavailable",
+            "Sign in with the Azure CLI to see the pull requests you authored.",
+            "dashboard-my-prs-no-user",
+        )));
+    }
+
+    if mine.is_empty() {
+        return section.child(body.child(section_empty(
+            k,
+            &icons::CHECK,
+            "No open pull requests of yours",
+            "Pull requests you open in a synced repository will appear here.",
+            "dashboard-my-prs-empty",
+        )));
+    }
+
+    if filtered.is_empty() {
+        return section.child(body.child(section_empty(
+            k,
+            &icons::SEARCH,
+            "No pull requests match this filter",
+            "Clear the page filter to see your open pull requests.",
+            "dashboard-my-prs-no-match",
+        )));
+    }
+
+    for pr in filtered.iter().take(DASHBOARD_PR_LIMIT) {
+        body = body.child(my_pull_request_row(s, k, pr));
+    }
+    if filtered.len() > DASHBOARD_PR_LIMIT {
+        body = body.child(
+            text_action(
+                k,
+                &format!("View all {} pull requests", filtered.len()),
+                k.c.text_accent,
+                |s: &mut State| {
+                    s.set_screen(Screen::PullRequests);
+                    s.pr_view = PrView::Mine;
+                },
+            )
+            .key("dashboard-my-prs-view-all"),
+        );
+    }
+    section.child(body)
+}
+
+fn favourites_section(s: &State, k: &Kit, query: &str) -> El {
     let favourites = s.dashboard_favourites();
     let filtered: Vec<&Favorite> = favourites
         .iter()
@@ -286,42 +477,49 @@ fn favourites_card(s: &State, k: &Kit, query: &str) -> El {
             matches_query(query, &[&favorite.name, &favorite.project, org])
         })
         .collect();
-    let mut card = padded_card(k)
+    let section = col()
+        .w_full()
+        .gap(8.0)
         .key("dashboard-favourites")
-        .child(card_title(k, "Favourites"));
+        .child(section_heading(
+            k,
+            "Favourites",
+            "dashboard-favourites-heading",
+        ));
+    let mut body = col().w_full().gap(2.0);
 
     if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
-        return card.child(section_loading(
+        return section.child(body.child(section_loading(
             k,
             "Loading favourites…",
             "dashboard-favourites-loading",
-        ));
+        )));
     }
 
     if favourites.is_empty() {
-        return card.child(section_empty(
+        return section.child(body.child(section_empty(
             k,
             &icons::STAR,
             "No favourites yet",
             "Star a repository or pipeline to pin it here.",
             "dashboard-favourites-empty",
-        ));
+        )));
     }
 
     if filtered.is_empty() {
-        return card.child(section_empty(
+        return section.child(body.child(section_empty(
             k,
             &icons::STAR,
             "No favourites match this filter",
             "Clear the page filter to see every favourite.",
             "dashboard-favourites-no-match",
-        ));
+        )));
     }
 
     for favorite in filtered {
-        card = card.child(favourite_row(s, k, favorite));
+        body = body.child(favourite_row(s, k, favorite));
     }
-    card
+    section.child(body)
 }
 
 fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
@@ -347,11 +545,11 @@ fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
     k.interactive(
         row()
             .w_full()
-            .padding(8.0)
-            .gap(10.0)
+            .padding(6.0)
+            .gap(8.0)
             .center_y()
             .radius(k.radius.md)
-            .child(icon_tile(28.0, i, 14.0, k.c.icon_muted, k.c.layer_02))
+            .child(icon_tile(24.0, i, 13.0, k.c.icon_muted, k.c.layer_02))
             .child(
                 col()
                     .grow(1.0)
@@ -373,87 +571,6 @@ fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
     .focusable(true)
     .focus_fill(k.c.hover)
     .no_focus_ring()
-}
-
-fn my_pull_requests_card(s: &State, k: &Kit, query: &str) -> El {
-    let mine = s.dashboard_my_pull_requests();
-    let filtered: Vec<&PullRequest> = mine
-        .iter()
-        .copied()
-        .filter(|pr| {
-            matches_query(
-                query,
-                &[
-                    &pr.title,
-                    &pr.repo,
-                    &pr.project,
-                    &pr.author,
-                    &pr.source,
-                    pr_state_label(pr),
-                ],
-            )
-        })
-        .collect();
-    let mut card = padded_card(k)
-        .key("dashboard-my-prs")
-        .child(card_title(k, "My pull requests"));
-
-    if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
-        return card.child(section_loading(
-            k,
-            "Loading pull requests…",
-            "dashboard-my-prs-loading",
-        ));
-    }
-
-    if s.env.user.is_none() {
-        return card.child(section_empty(
-            k,
-            &icons::PULL_REQUEST,
-            "Your Azure DevOps identity is unavailable",
-            "Sign in with the Azure CLI to see the pull requests you authored.",
-            "dashboard-my-prs-no-user",
-        ));
-    }
-
-    if mine.is_empty() {
-        return card.child(section_empty(
-            k,
-            &icons::CHECK,
-            "No open pull requests of yours",
-            "Pull requests you open in a synced repository will appear here.",
-            "dashboard-my-prs-empty",
-        ));
-    }
-
-    if filtered.is_empty() {
-        return card.child(section_empty(
-            k,
-            &icons::SEARCH,
-            "No pull requests match this filter",
-            "Clear the page filter to see your open pull requests.",
-            "dashboard-my-prs-no-match",
-        ));
-    }
-
-    for pr in filtered.iter().take(DASHBOARD_PR_LIMIT) {
-        card = card.child(my_pull_request_row(s, k, pr));
-    }
-    if filtered.len() > DASHBOARD_PR_LIMIT {
-        card = card.child(
-            text_action(
-                k,
-                &format!("View all {} pull requests", filtered.len()),
-                k.c.text_accent,
-                |s: &mut State| {
-                    s.set_screen(Screen::PullRequests);
-                    s.pr_view = PrView::Mine;
-                },
-            )
-            .key("dashboard-my-prs-view-all"),
-        );
-    }
-    card
 }
 
 #[derive(Clone, Copy)]
@@ -577,6 +694,7 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .key(merge_key)
         .help("Azure DevOps merge status");
 
+    let updated = relative_time(&pr.updated);
     let meta = row()
         .w_full()
         .min_w(0.0)
@@ -598,6 +716,14 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
             text(pr_state_label(pr))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
+        )
+        .child(
+            text(format!("updated {updated}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate()
+                .help(pr.updated.clone())
+                .key(format!("dashboard-my-pr-updated-{}", pr.key())),
         );
 
     let mut body = row()
@@ -710,11 +836,11 @@ fn section_loading(k: &Kit, label: &str, key: &str) -> El {
 fn section_empty(k: &Kit, i: &'static rune::Icon, title: &str, hint: &str, key: &str) -> El {
     row()
         .w_full()
-        .padding(14.0)
-        .gap(12.0)
+        .padding(8.0)
+        .gap(10.0)
         .center_y()
         .key(key)
-        .child(icon_tile(30.0, i, 15.0, k.c.icon_muted, k.c.layer_02))
+        .child(icon_tile(28.0, i, 14.0, k.c.icon_muted, k.c.layer_02))
         .child(
             col()
                 .grow(1.0)

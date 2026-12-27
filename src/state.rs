@@ -2810,6 +2810,47 @@ impl PrHistoryTarget {
     }
 }
 
+/// Why one of the current user's open pull requests needs attention on the Dashboard. Derived
+/// only from cached merge state and build checks; never starts work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrAttention {
+    BuildFailed,
+    ChecksFailed,
+    Conflicts,
+    BlockedByPolicy,
+    MergeBlocked,
+}
+
+impl PrAttention {
+    pub fn label(self) -> &'static str {
+        match self {
+            PrAttention::BuildFailed => "Build failed",
+            PrAttention::ChecksFailed => "Checks failed",
+            PrAttention::Conflicts => "Conflicts",
+            PrAttention::BlockedByPolicy => "Blocked by policy",
+            PrAttention::MergeBlocked => "Merge blocked",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            PrAttention::BuildFailed => {
+                "A build check failed. Open the pull request and rerun the check after fixing it."
+            }
+            PrAttention::ChecksFailed => {
+                "A blocking check failed. Open the pull request to review the failed check."
+            }
+            PrAttention::Conflicts => {
+                "Resolve the merge conflicts before completing this pull request."
+            }
+            PrAttention::BlockedByPolicy => {
+                "Review the blocking policies before completing this pull request."
+            }
+            PrAttention::MergeBlocked => "Open the pull request to resolve what blocks the merge.",
+        }
+    }
+}
+
 /// In-memory build-check state for one Dashboard pull-request row. The row stays usable while
 /// this loads or fails; `refresh_at` is a poll timestamp, never a render-side deadline.
 #[derive(Clone, Debug, Default)]
@@ -9360,6 +9401,50 @@ impl State {
                 .then_with(|| a.key().cmp(&b.key()))
         });
         prs
+    }
+
+    /// Why a current user's open pull request needs attention, if any. Failed build or blocking
+    /// checks come first, then conflicts and merge-state blocks. Drafts without a failure or
+    /// conflict are ordinary work rather than exceptions.
+    pub fn dashboard_pr_attention(&self, pr: &PullRequest) -> Option<PrAttention> {
+        if let Some(checks) = self.dashboard_checks.get(&pr.key())
+            && checks.error.is_none()
+        {
+            if checks
+                .policies
+                .iter()
+                .any(|policy| policy.is_build() && policy.failed())
+            {
+                return Some(PrAttention::BuildFailed);
+            }
+            if checks
+                .policies
+                .iter()
+                .any(|policy| policy.blocking && policy.failed())
+            {
+                return Some(PrAttention::ChecksFailed);
+            }
+        }
+        if pr.has_conflicts() {
+            return Some(PrAttention::Conflicts);
+        }
+        if pr.draft {
+            return None;
+        }
+        match pr.merge_status.to_ascii_lowercase().as_str() {
+            "rejectedbypolicy" | "blocked" => Some(PrAttention::BlockedByPolicy),
+            "failure" | "failed" => Some(PrAttention::MergeBlocked),
+            _ => None,
+        }
+    }
+
+    /// The current user's open pull requests that need attention, newest update first. Uses the
+    /// same global open-PR selection and sync filtering as [`Self::dashboard_my_pull_requests`].
+    pub fn dashboard_attention_prs(&self) -> Vec<(&PullRequest, PrAttention)> {
+        self.dashboard_my_pull_requests()
+            .into_iter()
+            .filter_map(|pr| self.dashboard_pr_attention(pr).map(|reason| (pr, reason)))
+            .collect()
     }
 
     /// Every PR from selected projects whose repository is selected for sync. The activity
@@ -31690,6 +31775,126 @@ mod tests {
         assert!(
             state.dashboard_my_pull_requests().is_empty(),
             "without a current user there are no 'my' pull requests"
+        );
+    }
+    #[test]
+    fn dashboard_attention_prs_use_cached_checks_merge_state_and_my_pr_scope() {
+        let mut state = State::init();
+        crate::fixtures::dashboard(&mut state);
+        let pr = state.dashboard_my_pull_requests()[0].clone();
+        assert!(
+            state.dashboard_attention_prs().is_empty(),
+            "the healthy fixture PR is not an exception"
+        );
+
+        let policy = |kind: &str, status: &str, blocking: bool| Policy {
+            name: "Gateway API build".into(),
+            kind: kind.into(),
+            status: status.into(),
+            blocking,
+            detail: String::new(),
+            ..Policy::default()
+        };
+        state.dashboard_checks.insert(
+            pr.key(),
+            DashboardChecks {
+                policies: vec![policy("Build", "rejected", true)],
+                loading: false,
+                error: None,
+                refresh_at: None,
+            },
+        );
+        assert_eq!(
+            state.dashboard_pr_attention(&pr),
+            Some(PrAttention::BuildFailed)
+        );
+        assert_eq!(
+            state.dashboard_attention_prs()[0].0.key(),
+            pr.key(),
+            "the attention list starts from my open pull requests"
+        );
+
+        state.dashboard_checks.insert(
+            pr.key(),
+            DashboardChecks {
+                policies: vec![policy("Required", "rejected", true)],
+                loading: false,
+                error: None,
+                refresh_at: None,
+            },
+        );
+        assert_eq!(
+            state.dashboard_pr_attention(&pr),
+            Some(PrAttention::ChecksFailed)
+        );
+
+        state.dashboard_checks.insert(
+            pr.key(),
+            DashboardChecks {
+                policies: vec![policy("Build", "approved", true)],
+                loading: false,
+                error: None,
+                refresh_at: None,
+            },
+        );
+        let mut conflicts = pr.clone();
+        conflicts.merge_status = "conflicts".into();
+        assert_eq!(
+            state.dashboard_pr_attention(&conflicts),
+            Some(PrAttention::Conflicts)
+        );
+
+        let mut blocked = pr.clone();
+        blocked.merge_status = "rejectedByPolicy".into();
+        assert_eq!(
+            state.dashboard_pr_attention(&blocked),
+            Some(PrAttention::BlockedByPolicy)
+        );
+        blocked.merge_status = "blocked".into();
+        assert_eq!(
+            state.dashboard_pr_attention(&blocked),
+            Some(PrAttention::BlockedByPolicy)
+        );
+        blocked.merge_status = "failed".into();
+        assert_eq!(
+            state.dashboard_pr_attention(&blocked),
+            Some(PrAttention::MergeBlocked)
+        );
+        blocked.merge_status = "succeeded".into();
+        assert_eq!(state.dashboard_pr_attention(&blocked), None);
+
+        let mut draft = pr.clone();
+        draft.draft = true;
+        draft.merge_status = "rejectedByPolicy".into();
+        assert_eq!(
+            state.dashboard_pr_attention(&draft),
+            None,
+            "ordinary drafts are not exceptions without a failed check or conflict"
+        );
+
+        let mut other = pr.clone();
+        other.id = 400_000;
+        other.author = "Someone Else".into();
+        other.author_unique = "someone@contoso.com".into();
+        other.merge_status = "conflicts".into();
+        state
+            .snapshots
+            .get_mut(&Snapshot::key(&pr.org_url, &pr.project))
+            .expect("snapshot")
+            .prs_open
+            .push(other);
+        assert!(
+            state
+                .dashboard_attention_prs()
+                .iter()
+                .all(|(candidate, _)| candidate.id != 400_000),
+            "attention only includes the current user's pull requests"
+        );
+
+        state.env.user = None;
+        assert!(
+            state.dashboard_attention_prs().is_empty(),
+            "without a signed-in user there is no attention queue"
         );
     }
     #[test]

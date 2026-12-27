@@ -723,7 +723,7 @@ fn topbar_heading(s: &State) -> TopbarHeading {
             let context = if projects.is_empty() {
                 "No projects monitored".into()
             } else {
-                "Active releases, favourites and my pull requests".into()
+                "Needs attention, your work and favourites".into()
             };
             TopbarHeading {
                 title: "Dashboard".into(),
