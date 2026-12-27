@@ -11735,14 +11735,40 @@ mod tests {
             );
         }
 
-        let runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
-        for key in ["screen-run", "run-timeline", "run-log"] {
-            let rect = keyed_rect(&runtime, key);
-            assert!(
-                rect[1] + rect[3] <= 860.5 && rect[1] + rect[3] >= 860.0 - 26.0,
-                "wide run detail {key} should fill the page height: {rect:?}"
-            );
+        let mut runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
+        let screen = keyed_rect(&runtime, "screen-run");
+        assert!(
+            screen[1] + screen[3] <= 860.5 && screen[1] + screen[3] >= 860.0 - 26.0,
+            "wide run detail fills the page height: {screen:?}"
+        );
+        assert!(runtime.find("run-log").is_some());
+        assert!(runtime.find("run-timeline").is_none());
+        let log = keyed_rect(&runtime, "run-log");
+        assert!(
+            log[1] + log[3] <= 860.5 && log[1] + log[3] >= 860.0 - 26.0,
+            "the wide Log tab fills the remaining page height: {log:?}"
+        );
+        click(&mut runtime, "run-detail-tab-timeline");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
         }
+        assert!(runtime.find("run-timeline").is_some());
+        assert!(runtime.find("run-log").is_none());
+        let timeline = keyed_rect(&runtime, "run-timeline");
+        assert!(
+            timeline[1] + timeline[3] <= 860.5 && timeline[1] + timeline[3] >= 860.0 - 26.0,
+            "the wide Timeline tab fills the remaining page height: {timeline:?}"
+        );
+        click(&mut runtime, "run-detail-tab-evidence");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-evidence-empty").is_some());
+        let evidence = keyed_rect(&runtime, "run-evidence-panel");
+        assert!(
+            evidence[1] + evidence[3] <= 860.5 && evidence[1] + evidence[3] >= 860.0 - 26.0,
+            "the wide Evidence tab fills the remaining page height: {evidence:?}"
+        );
         let compact_run = render_sized(fixtures::pipelines, (1040.0, 680.0));
         let log = keyed_rect(&compact_run, "run-log");
         assert!(
@@ -11984,14 +12010,9 @@ mod tests {
     #[test]
     fn run_detail_stage_stepper_failure_callout_jump_and_timeline_collapse() {
         let mut runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
-        assert!(runtime.find("run-stage-stepper").is_some());
-        assert!(runtime.find("run-stage-0").is_some());
-        assert!(runtime.find("run-stage-1").is_some());
-        assert!(has_text(&runtime, "Succeeded"));
-        assert!(has_text(&runtime, "Failed"));
-        assert!(has_text(&runtime, "Skipped"));
-        assert!(!has_text(&runtime, "COMPLETED"));
-        assert!(runtime.find("run-record-6").is_some());
+        assert!(runtime.find("run-log").is_some());
+        assert!(runtime.find("run-stage-stepper").is_none());
+        assert!(runtime.find("run-record-6").is_none());
         assert!(runtime.find("run-failure-callout").is_some());
         assert_eq!(
             element_text(&runtime, "run-failure-line").as_deref(),
@@ -12013,6 +12034,21 @@ mod tests {
             "Jump to error selects the first error line"
         );
         assert!(runtime.find("run-log-error-jump-line").is_some());
+
+        click(&mut runtime, "run-detail-tab-timeline");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-timeline").is_some());
+        assert!(runtime.find("run-log").is_none());
+        assert!(runtime.find("run-stage-stepper").is_some());
+        assert!(runtime.find("run-stage-0").is_some());
+        assert!(runtime.find("run-stage-1").is_some());
+        assert!(has_text(&runtime, "Succeeded"));
+        assert!(has_text(&runtime, "Failed"));
+        assert!(has_text(&runtime, "Skipped"));
+        assert!(!has_text(&runtime, "COMPLETED"));
+        assert!(runtime.find("run-record-6").is_some());
 
         click(&mut runtime, "run-stage-toggle-1");
         for _ in 0..3 {
@@ -12219,7 +12255,22 @@ mod tests {
     fn run_detail_compact_switches_between_timeline_and_log_and_cancels() {
         let mut runtime = render_sized(fixtures::pipelines, (1040.0, 680.0));
         assert!(runtime.find("run-detail-tabs").is_some());
+        assert!(runtime.find("run-detail-tab-timeline").is_some());
+        assert!(runtime.find("run-detail-tab-evidence").is_some());
+        assert!(runtime.find("run-detail-tab-log").is_some());
         assert!(runtime.find("run-log").is_some());
+        assert!(runtime.find("run-timeline").is_none());
+        assert!(runtime.find("run-evidence-empty").is_none());
+        click(&mut runtime, "run-detail-tab-evidence");
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find("run-evidence-empty").is_some());
+        assert!(has_text(
+            &runtime,
+            "No approvals, tests or artifacts for this run."
+        ));
+        assert!(runtime.find("run-log").is_none());
         assert!(runtime.find("run-timeline").is_none());
         click(&mut runtime, "run-detail-tab-timeline");
         for _ in 0..3 {
@@ -12227,6 +12278,7 @@ mod tests {
         }
         assert!(runtime.find("run-timeline").is_some());
         assert!(runtime.find("run-log").is_none());
+        assert!(runtime.find("run-evidence-empty").is_none());
         click(&mut runtime, "run-detail-tab-log");
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
@@ -28435,7 +28487,7 @@ mod tests {
                 "repo-branches-tabs",
                 "repo-branches-search",
                 "repo-branches-list",
-                "repo-branches-refresh",
+                "repo-refs-more",
             ] {
                 assert!(
                     runtime.find(key).is_some(),
@@ -28446,13 +28498,58 @@ mod tests {
                 runtime.find("search").is_none(),
                 "branches mode hides the page filter at {size:?}"
             );
+            for key in ["repo-branch-new", "repo-tag-new", "repo-branches-refresh"] {
+                assert!(
+                    runtime.find(key).is_none(),
+                    "{key} lives in the More actions menu at {size:?}"
+                );
+            }
+            assert!(text_in_keyed_row(
+                &runtime,
+                "More actions",
+                "repo-refs-more"
+            ));
             let switch = keyed_rect(&runtime, "repo-files-views");
-            let refresh = keyed_rect(&runtime, "repo-branches-refresh");
+            let more = keyed_rect(&runtime, "repo-refs-more");
             let toolbar = keyed_rect(&runtime, "repo-branches-toolbar");
             assert!(
-                (refresh[1] - switch[1]).abs() <= 4.0
-                    && refresh[1] + refresh[3] <= toolbar[1] + 1.0,
-                "Refs refresh lives on the sub-view row above the search at {size:?}: {refresh:?} vs {switch:?}/{toolbar:?}"
+                more[1] >= toolbar[1] - 1.0
+                    && more[1] + more[3] <= toolbar[1] + toolbar[3] + 1.0
+                    && more[1] > switch[1] + switch[3] - 1.0,
+                "Refs More actions sits in the toolbar below the sub-view row at {size:?}: {more:?} vs {switch:?}/{toolbar:?}"
+            );
+            click(&mut runtime, "repo-refs-more");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("repo-refs-menu-card").is_some(), "{size:?}");
+            let menu = keyed_rect(&runtime, "repo-refs-menu-card");
+            assert!(
+                menu[0] >= 0.0
+                    && menu[0] + menu[2] <= size.0
+                    && menu[1] >= 0.0
+                    && menu[1] + menu[3] <= size.1,
+                "Refs More actions menu fits the window at {size:?}: {menu:?}"
+            );
+            for key in ["repo-branch-new", "repo-tag-new", "repo-branches-refresh"] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} is in the menu at {size:?}"
+                );
+            }
+            assert!(
+                has_text(&runtime, "Refresh refs"),
+                "Refresh refs is named in the menu at {size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("repo-refs-menu-card").is_none(), "{size:?}");
+            assert!(
+                runtime.state.repo_create_form.is_none()
+                    && runtime.state.repo_delete_form.is_none(),
+                "opening and closing the menu starts no write at {size:?}"
             );
             assert!(text_in_keyed_row(&runtime, "default", "repo-branch-main"));
 
@@ -36431,6 +36528,14 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .and_then(|detail| detail.approvals.first())
                 .map(|approval| approval.id.clone())
                 .expect("fixture pending approval");
+            assert!(runtime.find("run-detail-tabs").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-detail-tab-evidence").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "Evidence (4)"), "{size:?}");
+            assert!(runtime.find("run-timeline").is_none(), "{size:?}");
+            assert!(runtime.find("run-log").is_none(), "{size:?}");
             assert!(runtime.find("run-approvals").is_some(), "{size:?}");
             assert!(
                 runtime
@@ -36542,7 +36647,24 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
             assert!(runtime.take_url_requests().is_empty(), "{size:?}");
-            runtime.state.confirm_run_approval = None;
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.state.confirm_run_approval.is_none(), "{size:?}");
+
+            click(&mut runtime, "run-detail-tab-timeline");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("run-timeline").is_some(), "{size:?}");
+            assert!(runtime.find("run-approvals").is_none(), "{size:?}");
+            click(&mut runtime, "run-detail-tab-log");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("run-log").is_some(), "{size:?}");
+            assert!(runtime.find("run-timeline").is_none(), "{size:?}");
         }
     }
     #[test]
@@ -36558,32 +36680,49 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .map(|approval| approval.id.clone())
                 .expect("fixture pending approval");
             assert!(
-                runtime.find("pipeline-inspector-approvals").is_some(),
+                runtime
+                    .find("pipeline-inspector-pending-approvals")
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "Review 1 pending approval"), "{size:?}");
+            assert!(
+                runtime.find("pipeline-inspector-approvals").is_none(),
+                "{size:?} the inspector no longer duplicates approval cards"
+            );
+            assert!(
+                runtime.find("pipeline-inspector-tests").is_none(),
+                "{size:?} the inspector no longer duplicates test summaries"
+            );
+            assert!(
+                !has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
                 "{size:?}"
             );
             assert!(
-                has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
-                "{size:?}"
-            );
-            assert!(
-                has_text(
+                !has_text(
                     &runtime,
                     "Approve the production deployment after verifying the smoke tests."
                 ),
                 "{size:?}"
             );
-            assert!(
-                runtime.find("pipeline-inspector-tests").is_some(),
-                "{size:?}"
-            );
-            assert!(has_text(&runtime, "3 failed"), "{size:?}");
-            assert!(has_text(&runtime, "142 tests"), "{size:?}");
             let problems = text_fit_problems(&runtime);
             assert!(
                 problems.is_empty(),
                 "inspector evidence clips at {size:?}: {problems:#?}"
             );
-            let reject_key = format!("pipeline-inspector-approval-reject-{approval_id}");
+            click(&mut runtime, "pipeline-inspector-pending-approvals");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("screen-run").is_some(), "{size:?}");
+            assert!(runtime.find("run-approvals").is_some(), "{size:?}");
+            assert!(
+                has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "3 failed"), "{size:?}");
+            assert!(has_text(&runtime, "142 tests"), "{size:?}");
+            let reject_key = format!("run-approval-reject-{approval_id}");
             runtime.update(|_, tx| tx.scroll_into_view(reject_key.clone()));
             for _ in 0..4 {
                 runtime.frame(1.0 / 60.0);
@@ -36801,36 +36940,88 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn repository_ref_create_and_delete_modals_fit_at_both_sizes() {
+    fn repository_ref_create_and_delete_sheets_fit_at_both_sizes() {
+        let assert_sheet = |runtime: &Runtime<State>,
+                            size: (f32, f32),
+                            root: &str,
+                            sheet_key: &str,
+                            keys: &[&str]| {
+            let frame = keyed_rect(runtime, root);
+            assert!(
+                frame[0] >= 0.0
+                    && frame[1] >= 0.0
+                    && frame[0] + frame[2] <= size.0 + 1.0
+                    && frame[1] + frame[3] <= size.1 + 1.0,
+                "{root} backdrop fits the window at {size:?}: {frame:?}"
+            );
+            let sheet = keyed_rect(runtime, sheet_key);
+            assert!(
+                sheet[2] >= 380.0 && sheet[2] <= 420.0,
+                "{sheet_key} keeps a narrow sheet width at {size:?}: {sheet:?}"
+            );
+            assert!(
+                (sheet[0] + sheet[2] - size.0).abs() <= 1.0
+                    && sheet[1].abs() <= 1.0
+                    && (sheet[1] + sheet[3] - size.1).abs() <= 1.0,
+                "{sheet_key} is right-aligned and full height at {size:?}: {sheet:?}"
+            );
+            for key in keys {
+                let rect = keyed_rect(runtime, key);
+                assert!(
+                    rect[0] >= sheet[0] - 1.0
+                        && rect[0] + rect[2] <= sheet[0] + sheet[2] + 1.0
+                        && rect[1] >= sheet[1] - 1.0
+                        && rect[1] + rect[3] <= sheet[1] + sheet[3] + 1.0,
+                    "{key} stays in the sheet at {size:?}: {rect:?} vs {sheet:?}"
+                );
+            }
+        };
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            for (scene, modal) in [
+            for (scene, sheet_key, keys) in [
                 (
                     fixtures::repo_create_branch as fn(&mut State),
-                    "repo-create-modal",
+                    "repo-create-sheet",
+                    &[
+                        "repo-create-name",
+                        "repo-create-commit",
+                        "repo-create-submit",
+                        "repo-create-cancel",
+                    ][..],
                 ),
-                (fixtures::repo_create_tag_from_commit, "repo-create-modal"),
+                (
+                    fixtures::repo_create_tag_from_commit,
+                    "repo-create-sheet",
+                    &[
+                        "repo-create-name",
+                        "repo-create-commit",
+                        "repo-create-submit",
+                        "repo-create-cancel",
+                    ][..],
+                ),
+                (
+                    fixtures::repo_delete_branch,
+                    "repo-delete-sheet",
+                    &["repo-delete-confirm", "repo-delete-cancel"][..],
+                ),
+                (
+                    fixtures::repo_delete_tag,
+                    "repo-delete-sheet",
+                    &["repo-delete-confirm", "repo-delete-cancel"][..],
+                ),
             ] {
                 let runtime = render_sized(scene, size);
-                let frame = keyed_rect(&runtime, modal);
+                let root = if sheet_key == "repo-create-sheet" {
+                    "repo-create-modal"
+                } else {
+                    "repo-delete-modal"
+                };
+                assert!(runtime.find(root).is_some(), "{root} at {size:?}");
+                assert_sheet(&runtime, size, root, sheet_key, keys);
+                let problems = text_fit_problems(&runtime);
                 assert!(
-                    frame[0] >= 0.0
-                        && frame[1] >= 0.0
-                        && frame[0] + frame[2] <= size.0 + 1.0
-                        && frame[1] + frame[3] <= size.1 + 1.0,
-                    "{modal} fits the window at {size:?}: {frame:?}"
+                    problems.is_empty(),
+                    "{sheet_key} clips at {size:?}: {problems:#?}"
                 );
-                for key in [
-                    "repo-create-name",
-                    "repo-create-commit",
-                    "repo-create-submit",
-                    "repo-create-cancel",
-                ] {
-                    let rect = keyed_rect(&runtime, key);
-                    assert!(
-                        rect[0] >= frame[0] - 1.0 && rect[0] + rect[2] <= frame[0] + frame[2] + 1.0,
-                        "{key} stays in the create modal at {size:?}: {rect:?} vs {frame:?}"
-                    );
-                }
             }
             let create = render_sized(fixtures::repo_create_branch, size);
             assert_eq!(
@@ -36852,34 +37043,15 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             let error = render_sized(fixtures::repo_create_error, size);
             assert!(error.find("repo-create-error").is_some());
 
-            for (scene, modal, consequence) in [
+            for (scene, consequence) in [
                 (
                     fixtures::repo_delete_branch as fn(&mut State),
-                    "repo-delete-modal",
                     "Deletes branch feature/catalog-cache",
                 ),
-                (
-                    fixtures::repo_delete_tag,
-                    "repo-delete-modal",
-                    "Deletes tag v2.4.0",
-                ),
+                (fixtures::repo_delete_tag, "Deletes tag v2.4.0"),
             ] {
                 let runtime = render_sized(scene, size);
-                let frame = keyed_rect(&runtime, modal);
-                assert!(
-                    frame[0] >= 0.0
-                        && frame[1] >= 0.0
-                        && frame[0] + frame[2] <= size.0 + 1.0
-                        && frame[1] + frame[3] <= size.1 + 1.0,
-                    "{modal} fits the window at {size:?}: {frame:?}"
-                );
-                for key in ["repo-delete-confirm", "repo-delete-cancel"] {
-                    let rect = keyed_rect(&runtime, key);
-                    assert!(
-                        rect[0] >= frame[0] - 1.0 && rect[0] + rect[2] <= frame[0] + frame[2] + 1.0,
-                        "{key} stays in the delete modal at {size:?}: {rect:?} vs {frame:?}"
-                    );
-                }
+                assert!(runtime.find("repo-delete-modal").is_some(), "{size:?}");
                 let text = element_text(&runtime, "repo-delete-consequence").unwrap_or_default();
                 assert!(
                     text.contains(consequence),
@@ -36889,13 +37061,90 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
+    fn repository_ref_sheets_close_on_escape_and_backdrop_but_not_when_busy() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_create_branch, size);
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.state.repo_create_form.is_none(),
+                "Escape closes the create sheet at {size:?}"
+            );
+            assert!(runtime.find("repo-create-modal").is_none(), "{size:?}");
+
+            let mut runtime = render_sized(fixtures::repo_create_branch, size);
+            let sheet = keyed_rect(&runtime, "repo-create-sheet");
+            click_at(&mut runtime, (sheet[0] / 2.0, size.1 / 2.0));
+            assert!(
+                runtime.state.repo_create_form.is_none(),
+                "clicking the backdrop closes the create sheet at {size:?}"
+            );
+            assert!(runtime.find("repo-create-modal").is_none(), "{size:?}");
+
+            let mut runtime = render_sized(fixtures::repo_delete_branch, size);
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.state.repo_delete_form.is_none(),
+                "Escape closes the delete sheet at {size:?}"
+            );
+
+            let mut busy = render_sized(fixtures::repo_create_branch, size);
+            busy.update(|state, _| {
+                state.repo_create_form.as_mut().expect("form").busy = true;
+            });
+            busy.frame(0.0);
+            assert!(
+                busy.find("repo-create-submit").is_some(),
+                "busy create sheet stays open at {size:?}"
+            );
+            assert!(
+                has_text(&busy, "Creating…"),
+                "busy create sheet labels the in-flight action at {size:?}"
+            );
+            press(&mut busy, plain_key(rune::Key::Escape));
+            click_at(&mut busy, (20.0, size.1 / 2.0));
+            click(&mut busy, "repo-create-cancel");
+            click(&mut busy, "repo-create-submit");
+            assert!(
+                busy.state.repo_create_form.is_some(),
+                "Escape, backdrop, cancel and submit keep the busy create sheet open at {size:?}"
+            );
+            assert!(
+                busy.state.shared.drain().is_empty(),
+                "guarded sheet interactions start no work at {size:?}"
+            );
+
+            let mut busy_delete = render_sized(fixtures::repo_delete_branch, size);
+            busy_delete.update(|state, _| {
+                state.repo_delete_form.as_mut().expect("form").busy = true;
+            });
+            busy_delete.frame(0.0);
+            assert!(
+                has_text(&busy_delete, "Deleting…"),
+                "busy delete sheet labels the in-flight action at {size:?}"
+            );
+            press(&mut busy_delete, plain_key(rune::Key::Escape));
+            click_at(&mut busy_delete, (20.0, size.1 / 2.0));
+            click(&mut busy_delete, "repo-delete-cancel");
+            click(&mut busy_delete, "repo-delete-confirm");
+            assert!(
+                busy_delete.state.repo_delete_form.is_some(),
+                "Escape, backdrop, cancel and confirm keep the busy delete sheet open at {size:?}"
+            );
+            assert!(busy_delete.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
     fn repository_ref_actions_open_prefilled_forms_and_confirm_deletes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_branches, size);
             let repo = runtime.state.selected_repo_ref().expect("repo").clone();
 
+            click(&mut runtime, "repo-refs-more");
+            assert!(runtime.find("repo-refs-menu-card").is_some());
             click(&mut runtime, "repo-branch-new");
+            assert!(runtime.find("repo-refs-menu-card").is_none());
             assert!(runtime.find("repo-create-modal").is_some());
+            assert!(runtime.find("repo-create-sheet").is_some());
             let form = runtime
                 .state
                 .repo_create_form
@@ -36908,6 +37157,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             click(&mut runtime, "repo-create-cancel");
             assert!(runtime.state.repo_create_form.is_none());
 
+            click(&mut runtime, "repo-refs-more");
             click(&mut runtime, "repo-tag-new");
             assert_eq!(
                 runtime
@@ -36919,6 +37169,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             click(&mut runtime, "repo-create-cancel");
 
+            click(&mut runtime, "repo-branch-more-main");
+            assert!(runtime.find("repo-ref-menu-card").is_some());
+            assert!(has_text(&runtime, "Delete branch"));
             click(&mut runtime, "repo-branch-delete-main");
             assert!(
                 runtime.find("repo-delete-modal").is_none(),
@@ -36932,8 +37185,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     .is_some_and(|toast| toast.error && toast.text.contains("default branch"))
             );
 
+            click(&mut runtime, "repo-branch-more-feature/catalog-cache");
+            assert!(runtime.find("repo-ref-menu-card").is_some());
             click(&mut runtime, "repo-branch-delete-feature/catalog-cache");
             assert!(runtime.find("repo-delete-modal").is_some());
+            assert!(runtime.find("repo-delete-sheet").is_some());
             click(&mut runtime, "repo-delete-confirm");
             let form = runtime
                 .state
@@ -36952,23 +37208,40 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
             // A tag row also confirms deletion with its cached object id.
             click(&mut runtime, "repo-branches-tab-tags");
+            click(&mut runtime, "repo-tag-more-v2.4.0");
+            assert!(runtime.find("repo-ref-menu-card").is_some());
+            assert!(has_text(&runtime, "Delete tag"));
             click(&mut runtime, "repo-tag-delete-v2.4.0");
             let form = runtime.state.repo_delete_form.as_ref().expect("tag delete");
             assert_eq!(form.kind, state::RepoWriteKind::Tag);
             assert_eq!(form.object_id, "9f2c4e1a00000000000000000000000000000000");
             click(&mut runtime, "repo-delete-cancel");
 
-            // History commit row actions prefill that commit id.
+            // History commit row and detail overflow menus prefill that commit id.
             let mut history = render_sized(fixtures::repository_commits, size);
             let selected_id = history
                 .state
                 .repo_commits(&repo)
                 .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
                 .expect("selected commit");
+            assert!(
+                history
+                    .find(&format!("repo-commit-new-branch-{selected_id}"))
+                    .is_none()
+                    && history.find("repo-commit-new-tag").is_none(),
+                "commit New branch/New tag live in the overflow at {size:?}"
+            );
+            click(&mut history, &format!("repo-commit-more-{selected_id}"));
+            assert!(history.find("repo-commit-menu-card").is_some());
+            assert!(has_text(&history, "New branch"));
+            assert!(has_text(&history, "New tag"));
+            assert!(history.state.repo_create_form.is_none());
+            assert!(history.state.shared.drain().is_empty());
             click(
                 &mut history,
                 &format!("repo-commit-new-branch-{selected_id}"),
             );
+            assert!(history.find("repo-commit-menu-card").is_none());
             let form = history
                 .state
                 .repo_create_form
@@ -36977,6 +37250,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert_eq!(form.kind, state::RepoWriteKind::Branch);
             assert_eq!(form.commit.text, selected_id);
             click(&mut history, "repo-create-cancel");
+            click(&mut history, &format!("repo-commit-more-{selected_id}"));
             click(&mut history, &format!("repo-commit-new-tag-{selected_id}"));
             let form = history
                 .state
@@ -36985,6 +37259,72 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .expect("commit tag form");
             assert_eq!(form.kind, state::RepoWriteKind::Tag);
             assert_eq!(form.commit.text, selected_id);
+            click(&mut history, "repo-create-cancel");
+
+            click(&mut history, "repo-commit-detail-more");
+            assert!(history.find("repo-commit-menu-card").is_some());
+            click(&mut history, "repo-commit-new-branch");
+            let form = history
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("detail branch form");
+            assert_eq!(form.kind, state::RepoWriteKind::Branch);
+            assert_eq!(form.commit.text, selected_id);
+            click(&mut history, "repo-create-cancel");
+        }
+    }
+    #[test]
+    fn repository_ref_menus_toggle_on_escape_and_the_row_still_browses() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_branches, size);
+            for (trigger, card) in [
+                ("repo-refs-more", "repo-refs-menu-card"),
+                (
+                    "repo-branch-more-feature/catalog-cache",
+                    "repo-ref-menu-card",
+                ),
+            ] {
+                click(&mut runtime, trigger);
+                assert!(
+                    runtime.find(card).is_some(),
+                    "{trigger} opens {card} at {size:?}"
+                );
+                press(&mut runtime, plain_key(rune::Key::Escape));
+                assert!(
+                    runtime.find(card).is_none(),
+                    "{trigger} closes on Escape at {size:?}"
+                );
+                assert!(runtime.find("repo-branches").is_some(), "{size:?}");
+                assert!(runtime.state.repo_delete_form.is_none(), "{size:?}");
+                assert!(runtime.state.repo_create_form.is_none(), "{size:?}");
+                assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            }
+            let mut refresh = render_sized(fixtures::repository_branches, size);
+            click(&mut refresh, "repo-refs-more");
+            click(&mut refresh, "repo-branches-refresh");
+            assert!(refresh.find("repo-refs-menu-card").is_none(), "{size:?}");
+            assert!(refresh.find("repo-branches").is_some(), "{size:?}");
+            assert!(refresh.state.repo_create_form.is_none(), "{size:?}");
+            assert!(refresh.state.repo_delete_form.is_none(), "{size:?}");
+            assert!(refresh.state.shared.drain().is_empty(), "{size:?}");
+
+            click(&mut runtime, "repo-branch-browse-feature/catalog-cache");
+            assert!(runtime.find("repo-explorer").is_some(), "{size:?}");
+
+            let mut history = render_sized(fixtures::repository_commits, size);
+            let repo = history.state.selected_repo_ref().expect("repo").clone();
+            let selected_id = history
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
+                .expect("selected commit");
+            click(&mut history, &format!("repo-commit-more-{selected_id}"));
+            assert!(history.find("repo-commit-menu-card").is_some(), "{size:?}");
+            press(&mut history, plain_key(rune::Key::Escape));
+            assert!(history.find("repo-commit-menu-card").is_none(), "{size:?}");
+            assert!(history.state.repo_create_form.is_none(), "{size:?}");
+            assert!(history.state.shared.drain().is_empty(), "{size:?}");
         }
     }
 }

@@ -11,8 +11,8 @@ use rune_kit::{
 use super::components::*;
 use crate::icons;
 use crate::model::{
-    ApprovalDecision, Pipeline, PipelineApproval, PipelineRun, Project, RunDetail, RunParameter,
-    TestSummary, TimelineRecord, normalize_pipeline_folder, relative_time,
+    Pipeline, PipelineApproval, PipelineRun, Project, RunDetail, RunParameter, TestSummary,
+    TimelineRecord, normalize_pipeline_folder, relative_time,
 };
 use crate::state::{PipelineStatusFilter, State, first_error_line};
 
@@ -2229,6 +2229,26 @@ fn inspector_run(
             ),
     );
 
+    let pending_approvals = detail.map_or(0, |detail| detail.pending_approvals().count());
+    if pending_approvals > 0 {
+        let open_evidence = run.clone();
+        body = body.child(
+            row().w_full().child(
+                text_action(
+                    k,
+                    &format!(
+                        "Review {pending_approvals} pending approval{}",
+                        if pending_approvals == 1 { "" } else { "s" }
+                    ),
+                    k.c.text_accent,
+                    move |s: &mut State| s.open_pipeline_run_evidence(&open_evidence),
+                )
+                .key("pipeline-inspector-pending-approvals")
+                .help("Open the run detail to review pending approvals"),
+            ),
+        );
+    }
+
     let open_run = run.clone();
     let mut primary_actions = row().gap(6.0).center_y().wrap();
     primary_actions = primary_actions.child(
@@ -2340,35 +2360,6 @@ fn inspector_run(
         );
     }
     if let Some(detail) = detail {
-        if detail.has_pending_approvals() || detail.approvals_error.is_some() {
-            body = body.child(inspector_approvals(k, detail, run));
-        }
-        if let Some(summary) = &detail.tests {
-            if !summary.is_empty() {
-                body = body.child(
-                    col()
-                        .w_full()
-                        .gap(4.0)
-                        .key("pipeline-inspector-tests")
-                        .child(section_label(k, "Tests"))
-                        .child(test_summary_line(k, summary, "pipeline-inspector-tests")),
-                );
-            }
-        } else if let Some(error) = &detail.tests_error {
-            body = body.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .key("pipeline-inspector-tests")
-                    .child(section_label(k, "Tests"))
-                    .child(unavailable_section_text(
-                        k,
-                        "Test results unavailable",
-                        error,
-                        "pipeline-inspector-tests-unavailable".into(),
-                    )),
-            );
-        }
         let stages: Vec<&TimelineRecord> = detail
             .records
             .iter()
@@ -2584,109 +2575,6 @@ fn inspector_run(
     }
     let _ = runs;
     body
-}
-
-fn inspector_approvals(k: &Kit, detail: &RunDetail, run: &PipelineRun) -> El {
-    let pending: Vec<&PipelineApproval> = detail.pending_approvals().collect();
-    let mut section = col().w_full().gap(6.0).key("pipeline-inspector-approvals");
-    let mut header = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(section_label(k, "Approvals").grow(1.0));
-    if !pending.is_empty() {
-        header = header.child(badge(
-            k,
-            format!("{} pending", pending.len()),
-            Tone::Warning,
-        ));
-    }
-    section = section.child(header);
-    if let Some(error) = &detail.approvals_error {
-        section = section.child(unavailable_section_text(
-            k,
-            "Approvals unavailable",
-            error,
-            "pipeline-inspector-approvals-unavailable".into(),
-        ));
-    }
-    for approval in pending {
-        let label = approval_display_label(detail, approval);
-        let approvers = approval.approver_names();
-        let approve = approval.clone();
-        let reject = approval.clone();
-        let approve_run = run.clone();
-        let reject_run = run.clone();
-        let mut item = col()
-            .w_full()
-            .gap(4.0)
-            .padding(8.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .key(format!("pipeline-inspector-approval-{}", approval.id))
-            .child(
-                text(label)
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
-                    .wrap_anywhere(),
-            );
-        if !approval.instructions.trim().is_empty() {
-            item = item.child(
-                text(approval.instructions.trim().to_string())
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap(),
-            );
-        }
-        if !approvers.is_empty() {
-            item = item.child(
-                text(format!("Assigned to {}", approvers.join(", ")))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .wrap(),
-            );
-        }
-        item = item.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .wrap()
-                .child(
-                    Button::new(ApprovalDecision::Approve.row_label())
-                        .variant(ButtonVariant::Outline)
-                        .icon(&icons::CHECK)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.request_run_approval(
-                                &approve,
-                                ApprovalDecision::Approve,
-                                &approve_run,
-                            )
-                        })
-                        .build(k)
-                        .key(format!(
-                            "pipeline-inspector-approval-approve-{}",
-                            approval.id
-                        )),
-                )
-                .child(
-                    Button::new(ApprovalDecision::Reject.row_label())
-                        .variant(ButtonVariant::Danger)
-                        .icon(&icons::CLOSE)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| {
-                            s.request_run_approval(&reject, ApprovalDecision::Reject, &reject_run)
-                        })
-                        .build(k)
-                        .key(format!(
-                            "pipeline-inspector-approval-reject-{}",
-                            approval.id
-                        )),
-                ),
-        );
-        section = section.child(item);
-    }
-    section
 }
 
 /// The parameters recorded on a run, as a labelled key/value list shared by the inspector and

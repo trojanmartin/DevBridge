@@ -1347,7 +1347,7 @@ pub fn pipelines_evidence(s: &mut State) {
     }
     let detail = evidence_run_detail();
     s.selected_pipeline_run = Some(detail.run.key());
-    s.run_detail_tab = crate::state::RunDetailTab::Timeline;
+    s.run_detail_tab = crate::state::RunDetailTab::Evidence;
     s.run_view = Some(RunView {
         key: detail.run.key(),
         detail: Some(detail),

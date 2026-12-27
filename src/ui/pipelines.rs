@@ -229,66 +229,157 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             ));
         }
         page = page.child(meta_strip(k, s.show_system_run_parameters, &detail.run));
-        if let Some(section) = run_approvals_card(k, view) {
-            page = page.child(section);
-        }
-        if let Some(section) = run_evidence_card(k, view) {
-            page = page.child(section);
-        }
-        if let Some(stepper) = stage_stepper(k, detail) {
-            page = page.child(stepper);
-        }
     }
 
-    if compact {
-        let mut tabs = segmented_compact(k).key("run-detail-tabs").gap(2.0);
-        for tab in [RunDetailTab::Timeline, RunDetailTab::Log] {
-            let label = match tab {
-                RunDetailTab::Timeline => "Timeline",
-                RunDetailTab::Log => "Log",
-            };
-            tabs = tabs.child(
-                segment_button(
-                    k,
-                    label,
-                    s.run_detail_tab == tab,
-                    format!("run-detail-tab-{}", tab.slug()),
-                    move |s: &mut State| s.set_run_detail_tab(tab),
-                )
-                .help(match tab {
-                    RunDetailTab::Timeline => "Show the run timeline",
-                    RunDetailTab::Log => "Show the selected task log",
-                }),
+    let (attention, attention_help) = evidence_attention(detail);
+    let mut tabs = segmented_compact(k).key("run-detail-tabs").gap(2.0);
+    for tab in RunDetailTab::ALL {
+        let label = if tab == RunDetailTab::Evidence && attention > 0 {
+            format!("{} ({attention})", tab.label())
+        } else {
+            tab.label().to_string()
+        };
+        tabs = tabs.child(
+            segment_button(
+                k,
+                label,
+                s.run_detail_tab == tab,
+                format!("run-detail-tab-{}", tab.slug()),
+                move |s: &mut State| s.set_run_detail_tab(tab),
+            )
+            .help(match tab {
+                RunDetailTab::Timeline => "Show the run timeline".to_string(),
+                RunDetailTab::Evidence => attention_help
+                    .clone()
+                    .unwrap_or_else(|| "Show approvals, tests and artifacts".to_string()),
+                RunDetailTab::Log => "Show the selected task log".to_string(),
+            }),
+        );
+    }
+    page = page.child(tabs);
+    let panel = match s.run_detail_tab {
+        RunDetailTab::Timeline => timeline_panel(k, view, compact),
+        RunDetailTab::Evidence => evidence_panel(k, view, compact),
+        RunDetailTab::Log => log_card(k, view, compact),
+    };
+    page.child(panel)
+}
+
+/// The Timeline tab body: the stage summary and the collapsible timeline.
+fn timeline_panel(k: &Kit, view: &RunView, compact: bool) -> El {
+    let mut panel = col().w_full().gap(10.0);
+    if !compact {
+        panel = panel.grow(1.0).min_h(0.0);
+    }
+    if let Some(stepper) = view
+        .detail
+        .as_ref()
+        .and_then(|detail| stage_stepper(k, detail))
+    {
+        panel = panel.child(stepper);
+    }
+    panel.child(timeline_card(k, view, compact))
+}
+
+/// Pending approvals and failed tests are real exceptions worth surfacing on the Evidence tab
+/// as a plain count; default runs keep a quiet label.
+fn evidence_attention(detail: Option<&RunDetail>) -> (usize, Option<String>) {
+    let Some(detail) = detail else {
+        return (0, None);
+    };
+    let pending = detail.pending_approvals().count();
+    let failed_tests = detail
+        .tests
+        .as_ref()
+        .map_or(0, |summary| summary.failed.max(0) as usize);
+    let count = pending + failed_tests;
+    if count == 0 {
+        return (0, None);
+    }
+    let mut parts = Vec::new();
+    if pending > 0 {
+        parts.push(format!(
+            "{pending} pending approval{}",
+            if pending == 1 { "" } else { "s" }
+        ));
+    }
+    if failed_tests > 0 {
+        parts.push(format!(
+            "{failed_tests} failed test{}",
+            if failed_tests == 1 { "" } else { "s" }
+        ));
+    }
+    (count, Some(format!("Show evidence: {}", parts.join(", "))))
+}
+
+/// The Evidence tab body: pending approvals, tests and artifacts without duplicating the
+/// overview inspector. An empty tab says what the run would show here.
+fn evidence_panel(k: &Kit, view: &RunView, compact: bool) -> El {
+    let detail = view.detail.as_ref();
+    let mut body = col().w_full().gap(10.0);
+    let has_approvals = detail
+        .is_some_and(|detail| detail.has_pending_approvals() || detail.approvals_error.is_some());
+    let has_evidence = detail.is_some_and(|detail| {
+        detail
+            .tests
+            .as_ref()
+            .is_some_and(|summary| !summary.is_empty())
+            || detail.tests_error.is_some()
+            || !detail.artifacts.is_empty()
+            || detail.artifacts_error.is_some()
+    });
+    if detail.is_some() {
+        if has_approvals && let Some(section) = run_approvals_card(k, view) {
+            body = body.child(section);
+        }
+        if has_evidence && let Some(section) = run_evidence_card(k, view) {
+            body = body.child(section);
+        }
+        if !has_approvals && !has_evidence {
+            body = body.child(
+                padded_card(k).key("run-evidence-empty").child(
+                    text("No approvals, tests or artifacts for this run.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ),
             );
         }
-        page = page.child(tabs);
-        let panel = match s.run_detail_tab {
-            RunDetailTab::Timeline => timeline_card(k, view, true),
-            RunDetailTab::Log => log_card(k, view, true),
-        };
-        page.child(panel)
+    } else if view.loading {
+        body = body.child(
+            padded_card(k).key("run-evidence-loading").child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(Spinner::new().size(12.0).build(k))
+                    .child(
+                        text("Loading run evidence…")
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted),
+                    ),
+            ),
+        );
     } else {
-        page.child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(360.0)
-                .gap(14.0)
-                .child(
-                    timeline_card(k, view, false)
-                        .grow(3.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .min_h(0.0),
-                )
-                .child(
-                    log_card(k, view, false)
-                        .grow(2.0)
-                        .min_w(280.0)
-                        .h_full()
-                        .min_h(0.0),
-                ),
-        )
+        body = body.child(
+            padded_card(k).key("run-evidence-empty").child(
+                text("No approvals, tests or artifacts for this run.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            ),
+        );
+    }
+    if compact {
+        body
+    } else {
+        col()
+            .key("run-evidence-panel")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(body)
+            .scroll_bar(k)
     }
 }
 
@@ -709,7 +800,7 @@ fn timeline_display_rows(detail: &RunDetail) -> Vec<TimelineDisplayRow<'_>> {
 fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut card = focus_list(padded_card(k).key("run-timeline"), "Timeline");
     if !compact {
-        card = card.h_full().min_h(0.0);
+        card = card.grow(1.0).min_h(0.0);
     }
     card = card.child(
         row()
@@ -910,7 +1001,7 @@ fn timeline_row(
 fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut card = padded_card(k).key("run-log");
     if !compact {
-        card = card.h_full().min_h(0.0);
+        card = card.grow(1.0).min_h(0.0);
     }
     let selected_record = view.detail.as_ref().and_then(|detail| {
         view.log

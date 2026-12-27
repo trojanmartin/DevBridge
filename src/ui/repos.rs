@@ -20,8 +20,8 @@ use crate::explorer::{
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
-    PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoFilesView, RepoMode,
-    RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoWriteKind, State,
+    PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoCommitMenu, RepoFilesView,
+    RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoWriteKind, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -107,40 +107,35 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
     let refresh = match view {
         RepoFilesView::Browse => {
             let refresh_repo = repo.clone();
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload the repository tree")
-                .on_press(move |s: &mut State| s.refresh_repo_explorer(&refresh_repo))
-                .build(k)
-                .key("repo-explorer-refresh")
+            Some(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Reload the repository tree")
+                    .on_press(move |s: &mut State| s.refresh_repo_explorer(&refresh_repo))
+                    .build(k)
+                    .key("repo-explorer-refresh"),
+            )
         }
         RepoFilesView::History => {
             let refresh_repo = repo.clone();
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload this commit history")
-                .on_press(move |s: &mut State| s.refresh_repo_commits(&refresh_repo))
-                .build(k)
-                .key("repo-commits-refresh")
+            Some(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Reload this commit history")
+                    .on_press(move |s: &mut State| s.refresh_repo_commits(&refresh_repo))
+                    .build(k)
+                    .key("repo-commits-refresh"),
+            )
         }
-        RepoFilesView::Refs => {
-            let refresh_repo = repo.clone();
-            IconButton::new(&icons::REFRESH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Reload branches, tags and ahead/behind")
-                .on_press(move |s: &mut State| s.refresh_repo_branches(&refresh_repo))
-                .build(k)
-                .key("repo-branches-refresh")
-        }
+        RepoFilesView::Refs => None,
     };
     padded_card(k)
         .w_full()
         .gap(10.0)
         .key(key)
-        .child(files_view_switch(k, view, Some(refresh)))
+        .child(files_view_switch(k, view, refresh))
         .child(body)
 }
 
@@ -2787,34 +2782,16 @@ fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>)
                     ),
             )
             .child({
-                let branch_repo = repo.clone();
-                let branch_id = commit.id.clone();
-                IconButton::new(&icons::BRANCH)
+                let menu_id = commit.id.clone();
+                IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .help("New branch at this commit")
+                    .help("Commit actions")
                     .on_press(move |s: &mut State| {
-                        s.open_repo_create_form(
-                            &branch_repo,
-                            RepoWriteKind::Branch,
-                            Some(&branch_id),
-                        );
+                        s.toggle_repo_commit_menu(RepoCommitMenu::Row(menu_id.clone()));
                     })
                     .build(k)
-                    .key(format!("repo-commit-new-branch-{}", commit.id))
-            })
-            .child({
-                let tag_repo = repo.clone();
-                let tag_id = commit.id.clone();
-                IconButton::new(&icons::TAG)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help("New tag at this commit")
-                    .on_press(move |s: &mut State| {
-                        s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, Some(&tag_id));
-                    })
-                    .build(k)
-                    .key(format!("repo-commit-new-tag-{}", commit.id))
+                    .key(format!("repo-commit-more-{}", commit.id))
             }),
     )
     .key(format!("repo-commit-{}", commit.id))
@@ -2869,35 +2846,6 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
                 .help(detail.id.clone()),
         ))
         .child(el().grow(1.0));
-    let branch_repo = repo.clone();
-    let branch_id = detail.id.clone();
-    header = header
-        .child(
-            Button::new("New branch")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .help("Create a branch at this commit")
-                .on_press(move |s: &mut State| {
-                    s.open_repo_create_form(&branch_repo, RepoWriteKind::Branch, Some(&branch_id));
-                })
-                .build(k)
-                .key("repo-commit-new-branch"),
-        )
-        .child(
-            Button::new("New tag")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .help("Create a tag at this commit")
-                .on_press({
-                    let repo = repo.clone();
-                    let id = detail.id.clone();
-                    move |s: &mut State| {
-                        s.open_repo_create_form(&repo, RepoWriteKind::Tag, Some(&id));
-                    }
-                })
-                .build(k)
-                .key("repo-commit-new-tag"),
-        );
     let copy_id = detail.id.clone();
     let copy_key = "repo-commit-copy";
     header = header.child(
@@ -2923,6 +2871,15 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
             })
             .build(k)
             .key("repo-commit-open"),
+    );
+    header = header.child(
+        IconButton::new(&icons::MORE)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Commit actions")
+            .on_press(|s: &mut State| s.toggle_repo_commit_menu(RepoCommitMenu::Detail))
+            .build(k)
+            .key("repo-commit-detail-more"),
     );
     if detail.selected_file.is_some() {
         header = header.child(
@@ -3373,8 +3330,6 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
                 .key("repo-branches-spinner"),
         );
     }
-    let branch_repo = repo.clone();
-    let tag_repo = repo.clone();
     row()
         .w_full()
         .h(28.0)
@@ -3383,26 +3338,14 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
         .key("repo-branches-toolbar")
         .child(group)
         .child(
-            Button::new("New branch")
+            Button::new("More actions")
                 .variant(ButtonVariant::Outline)
+                .icon(&icons::MORE)
                 .control_size(ControlSize::Small)
-                .help("Create a branch from a cached ref or commit")
-                .on_press(move |s: &mut State| {
-                    s.open_repo_create_form(&branch_repo, RepoWriteKind::Branch, None);
-                })
+                .help("Create a branch or tag, or refresh refs")
+                .on_press(|s: &mut State| s.toggle_repo_refs_menu())
                 .build(k)
-                .key("repo-branch-new"),
-        )
-        .child(
-            Button::new("New tag")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .help("Create a tag from a cached ref or commit")
-                .on_press(move |s: &mut State| {
-                    s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, None);
-                })
-                .build(k)
-                .key("repo-tag-new"),
+                .key("repo-refs-more"),
         )
 }
 
@@ -3773,23 +3716,21 @@ fn row_actions(s: &State, k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -
                 .key(format!("repo-{help_prefix}-open-{name}")),
         )
         .child({
-            let delete_repo = repo.clone();
-            let delete_name = name.to_string();
+            let menu_name = name.to_string();
             let write_kind = if kind == RepoRefKind::Tag {
                 RepoWriteKind::Tag
             } else {
                 RepoWriteKind::Branch
             };
-            let action = write_kind.delete_action();
-            IconButton::new(&icons::DELETE)
+            IconButton::new(&icons::MORE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .help(action)
+                .help(format!("Actions for this {help_prefix}"))
                 .on_press(move |s: &mut State| {
-                    s.open_repo_delete_form(&delete_repo, write_kind, &delete_name);
+                    s.toggle_repo_ref_menu(write_kind, &menu_name);
                 })
                 .build(k)
-                .key(format!("repo-{help_prefix}-delete-{name}"))
+                .key(format!("repo-{help_prefix}-more-{name}"))
         })
 }
 

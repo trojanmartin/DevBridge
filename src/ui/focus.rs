@@ -6,7 +6,7 @@
 
 use rune::Tx;
 
-use crate::state::{FocusTarget, State};
+use crate::state::{FocusTarget, RunDetailTab, State};
 
 /// Focus a target after navigation. The request waits for the key to be shown, so a list whose
 /// rows arrive with a cached snapshot still takes focus in the same interaction. The new view
@@ -81,6 +81,12 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
             .unwrap_or_else(|| "pipeline-runs".into()),
         FocusTarget::PipelineDefinition => pipeline_definition_focus(s, compact),
         FocusTarget::RunDetail if s.run_view.is_none() => "pipeline-runs".into(),
+        FocusTarget::RunDetail if s.run_detail_tab == RunDetailTab::Evidence => {
+            "run-detail-tab-evidence".into()
+        }
+        FocusTarget::RunDetail if s.run_detail_tab == RunDetailTab::Log => {
+            "run-detail-tab-log".into()
+        }
         FocusTarget::RunDetail if has_timeline_row(s) => "run-timeline".into(),
         FocusTarget::RunDetail if !has_run_detail(s) => "screen-run".into(),
         FocusTarget::RunDetail => "run-again".into(),
