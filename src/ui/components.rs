@@ -5,7 +5,7 @@ use rune::{
     el, icon, rich, row, text,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -349,6 +349,74 @@ pub fn icon_action<S: 'static>(
     )
     .help(help)
     .on_press(on_press)
+}
+
+/// The shared 28-point top-right close control for sheets and modal headers. Every overlay
+/// uses the same hit target, ghost hover surface, focus ring and tooltip.
+pub fn close_button<S: 'static>(k: &Kit, help: &str, on_press: impl Fn(&mut S) + 'static) -> El {
+    IconButton::new(&icons::CLOSE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .help(help)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// One full-row disclosure header shared by PR sections and pipeline inspector disclosures.
+/// The whole row toggles by click, Enter or Space, with hover and focus feedback across the row
+/// and a single trailing chevron that points down when expanded. Nested controls passed in
+/// `content` keep their own press handling.
+#[allow(clippy::too_many_arguments)]
+pub fn disclosure_header<S: 'static>(
+    k: &Kit,
+    key: impl rune::IntoMemoKey,
+    label: &str,
+    expanded: bool,
+    collapse_help: &str,
+    expand_help: &str,
+    content: El,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
+    k.interactive(
+        row()
+            .w_full()
+            .min_h(28.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .child(content.grow(1.0).min_w(0.0))
+            .child(
+                icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(k.c.icon_faint),
+            ),
+    )
+    .key(key)
+    .label(label)
+    .role("button")
+    .expanded(expanded)
+    .help(if expanded { collapse_help } else { expand_help })
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
+    .on_press(move |s: &mut S| pointer(s))
+    .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+        if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
+            key_press(s);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// A compact text action with a hover surface, for inline links such as "Select all".

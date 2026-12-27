@@ -851,6 +851,8 @@ fn workspace_summary(s: &State, k: &Kit) -> El {
             .color(k.c.icon_faint),
         )
         .key("sidebar-workspace-toggle")
+        .role("button")
+        .expanded(s.workspace_menu)
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
@@ -1054,6 +1056,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
         )
         .key("rail-nav-repositories")
         .label("Repositories")
+        .expanded(s.sidebar_rail_repos)
         .radius(k.radius.md)
         .fill(
             if s.screen == Screen::Repositories || s.sidebar_rail_repos {

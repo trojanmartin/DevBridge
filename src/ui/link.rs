@@ -15,6 +15,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
         k,
         "Open Azure DevOps link",
         "Paste a pull request, pipeline run or repository URL.",
+        "ado-link-close",
         |s: &mut State| s.close_link_form(),
     ));
 

@@ -2,9 +2,7 @@
 //! ReleaseTracker through the same Settings state and explicit save paths.
 
 use rune::{El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, ScrollBar, Switch, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, Field, Kit, ScrollBar, Switch, TextInput};
 
 use super::components::*;
 use super::overlays::modal_frame;
@@ -51,11 +49,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
                     ),
             )
             .child(
-                IconButton::new(&icons::CLOSE)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .help("Skip for now")
-                    .on_press(|s: &mut State| s.skip_setup_welcome())
-                    .build(k)
+                close_button(k, "Skip for now", |s: &mut State| s.skip_setup_welcome())
                     .key("setup-welcome-close"),
             ),
     );
@@ -543,11 +537,7 @@ pub fn tips_modal(k: &Kit) -> El {
                         .grow(1.0),
                 )
                 .child(
-                    IconButton::new(&icons::CLOSE)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .help("Close tips")
-                        .on_press(|s: &mut State| s.dismiss_setup_tips())
-                        .build(k)
+                    close_button(k, "Close tips", |s: &mut State| s.dismiss_setup_tips())
                         .key("setup-tips-close"),
                 ),
         )
