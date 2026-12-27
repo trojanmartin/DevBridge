@@ -946,9 +946,9 @@ mod tests {
                 .expect("fixture image");
             assert_eq!(image.wait(), Ok([64, 40]), "image decodes at {size:?}");
 
-            // The first frame may show the calm decoding state. A frame after the decode must
+            // The first frame may show the calm decoding state. Frames after the decode must
             // paint the image; rendering never waits on the worker.
-            runtime.frame(1.0 / 60.0);
+            settle(&mut runtime);
             assert!(
                 runtime.find("repo-explorer-image-preview").is_some(),
                 "{size:?}"
@@ -999,8 +999,16 @@ mod tests {
     fn repository_image_zoom_fit_pan_and_escape_never_leave_files() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_image, size);
-            // The layout callback reports the full-pane surface on the second frame.
-            runtime.frame(1.0 / 60.0);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let image = runtime
+                .state
+                .repo_explorer(&repo)
+                .and_then(|explorer| explorer.image("/assets/catalog-logo.png"))
+                .map(|image| image.image.clone())
+                .expect("fixture image");
+            assert_eq!(image.wait(), Ok([64, 40]), "image decodes at {size:?}");
+            // The layout callback reports the full-pane surface after a frame.
+            settle(&mut runtime);
             let fitted = keyed_rect(&runtime, "repo-explorer-image");
             assert!(
                 runtime.find("repo-explorer-image-viewport").is_some(),
@@ -1195,8 +1203,7 @@ mod tests {
             }
             state.sync_repo_image_viewer(&repo, &path);
             let mut runtime = render_state(state, size);
-            runtime.frame(1.0 / 60.0);
-            runtime.frame(1.0 / 60.0);
+            settle(&mut runtime);
             let surface = keyed_rect(&runtime, "repo-explorer-image-viewport");
             let image = keyed_rect(&runtime, "repo-explorer-image");
             assert!(
@@ -7132,7 +7139,17 @@ mod tests {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
             for size in [(1360.0, 860.0), (1040.0, 680.0)] {
                 let mut repo = render_sized_theme(fixtures::repository_image, size, theme);
-                repo.frame(1.0 / 60.0);
+                {
+                    let selected = repo.state.selected_repo_ref().expect("repo").clone();
+                    let image = repo
+                        .state
+                        .repo_explorer(&selected)
+                        .and_then(|explorer| explorer.image("/assets/catalog-logo.png"))
+                        .map(|image| image.image.clone())
+                        .expect("fixture image");
+                    assert_eq!(image.wait(), Ok([64, 40]), "{theme:?} {size:?}");
+                }
+                settle(&mut repo);
                 assert!(
                     repo.find("repo-explorer-image-viewport").is_some(),
                     "{theme:?} {size:?}"
@@ -7157,7 +7174,25 @@ mod tests {
                 }
 
                 let mut diff = render_sized_theme(fixtures::diff_viewer_image, size, theme);
-                diff.frame(1.0 / 60.0);
+                {
+                    let preview = diff
+                        .state
+                        .diff_view
+                        .as_ref()
+                        .and_then(|view| view.image.as_ref())
+                        .expect("fixture image preview");
+                    assert_eq!(
+                        preview.base.ready().expect("base image").wait(),
+                        Ok([64, 40]),
+                        "{theme:?} {size:?}"
+                    );
+                    assert_eq!(
+                        preview.source.ready().expect("source image").wait(),
+                        Ok([64, 40]),
+                        "{theme:?} {size:?}"
+                    );
+                }
+                settle(&mut diff);
                 assert!(
                     diff.find("diff-image-viewer").is_some(),
                     "{theme:?} {size:?}"
@@ -7278,7 +7313,7 @@ mod tests {
                 }
                 state.sync_diff_image_viewer();
                 let mut runtime = render_state(state, size);
-                runtime.frame(1.0 / 60.0);
+                settle(&mut runtime);
                 if change_type == "add" {
                     assert!(runtime.find("diff-image-base-absent").is_some(), "{size:?}");
                     assert!(
