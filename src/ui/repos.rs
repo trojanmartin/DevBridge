@@ -12,15 +12,16 @@ use super::find as find_ui;
 use super::prs::activity_tone;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
-    CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_PREVIEW_LINES,
-    RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode, RepoCodeSearchState,
-    RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState, RepoRef, RepoRefKind,
+    CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_CODE_SEARCH_RESULTS,
+    MAX_PREVIEW_LINES, RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode,
+    RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState,
+    RepoRef, RepoRefKind,
 };
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
     PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoFilesView, RepoMode,
-    RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, State,
+    RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoWriteKind, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -1132,11 +1133,53 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                 ),
         );
     }
+    let local_active = state.unavailable && state.local;
+    if local_active {
+        let retry_repo = repo.clone();
+        let detail = state
+            .unavailable_message
+            .clone()
+            .unwrap_or_else(|| "Azure DevOps code search is unavailable.".into());
+        body = body.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(7.0)
+                .center_y()
+                .fill(k.c.layer_01)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .key("repo-code-local-notice")
+                .child(icon(&icons::INFO, 11.0).color(k.c.info.fg))
+                .child(
+                    text("Local search is active")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .truncate()
+                        .help(format!(
+                            "{detail} Searching file contents at this ref instead."
+                        )),
+                )
+                .child(
+                    text_action(k, "Retry", k.c.text_accent, move |s: &mut State| {
+                        s.retry_repo_code_search(&retry_repo)
+                    })
+                    .key("repo-code-retry")
+                    .help("Retry Azure DevOps code search")
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_fill(k.c.hover)
+                    .no_focus_ring(),
+                ),
+        );
+    }
     let mut content = col().w_full();
-    if state
-        .reference
-        .as_ref()
-        .is_some_and(|reference| reference.kind != RepoRefKind::Branch)
+    if !local_active
+        && state
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.kind != RepoRefKind::Branch)
     {
         // The Search service indexes branch contents. A tag name is sent as the branch filter,
         // but the index usually has no tag refs, so say why the list may stay empty.
@@ -1162,7 +1205,7 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                 ),
         );
     }
-    if state.unavailable {
+    if state.unavailable && !state.local {
         let message = state
             .unavailable_message
             .clone()
@@ -1299,7 +1342,12 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                 ),
             );
         } else if state.exhausted {
-            let label = if state.total > state.results.len() {
+            let label = if state.local && state.results.len() >= MAX_CODE_SEARCH_RESULTS {
+                format!(
+                    "Showing the first {} matched files.",
+                    MAX_CODE_SEARCH_RESULTS
+                )
+            } else if state.total > state.results.len() {
                 format!(
                     "Showing {} of {} matched files.",
                     state.results.len(),
@@ -2737,7 +2785,37 @@ fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>)
                                     .help(when.to_string()),
                             ),
                     ),
-            ),
+            )
+            .child({
+                let branch_repo = repo.clone();
+                let branch_id = commit.id.clone();
+                IconButton::new(&icons::BRANCH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("New branch at this commit")
+                    .on_press(move |s: &mut State| {
+                        s.open_repo_create_form(
+                            &branch_repo,
+                            RepoWriteKind::Branch,
+                            Some(&branch_id),
+                        );
+                    })
+                    .build(k)
+                    .key(format!("repo-commit-new-branch-{}", commit.id))
+            })
+            .child({
+                let tag_repo = repo.clone();
+                let tag_id = commit.id.clone();
+                IconButton::new(&icons::TAG)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("New tag at this commit")
+                    .on_press(move |s: &mut State| {
+                        s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, Some(&tag_id));
+                    })
+                    .build(k)
+                    .key(format!("repo-commit-new-tag-{}", commit.id))
+            }),
     )
     .key(format!("repo-commit-{}", commit.id))
     .help(format!("Open commit {}", commit.short_id()))
@@ -2791,6 +2869,35 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
                 .help(detail.id.clone()),
         ))
         .child(el().grow(1.0));
+    let branch_repo = repo.clone();
+    let branch_id = detail.id.clone();
+    header = header
+        .child(
+            Button::new("New branch")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .help("Create a branch at this commit")
+                .on_press(move |s: &mut State| {
+                    s.open_repo_create_form(&branch_repo, RepoWriteKind::Branch, Some(&branch_id));
+                })
+                .build(k)
+                .key("repo-commit-new-branch"),
+        )
+        .child(
+            Button::new("New tag")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .help("Create a tag at this commit")
+                .on_press({
+                    let repo = repo.clone();
+                    let id = detail.id.clone();
+                    move |s: &mut State| {
+                        s.open_repo_create_form(&repo, RepoWriteKind::Tag, Some(&id));
+                    }
+                })
+                .build(k)
+                .key("repo-commit-new-tag"),
+        );
     let copy_id = detail.id.clone();
     let copy_key = "repo-commit-copy";
     header = header.child(
@@ -3266,6 +3373,8 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
                 .key("repo-branches-spinner"),
         );
     }
+    let branch_repo = repo.clone();
+    let tag_repo = repo.clone();
     row()
         .w_full()
         .h(28.0)
@@ -3273,6 +3382,28 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
         .center_y()
         .key("repo-branches-toolbar")
         .child(group)
+        .child(
+            Button::new("New branch")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .help("Create a branch from a cached ref or commit")
+                .on_press(move |s: &mut State| {
+                    s.open_repo_create_form(&branch_repo, RepoWriteKind::Branch, None);
+                })
+                .build(k)
+                .key("repo-branch-new"),
+        )
+        .child(
+            Button::new("New tag")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .help("Create a tag from a cached ref or commit")
+                .on_press(move |s: &mut State| {
+                    s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, None);
+                })
+                .build(k)
+                .key("repo-tag-new"),
+        )
 }
 
 fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Option<El> {
@@ -3641,6 +3772,25 @@ fn row_actions(s: &State, k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -
                 .build(k)
                 .key(format!("repo-{help_prefix}-open-{name}")),
         )
+        .child({
+            let delete_repo = repo.clone();
+            let delete_name = name.to_string();
+            let write_kind = if kind == RepoRefKind::Tag {
+                RepoWriteKind::Tag
+            } else {
+                RepoWriteKind::Branch
+            };
+            let action = write_kind.delete_action();
+            IconButton::new(&icons::DELETE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help(action)
+                .on_press(move |s: &mut State| {
+                    s.open_repo_delete_form(&delete_repo, write_kind, &delete_name);
+                })
+                .build(k)
+                .key(format!("repo-{help_prefix}-delete-{name}"))
+        })
 }
 
 pub(super) fn compact_notice(k: &Kit, title: &str, body: &str) -> El {

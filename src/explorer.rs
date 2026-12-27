@@ -8,10 +8,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::TextEdit;
 
-use crate::diff::FileContent;
+use crate::diff::{self, FileContent};
 use crate::find::{FindHits, FindState};
 use crate::model::RepoTag;
 
@@ -731,6 +732,227 @@ pub const MAX_CODE_SEARCH_RESULTS: usize = 200;
 /// Debounce for a typed code query. The timer is armed by `poll`, never by render.
 pub const CODE_SEARCH_DEBOUNCE_SECS: f64 = 0.25;
 
+/// Bounds for the local content-search fallback. These are deliberately separate from Azure
+/// DevOps' Search service limits because the local walk reads Git Items directly and must never
+/// turn one query into an unbounded crawl of the repository.
+pub const LOCAL_CODE_SEARCH_MAX_FOLDERS: usize = 80;
+pub const LOCAL_CODE_SEARCH_MAX_FILES: usize = 800;
+pub const LOCAL_CODE_SEARCH_MAX_FILE_BYTES: usize = 256 * 1024;
+pub const LOCAL_CODE_SEARCH_MAX_FILE_LINES: usize = 4_000;
+pub const LOCAL_CODE_SEARCH_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Count non-overlapping case-insensitive literal occurrences in `text` at the already-normalized
+/// lowercase `query`. A blank query never matches.
+pub fn local_code_match_count(text: &str, query: &str) -> usize {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() || text.is_empty() {
+        return 0;
+    }
+    let haystack = text.to_lowercase();
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while let Some(index) = haystack[offset..].find(&query) {
+        count = count.saturating_add(1);
+        offset += index + query.len();
+        if offset >= haystack.len() {
+            break;
+        }
+    }
+    count
+}
+
+/// Count content hits in one bounded text file, or `None` when the file must be skipped:
+/// missing, binary by path or bytes, too large, over the line cap, or not text at all.
+pub fn local_code_file_hits(path: &str, content: &FileContent, query: &str) -> Option<usize> {
+    if content.missing || content.binary || content.too_large || diff::is_binary_path(path) {
+        return None;
+    }
+    let text = content.text.as_deref()?;
+    if diff::looks_binary(text)
+        || text.len() > LOCAL_CODE_SEARCH_MAX_FILE_BYTES
+        || text.lines().count() > LOCAL_CODE_SEARCH_MAX_FILE_LINES
+    {
+        return None;
+    }
+    let hits = local_code_match_count(text, query);
+    (hits > 0).then_some(hits)
+}
+
+/// The project/repository/branch metadata stamped on each local match so it matches the same
+/// [`RepoCodeMatch`] shape the Search service parser returns.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalCodeSearchScope<'a> {
+    pub project: &'a str,
+    pub repository: &'a str,
+    pub branch: &'a str,
+}
+
+/// The bounded local content search. `tree` fetches one directory page and `read` reads one file
+/// at the selected ref; both return plain error strings so the walk is exercised with deterministic
+/// fixtures in tests. It walks folders breadth-first with hard folder, file, per-file and total
+/// byte limits, skips binary and oversized paths before reading, and returns one page in the same
+/// [`RepoCodeSearchPage`] shape as the Search service.
+#[allow(clippy::too_many_arguments)]
+pub fn local_code_search<F, G>(
+    scope: LocalCodeSearchScope<'_>,
+    query: &str,
+    skip: usize,
+    cancelled: impl Fn() -> bool,
+    mut tree: F,
+    mut read: G,
+) -> Result<RepoCodeSearchPage, String>
+where
+    F: FnMut(&str) -> Result<RepoTreePage, String>,
+    G: FnMut(&str) -> Result<FileContent, String>,
+{
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(RepoCodeSearchPage {
+            local: true,
+            ..RepoCodeSearchPage::default()
+        });
+    }
+    let mut queue: VecDeque<String> = VecDeque::from(["/".to_string()]);
+    let mut queued: HashSet<String> = HashSet::from(["/".to_string()]);
+    let mut folders = 0usize;
+    let mut files = 0usize;
+    let mut total_bytes = 0usize;
+    let mut read_errors = 0usize;
+    let mut capped = false;
+    let mut matches: Vec<RepoCodeMatch> = Vec::new();
+    'walk: while let Some(dir) = queue.pop_front() {
+        if cancelled() {
+            return Err("Search cancelled.".into());
+        }
+        if folders >= LOCAL_CODE_SEARCH_MAX_FOLDERS {
+            capped = true;
+            break;
+        }
+        folders += 1;
+        let page = match tree(&dir) {
+            Ok(page) => page,
+            Err(error) => {
+                if dir == "/" {
+                    return Err(error);
+                }
+                read_errors += 1;
+                continue;
+            }
+        };
+        if page.truncated {
+            capped = true;
+        }
+        for entry in page.entries {
+            if cancelled() {
+                return Err("Search cancelled.".into());
+            }
+            if entry.is_folder {
+                if entry.path.is_empty() || queued.contains(&entry.path) {
+                    continue;
+                }
+                if queued.len() >= LOCAL_CODE_SEARCH_MAX_FOLDERS {
+                    capped = true;
+                    continue;
+                }
+                queued.insert(entry.path.clone());
+                queue.push_back(entry.path);
+                continue;
+            }
+            if files >= LOCAL_CODE_SEARCH_MAX_FILES {
+                capped = true;
+                break 'walk;
+            }
+            if diff::is_binary_path(&entry.path) {
+                continue;
+            }
+            if entry
+                .size
+                .is_some_and(|size| size > LOCAL_CODE_SEARCH_MAX_FILE_BYTES as u64)
+            {
+                continue;
+            }
+            if total_bytes >= LOCAL_CODE_SEARCH_MAX_TOTAL_BYTES
+                || entry.size.is_some_and(|size| {
+                    total_bytes.saturating_add(size as usize) > LOCAL_CODE_SEARCH_MAX_TOTAL_BYTES
+                })
+            {
+                capped = true;
+                break 'walk;
+            }
+            files += 1;
+            let content = match read(&entry.path) {
+                Ok(content) => content,
+                Err(_) => {
+                    read_errors += 1;
+                    continue;
+                }
+            };
+            let Some(text) = content.text.as_deref() else {
+                continue;
+            };
+            if content.missing || content.binary || content.too_large {
+                continue;
+            }
+            if text.len() > LOCAL_CODE_SEARCH_MAX_FILE_BYTES
+                || text.lines().count() > LOCAL_CODE_SEARCH_MAX_FILE_LINES
+            {
+                continue;
+            }
+            if total_bytes.saturating_add(text.len()) > LOCAL_CODE_SEARCH_MAX_TOTAL_BYTES {
+                capped = true;
+                break 'walk;
+            }
+            total_bytes = total_bytes.saturating_add(text.len());
+            let Some(hits) = local_code_file_hits(&entry.path, &content, query) else {
+                continue;
+            };
+            if matches.len() >= MAX_CODE_SEARCH_RESULTS {
+                capped = true;
+                break 'walk;
+            }
+            let name = if entry.name.is_empty() {
+                item_name(&entry.path).to_string()
+            } else {
+                entry.name.clone()
+            };
+            matches.push(RepoCodeMatch {
+                path: entry.path,
+                name,
+                project: scope.project.to_string(),
+                repository: scope.repository.to_string(),
+                branch: scope.branch.to_string(),
+                matches: hits,
+            });
+        }
+    }
+    let total = matches.len();
+    if total >= MAX_CODE_SEARCH_RESULTS {
+        capped = true;
+    }
+    let info = if capped {
+        Some(format!(
+            "Local search stopped after checking {} files.",
+            files
+        ))
+    } else if read_errors > 0 {
+        Some("Some files or folders could not be read.".into())
+    } else {
+        None
+    };
+    let matches = matches
+        .into_iter()
+        .skip(skip)
+        .take(CODE_SEARCH_PAGE_SIZE)
+        .collect();
+    Ok(RepoCodeSearchPage {
+        matches,
+        total,
+        info,
+        local: true,
+        unavailable_message: None,
+    })
+}
+
 /// One matched file from the Search service. Only the fields the result row renders are kept; the
 /// snippet, facets and content ids are dropped before they reach the UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -765,6 +987,11 @@ pub struct RepoCodeSearchPage {
     pub total: usize,
     /// A non-zero `infoCode` explained for the reader, for example while an index is rebuilt.
     pub info: Option<String>,
+    /// True when the page came from the bounded local tree walk because the Search service is
+    /// unavailable for this organization.
+    pub local: bool,
+    /// The Search service's unavailable reason, kept for the local-search tooltip.
+    pub unavailable_message: Option<String>,
 }
 
 /// Why a code search did not return results. Unavailable is a session capability answer (the
@@ -772,6 +999,7 @@ pub struct RepoCodeSearchPage {
 /// transient failure the reader can retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepoCodeSearchFailure {
+    #[allow(dead_code)]
     Unavailable(String),
     Error(String),
 }
@@ -793,7 +1021,12 @@ pub struct RepoCodeSearchState {
     /// The service refused the endpoint; retry resets it once the reader asks again.
     pub unavailable: bool,
     pub unavailable_message: Option<String>,
-    /// A muted note for a non-zero `infoCode`.
+    /// Local tree walk is answering queries while the Search service is unavailable.
+    pub local: bool,
+    /// Cancellation flag for the in-flight worker; query, ref and scope changes set it so a
+    /// stale walk stops between requests instead of doing doomed work.
+    pub cancel: Arc<AtomicBool>,
+    /// A muted note for a non-zero `infoCode` or a local-search bound.
     pub note: Option<String>,
     /// Total matched files reported by the service for the current query.
     pub total: usize,
@@ -831,6 +1064,7 @@ impl RepoCodeSearchState {
     /// Arm the debounce for a changed query. The previous results are dropped immediately and the
     /// generation is bumped, so an in-flight reply for the old text cannot land.
     pub fn query_changed(&mut self, now: f64) {
+        self.stop_worker();
         self.request = self.request.wrapping_add(1);
         self.results.clear();
         self.loading = false;
@@ -853,6 +1087,7 @@ impl RepoCodeSearchState {
     /// Clear the typed query and every result. The cached capability answer is kept.
     pub fn clear_query(&mut self) {
         self.query = TextEdit::default();
+        self.stop_worker();
         self.request = self.request.wrapping_add(1);
         self.results.clear();
         self.loading = false;
@@ -874,6 +1109,7 @@ impl RepoCodeSearchState {
             return;
         }
         self.reference = reference;
+        self.stop_worker();
         self.request = self.request.wrapping_add(1);
         self.results.clear();
         self.loading = false;
@@ -899,12 +1135,35 @@ impl RepoCodeSearchState {
             return None;
         }
         let query = self.ready_query()?;
+        self.stop_worker();
         self.loading = true;
         self.error = None;
         self.due = None;
         self.requested_skip = skip;
         self.active_query = query;
         Some(self.request)
+    }
+
+    /// Mark the current worker's cancellation flag and replace it for the next request.
+    fn stop_worker(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    /// Stop an in-flight page without discarding loaded results. Used when Code mode yields to
+    /// Files, so a late reply cannot repaint a hidden pane.
+    pub fn cancel_in_flight(&mut self) {
+        self.stop_worker();
+        if self.loading {
+            self.request = self.request.wrapping_add(1);
+            self.loading = false;
+            self.requested_skip = 0;
+        }
+        self.due = None;
+    }
+
+    pub fn cancellation_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Apply one page. A stale generation or an offset other than the one in flight is ignored.
@@ -914,8 +1173,16 @@ impl RepoCodeSearchState {
         }
         self.loading = false;
         self.error = None;
-        self.unavailable = false;
-        self.unavailable_message = None;
+        self.local = page.local;
+        if page.local {
+            self.unavailable = true;
+            if page.unavailable_message.is_some() {
+                self.unavailable_message = page.unavailable_message;
+            }
+        } else {
+            self.unavailable = false;
+            self.unavailable_message = None;
+        }
         self.loaded = true;
         let returned = page.matches.len();
         if skip == 0 {
@@ -947,6 +1214,7 @@ impl RepoCodeSearchState {
         match failure {
             RepoCodeSearchFailure::Unavailable(message) => {
                 self.unavailable = true;
+                self.local = false;
                 self.unavailable_message = Some(message);
                 self.error = None;
             }
@@ -959,8 +1227,11 @@ impl RepoCodeSearchState {
 
     /// Drop the remembered failure so an explicit retry can ask again. Loaded results are kept.
     pub fn clear_failure(&mut self) {
+        self.stop_worker();
+        self.request = self.request.wrapping_add(1);
         self.unavailable = false;
         self.unavailable_message = None;
+        self.local = false;
         self.error = None;
         self.loading = false;
     }
@@ -2551,6 +2822,8 @@ mod tests {
             matches,
             total,
             info: None,
+            local: false,
+            unavailable_message: None,
         }
     }
 
@@ -2727,5 +3000,395 @@ mod tests {
     fn code_match_directory_is_the_path_without_the_file_name() {
         assert_eq!(code_match("/src/api/Startup.cs", 2).directory(), "/src/api");
         assert_eq!(code_match("/README.md", 0).directory(), "/");
+    }
+
+    fn local_tree_page(entries: Vec<RepoTreeEntry>) -> RepoTreePage {
+        RepoTreePage {
+            entries,
+            truncated: false,
+        }
+    }
+
+    fn local_entry(path: &str, is_folder: bool, size: Option<u64>) -> RepoTreeEntry {
+        RepoTreeEntry {
+            path: path.into(),
+            name: item_name(path).to_string(),
+            is_folder,
+            object_id: None,
+            size,
+        }
+    }
+
+    #[test]
+    fn local_code_matching_is_case_insensitive_bounded_and_skips_binary_files() {
+        assert_eq!(
+            local_code_match_count("Health health HEALTH", " health "),
+            3
+        );
+        assert_eq!(local_code_match_count("aaaa", "aa"), 2);
+        assert_eq!(local_code_match_count("", "health"), 0);
+        assert_eq!(local_code_match_count("health", ""), 0);
+
+        let text =
+            FileContent::text("services.AddHealthChecks();\napp.MapHealthChecks(\"/health\");\n");
+        assert_eq!(
+            local_code_file_hits("/src/Startup.cs", &text, "health"),
+            Some(3)
+        );
+        assert_eq!(
+            local_code_file_hits("/assets/logo.png", &text, "health"),
+            None,
+            "binary paths are skipped before content is inspected"
+        );
+        assert_eq!(
+            local_code_file_hits("/src/Startup.cs", &FileContent::binary(), "health"),
+            None
+        );
+        assert_eq!(
+            local_code_file_hits("/src/Startup.cs", &FileContent::missing(), "health"),
+            None
+        );
+        assert_eq!(
+            local_code_file_hits(
+                "/src/big.txt",
+                &FileContent::text("x".repeat(LOCAL_CODE_SEARCH_MAX_FILE_BYTES + 1)),
+                "x"
+            ),
+            None
+        );
+        let too_many_lines = "x\n".repeat(LOCAL_CODE_SEARCH_MAX_FILE_LINES + 1);
+        assert_eq!(
+            local_code_file_hits("/src/lines.txt", &FileContent::text(too_many_lines), "x"),
+            None
+        );
+        assert_eq!(
+            local_code_file_hits(
+                "/src/binary.txt",
+                &FileContent::text("a\0b health"),
+                "health"
+            ),
+            None,
+            "content bytes that look binary are skipped"
+        );
+    }
+
+    #[test]
+    fn local_code_search_walks_folders_and_skips_binary_missing_and_oversized_files() {
+        let files = HashMap::from([
+            (
+                "/src/main.rs".to_string(),
+                FileContent::text("fn main() {\n    health();\n}\n"),
+            ),
+            ("/src/missing.rs".to_string(), FileContent::missing()),
+            (
+                "/assets/notes.txt".to_string(),
+                FileContent::text("No matches here.\n"),
+            ),
+            (
+                "/README.md".to_string(),
+                FileContent::text("# Health service\n"),
+            ),
+        ]);
+        let mut read_paths = Vec::new();
+        let page = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || false,
+            |scope| {
+                Ok(match scope {
+                    "/" => local_tree_page(vec![
+                        local_entry("/src", true, None),
+                        local_entry("/assets", true, None),
+                        local_entry("/README.md", false, Some(100)),
+                        local_entry("/assets/logo.png", false, Some(20)),
+                        local_entry(
+                            "/big.txt",
+                            false,
+                            Some(LOCAL_CODE_SEARCH_MAX_FILE_BYTES as u64 + 1),
+                        ),
+                    ]),
+                    "/src" => local_tree_page(vec![
+                        local_entry("/src/main.rs", false, Some(40)),
+                        local_entry("/src/missing.rs", false, Some(20)),
+                    ]),
+                    "/assets" => {
+                        local_tree_page(vec![local_entry("/assets/notes.txt", false, Some(10))])
+                    }
+                    other => panic!("unexpected folder {other}"),
+                })
+            },
+            |path| {
+                read_paths.push(path.to_string());
+                files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| "missing fixture".to_string())
+            },
+        )
+        .expect("local page");
+        assert!(page.local);
+        assert_eq!(page.matches.len(), 2);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.matches[0].path, "/README.md");
+        assert_eq!(page.matches[0].matches, 1);
+        assert_eq!(page.matches[0].branch, "main");
+        assert_eq!(page.matches[1].path, "/src/main.rs");
+        assert_eq!(page.matches[1].matches, 1);
+        assert!(!read_paths.iter().any(|path| path.contains("logo.png")));
+        assert!(!read_paths.iter().any(|path| path.contains("big.txt")));
+        assert!(read_paths.iter().any(|path| path == "/src/missing.rs"));
+        assert!(page.info.is_none());
+    }
+
+    #[test]
+    fn local_code_search_caps_results_and_pages() {
+        let mut read_calls = 0usize;
+        let page = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "needle",
+            0,
+            || false,
+            |scope| {
+                if scope == "/" {
+                    Ok(local_tree_page(
+                        (0..MAX_CODE_SEARCH_RESULTS + 10)
+                            .map(|index| {
+                                local_entry(&format!("/f-{index:03}.txt"), false, Some(20))
+                            })
+                            .collect(),
+                    ))
+                } else {
+                    panic!("only the root has files")
+                }
+            },
+            |_path| {
+                read_calls += 1;
+                Ok(FileContent::text("needle here\n"))
+            },
+        )
+        .expect("capped page");
+        assert_eq!(page.total, MAX_CODE_SEARCH_RESULTS);
+        assert_eq!(page.matches.len(), CODE_SEARCH_PAGE_SIZE);
+        assert!(page.local);
+        assert!(
+            page.info
+                .as_deref()
+                .is_some_and(|info| info.contains("stopped")),
+            "the local cap is explained once: {:?}",
+            page.info
+        );
+        assert!(read_calls <= MAX_CODE_SEARCH_RESULTS + 1);
+
+        let second = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "needle",
+            CODE_SEARCH_PAGE_SIZE,
+            || false,
+            |_| {
+                Ok(local_tree_page(
+                    (0..MAX_CODE_SEARCH_RESULTS)
+                        .map(|index| local_entry(&format!("/f-{index:03}.txt"), false, Some(20)))
+                        .collect(),
+                ))
+            },
+            |_| Ok(FileContent::text("needle here\n")),
+        )
+        .expect("second page");
+        assert_eq!(second.matches.len(), CODE_SEARCH_PAGE_SIZE);
+        assert_eq!(second.matches[0].path, "/f-050.txt");
+        assert_eq!(second.total, MAX_CODE_SEARCH_RESULTS);
+    }
+
+    #[test]
+    fn local_code_search_caps_folders_and_stops_when_cancelled() {
+        let mut tree_calls = 0usize;
+        let page = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || false,
+            |scope| {
+                tree_calls += 1;
+                if scope == "/" {
+                    Ok(local_tree_page(
+                        (0..LOCAL_CODE_SEARCH_MAX_FOLDERS + 20)
+                            .map(|index| local_entry(&format!("/dir-{index:03}"), true, None))
+                            .collect(),
+                    ))
+                } else {
+                    Ok(local_tree_page(Vec::new()))
+                }
+            },
+            |_| panic!("no files are read"),
+        )
+        .expect("folder capped page");
+        assert!(tree_calls <= LOCAL_CODE_SEARCH_MAX_FOLDERS + 1);
+        assert!(page.matches.is_empty());
+        assert!(
+            page.info
+                .as_deref()
+                .is_some_and(|info| info.contains("stopped"))
+        );
+
+        let calls = std::cell::Cell::new(0usize);
+        let result = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || calls.get() >= 2,
+            |scope| {
+                calls.set(calls.get() + 1);
+                Ok(match scope {
+                    "/" => local_tree_page(vec![
+                        local_entry("/a", true, None),
+                        local_entry("/b", true, None),
+                    ]),
+                    _ => local_tree_page(Vec::new()),
+                })
+            },
+            |_| Ok(FileContent::text("health")),
+        );
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(
+            calls.get(),
+            2,
+            "the cancel flag stops the next folder before it is fetched"
+        );
+    }
+
+    #[test]
+    fn local_code_search_caps_checked_files_and_total_bytes() {
+        let mut read_calls = 0usize;
+        let page = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || false,
+            |_| {
+                Ok(local_tree_page(
+                    (0..LOCAL_CODE_SEARCH_MAX_FILES + 10)
+                        .map(|index| local_entry(&format!("/n-{index:03}.txt"), false, Some(10)))
+                        .collect(),
+                ))
+            },
+            |_| {
+                read_calls += 1;
+                Ok(FileContent::text("nothing here"))
+            },
+        )
+        .expect("file capped page");
+        assert_eq!(read_calls, LOCAL_CODE_SEARCH_MAX_FILES);
+        assert!(page.matches.is_empty());
+        assert!(
+            page.info
+                .as_deref()
+                .is_some_and(|info| info.contains("stopped")),
+            "the file cap is explained once"
+        );
+
+        let mut byte_reads = 0usize;
+        let page = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || false,
+            |_| {
+                Ok(local_tree_page(
+                    (0..40)
+                        .map(|index| {
+                            local_entry(&format!("/b-{index:02}.txt"), false, Some(250_000))
+                        })
+                        .collect(),
+                ))
+            },
+            |_| {
+                byte_reads += 1;
+                Ok(FileContent::text("x".repeat(250_000)))
+            },
+        )
+        .expect("byte capped page");
+        assert!(
+            byte_reads * 250_000 <= LOCAL_CODE_SEARCH_MAX_TOTAL_BYTES,
+            "reads stop before the total byte cap is exceeded: {byte_reads}"
+        );
+        assert!(byte_reads < 40);
+        assert!(
+            page.info
+                .as_deref()
+                .is_some_and(|info| info.contains("stopped")),
+            "the total byte cap is explained once"
+        );
+    }
+
+    #[test]
+    fn local_code_search_surfaces_root_failures_and_keeps_partial_child_failures() {
+        let root_error = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || false,
+            |_| Err("root is offline".into()),
+            |_| Ok(FileContent::text("health")),
+        );
+        assert_eq!(root_error.unwrap_err(), "root is offline");
+
+        let page = local_code_search(
+            LocalCodeSearchScope {
+                project: "Platform",
+                repository: "Catalog",
+                branch: "main",
+            },
+            "health",
+            0,
+            || false,
+            |scope| match scope {
+                "/" => Ok(local_tree_page(vec![
+                    local_entry("/broken", true, None),
+                    local_entry("/main.rs", false, Some(10)),
+                ])),
+                "/broken" => Err("folder failed".into()),
+                _ => Ok(local_tree_page(Vec::new())),
+            },
+            |_| Ok(FileContent::text("health()")),
+        )
+        .expect("partial page");
+        assert_eq!(page.matches.len(), 1);
+        assert_eq!(
+            page.info.as_deref(),
+            Some("Some files or folders could not be read.")
+        );
     }
 }

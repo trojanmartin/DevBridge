@@ -115,7 +115,14 @@ impl Reviewer {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RepoTag {
     pub name: String,
+    /// Short commit label displayed in rows.
     pub commit: String,
+    /// The ref's current object id (a tag object for annotated tags), used when deleting.
+    #[serde(default)]
+    pub object_id: String,
+    /// The full peeled commit id this tag points to, used as a create-branch/tag source.
+    #[serde(default)]
+    pub commit_id: String,
 }
 
 /// One branch-policy scope from Azure DevOps' Git policy configuration list. Enabled policy
@@ -1659,18 +1666,22 @@ mod tests {
             RepoTag {
                 name: "v1.9.8".into(),
                 commit: "a".into(),
+                ..RepoTag::default()
             },
             RepoTag {
                 name: "v1.10.2".into(),
                 commit: "b".into(),
+                ..RepoTag::default()
             },
             RepoTag {
                 name: "2.0.0-rc.1".into(),
                 commit: "c".into(),
+                ..RepoTag::default()
             },
             RepoTag {
                 name: "release".into(),
                 commit: "d".into(),
+                ..RepoTag::default()
             },
         ];
         sort_tags_newest_first(&mut tags);

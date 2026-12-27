@@ -2397,6 +2397,94 @@ pub struct RepoTagState {
     pub error: Option<String>,
 }
 
+/// Which Git ref a repository write form creates or deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoWriteKind {
+    Branch,
+    Tag,
+}
+
+impl RepoWriteKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "Branch",
+            RepoWriteKind::Tag => "Tag",
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "branch",
+            RepoWriteKind::Tag => "tag",
+        }
+    }
+
+    pub fn ref_kind(self) -> RepoRefKind {
+        match self {
+            RepoWriteKind::Branch => RepoRefKind::Branch,
+            RepoWriteKind::Tag => RepoRefKind::Tag,
+        }
+    }
+
+    pub fn new_action(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "New branch",
+            RepoWriteKind::Tag => "New tag",
+        }
+    }
+
+    pub fn create_action(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "Create branch",
+            RepoWriteKind::Tag => "Create tag",
+        }
+    }
+
+    pub fn delete_action(self) -> &'static str {
+        match self {
+            RepoWriteKind::Branch => "Delete branch",
+            RepoWriteKind::Tag => "Delete tag",
+        }
+    }
+}
+
+/// One cached ref the create form can use as a real commit source. The value encodes the kind
+/// and name so the picker reply resolves through the same caches that drew the option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoSourceOption {
+    pub value: String,
+    pub label: String,
+    pub detail: String,
+    pub commit: String,
+}
+
+/// The explicit New branch/New tag form. Nothing is written until Submit.
+#[derive(Clone, Debug)]
+pub struct RepoCreateForm {
+    pub repo: Repo,
+    pub kind: RepoWriteKind,
+    pub name: TextEdit,
+    pub source: String,
+    pub source_picker: ComboboxState,
+    pub commit: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub request: u64,
+}
+
+/// The explicit Delete branch/Delete tag confirmation. The object id is resolved from cached
+/// refs when the dialog opens so the request never invents a commit.
+#[derive(Clone, Debug)]
+pub struct RepoDeleteForm {
+    pub repo: Repo,
+    pub kind: RepoWriteKind,
+    pub name: String,
+    pub object_id: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub request: u64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RepoTagCache {
     fetched_at: String,
@@ -2406,6 +2494,9 @@ struct RepoTagCache {
 #[derive(Clone, Debug, Default)]
 pub struct BranchState {
     pub branches: Vec<String>,
+    /// Branch names mapped to their cached full tip commit ids, read from the same refs
+    /// response as the names. Writes resolve source and delete ids from here, never by guessing.
+    pub commits: HashMap<String, String>,
     /// Branch names protected by enabled Azure DevOps branch policies. Only meaningful when
     /// `protection_loaded` is true.
     pub protected: HashSet<String>,
@@ -2462,6 +2553,8 @@ struct BranchCache {
     fetched_at: String,
     branches: Vec<String>,
     #[serde(default)]
+    commits: HashMap<String, String>,
+    #[serde(default)]
     protected: Vec<String>,
     #[serde(default)]
     protection_loaded: bool,
@@ -2471,6 +2564,7 @@ struct BranchCache {
 /// while leaving protection unknown for the safe completion defaults.
 pub struct BranchLoad {
     pub branches: Vec<String>,
+    pub commits: HashMap<String, String>,
     pub protected: Vec<String>,
     pub protection_loaded: bool,
 }
@@ -5146,6 +5240,20 @@ pub enum Msg {
         skip: usize,
         result: Result<RepoCodeSearchPage, RepoCodeSearchFailure>,
     },
+    /// Reply for an explicit Create branch/tag form submission.
+    RepoRefCreated {
+        repo_key: String,
+        request: u64,
+        kind: RepoWriteKind,
+        result: Result<(), String>,
+    },
+    /// Reply for an explicit Delete branch/tag confirmation.
+    RepoRefDeleted {
+        repo_key: String,
+        request: u64,
+        kind: RepoWriteKind,
+        result: Result<(), String>,
+    },
     Releases(Result<Vec<ReleaseManifest>, String>),
     ReleaseTrackerChecked(Result<usize, String>),
     ReleaseDetail {
@@ -5449,6 +5557,10 @@ pub struct State {
     /// Files/Code mode, debounced query and bounded code-search results per repository, keyed by
     /// `Repo::key()`. Memory only; a ref or repository switch clears the list.
     pub repo_code_search: HashMap<String, RepoCodeSearchState>,
+    /// Explicit create/delete ref form for the selected repository. Memory only.
+    pub repo_create_form: Option<RepoCreateForm>,
+    pub repo_delete_form: Option<RepoDeleteForm>,
+    repo_write_seq: u64,
     /// First-class Branches/Tags mode, keyed by a repository's branch key. Holds the tab, search
     /// and the bounded ahead/behind stats cache; branch names stay in `repo_branches`.
     pub repo_branch_lists: HashMap<String, RepoBranchesState>,
@@ -6357,6 +6469,9 @@ impl State {
             repo_image_viewer: RepoImageViewer::default(),
             repo_commits: HashMap::new(),
             repo_code_search: HashMap::new(),
+            repo_create_form: None,
+            repo_delete_form: None,
+            repo_write_seq: 0,
             repo_branch_lists: HashMap::new(),
             repo_mode: RepoMode::Files,
             repo_files_view: RepoFilesView::Browse,
@@ -7500,6 +7615,8 @@ impl State {
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
         self.sidebar_menu = None;
         self.workspace_menu = false;
         self.jira_issue_menu = None;
@@ -11189,6 +11306,8 @@ impl State {
             || self.sidebar_menu.is_some()
             || self.pr_action.is_some()
             || self.pr_create.is_some()
+            || self.repo_create_form.is_some()
+            || self.repo_delete_form.is_some()
             || self.jira_create.is_some()
             || self.pr_reviewers_form.is_some()
             || self.merge_form.is_some()
@@ -18583,6 +18702,8 @@ impl State {
         self.repo_explorer.clear();
         self.repo_commits.clear();
         self.repo_code_search.clear();
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
         self.repo_branch_lists.clear();
         self.repo_readme.clear();
         self.expanded_projects.clear();
@@ -20528,6 +20649,8 @@ impl State {
         // per-repository mode caches on a switch keeps the new workspace from showing stale rows.
         self.repo_commits.clear();
         self.repo_code_search.clear();
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
         self.repo_branch_lists.clear();
         self.reset_repo_pr_history();
         self.begin_navigation(false);
@@ -20738,6 +20861,8 @@ impl State {
         self.reset_repo_pr_history();
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = None;
     }
 
     /// Open a pull request inside the repository workspace rather than navigating globally.
@@ -20856,6 +20981,7 @@ impl State {
             key.clone(),
             BranchState {
                 branches: cache.branches,
+                commits: cache.commits,
                 protected: cache.protected.into_iter().collect(),
                 protection_loaded: cache.protection_loaded,
                 loading: false,
@@ -20876,7 +21002,10 @@ impl State {
         }
         let key = branch_key(org_url, project, repository);
         if let Some(existing) = self.repo_branches.get(&key)
-            && (existing.loading || (existing.error.is_none() && existing.protection_loaded))
+            && (existing.loading
+                || (existing.error.is_none()
+                    && existing.protection_loaded
+                    && (existing.branches.is_empty() || !existing.commits.is_empty())))
         {
             return;
         }
@@ -20893,6 +21022,7 @@ impl State {
         });
         if let Some(cache) = cached {
             let branches = cache.branches;
+            let commits = cache.commits;
             let protected: HashSet<String> = cache.protected.into_iter().collect();
             let protection_loaded = cache.protection_loaded;
             if fresh {
@@ -20900,6 +21030,7 @@ impl State {
                     key,
                     BranchState {
                         branches,
+                        commits,
                         protected,
                         protection_loaded,
                         ..BranchState::default()
@@ -20912,6 +21043,7 @@ impl State {
                 key.clone(),
                 BranchState {
                     branches,
+                    commits,
                     protected,
                     protection_loaded,
                     loading: true,
@@ -20940,12 +21072,16 @@ impl State {
             .name("devbridge-repo-branches".into())
             .spawn(move || {
                 let result = backend
-                    .branches(&org_url, &project, &repository)
+                    .branch_refs(&org_url, &project, &repository)
                     .map_err(|err| err.message())
-                    .map(|branches| {
+                    .map(|refs| {
+                        let branches: Vec<String> =
+                            refs.iter().map(|(name, _)| name.clone()).collect();
+                        let commits: HashMap<String, String> = refs.into_iter().collect();
                         if repository_id.trim().is_empty() {
                             return BranchLoad {
                                 branches,
+                                commits,
                                 protected: Vec::new(),
                                 protection_loaded: false,
                             };
@@ -20959,10 +21095,12 @@ impl State {
                                     &branches,
                                 ),
                                 branches,
+                                commits,
                                 protection_loaded: true,
                             },
                             Err(_) => BranchLoad {
                                 branches,
+                                commits,
                                 protected: Vec::new(),
                                 protection_loaded: false,
                             },
@@ -21698,6 +21836,7 @@ impl State {
         state.set_mode(mode);
         if mode == RepoCodeSearchMode::Files {
             state.cancel_pending();
+            state.cancel_in_flight();
         }
     }
 
@@ -21784,7 +21923,7 @@ impl State {
     fn start_repo_code_search(&mut self, repo: &crate::model::Repo, skip: usize) {
         let key = repo.key();
         let backend = self.backend.clone();
-        let (request, query, reference) = {
+        let (request, query, reference, cancel) = {
             let state = self.ensure_repo_code_search(repo);
             let Some(request) = state.begin_load(skip) else {
                 return;
@@ -21794,7 +21933,12 @@ impl State {
                 state.error = Some("Choose a branch or tag to search code.".into());
                 return;
             };
-            (request, state.active_query.clone(), reference)
+            (
+                request,
+                state.active_query.clone(),
+                reference,
+                state.cancellation_token(),
+            )
         };
         let Some(backend) = backend else {
             if let Some(state) = self.repo_code_search.get_mut(&key) {
@@ -21816,23 +21960,31 @@ impl State {
         let spawn = thread::Builder::new()
             .name("devbridge-repo-code-search".into())
             .spawn(move || {
-                let result = backend
-                    .code_search(crate::az_rest::RepoCodeSearchRequest {
-                        org_url: &org_url,
-                        project: &project,
-                        repository: &repository,
-                        reference: &reference_name,
-                        query: &query,
-                        top: CODE_SEARCH_PAGE_SIZE as u32,
-                        skip: skip as u32,
-                    })
-                    .map_err(|error| {
-                        if error.code_search_unavailable() {
-                            RepoCodeSearchFailure::Unavailable(error.message())
-                        } else {
-                            RepoCodeSearchFailure::Error(error.message())
-                        }
-                    });
+                let search_request = crate::az_rest::RepoCodeSearchRequest {
+                    org_url: &org_url,
+                    project: &project,
+                    repository: &repository,
+                    reference: &reference_name,
+                    reference_kind: reference.kind,
+                    query: &query,
+                    top: CODE_SEARCH_PAGE_SIZE as u32,
+                    skip: skip as u32,
+                };
+                let result = match backend.code_search(search_request) {
+                    Ok(page) => Ok(page),
+                    Err(error) if error.code_search_unavailable() => {
+                        let message = error.message();
+                        backend
+                            .local_code_search(search_request, cancel)
+                            .map(|mut page| {
+                                page.local = true;
+                                page.unavailable_message = Some(message);
+                                page
+                            })
+                            .map_err(|error| RepoCodeSearchFailure::Error(error.message()))
+                    }
+                    Err(error) => Err(RepoCodeSearchFailure::Error(error.message())),
+                };
                 shared.post(Msg::RepoCodeSearch {
                     repo_key: msg_key,
                     request,
@@ -22377,6 +22529,537 @@ impl State {
         self.repo_branches.remove(&key);
         self.repo_tags.remove(&repo.key());
         self.enter_repo_branches(repo);
+    }
+
+    /// The cached full tip commit id for a branch, if the refs response has loaded it.
+    fn repo_branch_commit(&self, repo: &crate::model::Repo, name: &str) -> Option<String> {
+        let state = self.branch_state(&repo.org_url, &repo.project, &repo.name)?;
+        state
+            .commits
+            .get(name.trim())
+            .cloned()
+            .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
+    }
+
+    fn repo_tag_commit(&self, repo: &crate::model::Repo, name: &str) -> Option<String> {
+        let tags = self.repo_tags.get(&repo.key())?;
+        let tag = tags.tags.iter().find(|tag| tag.name == name.trim())?;
+        let src = if tag.commit_id.trim().is_empty() {
+            &tag.object_id
+        } else {
+            &tag.commit_id
+        };
+        crate::az_rest::validate_git_object_id(src).ok()
+    }
+
+    fn repo_tag_object_id(&self, repo: &crate::model::Repo, name: &str) -> Option<String> {
+        let tags = self.repo_tags.get(&repo.key())?;
+        let tag = tags.tags.iter().find(|tag| tag.name == name.trim())?;
+        let src = if tag.object_id.trim().is_empty() {
+            &tag.commit_id
+        } else {
+            &tag.object_id
+        };
+        crate::az_rest::validate_git_object_id(src).ok()
+    }
+
+    /// Cached branches and tags that can seed a create form, each with its real full commit id.
+    pub fn repo_create_sources(&self, repo: &crate::model::Repo) -> Vec<RepoSourceOption> {
+        let mut out = Vec::new();
+        if let Some(state) = self.branch_state(&repo.org_url, &repo.project, &repo.name) {
+            let default = repo.default_branch.trim();
+            let mut ordered = state.ordered_branches(default);
+            if let Some(index) = ordered
+                .iter()
+                .position(|branch| branch.trim() == default && !default.is_empty())
+            {
+                let branch = ordered.remove(index);
+                ordered.insert(0, branch);
+            }
+            for branch in ordered {
+                let Some(commit) = state
+                    .commits
+                    .get(branch.trim())
+                    .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
+                else {
+                    continue;
+                };
+                let is_default = !default.is_empty() && branch.trim() == default;
+                out.push(RepoSourceOption {
+                    value: format!("branch|{}", branch.trim()),
+                    label: branch.trim().to_string(),
+                    detail: if is_default {
+                        "Default branch".into()
+                    } else {
+                        "Branch".into()
+                    },
+                    commit: commit.clone(),
+                });
+            }
+        }
+        if let Some(tags) = self.repo_tags.get(&repo.key()) {
+            for tag in &tags.tags {
+                let src = if tag.commit_id.trim().is_empty() {
+                    &tag.object_id
+                } else {
+                    &tag.commit_id
+                };
+                let Ok(commit) = crate::az_rest::validate_git_object_id(src) else {
+                    continue;
+                };
+                out.push(RepoSourceOption {
+                    value: format!("tag|{}", tag.name.trim()),
+                    label: tag.name.clone(),
+                    detail: "Tag".into(),
+                    commit,
+                });
+            }
+        }
+        out
+    }
+
+    fn resolve_repo_source(&self, repo: &crate::model::Repo, value: &str) -> Option<String> {
+        if let Some(name) = value.strip_prefix("branch|") {
+            self.repo_branch_commit(repo, name)
+        } else if let Some(name) = value.strip_prefix("tag|") {
+            self.repo_tag_commit(repo, name)
+        } else {
+            None
+        }
+    }
+
+    /// Open the New branch/New tag form. A commit row passes its full id; the Refs toolbar
+    /// leaves it empty so the form seeds from the cached default branch when its commit is known.
+    pub fn open_repo_create_form(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        commit: Option<&str>,
+    ) -> bool {
+        self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
+        self.repo_delete_form = None;
+        let default = repo.default_branch.trim();
+        let missing_default_commit = commit.map(str::trim).is_none_or(str::is_empty)
+            && !default.is_empty()
+            && self.repo_branch_commit(repo, default).is_none();
+        self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
+        self.load_repo_tags(repo);
+        if missing_default_commit && self.backend.is_some() {
+            // Older caches may not have the full commit ids; one explicit refresh fills them
+            // so the form never invents a source commit.
+            self.refresh_repo_branches(repo);
+        }
+        let mut form = RepoCreateForm {
+            repo: repo.clone(),
+            kind,
+            name: TextEdit::default(),
+            source: String::new(),
+            source_picker: ComboboxState::default(),
+            commit: TextEdit::default(),
+            busy: false,
+            error: None,
+            request: 0,
+        };
+        if let Some(commit) = commit.map(str::trim).filter(|value| !value.is_empty()) {
+            form.commit = TextEdit::new(commit);
+        } else if !default.is_empty() {
+            form.source = format!("branch|{default}");
+            if let Some(commit) = self.repo_branch_commit(repo, default) {
+                form.commit = TextEdit::new(commit);
+            }
+        }
+        self.repo_create_form = Some(form);
+        true
+    }
+
+    /// Choose a cached branch/tag in the create form and fill the real commit id it points to.
+    pub fn set_repo_create_source(&mut self, value: &str) {
+        let Some(repo) = self.repo_create_form.as_ref().map(|form| form.repo.clone()) else {
+            return;
+        };
+        let commit = self.resolve_repo_source(&repo, value);
+        let Some(form) = self.repo_create_form.as_mut() else {
+            return;
+        };
+        form.source = value.to_string();
+        form.error = None;
+        if let Some(commit) = commit {
+            form.commit = TextEdit::new(commit);
+        }
+    }
+
+    /// Clear an inline form error while the reader edits the name or commit.
+    pub fn clear_repo_create_error(&mut self) {
+        if let Some(form) = self.repo_create_form.as_mut() {
+            form.error = None;
+        }
+    }
+
+    pub fn close_repo_create_form(&mut self) -> bool {
+        if self.repo_create_form.as_ref().is_some_and(|form| form.busy) {
+            return false;
+        }
+        self.repo_create_form.is_some() && {
+            self.repo_create_form = None;
+            true
+        }
+    }
+
+    /// Validate and send the explicit Create branch/tag request on a worker thread.
+    pub fn submit_repo_create_form(&mut self) {
+        let Some(form) = self.repo_create_form.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let repo = form.repo.clone();
+        let kind = form.kind;
+        let raw_name = form.name.text.clone();
+        let raw_commit = form.commit.text.clone();
+        let source = form.source.clone();
+        let name = match crate::az_rest::validate_git_ref_name(kind.ref_kind(), &raw_name) {
+            Ok(name) => name,
+            Err(error) => {
+                if let Some(form) = self.repo_create_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let duplicate = match kind {
+            RepoWriteKind::Branch => self
+                .repo_branches
+                .get(&Self::repo_branch_key(&repo))
+                .is_some_and(|state| {
+                    state
+                        .branches
+                        .iter()
+                        .any(|branch| branch.eq_ignore_ascii_case(&name))
+                        || state
+                            .commits
+                            .keys()
+                            .any(|branch| branch.eq_ignore_ascii_case(&name))
+                }),
+            RepoWriteKind::Tag => self.repo_tags.get(&repo.key()).is_some_and(|state| {
+                state
+                    .tags
+                    .iter()
+                    .any(|tag| tag.name.eq_ignore_ascii_case(&name))
+            }),
+        };
+        if duplicate {
+            if let Some(form) = self.repo_create_form.as_mut() {
+                form.error = Some(format!("A {} named “{name}” already exists.", kind.noun()));
+            }
+            return;
+        }
+        if let Some(form) = self.repo_create_form.as_mut() {
+            form.name = TextEdit::new(&name);
+        }
+        let commit_input = if raw_commit.trim().is_empty() && !source.is_empty() {
+            self.resolve_repo_source(&repo, &source).unwrap_or_default()
+        } else {
+            raw_commit
+        };
+        let commit = match crate::az_rest::validate_git_object_id(&commit_input) {
+            Ok(commit) => commit,
+            Err(error) => {
+                if let Some(form) = self.repo_create_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(form) = self.repo_create_form.as_mut() {
+                form.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        self.repo_write_seq = self.repo_write_seq.wrapping_add(1).max(1);
+        let request = self.repo_write_seq;
+        if let Some(form) = self.repo_create_form.as_mut() {
+            form.busy = true;
+            form.error = None;
+            form.name = TextEdit::new(&name);
+            form.commit = TextEdit::new(&commit);
+            form.request = request;
+        }
+        let key = repo.key();
+        let org_url = repo.org_url.clone();
+        let project = repo.project.clone();
+        let repository = repo.name.clone();
+        let worker_name = name.clone();
+        let worker_commit = commit.clone();
+        let shared = Arc::clone(&self.shared);
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-ref-create".into())
+            .spawn(move || {
+                let result = match kind {
+                    RepoWriteKind::Branch => backend.create_branch(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_commit,
+                    ),
+                    RepoWriteKind::Tag => backend.create_tag(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_commit,
+                    ),
+                }
+                .map_err(|error| error.message());
+                shared.post(Msg::RepoRefCreated {
+                    repo_key: key,
+                    request,
+                    kind,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(form) = self.repo_create_form.as_mut()
+        {
+            form.busy = false;
+            form.error = Some("Could not start the ref worker.".into());
+        }
+    }
+
+    /// Open the Delete branch/tag confirmation. Default branch deletion is refused; otherwise
+    /// the cached current object id is captured so the delete request names a real ref state.
+    pub fn open_repo_delete_form(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        name: &str,
+    ) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if kind == RepoWriteKind::Branch
+            && !repo.default_branch.trim().is_empty()
+            && name == repo.default_branch.trim()
+        {
+            self.toast("The default branch cannot be deleted.", true);
+            return false;
+        }
+        let name = match crate::az_rest::validate_git_ref_name(kind.ref_kind(), name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.toast(error, true);
+                return false;
+            }
+        };
+        let object_id = match kind {
+            RepoWriteKind::Branch => self.repo_branch_commit(repo, &name),
+            RepoWriteKind::Tag => self.repo_tag_object_id(repo, &name),
+        };
+        let Some(object_id) = object_id else {
+            self.toast(
+                format!(
+                    "Refresh branches and tags to load the current {} commit before deleting it.",
+                    kind.noun()
+                ),
+                true,
+            );
+            return false;
+        };
+        self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
+        self.repo_create_form = None;
+        self.repo_delete_form = Some(RepoDeleteForm {
+            repo: repo.clone(),
+            kind,
+            name,
+            object_id,
+            busy: false,
+            error: None,
+            request: 0,
+        });
+        true
+    }
+
+    pub fn close_repo_delete_form(&mut self) -> bool {
+        if self.repo_delete_form.as_ref().is_some_and(|form| form.busy) {
+            return false;
+        }
+        self.repo_delete_form.is_some() && {
+            self.repo_delete_form = None;
+            true
+        }
+    }
+
+    /// Send the confirmed delete request on a worker thread.
+    pub fn submit_repo_delete_form(&mut self) {
+        let Some(form) = self.repo_delete_form.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let repo = form.repo.clone();
+        let kind = form.kind;
+        let name = form.name.clone();
+        let object_id = form.object_id.clone();
+        if kind == RepoWriteKind::Branch
+            && !repo.default_branch.trim().is_empty()
+            && name == repo.default_branch.trim()
+        {
+            if let Some(form) = self.repo_delete_form.as_mut() {
+                form.error = Some("The default branch cannot be deleted.".into());
+            }
+            return;
+        }
+        let name = match crate::az_rest::validate_git_ref_name(kind.ref_kind(), &name) {
+            Ok(name) => name,
+            Err(error) => {
+                if let Some(form) = self.repo_delete_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let object_id = match crate::az_rest::validate_git_object_id(&object_id) {
+            Ok(object_id) => object_id,
+            Err(error) => {
+                if let Some(form) = self.repo_delete_form.as_mut() {
+                    form.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(form) = self.repo_delete_form.as_mut() {
+                form.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        self.repo_write_seq = self.repo_write_seq.wrapping_add(1).max(1);
+        let request = self.repo_write_seq;
+        if let Some(form) = self.repo_delete_form.as_mut() {
+            form.busy = true;
+            form.error = None;
+            form.request = request;
+        }
+        let key = repo.key();
+        let org_url = repo.org_url.clone();
+        let project = repo.project.clone();
+        let repository = repo.name.clone();
+        let worker_name = name.clone();
+        let worker_object = object_id.clone();
+        let shared = Arc::clone(&self.shared);
+        let spawn = thread::Builder::new()
+            .name("devbridge-repo-ref-delete".into())
+            .spawn(move || {
+                let result = match kind {
+                    RepoWriteKind::Branch => backend.delete_branch(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_object,
+                    ),
+                    RepoWriteKind::Tag => backend.delete_tag(
+                        &org_url,
+                        &project,
+                        &repository,
+                        &worker_name,
+                        &worker_object,
+                    ),
+                }
+                .map_err(|error| error.message());
+                shared.post(Msg::RepoRefDeleted {
+                    repo_key: key,
+                    request,
+                    kind,
+                    result,
+                });
+            });
+        if spawn.is_err()
+            && let Some(form) = self.repo_delete_form.as_mut()
+        {
+            form.busy = false;
+            form.error = Some("Could not start the ref worker.".into());
+        }
+    }
+
+    fn record_repo_ref_created(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        name: &str,
+        commit: &str,
+    ) {
+        match kind {
+            RepoWriteKind::Branch => {
+                let state = self
+                    .repo_branches
+                    .entry(Self::repo_branch_key(repo))
+                    .or_default();
+                if !state.branches.iter().any(|branch| branch == name) {
+                    state.branches.push(name.to_string());
+                }
+                state
+                    .branches
+                    .sort_by_key(|branch| branch.to_ascii_lowercase());
+                state.commits.insert(name.to_string(), commit.to_string());
+            }
+            RepoWriteKind::Tag => {
+                let state = self.repo_tags.entry(repo.key()).or_default();
+                state.tags.retain(|tag| tag.name != name);
+                state.tags.push(RepoTag {
+                    name: name.to_string(),
+                    commit: commit.chars().take(8).collect(),
+                    object_id: commit.to_string(),
+                    commit_id: commit.to_string(),
+                });
+                sort_tags_newest_first(&mut state.tags);
+            }
+        }
+        self.sync_repo_branch_list(repo);
+    }
+
+    fn record_repo_ref_deleted(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: RepoWriteKind,
+        name: &str,
+    ) {
+        let selected_ref = self
+            .repo_explorer
+            .get(&repo.key())
+            .and_then(|explorer| explorer.reference.clone());
+        match kind {
+            RepoWriteKind::Branch => {
+                let state = self
+                    .repo_branches
+                    .entry(Self::repo_branch_key(repo))
+                    .or_default();
+                state.branches.retain(|branch| branch != name);
+                state.commits.remove(name);
+                state.protected.remove(name);
+            }
+            RepoWriteKind::Tag => {
+                let state = self.repo_tags.entry(repo.key()).or_default();
+                state.tags.retain(|tag| tag.name != name);
+            }
+        }
+        self.sync_repo_branch_list(repo);
+        let deleted_selected = selected_ref.is_some_and(|reference| match kind {
+            RepoWriteKind::Branch => {
+                reference.kind == RepoRefKind::Branch && reference.name == name
+            }
+            RepoWriteKind::Tag => reference.kind == RepoRefKind::Tag && reference.name == name,
+        });
+        let default_branch = repo.default_branch.trim();
+        if deleted_selected && !default_branch.is_empty() {
+            self.select_repo_explorer_ref(repo, RepoRefKind::Branch, default_branch);
+        }
     }
 
     /// Raise the ahead/behind target by one explicit batch and start the next requests.
@@ -26649,12 +27332,14 @@ impl State {
                 match result {
                     Ok(load) => {
                         state.branches = load.branches;
+                        state.commits = load.commits;
                         state.protected = load.protected.into_iter().collect();
                         state.protection_loaded = load.protection_loaded;
                         state.error = None;
                         if let Ok(payload) = serde_json::to_string(&BranchCache {
                             fetched_at: now_iso(),
                             branches: state.branches.clone(),
+                            commits: state.commits.clone(),
                             protected: state.protected.iter().cloned().collect(),
                             protection_loaded: state.protection_loaded,
                         }) {
@@ -26891,6 +27576,79 @@ impl State {
                 match result {
                     Ok(page) => state.apply_page(request, skip, page),
                     Err(failure) => state.apply_failure(request, failure),
+                }
+            }
+            Msg::RepoRefCreated {
+                repo_key,
+                request,
+                kind,
+                result,
+            } => {
+                let Some(form) = self.repo_create_form.as_ref().filter(|form| {
+                    form.repo.key() == repo_key && form.request == request && form.kind == kind
+                }) else {
+                    return false;
+                };
+                let repo = form.repo.clone();
+                let name = form.name.text.trim().to_string();
+                let commit = form.commit.text.trim().to_ascii_lowercase();
+                match result {
+                    Ok(()) => {
+                        self.repo_create_form = None;
+                        self.toast(format!("{} created", kind.label()), false);
+                        self.record_repo_ref_created(&repo, kind, &name, &commit);
+                        if self.backend.is_some() {
+                            self.refresh_repo_branches(&repo);
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        if let Some(form) = self.repo_create_form.as_mut()
+                            && form.repo.key() == repo_key
+                            && form.request == request
+                            && form.kind == kind
+                        {
+                            form.busy = false;
+                            form.error = Some(error);
+                        }
+                        true
+                    }
+                }
+            }
+            Msg::RepoRefDeleted {
+                repo_key,
+                request,
+                kind,
+                result,
+            } => {
+                let Some(form) = self.repo_delete_form.as_ref().filter(|form| {
+                    form.repo.key() == repo_key && form.request == request && form.kind == kind
+                }) else {
+                    return false;
+                };
+                let repo = form.repo.clone();
+                let name = form.name.clone();
+                match result {
+                    Ok(()) => {
+                        self.repo_delete_form = None;
+                        self.toast(format!("{} deleted", kind.label()), false);
+                        self.record_repo_ref_deleted(&repo, kind, &name);
+                        if self.backend.is_some() {
+                            self.refresh_repo_branches(&repo);
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        if let Some(form) = self.repo_delete_form.as_mut()
+                            && form.repo.key() == repo_key
+                            && form.request == request
+                            && form.kind == kind
+                        {
+                            form.busy = false;
+                            form.error = Some(error);
+                        }
+                        true
+                    }
                 }
             }
             Msg::AdoLink { request, result } => {
@@ -28415,7 +29173,6 @@ fn yaml_scalar(value: &serde_yaml::Value) -> String {
 mod tests {
     use super::*;
     use crate::model::{Org, Pipeline, PipelineRun, Project, PullRequest, Repo};
-
     /// Open the create form without touching Jira. The missing token also exercises the metadata
     /// error state, so tests never start a real project-metadata read.
     fn open_offline_jira_create(state: &mut State) {
@@ -28427,7 +29184,6 @@ mod tests {
             "opening an offline Jira create form never starts a request"
         );
     }
-
     #[test]
     fn stale_environment_probes_do_not_cross_auth_methods() {
         let mut state = State::init();
@@ -28459,7 +29215,6 @@ mod tests {
         }));
         assert!(state.env.logged_in);
     }
-
     #[test]
     fn organization_step_prefills_the_cli_default_without_background_work() {
         let mut state = State::init();
@@ -28482,7 +29237,6 @@ mod tests {
             "prefilling is pure in-memory work"
         );
     }
-
     #[test]
     fn pat_organization_prefills_the_portal_root() {
         let mut state = State::init();
@@ -28502,7 +29256,6 @@ mod tests {
         assert_eq!(state.org_form.input.text, crate::az::DEVOPS_BASE_URL);
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn organization_prefill_reconciles_only_untouched_values() {
         let mut state = State::init();
@@ -28534,7 +29287,6 @@ mod tests {
         state.prefill_org_input();
         assert_eq!(state.org_form.input.text, "my-team");
     }
-
     #[test]
     fn cli_organization_prefill_falls_back_to_the_portal_root() {
         let mut state = State::init();
@@ -28550,7 +29302,6 @@ mod tests {
         state.prefill_org_input();
         assert_eq!(state.org_form.input.text, "https://dev.azure.com/contoso");
     }
-
     #[test]
     fn bare_devops_base_url_reports_a_validation_error_without_a_fetch() {
         let mut state = State::init();
@@ -28573,7 +29324,6 @@ mod tests {
         assert!(state.org_form.org.is_none());
         assert!(state.org_form.projects.is_empty());
     }
-
     #[test]
     fn setup_repository_reply_populates_and_toggles_groups() {
         let mut state = State::init();
@@ -28619,11 +29369,9 @@ mod tests {
         assert!(state.setup_repos[0].chosen.is_empty());
         assert_eq!(state.setup_tree_checked(&project_id), Some(false));
     }
-
     fn org() -> Org {
         Org::new("contoso", "https://dev.azure.com/contoso")
     }
-
     fn project() -> Project {
         Project {
             org_url: org().url,
@@ -28636,7 +29384,6 @@ mod tests {
             selected: true,
         }
     }
-
     fn snapshot() -> Snapshot {
         let org = org();
         Snapshot {
@@ -28676,7 +29423,6 @@ mod tests {
             ..Snapshot::default()
         }
     }
-
     fn seed(state: &mut State) {
         state.backend = None;
         state.orgs = vec![org()];
@@ -28688,7 +29434,6 @@ mod tests {
             snapshot,
         );
     }
-
     fn pipeline_run(pipeline_id: i64, branch: &str) -> PipelineRun {
         PipelineRun {
             org_url: org().url,
@@ -28703,7 +29448,6 @@ mod tests {
             ..PipelineRun::default()
         }
     }
-
     fn detail_run(status: &str, result: &str, records: Vec<TimelineRecord>) -> RunDetail {
         let mut run = pipeline_run(101, "main");
         run.status = status.into();
@@ -28716,7 +29460,6 @@ mod tests {
             ..RunDetail::default()
         }
     }
-
     fn timeline_record(
         id: &str,
         kind: &str,
@@ -28733,7 +29476,6 @@ mod tests {
             ..TimelineRecord::default()
         }
     }
-
     fn cache_run_log(state: &mut State, detail: &RunDetail, log_id: i64, lines: &[&str]) {
         let cache = RunLogCache {
             fetched_at: now_iso(),
@@ -28748,7 +29490,6 @@ mod tests {
             .cache_put(&key, &serde_json::to_string(&cache).unwrap())
             .unwrap();
     }
-
     fn explorer_repo() -> Repo {
         Repo {
             org_url: org().url,
@@ -28760,7 +29501,6 @@ mod tests {
             ..Repo::default()
         }
     }
-
     fn explorer_entry(path: &str, is_folder: bool) -> crate::explorer::RepoTreeEntry {
         crate::explorer::RepoTreeEntry {
             path: path.into(),
@@ -28769,7 +29509,6 @@ mod tests {
             ..crate::explorer::RepoTreeEntry::default()
         }
     }
-
     #[test]
     fn repository_explorer_defaults_to_the_default_branch() {
         let mut state = State::init();
@@ -28782,7 +29521,6 @@ mod tests {
         );
         assert!(explorer.dirs.is_empty());
     }
-
     #[test]
     fn repository_explorer_ref_switch_keeps_selection_and_ignores_stale_replies() {
         let mut state = State::init();
@@ -28941,7 +29679,6 @@ mod tests {
             Some("new branch")
         );
     }
-
     #[test]
     fn repository_explorer_ref_switch_keeps_folder_and_readme_landing_context() {
         let mut state = State::init();
@@ -28989,7 +29726,6 @@ mod tests {
         assert!(!explorer.selected_is_folder);
         assert!(explorer.root().is_some());
     }
-
     #[test]
     fn repository_explorer_ref_switch_drops_cached_image_and_stale_image_reply() {
         let mut state = State::init();
@@ -29029,7 +29765,6 @@ mod tests {
             Some("/assets/logo.png")
         );
     }
-
     fn code_search_page(
         paths: &[(&str, usize)],
         total: usize,
@@ -29048,9 +29783,10 @@ mod tests {
                 .collect(),
             total,
             info: None,
+            local: false,
+            unavailable_message: None,
         }
     }
-
     #[test]
     fn repository_code_search_is_debounced_and_started_from_poll() {
         let mut state = State::init();
@@ -29097,7 +29833,6 @@ mod tests {
             "the debounced search reached the worker path exactly once"
         );
     }
-
     #[test]
     fn repository_code_search_applies_current_pages_and_drops_stale_ones() {
         let mut state = State::init();
@@ -29159,7 +29894,6 @@ mod tests {
         );
         assert!(!code.loading);
     }
-
     #[test]
     fn repository_code_search_ref_switch_clears_results_and_reruns_a_ready_query() {
         let mut state = State::init();
@@ -29199,7 +29933,6 @@ mod tests {
             "the ready query was re-run against the new ref"
         );
     }
-
     #[test]
     fn opening_a_code_match_loads_the_preview_and_seeds_the_in_file_find() {
         let mut state = State::init();
@@ -29252,7 +29985,6 @@ mod tests {
             "the nearest match is selected"
         );
     }
-
     #[test]
     fn escape_clears_the_code_query_then_leaves_code_mode() {
         let mut state = State::init();
@@ -29283,7 +30015,6 @@ mod tests {
             "Files mode leaves Escape to the tree search"
         );
     }
-
     #[test]
     fn repository_code_search_modes_keep_results_and_never_fetch_from_a_toggle() {
         let mut state = State::init();
@@ -29313,7 +30044,6 @@ mod tests {
             "switching modes never starts a worker"
         );
     }
-
     #[test]
     fn repository_explorer_applies_current_tree_and_file_replies() {
         let mut state = State::init();
@@ -29372,7 +30102,6 @@ mod tests {
         );
         assert!(!explorer.is_loading_file("/src/main.rs"));
     }
-
     #[test]
     fn repository_explorer_search_replies_advance_the_walk_from_poll() {
         let mut state = State::init();
@@ -29429,7 +30158,6 @@ mod tests {
             ["/src", "/src/widget.rs"]
         );
     }
-
     #[test]
     fn repository_explorer_search_stops_at_the_visible_row_cap() {
         let mut state = State::init();
@@ -29468,7 +30196,6 @@ mod tests {
         assert!(!explorer.search_is_searching());
         assert_eq!(explorer.search_requests(), 0);
     }
-
     #[test]
     fn repository_explorer_clear_search_cancels_the_walk_and_keeps_expansion() {
         let mut state = State::init();
@@ -29513,7 +30240,6 @@ mod tests {
             ["/src"]
         );
     }
-
     #[test]
     fn repository_explorer_respects_repository_sync_selection() {
         let mut state = State::init();
@@ -29538,7 +30264,6 @@ mod tests {
         assert!(state.selected_repo.is_none());
         assert!(state.repo_explorer(&repo).is_none());
     }
-
     #[test]
     fn selecting_a_repository_opens_files_browse_and_starts_the_readme() {
         let mut state = State::init();
@@ -29576,7 +30301,6 @@ mod tests {
         );
         assert!(!readme.loading);
     }
-
     #[test]
     fn repository_explorer_switching_repository_cancels_the_search_walk() {
         let mut state = State::init();
@@ -29626,7 +30350,6 @@ mod tests {
         );
         assert!(explorer.search_plan.pending.is_empty());
     }
-
     #[test]
     fn repository_explorer_tab_switch_cancels_and_resumes_the_search_walk() {
         let mut state = State::init();
@@ -29670,7 +30393,6 @@ mod tests {
         );
         assert!(explorer.search_requests() > 0);
     }
-
     #[test]
     fn repository_explorer_selection_loads_once_from_the_cache() {
         let mut state = State::init();
@@ -29724,7 +30446,6 @@ mod tests {
                 .is_loading_file("/README.md")
         );
     }
-
     #[test]
     fn unseen_prs_are_new_and_opening_them_marks_them_read() {
         let mut state = State::init();
@@ -29760,7 +30481,6 @@ mod tests {
         state.select_pr(&opened);
         assert_eq!(state.unread_pr_count(), 1);
     }
-
     #[test]
     fn a_meaningful_change_turns_a_read_pr_into_updated() {
         let mut state = State::init();
@@ -29818,7 +30538,6 @@ mod tests {
         assert!(state.pr_activity().is_empty());
         assert_eq!(state.unread_pr_count(), 0);
     }
-
     #[test]
     fn pr_activity_ignores_repositories_excluded_from_sync() {
         let mut state = State::init();
@@ -29844,7 +30563,6 @@ mod tests {
         );
         assert_eq!(state.unread_pr_count(), 2);
     }
-
     #[test]
     fn dashboard_favourites_respect_selection_and_sync() {
         let mut state = State::init();
@@ -29925,7 +30643,6 @@ mod tests {
             "pipeline favourites are independent of repository sync"
         );
     }
-
     #[test]
     fn dashboard_my_pull_requests_are_mine_open_sorted_and_synced() {
         let mut state = State::init();
@@ -29977,7 +30694,6 @@ mod tests {
             "without a current user there are no 'my' pull requests"
         );
     }
-
     #[test]
     fn dashboard_my_pr_navigates_to_its_cached_repository_and_back() {
         let mut state = State::init();
@@ -30034,7 +30750,6 @@ mod tests {
         assert!(missing.selected_repo.is_none());
         assert!(missing.selected_pr.is_none());
     }
-
     #[test]
     fn dashboard_active_release_candidates_exclude_superseded_versions() {
         let mut state = State::init();
@@ -30081,7 +30796,6 @@ mod tests {
             "without a stable release every candidate is still active"
         );
     }
-
     #[test]
     fn dashboard_poll_drives_release_list_loading() {
         let mut state = State::init();
@@ -30098,7 +30812,6 @@ mod tests {
             "the poll path, not render, arms the shared release-list load"
         );
     }
-
     #[test]
     fn inbox_policy_hydration_is_bounded_to_the_visible_window() {
         let mut state = State::init();
@@ -30168,7 +30881,6 @@ mod tests {
             "merged rows never hydrate policy checks"
         );
     }
-
     #[test]
     fn inbox_policy_hydration_prefers_a_fresh_cache_and_stops() {
         let mut state = State::init();
@@ -30230,7 +30942,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn inbox_policy_hydration_adopts_an_in_flight_detail_request() {
         let mut state = State::init();
@@ -30280,7 +30991,6 @@ mod tests {
             "the detail request is unchanged"
         );
     }
-
     #[test]
     fn inbox_policy_results_schedule_running_checks_and_stop_when_settled() {
         let mut state = State::init();
@@ -30353,7 +31063,6 @@ mod tests {
             "a background failure keeps the last good policies"
         );
     }
-
     #[test]
     fn an_explicit_policy_rerun_marks_the_inbox_entry_for_one_forced_refresh() {
         let mut state = State::init();
@@ -30392,7 +31101,6 @@ mod tests {
             "the explicit re-run path is unchanged"
         );
     }
-
     #[test]
     fn only_running_checks_and_runs_get_the_fast_poll() {
         let mut state = State::init();
@@ -30444,7 +31152,6 @@ mod tests {
             "settled pipelines stop the fast run poll"
         );
     }
-
     #[test]
     fn a_run_list_refresh_keeps_the_rest_of_the_snapshot() {
         let mut state = State::init();
@@ -30474,7 +31181,6 @@ mod tests {
         assert_eq!(snapshot.repos.len(), repos);
         assert!(!state.running_runs_in_flight.contains(&key));
     }
-
     #[test]
     fn quiet_running_check_failures_keep_the_last_good_policies() {
         let mut state = State::init();
@@ -30502,7 +31208,6 @@ mod tests {
         );
         assert!(!state.running_checks_in_flight.contains(&key));
     }
-
     #[test]
     fn mark_all_read_and_unread_round_trip() {
         let mut state = State::init();
@@ -30521,7 +31226,6 @@ mod tests {
         assert!(state.db.load_pr_seen().expect("seen rows").is_empty());
         assert_eq!(state.mark_all_prs_unread(), 0);
     }
-
     #[test]
     fn pr_activity_counts_match_the_snapshot_fixture() {
         let mut state = State::init();
@@ -30535,7 +31239,6 @@ mod tests {
             "group lists partition the unread inbox"
         );
     }
-
     #[test]
     fn inbox_filters_or_within_a_dimension_and_and_across_dimensions() {
         let mut state = State::init();
@@ -30604,7 +31307,6 @@ mod tests {
         state.pr_authors.clear();
         assert!(!state.visible_prs().is_empty());
     }
-
     #[test]
     fn inbox_page_filter_matches_branch_fields_and_keeps_number_lookup() {
         let mut state = State::init();
@@ -30708,7 +31410,6 @@ mod tests {
         assert_eq!(ids_for(&mut state, "release/2026-Q4"), Vec::<i64>::new());
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn navigation_history_walks_back_and_forward_and_clears_on_new_navigation() {
         let mut state = State::init();
@@ -30803,7 +31504,6 @@ mod tests {
         assert!(!state.can_go_forward());
         assert!(state.can_go_back());
     }
-
     #[test]
     fn history_drops_missing_prs_and_never_restores_setup() {
         let mut state = State::init();
@@ -30848,7 +31548,6 @@ mod tests {
         assert!(!state.can_go_back());
         assert!(!state.can_go_forward());
     }
-
     #[test]
     fn navigation_history_is_capped() {
         let mut state = State::init();
@@ -30868,7 +31567,6 @@ mod tests {
         assert!(state.can_go_back());
         assert!(!state.can_go_forward());
     }
-
     #[test]
     fn ui_session_json_round_trips_and_stays_compact() {
         let session = UiSession {
@@ -30914,7 +31612,6 @@ mod tests {
         assert_eq!(partial.selected_pr, None);
         assert!(serde_json::from_str::<UiSession>(r#"{"screen":"galaxy"}"#).is_err());
     }
-
     #[test]
     fn files_sub_view_round_trips_and_old_sessions_load_browse() {
         let mut state = State::init();
@@ -30952,7 +31649,6 @@ mod tests {
         });
         assert_eq!(state.repo_files_view, RepoFilesView::Refs);
     }
-
     #[test]
     fn unknown_repository_mode_or_sub_view_falls_back_without_losing_the_session() {
         let mut state = State::init();
@@ -31008,7 +31704,6 @@ mod tests {
         assert_eq!(mixed.repo_mode, Some(RepoMode::Files));
         assert_eq!(mixed.repo_files_view, None);
     }
-
     #[test]
     fn restoring_files_history_keeps_the_sub_view_and_loads_on_entry() {
         let mut state = State::init();
@@ -31042,7 +31737,6 @@ mod tests {
             "no backend reports the failure without leaving the sub-view"
         );
     }
-
     #[test]
     fn session_validation_keeps_current_selections_and_drops_stale_ones() {
         let org = org();
@@ -31125,7 +31819,6 @@ mod tests {
         assert_eq!(dropped.selected_repo, None);
         assert_eq!(dropped.selected_pipeline, None);
     }
-
     #[test]
     fn session_changes_are_written_once_to_the_pref() {
         let mut state = State::init();
@@ -31176,7 +31869,6 @@ mod tests {
             Some("sentinel")
         );
     }
-
     #[test]
     fn the_inbox_filter_set_survives_a_relaunch() {
         let snapshot_key = Snapshot::key(&org().url, "Platform");
@@ -31259,7 +31951,6 @@ mod tests {
         assert_eq!(second.pr_cursor, None);
         assert!(!second.pr_project_filter.is_open());
     }
-
     #[test]
     fn old_or_unknown_session_filters_fall_back_to_defaults() {
         // Older payloads carry only the view/repo/author fields.
@@ -31308,7 +31999,6 @@ mod tests {
         assert_eq!(state.pr_sort, PrSort::Updated);
         assert_eq!(state.pr_group, PrGroup::Project);
     }
-
     #[test]
     fn inbox_session_filters_migrate_scalar_json_and_accept_arrays() {
         // Pre-multi-select sessions stored one scalar per dimension.
@@ -31368,7 +32058,6 @@ mod tests {
         assert_eq!(state.pr_repos, vec!["GatewayApi"]);
         assert_eq!(state.pr_authors, vec!["alex@contoso.com"]);
     }
-
     #[test]
     fn stale_restored_inbox_filters_are_dropped_and_the_rest_stay() {
         let org = org();
@@ -31435,7 +32124,6 @@ mod tests {
             Some("GatewayApi")
         );
     }
-
     #[test]
     fn palette_state_opens_clean_and_closes_without_navigating() {
         let mut state = State::init();
@@ -31458,7 +32146,6 @@ mod tests {
         assert_eq!(state.palette_index, 0);
         assert_eq!(state.screen, Screen::Pipelines);
     }
-
     #[test]
     fn palette_actions_use_the_normal_selectors_and_history() {
         let mut state = State::init();
@@ -31505,7 +32192,6 @@ mod tests {
         );
         assert!(state.can_go_back());
     }
-
     #[test]
     fn restored_pr_selection_loads_detail_like_a_click() {
         let mut state = State::init();
@@ -31549,7 +32235,6 @@ mod tests {
         state.restore_pr_detail();
         assert!(state.pr_detail.is_none());
     }
-
     #[test]
     fn startup_preference_restores_the_last_screen_or_opens_dashboard() {
         let mut state = State::init();
@@ -31575,7 +32260,6 @@ mod tests {
         assert_eq!(state.selected_pr, None);
         assert!(state.pr_detail.is_none());
     }
-
     #[test]
     fn repository_readme_applies_matching_result() {
         let mut state = State::init();
@@ -31617,7 +32301,6 @@ mod tests {
         let readme = state.repo_readme.values().next().expect("readme cache");
         assert!(readme.readme_error.is_none());
     }
-
     #[test]
     fn fresh_branch_cache_renders_without_a_backend() {
         let mut state = State::init();
@@ -31626,6 +32309,10 @@ mod tests {
         let cache = BranchCache {
             fetched_at: now_iso(),
             branches: vec!["main".into(), "feature/login".into()],
+            commits: HashMap::from([(
+                "main".to_string(),
+                "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a".to_string(),
+            )]),
             protected: vec!["main".into()],
             protection_loaded: true,
         };
@@ -31652,7 +32339,6 @@ mod tests {
         assert!(!cached.loading);
         assert!(cached.error.is_none());
     }
-
     #[test]
     fn stale_branch_cache_stays_visible_when_revalidation_cannot_run() {
         let mut state = State::init();
@@ -31661,6 +32347,10 @@ mod tests {
         let cache = BranchCache {
             fetched_at: "2000-01-01T00:00:00Z".into(),
             branches: vec!["main".into(), "release/1.0".into()],
+            commits: HashMap::from([(
+                "main".to_string(),
+                "9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a".to_string(),
+            )]),
             protected: vec!["main".into()],
             protection_loaded: true,
         };
@@ -31692,7 +32382,6 @@ mod tests {
             cached.error
         );
     }
-
     #[test]
     fn branch_suggestions_filter_dedupe_and_prioritise_the_form_branch() {
         let mut state = State::init();
@@ -31744,7 +32433,6 @@ mod tests {
         assert_eq!(capped.len(), 12);
         assert_eq!(capped.first().map(String::as_str), Some("main"));
     }
-
     #[test]
     fn branch_order_puts_protected_first_and_keeps_order_when_unknown() {
         let branches: Vec<String> = ["alpha", "release/1.0", "main", "zeta", "feature/x"]
@@ -31783,7 +32471,6 @@ mod tests {
         assert!(loaded.is_protected(" release/1.0 "));
         assert!(!loaded.is_protected("alpha"));
     }
-
     #[test]
     fn branch_suggestions_put_protected_first_then_current_and_keep_filtering() {
         let mut state = State::init();
@@ -31884,6 +32571,7 @@ mod tests {
             key,
             result: Ok(BranchLoad {
                 branches: vec!["alpha".into(), "main".into(), "release/1.0".into()],
+                commits: HashMap::new(),
                 protected: vec!["main".into(), "release/1.0".into()],
                 protection_loaded: true,
             }),
@@ -31893,7 +32581,6 @@ mod tests {
             ["main", "release/1.0", "alpha"]
         );
     }
-
     #[test]
     fn begin_trigger_uses_the_latest_runs_repository_and_branch() {
         let mut state = State::init();
@@ -31918,7 +32605,6 @@ mod tests {
         assert_eq!(form.branch.text, "release/7.2");
         assert_eq!(form.repo, "GatewayApi");
     }
-
     #[test]
     fn rerun_prepares_the_trigger_form_without_queuing() {
         let mut state = State::init();
@@ -31950,7 +32636,6 @@ mod tests {
         assert!(toast.error);
         assert!(toast.text.contains("Could not find pipeline"));
     }
-
     #[test]
     fn an_active_run_schedules_the_next_poll_and_a_completed_run_stops_it() {
         let mut state = State::init();
@@ -31978,7 +32663,6 @@ mod tests {
         assert_eq!(state.next_run_refresh, None);
         assert!(!state.run_view.as_ref().is_some_and(RunView::active));
     }
-
     #[test]
     fn the_run_refresh_deadline_is_consumed_once_and_closed_runs_stop_polling() {
         let mut state = State::init();
@@ -32020,7 +32704,6 @@ mod tests {
         assert_eq!(state.next_run_refresh, None);
         assert!(!state.run_refresh_due(30.0));
     }
-
     #[test]
     fn background_refresh_keeps_the_detail_visible_while_it_polls() {
         let mut state = State::init();
@@ -32048,7 +32731,6 @@ mod tests {
             "the reply, not the request, arms the next deadline"
         );
     }
-
     #[test]
     fn auto_log_prefers_failed_tasks_and_skips_records_without_logs() {
         let detail = detail_run(
@@ -32116,7 +32798,6 @@ mod tests {
             "a synthetic stage on its own has no task log to preselect"
         );
     }
-
     #[test]
     fn a_new_failure_selects_its_log_but_never_overrides_a_users_choice() {
         let mut state = State::init();
@@ -32179,7 +32860,6 @@ mod tests {
         assert_eq!(log.record, "checkout");
         assert!(!log.auto_selected);
     }
-
     #[test]
     fn a_failure_that_appears_on_a_later_poll_loads_its_log_without_a_click() {
         let mut state = State::init();
@@ -32235,7 +32915,6 @@ mod tests {
         assert!(log.auto_selected);
         assert_eq!(log.lines, vec!["test failed"]);
     }
-
     fn sidebar_project_names(state: &State) -> Vec<String> {
         state
             .sidebar_projects()
@@ -32243,7 +32922,6 @@ mod tests {
             .map(|project| project.name.clone())
             .collect()
     }
-
     fn extra_project(name: &str, id: &str) -> Project {
         Project {
             org_url: "https://dev.azure.com/contoso".into(),
@@ -32256,9 +32934,7 @@ mod tests {
             selected: true,
         }
     }
-
     use crate::comments::{PrThreadAuthor, PrThreadComment, PrThreadContext};
-
     fn diff_pr() -> PullRequest {
         PullRequest {
             org_url: org().url,
@@ -32269,7 +32945,6 @@ mod tests {
             ..PullRequest::default()
         }
     }
-
     fn diff_files() -> Vec<PrChange> {
         vec![
             PrChange {
@@ -32286,7 +32961,6 @@ mod tests {
             },
         ]
     }
-
     fn diff_iteration() -> PrIteration {
         PrIteration {
             id: 7,
@@ -32296,7 +32970,6 @@ mod tests {
             created: now_iso(),
         }
     }
-
     fn diff_view(pr: &PullRequest) -> DiffView {
         DiffView {
             key: pr.key(),
@@ -32317,7 +32990,6 @@ mod tests {
             ..DiffView::default()
         }
     }
-
     /// Apply a prefetched list as the worker would, marking the request in flight so the state
     /// handler accepts it.
     fn apply_prefetch_list(
@@ -32342,7 +33014,6 @@ mod tests {
             }),
         });
     }
-
     fn test_thread(id: i64, path: Option<&str>, side: CommentSide, line: u32) -> PrThread {
         let context = path.map(|path| {
             let position = crate::comments::PrLinePosition {
@@ -32377,7 +33048,6 @@ mod tests {
             ..PrThread::default()
         }
     }
-
     fn reply_thread(id: i64) -> PrThread {
         let mut thread = test_thread(id, Some("/src/Foo.cs"), CommentSide::Right, 12);
         thread.comments = vec![
@@ -32404,7 +33074,6 @@ mod tests {
         ];
         thread
     }
-
     #[test]
     fn repository_pr_rows_respect_filter_search_and_sort() {
         let mut state = State::init();
@@ -32444,7 +33113,6 @@ mod tests {
         assert!(state.repo_pr_rows(&repo, false).is_empty());
         assert!(state.repo_pr_rows(&repo, true).is_empty());
     }
-
     #[test]
     fn repository_queue_ignores_the_hidden_page_filter_in_pr_detail() {
         let mut state = State::init();
@@ -32478,7 +33146,6 @@ mod tests {
         state.repo_pr_search = TextEdit::new("no such pull request");
         assert!(state.repo_pr_rows(&repo, false).is_empty());
     }
-
     fn history_pr(id: i64, status: &str, title: &str, minutes_ago: i64) -> PullRequest {
         let stamp = |offset: i64| {
             let minutes = (minutes_ago + offset).rem_euclid(24 * 60);
@@ -32499,7 +33166,6 @@ mod tests {
             ..PullRequest::default()
         }
     }
-
     fn history_state() -> (State, Repo) {
         let mut state = State::init();
         seed(&mut state);
@@ -32514,7 +33180,6 @@ mod tests {
         state.backend = crate::backend::Backend::detect();
         (state, repo)
     }
-
     fn open_pr(id: i64, title: &str) -> PullRequest {
         PullRequest {
             org_url: org().url,
@@ -32530,7 +33195,6 @@ mod tests {
             ..PullRequest::default()
         }
     }
-
     #[test]
     fn repository_pr_queue_defaults_to_open_without_history_work() {
         let (state, repo) = history_state();
@@ -32556,7 +33220,6 @@ mod tests {
         let count = state.repo_pr_filter_count(&repo, RepoPrFilter::Merged);
         assert!(!count.known, "the merged count is hidden until it loads");
     }
-
     #[test]
     fn selecting_a_closed_filter_starts_one_bounded_page() {
         let (mut state, repo) = history_state();
@@ -32579,7 +33242,6 @@ mod tests {
         assert!(state.repo_pr_history.abandoned.loading);
         assert_eq!(state.repo_pr_history.abandoned.page, 0);
     }
-
     #[test]
     fn repository_history_pages_dedupe_against_the_snapshot_and_never_cap() {
         let (mut state, repo) = history_state();
@@ -32650,7 +33312,6 @@ mod tests {
         let count = state.repo_pr_filter_count(&repo, RepoPrFilter::Merged);
         assert!(count.complete, "an exhausted history reports a final count");
     }
-
     #[test]
     fn repository_history_abandoned_rows_are_isolated_and_searchable() {
         let (mut state, repo) = history_state();
@@ -32716,7 +33377,6 @@ mod tests {
         assert!(count.complete);
         assert_eq!(count.count, 2);
     }
-
     #[test]
     fn repository_history_failure_exposes_retry_and_keeps_rows() {
         let (mut state, repo) = history_state();
@@ -32742,7 +33402,6 @@ mod tests {
         assert!(state.repo_pr_history.abandoned.loading);
         assert!(state.repo_pr_history.abandoned.error.is_none());
     }
-
     #[test]
     fn switching_repositories_resets_loaded_history() {
         let (mut state, repo) = history_state();
@@ -32769,7 +33428,6 @@ mod tests {
         state.set_repo_pr_filter(RepoPrFilter::Merged);
         assert_eq!(state.repo_pr_history.scope, repo.key());
     }
-
     #[test]
     fn inbox_open_pages_append_beyond_the_snapshot_and_reach_a_real_end() {
         let mut state = State::init();
@@ -32876,7 +33534,6 @@ mod tests {
         );
         assert_eq!(state.pr_inbox_open.page, 4);
     }
-
     #[test]
     fn inbox_merged_pages_load_past_five_pages_without_a_cap() {
         let mut state = State::init();
@@ -32914,7 +33571,6 @@ mod tests {
         }));
         assert!(state.pr_inbox_history.exhausted);
     }
-
     #[test]
     fn repository_open_pages_show_rows_missed_by_the_project_snapshot() {
         let (mut state, repo) = history_state();
@@ -32971,7 +33627,6 @@ mod tests {
         assert_eq!(count.count, 3);
         assert_eq!(state.sidebar_open_pr_count(&repo), 3);
     }
-
     #[test]
     fn repository_open_scope_changes_reset_the_pager() {
         let (mut state, repo) = history_state();
@@ -33013,7 +33668,6 @@ mod tests {
         assert!(state.pr_inbox_open.rows.is_empty());
         assert_eq!(state.pr_inbox_open.page, 0);
     }
-
     #[test]
     fn linked_abandoned_pr_selects_the_abandoned_filter_and_pins_its_row() {
         let (mut state, repo) = history_state();
@@ -33045,7 +33699,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn history_restores_a_lazy_inbox_pr_after_its_pages_reset() {
         let mut state = State::init();
@@ -33083,7 +33736,6 @@ mod tests {
                 .any(|row| row.key() == lazy.key())
         );
     }
-
     #[test]
     fn history_restores_an_open_page_pr_and_its_view() {
         let mut state = State::init();
@@ -33110,7 +33762,6 @@ mod tests {
             Some(lazy.key().as_str())
         );
     }
-
     #[test]
     fn history_restores_a_lazy_repository_pr_and_its_queue_filter() {
         let (mut state, repo) = history_state();
@@ -33148,7 +33799,6 @@ mod tests {
             "the restored row is pinned into the queue"
         );
     }
-
     #[test]
     fn history_restores_the_diff_tab_on_a_lazy_pr() {
         let mut state = State::init();
@@ -33179,7 +33829,6 @@ mod tests {
             Some(lazy.key().as_str())
         );
     }
-
     #[test]
     fn history_restores_inbox_and_repository_list_controls() {
         let mut state = State::init();
@@ -33236,7 +33885,6 @@ mod tests {
         assert_eq!(state.repo_pr_filter, RepoPrFilter::Abandoned);
         assert_eq!(state.repo_pr_sort, RepoPrSort::Title);
     }
-
     #[test]
     fn diff_prefetch_populates_cache_and_opens_instantly() {
         let mut state = State::init();
@@ -33325,7 +33973,6 @@ mod tests {
             "a fresh prefetch does not start a second request when the viewer opens"
         );
     }
-
     #[test]
     fn diff_prefetch_expires_and_never_selects_binary_or_oversized_diffs() {
         let pr = diff_pr();
@@ -33379,7 +34026,6 @@ mod tests {
         assert!(cached.readable_diff("binary.bin").is_none());
         assert!(cached.readable_diff("big.txt").is_none());
     }
-
     /// The list prefetch usually lands first and the converted diff a poll tick later. Whole-file
     /// mode has no code to show until that read starts, so the late `DiffPrefetchFile` must load
     /// the auto-selected file instead of leaving the pane blank until a click.
@@ -33427,7 +34073,6 @@ mod tests {
             "the auto-selected file starts its visible whole-file read in action/poll code"
         );
     }
-
     /// A fresh cached prefetch paints the viewer instantly; the first readable file must also
     /// start its whole-file read from `enter_diff_view`, because no further prefetch message will
     /// arrive to rescue the empty pane.
@@ -33478,7 +34123,6 @@ mod tests {
             "opening from cache starts the first file's whole-file read"
         );
     }
-
     /// Auto-selection follows the same side rule as a click, so a deleted first file loads Base
     /// rather than asking for a Source side that does not exist.
     #[test]
@@ -33534,7 +34178,6 @@ mod tests {
             "a deleted file reads its existing Base side"
         );
     }
-
     /// The same late file message still selects the first readable diff in Diff mode, so the fix
     /// does not trade one content mode for the other.
     #[test]
@@ -33571,7 +34214,6 @@ mod tests {
             "Diff mode never starts a whole-file read"
         );
     }
-
     /// A user who picked a file while the prefetch was still running keeps that file. The late
     /// diff only warms the shared cache.
     #[test]
@@ -33616,7 +34258,6 @@ mod tests {
             "the late diff is still cached for the next selection"
         );
     }
-
     #[test]
     fn prefetch_done_falls_back_to_lazy_load_for_an_unfetched_selection() {
         let mut state = State::init();
@@ -33652,7 +34293,6 @@ mod tests {
             "the normal lazy load owns the fallback"
         );
     }
-
     #[test]
     fn diff_prefetch_progress_uses_local_viewed_marks_and_cached_threads() {
         let mut state = State::init();
@@ -33684,7 +34324,6 @@ mod tests {
         assert_eq!(stats.viewed, 1);
         assert_eq!(stats.threads, 1);
     }
-
     #[test]
     fn diff_progress_survives_closing_the_view() {
         let mut state = State::init();
@@ -33702,7 +34341,6 @@ mod tests {
         assert_eq!(stats.files, 2);
         assert_eq!(stats.viewed, 1);
     }
-
     #[test]
     fn selected_pr_diff_shortcut_is_always_available() {
         let mut state = State::init();
@@ -33727,7 +34365,6 @@ mod tests {
         assert!(state.open_selected_diff());
         assert!(state.diff_view.is_some());
     }
-
     fn change_nav_diff(path: &str, lines: Vec<crate::diff::DiffLine>) -> FileDiff {
         FileDiff {
             path: path.trim_start_matches('/').into(),
@@ -33740,7 +34377,6 @@ mod tests {
             ..FileDiff::default()
         }
     }
-
     fn change_nav_line(
         kind: crate::diff::DiffLineKind,
         old: Option<u32>,
@@ -33754,7 +34390,6 @@ mod tests {
             ..crate::diff::DiffLine::default()
         }
     }
-
     #[test]
     fn adjacent_file_navigation_respects_the_visible_filtered_list() {
         let mut state = State::init();
@@ -33789,7 +34424,6 @@ mod tests {
             "navigation follows the filtered list"
         );
     }
-
     #[test]
     fn diff_change_navigation_steps_within_files_and_skips_empty_neighbors() {
         use crate::diff::DiffLineKind;
@@ -33921,7 +34555,6 @@ mod tests {
             "a disabled boundary never moves the selection"
         );
     }
-
     #[test]
     fn diff_change_navigation_clears_stale_state_and_skips_unloaded_empties() {
         use crate::diff::DiffLineKind;
@@ -33979,7 +34612,6 @@ mod tests {
         let view = state.diff_view.as_ref().unwrap();
         assert!(view.pending_change_scroll.is_none() && view.change_cursor.is_none());
     }
-
     #[test]
     fn switching_diff_files_protects_an_open_composer() {
         let mut state = State::init();
@@ -34022,7 +34654,6 @@ mod tests {
         );
         assert!(view.selected_line.is_none());
     }
-
     #[test]
     fn unsyncing_one_project_keeps_another_projects_selection() {
         let mut state = State::init();
@@ -34060,7 +34691,6 @@ mod tests {
         assert!(state.selected_pipeline.is_none());
         assert!(state.run_view.is_none());
     }
-
     #[test]
     fn release_list_retries_after_an_empty_failed_first_load() {
         let mut state = State::init();
@@ -34078,7 +34708,6 @@ mod tests {
             "an empty failed list must re-arm instead of waiting for a manual retry"
         );
     }
-
     #[test]
     fn sidebar_project_order_persists_and_new_projects_append_alphabetically() {
         let mut state = State::init();
@@ -34117,7 +34746,6 @@ mod tests {
 
         assert!(!state.move_project("missing|project", platform, false));
     }
-
     #[test]
     fn sidebar_repo_order_persists_and_new_repos_append_alphabetically() {
         let mut state = State::init();
@@ -34185,7 +34813,6 @@ mod tests {
             false
         ));
     }
-
     #[test]
     fn sidebar_collapse_toggles_and_persists() {
         let mut state = State::init();
@@ -34213,7 +34840,6 @@ mod tests {
         let collapsed: HashSet<String> = serde_json::from_str(&payload).expect("collapsed JSON");
         assert!(!collapsed.contains(project_key));
     }
-
     #[test]
     fn pipeline_folder_collapse_toggles_and_persists() {
         let mut state = State::init();
@@ -34240,7 +34866,6 @@ mod tests {
         let collapsed: HashSet<String> = serde_json::from_str(&payload).expect("collapsed JSON");
         assert!(!collapsed.contains("Services/API"));
     }
-
     #[test]
     fn pipeline_scope_can_span_all_selected_projects() {
         let mut state = State::init();
@@ -34270,7 +34895,6 @@ mod tests {
         assert!(all_runs.len() > scoped_runs.len());
         assert!(all_runs.iter().any(|run| run.project == "Mobile"));
     }
-
     #[test]
     fn pipeline_yaml_parameters_are_parsed_as_typed_fields() {
         let yaml = r#"
@@ -34311,7 +34935,6 @@ parameters:
                 .any(|param| param.name == "clean" && param.kind == "boolean")
         );
     }
-
     #[test]
     fn pipeline_yaml_parameters_parse_wrapped_real_world_documents() {
         let yaml = r#"# CI pipeline
@@ -34418,7 +35041,6 @@ stages:
         assert_eq!(mapped_declarations.len(), 1);
         assert_eq!(mapped_declarations[0].default.as_deref(), Some("dev"));
     }
-
     #[test]
     fn pipeline_parameter_reply_populates_form_fields_and_defaults() {
         let mut state = State::init();
@@ -34459,7 +35081,6 @@ stages:
             result: Ok("parameters:\n- name: stale\n".into()),
         }));
     }
-
     #[test]
     fn trigger_parameters_include_resolved_fields_and_optional_manual_lines() {
         let form = TriggerForm {
@@ -34505,7 +35126,6 @@ stages:
         };
         assert!(collect_trigger_parameters(&invalid).is_err());
     }
-
     #[test]
     fn pipeline_filters_cover_status_facets_and_saved_problems() {
         let mut state = State::init();
@@ -34565,7 +35185,6 @@ stages:
         let recent = names(&state);
         assert_eq!(recent.len(), 7, "{recent:?}");
     }
-
     #[test]
     fn pipeline_run_index_matches_repository_sync_selection() {
         let mut state = State::init();
@@ -34639,7 +35258,6 @@ stages:
         assert_eq!(latest.id, 1);
         assert!(state.pipeline_latest_run(&pipeline(102)).is_none());
     }
-
     #[test]
     fn cache_stats_refresh_when_the_settings_card_opens_and_clears() {
         let mut state = State::init();
@@ -34654,7 +35272,6 @@ stages:
         state.clear_cached_data();
         assert_eq!(state.cache_stats, CacheStats::default());
     }
-
     #[test]
     fn repository_keys_match_without_formatting_a_new_key() {
         let repo = Repo {
@@ -34674,7 +35291,6 @@ stages:
             &repo
         ));
     }
-
     #[test]
     fn sidebar_view_filters_auto_expands_and_pins() {
         let mut state = State::init();
@@ -34728,7 +35344,6 @@ stages:
             "a project with no pinned repositories is hidden under the Pinned facet"
         );
     }
-
     #[test]
     fn favourites_match_their_fields() {
         let mut state = State::init();
@@ -34744,7 +35359,6 @@ stages:
         assert!(!state.is_favorite("pipeline", &org().url, "Web", "101"));
         assert!(!state.is_favorite("repo", &org().url, "Platform", "101"));
     }
-
     #[test]
     fn pipeline_folder_and_project_filters_keep_tree_context() {
         let mut state = State::init();
@@ -34789,7 +35403,6 @@ stages:
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "Catalog CI");
     }
-
     #[test]
     fn favourite_pipeline_is_revealed_before_its_row_takes_focus() {
         let mut state = State::init();
@@ -34831,7 +35444,6 @@ stages:
             "the favourite's runs are available for the focus handoff"
         );
     }
-
     #[test]
     fn collapse_all_covers_projects_project_folders_and_global_folders() {
         let mut state = State::init();
@@ -34854,7 +35466,6 @@ stages:
         assert!(!state.is_pipeline_project_collapsed(&platform_key));
         assert!(!state.is_pipeline_folder_collapsed(&format!("{platform_key}|Services")));
     }
-
     #[test]
     fn diff_comments_load_into_the_view_and_short_cache() {
         let mut state = State::init();
@@ -34895,7 +35506,6 @@ stages:
             "a failed reload keeps the stale threads visible"
         );
     }
-
     #[test]
     fn selecting_a_pr_loads_overview_comments_from_the_shared_cache() {
         let mut state = State::init();
@@ -34923,7 +35533,6 @@ stages:
             "opening Overview reused the cached comment read"
         );
     }
-
     #[test]
     fn jira_link_search_is_capped_at_five_results() {
         let mut state = State::init();
@@ -34948,7 +35557,6 @@ stages:
         assert_eq!(state.jira_link.results.len(), JIRA_LINK_RESULT_LIMIT);
         assert_eq!(state.jira_link.results.len(), 5);
     }
-
     #[test]
     fn pr_detail_and_diff_share_thread_cache_and_in_flight_reads() {
         let mut state = State::init();
@@ -34997,7 +35605,6 @@ stages:
             "opening the diff joined the detail's in-flight read"
         );
     }
-
     #[test]
     fn pr_comment_jump_opens_the_diff_at_the_thread_file_and_line() {
         let mut state = State::init();
@@ -35046,7 +35653,6 @@ stages:
         );
         assert!(view.pending_jump.is_none());
     }
-
     #[test]
     fn pr_commits_and_updates_apply_matching_poll_replies_only() {
         let mut state = State::init();
@@ -35101,7 +35707,6 @@ stages:
             Some(1)
         );
     }
-
     #[test]
     fn opening_a_pr_shows_cached_detail_and_poll_starts_missing_background_loads() {
         let mut state = State::init();
@@ -35149,6 +35754,7 @@ stages:
                 &serde_json::to_string(&BranchCache {
                     fetched_at: now_iso(),
                     branches: vec!["main".into(), "feature/background".into()],
+                    commits: HashMap::new(),
                     protected: vec!["main".into()],
                     protection_loaded: true,
                 })
@@ -35253,7 +35859,6 @@ stages:
                 .is_some_and(|error| error.contains("No Azure DevOps provider"))
         );
     }
-
     #[test]
     fn pr_background_replies_populate_unselected_tabs_and_settle_in_place() {
         let mut state = State::init();
@@ -35388,7 +35993,6 @@ stages:
         assert_eq!(state.pr_conflicts.as_ref().unwrap().conflicts.len(), 1);
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn pr_background_warm_is_once_per_open_and_stale_replies_are_ignored() {
         let mut state = State::init();
@@ -35533,7 +36137,6 @@ stages:
         }));
         assert!(state.pr_commits.is_none());
     }
-
     #[test]
     fn command_refresh_in_pr_overview_reloads_all_pr_page_data() {
         let mut state = State::init();
@@ -35632,7 +36235,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn changed_file_tree_is_memoized_and_invalidates() {
         let pr = diff_pr();
@@ -35703,7 +36305,6 @@ stages:
             "a file-list revision invalidates the tree"
         );
     }
-
     #[test]
     fn selecting_a_diff_line_only_highlights_it() {
         let mut state = State::init();
@@ -35735,7 +36336,6 @@ stages:
         assert!(view.selected_line.is_none());
         assert!(!state.cancel_diff_comment());
     }
-
     #[test]
     fn submitting_a_reply_without_a_backend_is_a_local_error() {
         let mut state = State::init();
@@ -35777,7 +36377,6 @@ stages:
             "a composer already posting is not submitted twice"
         );
     }
-
     #[test]
     fn reply_success_clears_the_draft_and_failure_keeps_it() {
         let mut state = State::init();
@@ -35836,7 +36435,6 @@ stages:
         assert_eq!(composer.text.text, "Keep this draft");
         assert!(state.toast.as_ref().is_some_and(|toast| toast.error));
     }
-
     #[test]
     fn a_reply_targets_the_latest_comment_and_never_posts_by_itself() {
         let mut state = State::init();
@@ -35903,7 +36501,6 @@ stages:
             "a missing backend never starts the reply request"
         );
     }
-
     #[test]
     fn a_reply_is_not_silently_retargeted_by_another_draft() {
         let mut state = State::init();
@@ -35932,7 +36529,6 @@ stages:
         assert!(state.toast.as_ref().is_some_and(|toast| toast.error));
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn thread_status_actions_are_explicit_and_reject_invalid_targets() {
         let mut state = State::init();
@@ -35984,7 +36580,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn thread_status_results_clear_busy_and_keep_failures_on_the_thread() {
         let mut state = State::init();
@@ -36032,7 +36627,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn viewed_marks_carry_across_iterations_for_unchanged_files() {
         let mut state = State::init();
@@ -36070,7 +36664,6 @@ stages:
             "a file changed by the push starts unviewed"
         );
     }
-
     #[test]
     fn diff_update_scope_uses_the_previous_push_as_base_and_restores_all() {
         let mut state = State::init();
@@ -36134,7 +36727,6 @@ stages:
         assert_eq!(view.files.len(), 2);
         assert!(view.update_error.is_none());
     }
-
     #[test]
     fn diff_update_scope_applies_partial_files_and_ignores_stale_responses() {
         let mut state = State::init();
@@ -36186,7 +36778,6 @@ stages:
             "a stale response cannot clear the current update load"
         );
     }
-
     #[test]
     fn diff_files_restore_viewed_marks_and_reject_changed_identities() {
         let mut state = State::init();
@@ -36228,7 +36819,6 @@ stages:
             "a changed object id starts unviewed"
         );
     }
-
     #[test]
     fn viewed_marks_from_other_diff_scopes_are_preserved() {
         let mut state = State::init();
@@ -36254,7 +36844,6 @@ stages:
         assert!(saved.contains_key("src/Foo.cs"), "other scope mark kept");
         assert!(saved.contains_key("src/Bar.cs"), "current scope mark saved");
     }
-
     #[test]
     fn viewed_marks_survive_a_push_and_clear_only_changed_files() {
         let mut state = State::init();
@@ -36296,7 +36885,6 @@ stages:
         );
         assert_eq!(view.viewed_count(), 1);
     }
-
     #[test]
     fn viewed_bulk_actions_update_counts_and_prefs() {
         let mut state = State::init();
@@ -36324,7 +36912,6 @@ stages:
             .is_empty()
         );
     }
-
     fn review_files() -> Vec<PrChange> {
         vec![
             PrChange {
@@ -36355,7 +36942,6 @@ stages:
             },
         ]
     }
-
     #[test]
     fn next_unreviewed_follows_filtered_order_skips_binary_and_wraps() {
         let mut state = State::init();
@@ -36440,7 +37026,6 @@ stages:
             Some("/src/Four.cs")
         );
     }
-
     #[test]
     fn hide_viewed_omits_rows_and_empty_folders_and_composes_with_search() {
         let pr = diff_pr();
@@ -36481,7 +37066,6 @@ stages:
         assert_eq!(view.displayed_file_count(), 5);
         assert!(view.expanded_folders.contains("/src/nested"));
     }
-
     #[test]
     fn opening_a_diff_seeds_auto_advance_from_the_remembered_default() {
         let mut state = State::init();
@@ -36499,7 +37083,6 @@ stages:
         assert!(state.diff_view.as_ref().unwrap().auto_advance);
         assert!(state.shared.drain().is_empty(), "no work from opening");
     }
-
     #[test]
     fn auto_advance_only_runs_for_a_single_mark_of_the_open_file() {
         let mut state = State::init();
@@ -36547,7 +37130,6 @@ stages:
             "mark all never advances"
         );
     }
-
     #[test]
     fn next_unreviewed_prefetch_is_single_bounded_and_stale_safe() {
         let mut state = State::init();
@@ -36689,7 +37271,6 @@ stages:
             "prefetch never changes the selection"
         );
     }
-
     fn source_entry(path: &str, is_folder: bool) -> crate::explorer::RepoTreeEntry {
         crate::explorer::RepoTreeEntry {
             path: path.into(),
@@ -36698,14 +37279,12 @@ stages:
             ..crate::explorer::RepoTreeEntry::default()
         }
     }
-
     fn source_page(entries: Vec<crate::explorer::RepoTreeEntry>) -> RepoTreePage {
         RepoTreePage {
             entries,
             truncated: false,
         }
     }
-
     fn source_state() -> (State, String, u64) {
         let mut state = State::init();
         state.backend = None;
@@ -36727,7 +37306,6 @@ stages:
         state.diff_view = Some(view);
         (state, key, generation)
     }
-
     #[test]
     fn diff_source_opens_two_folder_levels_progressively() {
         let (mut state, key, generation) = source_state();
@@ -36780,7 +37358,6 @@ stages:
         assert_eq!(view.source_auto_expanded, 2);
         assert!(!view.source_auto_stopped);
     }
-
     #[test]
     fn diff_source_auto_expansion_stops_at_the_folder_budget() {
         let (mut state, key, generation) = source_state();
@@ -36803,7 +37380,6 @@ stages:
         assert!(!source.is_expanded("/folder20"));
         assert!(!source.is_expanded("/folder29"));
     }
-
     #[test]
     fn diff_source_manual_collapse_survives_later_auto_expansion() {
         let (mut state, key, generation) = source_state();
@@ -36837,7 +37413,6 @@ stages:
         assert!(view.source.as_ref().expect("source").is_expanded("/src"));
         assert!(!view.source_user_collapsed.contains("/src"));
     }
-
     #[test]
     fn diff_source_replies_apply_and_stale_generations_are_ignored() {
         let mut state = State::init();
@@ -36900,7 +37475,6 @@ stages:
             "a reply from an older tree generation is ignored"
         );
     }
-
     #[test]
     fn whole_file_replies_ignore_the_previous_selection() {
         let mut state = State::init();
@@ -36930,7 +37504,6 @@ stages:
             Some("foo\n")
         );
     }
-
     #[test]
     fn split_whole_file_queues_the_other_side_and_does_not_duplicate_the_read() {
         let mut state = State::init();
@@ -36981,7 +37554,6 @@ stages:
             "the queued read ran; without a backend it reports a local error"
         );
     }
-
     #[test]
     fn selecting_a_deleted_file_resets_the_whole_file_side_to_base() {
         let mut state = State::init();
@@ -37006,7 +37578,6 @@ stages:
             "the deleted file stays selected even without a backend"
         );
     }
-
     #[test]
     fn viewed_marks_survive_a_store_restart() {
         let pr = diff_pr();
@@ -37050,7 +37621,6 @@ stages:
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
-
     #[test]
     fn session_restore_never_contains_the_diff_or_composer() {
         let mut state = State::init();
@@ -37070,7 +37640,6 @@ stages:
         assert!(!json.contains("private draft"));
         assert!(!json.contains("viewed"));
     }
-
     fn live_drain_until(
         state: &mut State,
         timeout: std::time::Duration,
@@ -37090,7 +37659,6 @@ stages:
             thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-
     /// Read-only verification against a real Azure DevOps PR. Opt in with:
     /// `DEBRIDGE_LIVE_TEST=1 DEBRIDGE_LIVE_ORG=https://dev.azure.com/contoso \
     ///  DEBRIDGE_LIVE_PROJECT=Platform DEBRIDGE_LIVE_PR_ID=31893 \
@@ -37299,7 +37867,6 @@ stages:
             })
         ));
     }
-
     #[test]
     fn auto_complete_prefills_unprotected_and_locks_protected_source_branches() {
         let mut state = State::init();
@@ -37415,7 +37982,6 @@ stages:
         assert_eq!(form.strategy, MergeStrategy::NoFastForward);
         assert!(!form.delete_source_branch);
     }
-
     #[test]
     fn auto_complete_prefill_waits_for_branch_protection_before_choosing_defaults() {
         let mut state = State::init();
@@ -37448,6 +38014,7 @@ stages:
             key,
             result: Ok(BranchLoad {
                 branches: vec!["main".into(), pr.source.clone()],
+                commits: HashMap::new(),
                 protected: vec!["main".into()],
                 protection_loaded: true,
             }),
@@ -37464,7 +38031,6 @@ stages:
         );
         assert!(!state.pr_action.as_ref().unwrap().auto_prefill_pending);
     }
-
     #[test]
     fn pr_management_success_closes_the_modal_and_refreshes_the_cached_row() {
         let mut state = State::init();
@@ -37617,7 +38183,6 @@ stages:
             Some("Edited description")
         );
     }
-
     #[test]
     fn cancel_auto_complete_is_direct_guarded_and_ignores_stale_replies() {
         let mut state = State::init();
@@ -37732,7 +38297,6 @@ stages:
             |toast| toast.error && toast.text == "Azure DevOps rejected the cancellation."
         ));
     }
-
     #[test]
     fn reapprove_vote_passes_the_duplicate_guard_and_clears_the_flag() {
         let mut state = State::init();
@@ -37822,7 +38386,6 @@ stages:
         }
         assert!(!state.current_user_reapprove(&waiting));
     }
-
     #[test]
     fn change_target_branch_validates_and_applies_matching_responses_only() {
         let mut state = State::init();
@@ -37955,7 +38518,6 @@ stages:
         );
         state.shared.drain();
     }
-
     #[test]
     fn pr_create_validates_branches_and_title_before_any_write() {
         let mut state = State::init();
@@ -38063,7 +38625,6 @@ stages:
                 .is_empty()
         );
     }
-
     #[test]
     fn pr_create_success_caches_the_pull_request_and_opens_repo_detail() {
         let mut state = State::init();
@@ -38141,7 +38702,6 @@ stages:
         assert!(state.pr_create.is_none());
         assert_eq!(state.selected_pr.as_deref(), Some(key.as_str()));
     }
-
     #[test]
     fn pr_create_submits_the_selected_reviewers_and_keeps_them_on_failure() {
         let mut state = State::init();
@@ -38206,7 +38766,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn pr_create_reviewer_lookup_is_bounded_and_drops_stale_replies() {
         let mut state = State::init();
@@ -38283,7 +38842,6 @@ stages:
         assert!(state.pr_create.as_ref().expect("form").reviewers.is_empty());
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn pr_create_reviewer_picker_only_adds_resolved_identities_and_respects_the_limit() {
         let mut state = State::init();
@@ -38359,7 +38917,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn pr_create_template_only_fills_an_empty_untouched_description() {
         let identity = |state: &State| {
@@ -38469,7 +39026,6 @@ stages:
         assert_eq!(description(&state), "Typed before the template arrived.");
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn reviewer_lookup_add_and_remove_preserve_existing_votes() {
         let mut state = State::init();
@@ -38749,7 +39305,6 @@ stages:
             .expect("persisted links");
         assert!(persisted.contains("PROJ-41053"));
     }
-
     #[test]
     fn jira_create_defaults_to_the_linked_project_and_validates_required_fields() {
         let mut state = State::init();
@@ -38814,7 +39369,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_create_prefills_the_summary_from_the_pull_requests_repository() {
         let mut state = State::init();
@@ -38906,7 +39460,6 @@ stages:
             "a missing repository leaves the summary empty"
         );
     }
-
     #[test]
     fn jira_create_uses_the_first_configured_project_when_no_key_matches() {
         let mut state = State::init();
@@ -38919,7 +39472,6 @@ stages:
         assert_eq!(form.projects.len(), 2);
         assert!(form.project_hint().contains("first configured project"));
     }
-
     #[test]
     fn jira_create_metadata_uses_cache_and_tracks_selections() {
         let mut state = State::init();
@@ -38982,7 +39534,6 @@ stages:
         assert!(form.selected_fix_version.is_none());
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_create_metadata_messages_update_only_the_current_request() {
         let mut state = State::init();
@@ -39040,7 +39591,6 @@ stages:
                 .is_some_and(|error| error.contains("HTTP 500"))
         );
     }
-
     #[test]
     fn jira_create_success_links_the_issue_and_updates_the_title() {
         let mut state = State::init();
@@ -39108,7 +39658,6 @@ stages:
             .expect("persisted links");
         assert!(persisted.contains("PROJ-43100"));
     }
-
     #[test]
     fn jira_create_title_failure_keeps_the_created_link_and_reports_the_error() {
         let mut state = State::init();
@@ -39146,7 +39695,6 @@ stages:
                 .is_some_and(|notice| notice.contains("could not be updated"))
         );
     }
-
     #[test]
     fn jira_create_worker_failure_keeps_the_form_and_stale_results_are_ignored() {
         let mut state = State::init();
@@ -39185,7 +39733,6 @@ stages:
                 .is_some_and(|error| error.contains("rejected the request"))
         );
     }
-
     #[test]
     fn jira_unlink_removes_branch_only_keys_and_persists_the_empty_list() {
         let mut state = State::init();
@@ -39299,7 +39846,6 @@ stages:
                 .is_some_and(|toast| toast.error && toast.text.contains("Azure DevOps said no"))
         );
     }
-
     #[test]
     fn folder_viewed_toggle_persists_nested_marks() {
         let mut state = State::init();
@@ -39332,7 +39878,6 @@ stages:
             assert!(!saved.files.contains_key(path), "still marked {path}");
         }
     }
-
     #[test]
     fn sidebar_width_and_collapse_prefs_restore_with_bounds() {
         let mut db = Store::open_in_memory().expect("in-memory store");
@@ -39357,7 +39902,6 @@ stages:
             );
         }
     }
-
     #[test]
     fn diff_resize_prefs_restore_with_bounds_and_keep_explicit_writes() {
         let mut db = Store::open_in_memory().expect("in-memory store");
@@ -39414,7 +39958,6 @@ stages:
         state.set_diff_columns_ratio(f32::NAN);
         assert_eq!(state.diff_columns_ratio, DIFF_COLUMNS_RATIO_MAX);
     }
-
     #[test]
     fn diff_columns_bounds_respect_min_pane_width_and_ratio_range() {
         let (lo, hi) = diff_columns_bounds(1000.0);
@@ -39441,7 +39984,6 @@ stages:
             "non-finite input falls back inside the ratio range"
         );
     }
-
     #[test]
     fn diff_defaults_without_preferences_are_diff_unified_show_whitespace_and_wrap() {
         let state = State::init();
@@ -39471,7 +40013,6 @@ stages:
             assert_eq!(state.db.pref(pref).unwrap(), None, "{pref} is unset");
         }
     }
-
     #[test]
     fn diff_toolbar_controls_update_defaults_and_persist_with_one_hint() {
         let mut state = State::init();
@@ -39594,7 +40135,6 @@ stages:
             Some("unresolved")
         );
     }
-
     #[test]
     fn settings_diff_defaults_update_state_and_prefs_without_touching_the_view() {
         let mut state = State::init();
@@ -39668,7 +40208,6 @@ stages:
         assert!(state.toast.is_none());
         assert_eq!(state.db.pref(DIFF_DEFAULTS_HINT_PREF).unwrap(), None);
     }
-
     #[test]
     fn reopening_a_diff_starts_from_the_remembered_defaults() {
         let mut state = State::init();
@@ -39706,7 +40245,6 @@ stages:
         assert!(view.comments_hidden);
         assert_eq!(view.thread_filter, PrThreadFilter::Mine);
     }
-
     #[test]
     fn diff_toolbar_preferences_survive_pr_switch_and_state_restart() {
         let path = std::env::temp_dir().join(format!(
@@ -39781,7 +40319,6 @@ stages:
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
-
     #[test]
     fn opening_and_polling_a_diff_never_writes_presentation_preferences() {
         let mut state = State::init();
@@ -39810,7 +40347,6 @@ stages:
         }
         assert_eq!(state.db.pref(DIFF_DEFAULTS_HINT_PREF).unwrap(), None);
     }
-
     #[test]
     fn diff_default_preferences_round_trip_through_a_store() {
         let path = std::env::temp_dir().join(format!(
@@ -39854,7 +40390,6 @@ stages:
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
-
     fn update_release(tag: &str) -> Release {
         let version = tag.trim_start_matches(['v', 'V']);
         Release {
@@ -39871,7 +40406,6 @@ stages:
             }],
         }
     }
-
     #[test]
     fn update_checks_open_prompt_only_for_a_newer_release() {
         let mut state = State::init();
@@ -39915,7 +40449,6 @@ stages:
         assert_eq!(failed.update.error.as_deref(), Some("offline"));
         assert!(!failed.update.modal_open);
     }
-
     #[test]
     fn skipped_versions_suppress_automatic_prompts_but_not_manual_checks() {
         let mut state = State::init();
@@ -39949,7 +40482,6 @@ stages:
             Some("9.0.0")
         );
     }
-
     #[test]
     fn update_preferences_round_trip_and_auto_check_defaults_on() {
         let mut store = Store::open_in_memory().expect("in-memory store");
@@ -39975,7 +40507,6 @@ stages:
             .unwrap();
         assert!(load_update_state(&store).last_checked.is_none());
     }
-
     #[test]
     fn automatic_update_checks_wait_until_onboarding_finishes() {
         let mut state = State::init();
@@ -39996,7 +40527,6 @@ stages:
         state.update.auto_check = false;
         assert!(!state.automatic_update_check_allowed());
     }
-
     #[test]
     fn automatic_prompts_wait_for_onboarding_and_modals_but_manual_checks_open() {
         let mut state = State::init();
@@ -40038,7 +40568,6 @@ stages:
         }));
         assert!(onboarding.update.modal_open);
     }
-
     #[test]
     fn automatic_update_checks_stay_disabled_in_tests_and_schedule_nothing() {
         let mut state = State::init();
@@ -40049,7 +40578,6 @@ stages:
         assert_eq!(state.update.phase, UpdatePhase::Idle);
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn manual_update_actions_never_reach_network_or_spawn_a_test_installer() {
         let mut state = State::init();
@@ -40092,7 +40620,6 @@ stages:
         assert!(state.update.installer.is_none());
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn one_click_update_installs_as_soon_as_the_verified_download_is_staged() {
         let mut state = State::init();
@@ -40122,7 +40649,6 @@ stages:
         assert!(!state.update.install_when_ready);
         assert!(state.update.installer.is_none());
     }
-
     #[test]
     fn update_auto_toggle_persists_without_checking_immediately() {
         let mut state = State::init();
@@ -40143,7 +40669,6 @@ stages:
             Some("1")
         );
     }
-
     #[test]
     fn staged_update_persists_release_notes_for_the_next_launch() {
         let current = env!("CARGO_PKG_VERSION");
@@ -40165,7 +40690,6 @@ stages:
         assert_eq!(saved.tag_name, format!("v{current}"));
         assert!(saved.notes().contains("Release notes"));
     }
-
     #[test]
     fn whats_new_shows_saved_notes_once_after_a_version_change() {
         let current = env!("CARGO_PKG_VERSION");
@@ -40199,7 +40723,6 @@ stages:
         assert!(!again.fetch_due);
         assert!(again.release.is_none());
     }
-
     #[test]
     fn whats_new_records_clean_installs_and_fetches_only_for_a_changed_version() {
         let current = env!("CARGO_PKG_VERSION");
@@ -40237,7 +40760,6 @@ stages:
         assert!(!mismatched.open);
         assert!(mismatched.fetch_due);
     }
-
     #[test]
     fn whats_new_fetch_results_open_once_for_the_running_version_without_network_in_tests() {
         let current = env!("CARGO_PKG_VERSION");
@@ -40271,7 +40793,6 @@ stages:
         assert!(!queued.whats_new.fetching);
         assert!(queued.shared.drain().is_empty());
     }
-
     #[test]
     fn saved_inbox_views_parse_tolerantly_and_stay_bounded() {
         assert!(parse_pr_filter_presets("not json").is_empty());
@@ -40310,7 +40831,6 @@ stages:
         assert_eq!(parsed.len(), PR_FILTER_PRESET_LIMIT);
         assert_eq!(parsed[0].name, "View 0");
     }
-
     #[test]
     fn saved_inbox_views_migrate_scalar_filters_and_round_trip_multiple_values() {
         // Old saved-view JSON stored one scalar per filter.
@@ -40381,7 +40901,6 @@ stages:
         state.pr_projects.pop();
         assert!(!state.pr_preset_matches(&state.pr_presets[0].clone()));
     }
-
     #[test]
     fn saved_inbox_views_save_apply_delete_and_persist_without_history_work() {
         let mut state = State::init();
@@ -40456,7 +40975,6 @@ stages:
             Some("[]")
         );
     }
-
     fn repo_commit(id: &str) -> RepoCommit {
         RepoCommit {
             id: id.into(),
@@ -40466,7 +40984,6 @@ stages:
             ..RepoCommit::default()
         }
     }
-
     #[test]
     fn file_history_hands_the_path_and_ref_to_history_view() {
         let mut state = State::init();
@@ -40500,7 +41017,6 @@ stages:
                 .is_some_and(|commits| commits.path_filter.is_none())
         );
     }
-
     #[test]
     fn browsing_a_branch_or_tag_sets_the_explorer_ref_and_lands_in_files() {
         let mut state = State::init();
@@ -40534,7 +41050,6 @@ stages:
             Some(RepoRef::new(RepoRefKind::Tag, "v2.4.0"))
         );
     }
-
     #[test]
     fn commit_page_replies_apply_by_generation_and_ignore_stale_offsets() {
         let mut state = State::init();
@@ -40579,7 +41094,6 @@ stages:
                 .is_some_and(|commits| commits.commits.is_empty())
         );
     }
-
     #[test]
     fn branch_stats_replies_require_the_current_generation() {
         let mut state = State::init();
@@ -40615,14 +41129,12 @@ stages:
         assert!(branches.stats.contains_key("main"));
         assert!(!branches.stats_in_flight.contains("main"));
     }
-
     fn sign_in_as_alex(state: &mut State) {
         state.env.user = Some(Me {
             display_name: "Alex Morgan".into(),
             unique_name: "alex@contoso.com".into(),
         });
     }
-
     fn own_thread(id: i64) -> PrThread {
         let mut thread = test_thread(id, Some("/src/Foo.cs"), CommentSide::Right, 30);
         thread.comments = vec![PrThreadComment {
@@ -40637,7 +41149,6 @@ stages:
         }];
         thread
     }
-
     #[test]
     fn reactivate_is_offered_only_for_abandoned_pull_requests() {
         let mut state = State::init();
@@ -40688,7 +41199,6 @@ stages:
             "abandoning requires an active pull request"
         );
     }
-
     #[test]
     fn reactivate_success_updates_the_cached_pull_request() {
         let mut state = State::init();
@@ -40729,7 +41239,6 @@ stages:
                 .is_some_and(|toast| toast.text == "Pull request reactivated")
         );
     }
-
     #[test]
     fn comment_edits_only_open_for_own_visible_comments() {
         let mut state = State::init();
@@ -40770,7 +41279,6 @@ stages:
         assert!(!editor.busy);
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn comment_edit_and_delete_results_apply_once_and_ignore_stale_requests() {
         let mut state = State::init();
@@ -40834,7 +41342,6 @@ stages:
                 .is_some_and(|toast| toast.text == "Comment deleted")
         );
     }
-
     #[test]
     fn shift_click_extends_and_collapses_the_line_range_draft() {
         let mut state = State::init();
@@ -40900,7 +41407,6 @@ stages:
             "shift-click with no draft starts a single line"
         );
     }
-
     #[test]
     fn gutter_comment_uses_same_side_selected_range_and_clears_it() {
         let mut state = State::init();
@@ -41030,7 +41536,6 @@ stages:
             "switching layout clears the tracked range"
         );
     }
-
     #[test]
     fn mention_insertion_replaces_the_token_with_plain_text_and_a_space() {
         let mut state = State::init();
@@ -41065,7 +41570,6 @@ stages:
         assert!(!composer.mention.open);
         assert!(composer.mention.results.is_empty());
     }
-
     #[test]
     fn mention_edits_debounce_and_stale_results_are_ignored() {
         let mut state = State::init();
@@ -41153,7 +41657,6 @@ stages:
                 .is_some_and(|composer| !composer.mention.open && composer.mention.due.is_none())
         );
     }
-
     #[test]
     fn text_scale_choice_maps_system_and_fixed_percentages() {
         assert_eq!(TextScaleChoice::System.factor(1.0), 1.0);
@@ -41179,7 +41682,6 @@ stages:
             "an unknown stored value falls back to following the OS"
         );
     }
-
     #[test]
     fn text_scale_preference_is_stored_for_restart() {
         let mut state = State::init();
@@ -41195,7 +41697,6 @@ stages:
             Some("system")
         );
     }
-
     fn jira_followup_state() -> (State, PullRequest) {
         let mut state = State::init();
         crate::fixtures::pr_detail(&mut state);
@@ -41205,7 +41706,6 @@ stages:
             .insert(pr.key(), vec!["PROJ-41851".into(), "PROJ-41053".into()]);
         (state, pr)
     }
-
     fn followup_plan_results(
         plan: &JiraCompletionPlan,
         fails: &[(&str, bool, bool)],
@@ -41238,7 +41738,6 @@ stages:
             })
             .collect()
     }
-
     #[test]
     fn jira_followup_plan_is_explicit_opt_in_and_type_mapped() {
         let (mut state, pr) = jira_followup_state();
@@ -41352,7 +41851,6 @@ stages:
                 .is_err()
         );
     }
-
     #[test]
     fn jira_followup_on_auto_complete_runs_only_after_success_and_ignores_stale_replies() {
         let (mut state, pr) = jira_followup_state();
@@ -41473,7 +41971,6 @@ stages:
         );
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_followup_on_complete_reports_failures_and_retries_only_failed_actions() {
         let (mut state, pr) = jira_followup_state();
@@ -41632,7 +42129,6 @@ stages:
         assert!(state.jira_followup_report.is_none());
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_followup_validation_blocks_submit_and_busy_state_ignores_duplicates() {
         let (mut state, pr) = jira_followup_state();
@@ -41695,7 +42191,6 @@ stages:
         assert!(state.jira_followup_report.is_none());
         assert!(state.shared.drain().is_empty());
     }
-
     #[test]
     fn changing_the_pull_request_resets_the_thread_filter() {
         let mut state = State::init();
@@ -41737,7 +42232,6 @@ stages:
             ..PipelineApproval::default()
         }
     }
-
     fn test_pending_approval_detail() -> RunDetail {
         let mut detail = detail_run(
             "completed",
@@ -41756,7 +42250,6 @@ stages:
         detail.approvals = vec![test_pending_approval("approval-id")];
         detail
     }
-
     #[test]
     fn pending_approvals_keep_a_completed_run_polling_until_resolved() {
         let mut state = State::init();
@@ -41795,7 +42288,6 @@ stages:
         assert!(!state.run_refresh_due(120.0));
         assert_eq!(state.next_run_refresh, None);
     }
-
     #[test]
     fn approval_confirmation_opens_adds_no_write_and_guards_stale_replies() {
         let mut state = State::init();
@@ -41889,7 +42381,6 @@ stages:
                 .is_some_and(|detail| detail.has_pending_approvals())
         );
     }
-
     #[test]
     fn approval_submit_without_a_provider_stays_local_and_reports_the_error() {
         let mut state = State::init();
@@ -41920,7 +42411,6 @@ stages:
         assert!(state.toast.is_none());
         state.confirm_run_approval = None;
     }
-
     #[test]
     fn full_log_save_reply_is_guarded_then_written_through_the_dialog_callback() {
         let mut state = State::init();
@@ -42058,5 +42548,468 @@ stages:
             .expect("log");
         assert!(!log.save.busy);
         assert!(log.save.error.is_none());
+    }
+    fn repo_search_page(
+        local: bool,
+        paths: &[(&str, usize)],
+        info: Option<&str>,
+    ) -> crate::explorer::RepoCodeSearchPage {
+        crate::explorer::RepoCodeSearchPage {
+            matches: paths
+                .iter()
+                .map(|(path, hits)| crate::explorer::RepoCodeMatch {
+                    path: (*path).into(),
+                    name: path.rsplit('/').next().unwrap_or(path).into(),
+                    project: "Platform".into(),
+                    repository: "Catalog".into(),
+                    branch: "main".into(),
+                    matches: *hits,
+                })
+                .collect(),
+            total: paths.len(),
+            info: info.map(str::to_string),
+            local,
+            unavailable_message: local.then(|| "Search is off for this organization.".into()),
+        }
+    }
+    #[test]
+    fn local_code_fallback_lands_as_a_local_page_and_ignores_stale_replies() {
+        let mut state = State::init();
+        state.backend = None;
+        let repo = explorer_repo();
+        let mut code = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        code.set_mode(RepoCodeSearchMode::Code);
+        code.query = TextEdit::new("health");
+        code.query_changed(0.0);
+        let request = code.begin_load(0).expect("first page");
+        let old_token = code.cancellation_token();
+        state.repo_code_search.insert(repo.key(), code);
+
+        assert!(state.apply(Msg::RepoCodeSearch {
+            repo_key: repo.key(),
+            request,
+            skip: 0,
+            result: Ok(repo_search_page(
+                true,
+                &[("/src/Startup.cs", 2), ("/docs/health.md", 1)],
+                Some("Local search stopped after checking 2 files."),
+            )),
+        }));
+        let code = state.repo_code_search(&repo).expect("code");
+        assert!(code.unavailable);
+        assert!(code.local);
+        assert!(code.loaded);
+        assert!(!code.loading);
+        assert_eq!(code.results.len(), 2);
+        assert_eq!(
+            code.unavailable_message.as_deref(),
+            Some("Search is off for this organization.")
+        );
+        assert_eq!(
+            code.note.as_deref(),
+            Some("Local search stopped after checking 2 files.")
+        );
+
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.query = TextEdit::new("health-check");
+        code.query_changed(1.0);
+        assert!(old_token.load(std::sync::atomic::Ordering::SeqCst));
+        let newer = code.begin_load(0).expect("newer page");
+        assert!(
+            !state.apply(Msg::RepoCodeSearch {
+                repo_key: repo.key(),
+                request,
+                skip: 0,
+                result: Ok(repo_search_page(true, &[("/src/old.rs", 1)], None)),
+            }),
+            "an old generation is ignored"
+        );
+        assert!(
+            state
+                .repo_code_search(&repo)
+                .expect("code")
+                .results
+                .is_empty()
+        );
+        assert!(state.apply(Msg::RepoCodeSearch {
+            repo_key: repo.key(),
+            request: newer,
+            skip: 0,
+            result: Ok(repo_search_page(true, &[("/src/new.rs", 1)], None)),
+        }));
+        assert_eq!(
+            state.repo_code_search(&repo).unwrap().results[0].path,
+            "/src/new.rs"
+        );
+    }
+    #[test]
+    fn local_code_fallback_cancels_on_query_ref_scope_and_retry_changes() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_code_search(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.query_changed(0.0);
+        assert!(code.begin_load(0).is_some());
+        let token = code.cancellation_token();
+
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Files);
+        assert!(token.load(std::sync::atomic::Ordering::SeqCst));
+        let code = state.repo_code_search(&repo).unwrap();
+        assert!(!code.loading, "leaving Code stops the in-flight page");
+
+        state.set_repo_files_mode(&repo, RepoCodeSearchMode::Code);
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.due = Some(1.0);
+        code.query_changed(0.0);
+        let before_ref = code.cancellation_token();
+        code.query = TextEdit::new("health");
+        code.query_changed(0.0);
+        assert!(before_ref.load(std::sync::atomic::Ordering::SeqCst));
+        let token = code.cancellation_token();
+        code.set_reference(Some(RepoRef::new(RepoRefKind::Tag, "v2.4.0")));
+        assert!(token.load(std::sync::atomic::Ordering::SeqCst));
+
+        let code = state.repo_code_search.get_mut(&repo.key()).unwrap();
+        code.unavailable = true;
+        code.local = true;
+        code.unavailable_message = Some("Search is off.".into());
+        state.retry_repo_code_search(&repo);
+        let code = state.repo_code_search(&repo).unwrap();
+        assert!(!code.unavailable);
+        assert!(!code.local);
+        assert!(
+            code.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "retry goes back through the worker path and reports the missing provider"
+        );
+    }
+    #[test]
+    fn repo_create_form_validates_names_duplicates_commits_and_sources() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Branch, None));
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert_eq!(form.source, "branch|main");
+        assert_eq!(
+            form.commit.text, "9f2c4e1a00000000000000000000000000000000",
+            "default branch source uses the cached full commit id"
+        );
+        let sources = state.repo_create_sources(&repo);
+        assert_eq!(sources[0].label, "main");
+        assert_eq!(sources[0].detail, "Default branch");
+        assert!(sources.iter().any(|source| source.value == "tag|v2.4.0"));
+        assert!(sources.iter().all(|source| source.commit.len() == 40));
+
+        state.set_repo_create_source("tag|v2.4.0");
+        assert_eq!(
+            state.repo_create_form.as_ref().unwrap().commit.text,
+            "9f2c4e1a00000000000000000000000000000000"
+        );
+        state.repo_create_form.as_mut().unwrap().name = TextEdit::new("  main  ");
+        state.submit_repo_create_form();
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert!(!form.busy);
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("already exists")),
+            "{:?}",
+            form.error
+        );
+        state.shared.drain();
+
+        state.repo_create_form.as_mut().unwrap().name = TextEdit::new("bad..name");
+        state.submit_repo_create_form();
+        assert!(
+            state
+                .repo_create_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("two dots"))
+        );
+
+        let form = state.repo_create_form.as_mut().unwrap();
+        form.name = TextEdit::new("  feature/new-branch  ");
+        form.commit = TextEdit::new("short");
+        state.submit_repo_create_form();
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert_eq!(form.name.text, "feature/new-branch", "inputs are trimmed");
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("40-character")),
+            "a short commit is refused instead of padded"
+        );
+
+        let form = state.repo_create_form.as_mut().unwrap();
+        form.commit = TextEdit::new("a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5");
+        state.submit_repo_create_form();
+        let form = state.repo_create_form.as_ref().unwrap();
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Duplicate tags are refused too, and tag names accept valid versions.
+        state.repo_create_form = None;
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Tag, None));
+        state.repo_create_form.as_mut().unwrap().name = TextEdit::new("v2.4.0");
+        state.submit_repo_create_form();
+        assert!(
+            state
+                .repo_create_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("already exists"))
+        );
+    }
+    #[test]
+    fn repo_create_success_updates_caches_toasts_and_surfaces_server_errors_inline() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+        let commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c5";
+
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Branch, Some(commit)));
+        {
+            let form = state.repo_create_form.as_mut().unwrap();
+            form.name = TextEdit::new("feature/local-search");
+            form.request = 7;
+            form.busy = true;
+        }
+        assert!(!state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 6,
+            kind: RepoWriteKind::Branch,
+            result: Ok(()),
+        }));
+        assert!(
+            state
+                .repo_create_form
+                .as_ref()
+                .is_some_and(|form| form.busy),
+            "a stale reply leaves the busy form alone"
+        );
+        assert!(state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 7,
+            kind: RepoWriteKind::Branch,
+            result: Ok(()),
+        }));
+        assert!(state.repo_create_form.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Branch created")
+        );
+        let branches = state
+            .branch_state(&repo.org_url, &repo.project, &repo.name)
+            .unwrap();
+        assert!(
+            branches
+                .branches
+                .iter()
+                .any(|branch| branch == "feature/local-search")
+        );
+        assert_eq!(
+            branches
+                .commits
+                .get("feature/local-search")
+                .map(String::as_str),
+            Some(commit)
+        );
+        assert!(state.repo_branch_list(&repo).is_some_and(|list| {
+            list.branches
+                .iter()
+                .any(|branch| branch == "feature/local-search")
+        }));
+
+        // Server rejection stays inline with busy cleared.
+        assert!(state.open_repo_create_form(&repo, RepoWriteKind::Tag, Some(commit)));
+        {
+            let form = state.repo_create_form.as_mut().unwrap();
+            form.name = TextEdit::new("v9.0.0");
+            form.request = 8;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 8,
+            kind: RepoWriteKind::Tag,
+            result: Err("Azure DevOps rejected the update (rejectedByPolicy).".into()),
+        }));
+        let form = state
+            .repo_create_form
+            .as_ref()
+            .expect("rejected form stays open");
+        assert!(!form.busy);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Azure DevOps rejected the update (rejectedByPolicy).")
+        );
+
+        {
+            let form = state.repo_create_form.as_mut().unwrap();
+            form.busy = true;
+            form.request = 9;
+            form.error = None;
+        }
+        assert!(state.apply(Msg::RepoRefCreated {
+            repo_key: repo.key(),
+            request: 9,
+            kind: RepoWriteKind::Tag,
+            result: Ok(()),
+        }));
+        let tags = state.repo_tags.get(&repo.key()).unwrap();
+        let tag = tags
+            .tags
+            .iter()
+            .find(|tag| tag.name == "v9.0.0")
+            .expect("new tag");
+        assert_eq!(tag.commit_id, commit);
+        assert_eq!(tag.object_id, commit);
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Tag created")
+        );
+    }
+    #[test]
+    fn repo_delete_refuses_the_default_branch_and_confirms_other_refs() {
+        let mut state = State::init();
+        state.backend = None;
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().expect("repo").clone();
+
+        assert!(!state.open_repo_delete_form(&repo, RepoWriteKind::Branch, "main"));
+        assert!(state.repo_delete_form.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("default branch"))
+        );
+
+        assert!(state.open_repo_delete_form(&repo, RepoWriteKind::Branch, "feature/catalog-cache"));
+        let form = state.repo_delete_form.as_ref().unwrap();
+        assert_eq!(form.object_id, "4c1d9a2e00000000000000000000000000000000");
+        state.submit_repo_delete_form();
+        let form = state.repo_delete_form.as_ref().unwrap();
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // A crafted default-branch form is refused again at submit.
+        state.repo_delete_form = Some(RepoDeleteForm {
+            repo: repo.clone(),
+            kind: RepoWriteKind::Branch,
+            name: "main".into(),
+            object_id: "9f2c4e1a00000000000000000000000000000000".into(),
+            busy: false,
+            error: None,
+            request: 0,
+        });
+        state.submit_repo_delete_form();
+        assert!(
+            state
+                .repo_delete_form
+                .as_ref()
+                .and_then(|form| form.error.as_deref())
+                .is_some_and(|error| error.contains("default branch"))
+        );
+
+        state.repo_delete_form = None;
+        assert!(state.open_repo_delete_form(&repo, RepoWriteKind::Branch, "feature/catalog-cache"));
+        {
+            let form = state.repo_delete_form.as_mut().unwrap();
+            form.request = 11;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefDeleted {
+            repo_key: repo.key(),
+            request: 11,
+            kind: RepoWriteKind::Branch,
+            result: Ok(()),
+        }));
+        assert!(state.repo_delete_form.is_none());
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Branch deleted")
+        );
+        let branches = state
+            .branch_state(&repo.org_url, &repo.project, &repo.name)
+            .unwrap();
+        assert!(
+            !branches
+                .branches
+                .iter()
+                .any(|branch| branch == "feature/catalog-cache")
+        );
+        assert!(!branches.commits.contains_key("feature/catalog-cache"));
+        assert!(state.repo_branch_list(&repo).is_some_and(|list| {
+            !list
+                .branches
+                .iter()
+                .any(|branch| branch == "feature/catalog-cache")
+        }));
+
+        assert!(state.open_repo_delete_form(&repo, RepoWriteKind::Tag, "v2.4.0"));
+        let object_id = state.repo_delete_form.as_ref().unwrap().object_id.clone();
+        assert_eq!(object_id, "9f2c4e1a00000000000000000000000000000000");
+        {
+            let form = state.repo_delete_form.as_mut().unwrap();
+            form.request = 12;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefDeleted {
+            repo_key: repo.key(),
+            request: 12,
+            kind: RepoWriteKind::Tag,
+            result: Err("Azure DevOps rejected the ref update (staleOldObjectId).".into()),
+        }));
+        let form = state.repo_delete_form.as_ref().unwrap();
+        assert!(!form.busy);
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|error| error.contains("staleOldObjectId"))
+        );
+        state.submit_repo_delete_form();
+        {
+            let form = state.repo_delete_form.as_mut().unwrap();
+            form.request = 13;
+            form.busy = true;
+        }
+        assert!(state.apply(Msg::RepoRefDeleted {
+            repo_key: repo.key(),
+            request: 13,
+            kind: RepoWriteKind::Tag,
+            result: Ok(()),
+        }));
+        assert!(state.repo_delete_form.is_none());
+        assert!(
+            state
+                .repo_tags
+                .get(&repo.key())
+                .is_some_and(|state| !state.tags.iter().any(|tag| tag.name == "v2.4.0"))
+        );
     }
 }

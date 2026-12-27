@@ -138,6 +138,18 @@ fn main() {
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
             ("repository-code-search", fixtures::repository_code_search),
+            (
+                "repository-code-search-local",
+                fixtures::repository_code_search_local,
+            ),
+            ("repo-create-branch", fixtures::repo_create_branch),
+            (
+                "repo-create-tag-from-commit",
+                fixtures::repo_create_tag_from_commit,
+            ),
+            ("repo-delete-branch", fixtures::repo_delete_branch),
+            ("repo-delete-tag", fixtures::repo_delete_tag),
+            ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -167,15 +179,6 @@ fn main() {
             ),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
-            ("pipelines-evidence", fixtures::pipelines_evidence),
-            (
-                "pipelines-approval-confirm",
-                fixtures::pipelines_approval_confirm,
-            ),
-            (
-                "pipelines-inspector-evidence",
-                fixtures::pipelines_inspector_evidence,
-            ),
             ("pipelines-evidence", fixtures::pipelines_evidence),
             (
                 "pipelines-approval-confirm",
@@ -388,7 +391,6 @@ mod tests {
     use state::{Msg, Screen};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-
     #[test]
     fn dev_launch_flags_skip_single_instance() {
         for arg in [
@@ -414,22 +416,18 @@ mod tests {
             assert!(!is_dev_arg(arg), "{arg} should not be an explicit dev arg");
         }
     }
-
     /// One-shot view panic for the panic-recovery test. The real app view is used as soon as
     /// the flag is clear, so Reload exercises the normal rebuild path.
     static PANIC_ONCE: AtomicBool = AtomicBool::new(false);
-
     fn panic_once_view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
         if PANIC_ONCE.swap(false, Ordering::SeqCst) {
             panic!("intentional render panic for the recovery test");
         }
         ui::view(s, cx)
     }
-
     fn render(scene: fn(&mut State)) -> Runtime<State> {
         render_sized(scene, (1360.0, 860.0))
     }
-
     fn render_sized(scene: fn(&mut State), size: (f32, f32)) -> Runtime<State> {
         let mut state = State::init();
         scene(&mut state);
@@ -438,14 +436,12 @@ mod tests {
         runtime.frame(0.0);
         runtime
     }
-
     fn render_state(state: State, size: (f32, f32)) -> Runtime<State> {
         let mut runtime = Runtime::new(state, ui::view, size, Env::new(true, 1.0));
         runtime.on_key = Some(ui::on_key);
         runtime.frame(0.0);
         runtime
     }
-
     /// Render a deterministic scene with an explicit OS text scale, increased contrast and
     /// appearance. The scale and contrast flags go through the same runtime setters a native
     /// host uses, so the view reads them exactly as it does live.
@@ -466,7 +462,6 @@ mod tests {
         runtime.frame(0.0);
         runtime
     }
-
     /// Text that draws outside its own box. Deliberate truncation and line clamps are skipped;
     /// everything else must fit so a text scale can never clip a label.
     fn text_fit_problems(runtime: &Runtime<State>) -> Vec<String> {
@@ -496,7 +491,6 @@ mod tests {
         }
         problems
     }
-
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
@@ -515,7 +509,6 @@ mod tests {
         ("update-modal", fixtures::update_prompt),
         ("whats-new-modal", fixtures::whats_new),
     ];
-
     fn render_sized_theme(
         scene: fn(&mut State),
         size: (f32, f32),
@@ -526,7 +519,6 @@ mod tests {
         scene(&mut state);
         render_state(state, size)
     }
-
     /// Press a keyed control at its visible centre, with a frame between each pointer phase so
     /// Rune's hit testing and focus ring settle as they do for a real click.
     fn click_key(runtime: &mut Runtime<State>, key: &str) {
@@ -539,7 +531,6 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
     }
-
     fn press_text(runtime: &mut Runtime<State>, text: &str) {
         runtime.key(rune::KeyEvent {
             key: rune::Key::Text(text.into()),
@@ -547,7 +538,6 @@ mod tests {
         });
         runtime.frame(0.0);
     }
-
     fn update_release(tag: &str) -> updater::Release {
         let version = tag.trim_start_matches(['v', 'V']);
         updater::Release {
@@ -566,7 +556,6 @@ mod tests {
             }],
         }
     }
-
     fn available_update_state(tag: &str) -> State {
         let mut state = State::init();
         state.update.phase = state::UpdatePhase::Available;
@@ -574,7 +563,6 @@ mod tests {
         state.update.modal_open = true;
         state
     }
-
     /// Click a keyed element and return the links its handler asked the system to open.
     fn click_and_take_urls(runtime: &mut Runtime<State>, key: &str) -> Vec<String> {
         let (x, y) = runtime
@@ -585,13 +573,11 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         runtime.take_url_requests()
     }
-
     /// Flush a browser fallback queued for `poll` and return the requested URLs.
     fn flush_pending_urls(runtime: &mut Runtime<State>) -> Vec<String> {
         runtime.update(|state, tx| state.flush_pending_external_url(tx));
         runtime.take_url_requests()
     }
-
     fn project_key(state: &State, project: &str) -> String {
         state
             .projects
@@ -600,7 +586,6 @@ mod tests {
             .map(|candidate| candidate.key())
             .unwrap_or_else(|| panic!("fixture project {project}"))
     }
-
     fn folder_collapse_key(state: &State, project: &str, folder: &str) -> String {
         let normalized = crate::model::normalize_pipeline_folder(folder);
         let path = if normalized.is_empty() {
@@ -610,14 +595,12 @@ mod tests {
         };
         format!("{}|{path}", project_key(state, project))
     }
-
     fn folder_toggle_key(state: &State, project: &str, folder: &str) -> String {
         format!(
             "pipeline-tree-folder-toggle-{}",
             folder_collapse_key(state, project, folder)
         )
     }
-
     fn pr_row_key(state: &State, project: &str, id: i64) -> String {
         state
             .snapshots
@@ -627,7 +610,6 @@ mod tests {
             .map(|pr| format!("pr-{}-{}-{}", pr.org_url, pr.project, pr.id))
             .unwrap_or_else(|| panic!("fixture pull request {project}/{id}"))
     }
-
     /// Mutate one cached pull-request row in place. Tests use this for applicability states
     /// without adding another fixture scene.
     fn edit_pr(state: &mut State, id: i64, edit: impl FnOnce(&mut crate::model::PullRequest)) {
@@ -645,7 +627,6 @@ mod tests {
         }
         panic!("fixture pull request {id}");
     }
-
     /// A completed pull request that is deliberately absent from the bounded merged snapshot.
     fn historical_pr(state: &State) -> crate::model::PullRequest {
         let mut pr = state
@@ -662,7 +643,6 @@ mod tests {
         pr.closed = Some("2024-01-02T01:00:00Z".into());
         pr
     }
-
     /// An active pull request that is deliberately absent from the snapshot's first page.
     fn historical_open_pr(state: &State) -> crate::model::PullRequest {
         let mut pr = state
@@ -680,7 +660,6 @@ mod tests {
         pr.closed = None;
         pr
     }
-
     fn run_in_list_key(state: &State, project: &str, run_id: i64) -> String {
         let run = state
             .snapshots
@@ -690,7 +669,6 @@ mod tests {
             .unwrap_or_else(|| panic!("fixture run {project}/{run_id}"));
         format!("pipeline-run-{}", run.key())
     }
-
     fn run_in_definition_key(state: &State, project: &str, run_id: i64) -> String {
         let run = state
             .snapshots
@@ -700,7 +678,6 @@ mod tests {
             .unwrap_or_else(|| panic!("fixture run {project}/{run_id}"));
         format!("pipeline-definition-run-{}", run.key())
     }
-
     fn definition_key(state: &State, project: &str, pipeline_id: i64) -> String {
         let pipeline = state
             .snapshots
@@ -710,7 +687,6 @@ mod tests {
             .unwrap_or_else(|| panic!("fixture pipeline {project}/{pipeline_id}"));
         pipeline.key()
     }
-
     fn a11y_find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
         if v["key"] == key {
             return Some(v);
@@ -720,7 +696,6 @@ mod tests {
             .iter()
             .find_map(|child| a11y_find(child, key))
     }
-
     fn a11y_states(v: &serde_json::Value, key: &str) -> Vec<String> {
         a11y_find(v, key)
             .and_then(|node| node["states"].as_array())
@@ -731,7 +706,6 @@ mod tests {
                     .collect()
             })
     }
-
     /// The presented row keys in visual tree order, without relying on layout rects (which can
     /// retain positions for keyed nodes across a grouping change).
     fn a11y_keys_with_prefix(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
@@ -746,20 +720,17 @@ mod tests {
             }
         }
     }
-
     fn keys_with_prefix(runtime: &Runtime<State>, prefix: &str) -> Vec<String> {
         let mut keys = Vec::new();
         a11y_keys_with_prefix(&runtime.accessibility_json(), prefix, &mut keys);
         keys
     }
-
     fn has_text(runtime: &Runtime<State>, text: &str) -> bool {
         runtime
             .elements()
             .iter()
             .any(|element| element.text.as_deref() == Some(text))
     }
-
     fn expand_service_filters(runtime: &mut Runtime<State>) {
         if runtime.find("release-service-filter-all").is_none() {
             click(runtime, "release-service-filters-toggle");
@@ -768,7 +739,6 @@ mod tests {
             }
         }
     }
-
     fn expand_jira_filters(runtime: &mut Runtime<State>) {
         if runtime.find("release-jira-fix-all").is_none() {
             click(runtime, "release-jira-filters-toggle");
@@ -777,7 +747,6 @@ mod tests {
             }
         }
     }
-
     fn assert_page_scrolls_at(
         scene: fn(&mut State),
         key: &str,
@@ -804,11 +773,9 @@ mod tests {
             "{name} page should scroll: {before} -> {after}"
         );
     }
-
     fn assert_page_scrolls(scene: fn(&mut State), key: &str, name: &str) {
         assert_page_scrolls_at(scene, key, name, (760.0, 430.0), 40.0);
     }
-
     #[test]
     fn every_page_scrolls() {
         // The focused dashboard is deliberately short; it still scrolls once its three cards
@@ -837,7 +804,6 @@ mod tests {
             "setup page should scroll: {before} -> {after}"
         );
     }
-
     #[test]
     fn repository_file_explorer_scrolls_tree_and_preview() {
         let mut runtime = render(fixtures::repository_files);
@@ -915,7 +881,6 @@ mod tests {
             "the file preview should scroll: {before} -> {after}"
         );
     }
-
     #[test]
     fn repository_file_explorer_renders_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -950,7 +915,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_image_preview_renders_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -1012,7 +976,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn repository_image_zoom_fit_pan_and_escape_never_leave_files() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -1191,7 +1154,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_image_large_preview_fills_and_downscales_at_both_sizes() {
         const LARGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#2f81f7"/></svg>"##;
@@ -1227,7 +1189,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_image_selection_never_fetches_during_render() {
         let mut state = State::init();
@@ -1251,7 +1212,6 @@ mod tests {
         );
         assert!(runtime.find("repo-explorer-image-empty").is_some());
     }
-
     #[test]
     fn repository_image_stale_reply_is_ignored() {
         let mut state = State::init();
@@ -1280,7 +1240,6 @@ mod tests {
         assert!(explorer.image.is_none(), "a stale reply never paints");
         assert!(explorer.image_loading, "the current read is still pending");
     }
-
     #[test]
     fn image_selection_leaves_text_and_binary_previews_unchanged() {
         let files = render(fixtures::repository_files);
@@ -1292,7 +1251,6 @@ mod tests {
         assert!(diff.find("diff-image-body").is_none());
         assert!(diff.find("diff-image-badge").is_none());
     }
-
     #[test]
     fn repository_file_explorer_filters_by_file_search() {
         let mut runtime = render(fixtures::repository_files);
@@ -1328,7 +1286,6 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("repo-explorer-search-empty").is_some());
     }
-
     #[test]
     fn repository_file_explorer_switches_branch_and_tag() {
         let mut runtime = render(fixtures::repository_files);
@@ -1422,7 +1379,6 @@ mod tests {
         assert_eq!(explorer.selected.as_deref(), Some(path));
         assert!(runtime.find("repo-readme").is_none());
     }
-
     #[test]
     fn repository_file_explorer_branch_switch_loads_new_content_and_shows_missing_state() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -1533,7 +1489,6 @@ mod tests {
             assert!(runtime.find("repo-readme-body").is_some(), "{size:?}");
         }
     }
-
     #[test]
     fn repository_file_explorer_branch_switch_keeps_folder_and_readme_landing() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -1610,7 +1565,6 @@ mod tests {
             assert!(landing.find("repo-explorer-file-error").is_none());
         }
     }
-
     #[test]
     fn repository_file_explorer_image_branch_switch_shows_missing_state() {
         let mut runtime = render_sized(fixtures::repository_image, (1360.0, 860.0));
@@ -1643,7 +1597,6 @@ mod tests {
         assert!(has_text(&runtime, "Image not found on this branch"));
         assert!(has_text(&runtime, path));
     }
-
     #[test]
     fn repository_file_explorer_ref_switch_branch_does_no_render_work() {
         let mut state = State::init();
@@ -1669,7 +1622,6 @@ mod tests {
         assert!(!explorer.image_loading);
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn repository_file_explorer_expands_folders_and_previews_files() {
         let mut runtime = render(fixtures::repository_files);
@@ -1701,7 +1653,6 @@ mod tests {
         }));
         assert!(runtime.find("repo-explorer-preview-text").is_some());
     }
-
     #[test]
     fn repository_file_explorer_shows_loading_empty_and_error_states() {
         let mut runtime = render(fixtures::repository_files);
@@ -1747,7 +1698,6 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("repo-explorer-empty").is_some());
     }
-
     #[test]
     fn repository_file_explorer_keyboard_walks_and_expands() {
         let mut runtime = render(fixtures::repository_files);
@@ -1810,7 +1760,6 @@ mod tests {
             "left on a file leaves the tree unchanged"
         );
     }
-
     #[test]
     fn repository_file_explorer_search_typing_filters_and_escape_clears() {
         let mut runtime = render(fixtures::repository_files);
@@ -1868,7 +1817,6 @@ mod tests {
         assert!(runtime.find("repo-explorer-file-/README.md").is_some());
         assert!(runtime.find("repo-explorer-preview-text").is_some());
     }
-
     #[test]
     fn repository_file_explorer_search_reports_no_matches() {
         let mut runtime = render(fixtures::repository_files);
@@ -1902,7 +1850,6 @@ mod tests {
                 .is_empty()
         );
     }
-
     #[test]
     fn repository_file_explorer_search_reaches_unloaded_folders() {
         let mut runtime = render(fixtures::repository_files);
@@ -1964,7 +1911,6 @@ mod tests {
             "a match rules out the empty state"
         );
     }
-
     #[test]
     fn repository_file_explorer_search_renders_progress_and_budget_notice() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -2022,7 +1968,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_file_explorer_search_rows_never_start_work_in_render() {
         let mut runtime = render(fixtures::repository_files);
@@ -2048,7 +1993,6 @@ mod tests {
         assert!(explorer.search_plan.pending.is_empty());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn repository_file_explorer_preview_selects_and_copies_source_lines() {
         let mut runtime = render(fixtures::repository_files);
@@ -2101,7 +2045,6 @@ mod tests {
             "line numbers are not part of the selection"
         );
     }
-
     #[test]
     fn repository_file_explorer_preview_drag_selects_across_lines() {
         let mut runtime = render(fixtures::repository_files);
@@ -2148,7 +2091,6 @@ mod tests {
             "the copied text is source, not gutter numbers: {copied:?}"
         );
     }
-
     #[test]
     fn repository_file_preview_announces_truncation() {
         let mut runtime = render(fixtures::repository_files);
@@ -2181,7 +2123,6 @@ mod tests {
         );
         assert!(runtime.find("repo-explorer-preview-text").is_some());
     }
-
     #[test]
     fn repository_file_explorer_selection_follows_keyboard_focus() {
         let mut runtime = render(fixtures::repository_files);
@@ -2264,7 +2205,6 @@ mod tests {
                 .is_expanded("/docs")
         );
     }
-
     #[test]
     fn repository_file_browser_fits_every_minimum_and_short_window() {
         for size in [(1360.0, 860.0), (1040.0, 680.0), (1360.0, 680.0)] {
@@ -2289,7 +2229,6 @@ mod tests {
             assert!(tree[3] >= 300.0, "the tree stays usable at {size:?}");
         }
     }
-
     #[test]
     fn repository_readme_landing_render_starts_no_network_work() {
         let runtime = render(fixtures::repositories);
@@ -2306,7 +2245,6 @@ mod tests {
             "render never starts a README, commit or refresh worker"
         );
     }
-
     #[test]
     fn repository_new_pull_request_form_validates_and_handles_busy_states() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -2470,7 +2408,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn every_scene_renders() {
         for (name, scene) in [
@@ -2487,6 +2424,18 @@ mod tests {
             ("repository-files", fixtures::repository_files),
             ("repository-image", fixtures::repository_image),
             ("repository-code-search", fixtures::repository_code_search),
+            (
+                "repository-code-search-local",
+                fixtures::repository_code_search_local,
+            ),
+            ("repo-create-branch", fixtures::repo_create_branch),
+            (
+                "repo-create-tag-from-commit",
+                fixtures::repo_create_tag_from_commit,
+            ),
+            ("repo-delete-branch", fixtures::repo_delete_branch),
+            ("repo-delete-tag", fixtures::repo_delete_tag),
+            ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
@@ -2516,6 +2465,15 @@ mod tests {
             ),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
+            ("pipelines-evidence", fixtures::pipelines_evidence),
+            (
+                "pipelines-approval-confirm",
+                fixtures::pipelines_approval_confirm,
+            ),
+            (
+                "pipelines-inspector-evidence",
+                fixtures::pipelines_inspector_evidence,
+            ),
             ("releases", fixtures::releases),
             ("releases-detail", fixtures::releases_detail),
             ("releases-detail-jira", fixtures::releases_detail_jira),
@@ -2620,7 +2578,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn nav_and_pr_selection_work() {
         let mut runtime = render(fixtures::dashboard);
@@ -2644,7 +2601,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.selected_pr.is_some());
     }
-
     #[test]
     fn dashboard_renders_only_the_three_sections_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -2694,7 +2650,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn dashboard_active_releases_render_every_state_and_navigate() {
         let mut runtime = render(fixtures::dashboard);
@@ -2747,7 +2702,6 @@ mod tests {
         assert!(error.find("dashboard-releases-retry").is_some());
         assert!(error.find("dashboard-releases-empty").is_none());
     }
-
     #[test]
     fn dashboard_favourites_show_repos_and_pipelines_and_respect_selection() {
         let mut runtime = render(fixtures::dashboard);
@@ -2862,7 +2816,6 @@ mod tests {
         assert!(loading.find("dashboard-favourites-loading").is_some());
         assert!(loading.find("dashboard-favourites-empty").is_none());
     }
-
     #[test]
     fn sidebar_pipeline_favourite_opens_its_definition_with_focus() {
         let mut runtime = render_sized(fixtures::dashboard, (1360.0, 1_400.0));
@@ -2902,7 +2855,6 @@ mod tests {
             "focus moves to the definition's Run action, not a run detail"
         );
     }
-
     #[test]
     fn dashboard_my_pull_requests_only_show_mine_sorted_and_filtered() {
         let mut runtime = render(fixtures::dashboard);
@@ -3002,7 +2954,6 @@ mod tests {
             "pull requests from repositories excluded from sync are hidden"
         );
     }
-
     #[test]
     fn dashboard_my_pr_opens_repository_pr_detail_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -3108,7 +3059,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn dashboard_my_pr_without_a_cached_repository_does_not_navigate() {
         let mut runtime = render(fixtures::dashboard);
@@ -3145,7 +3095,6 @@ mod tests {
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         assert!(runtime.find("screen-dashboard").is_some());
     }
-
     #[test]
     fn dashboard_swaps_columns_and_stacks_pull_requests_first() {
         let wide = render_sized(fixtures::dashboard, (1360.0, 860.0));
@@ -3182,7 +3131,6 @@ mod tests {
             "compact cards share the content column"
         );
     }
-
     #[test]
     fn dashboard_shows_ten_my_pull_requests_and_a_view_all_link() {
         let mut runtime = render(fixtures::dashboard);
@@ -3263,7 +3211,6 @@ mod tests {
             "off-page PRs are not hydrated"
         );
     }
-
     #[test]
     fn dashboard_my_pr_merge_status_badges() {
         let mut runtime = render(fixtures::dashboard);
@@ -3305,7 +3252,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn dashboard_my_pr_build_check_states() {
         let mut runtime = render(fixtures::dashboard);
@@ -3394,7 +3340,6 @@ mod tests {
             "an unavailable check is explicit and does not break the row"
         );
     }
-
     #[test]
     fn dashboard_render_does_not_hydrate_checks() {
         let mut runtime = render(fixtures::dashboard);
@@ -3413,7 +3358,6 @@ mod tests {
             "the row still renders with a safe loading state"
         );
     }
-
     #[test]
     fn dashboard_poll_hydrates_checks_from_fresh_cache() {
         let mut runtime = render(fixtures::dashboard);
@@ -3470,7 +3414,6 @@ mod tests {
         );
         assert!(text_in_keyed_row(&runtime, "Build passed", &checks_key));
     }
-
     #[test]
     fn dashboard_poll_marks_checks_unavailable_without_a_backend() {
         let mut runtime = render(fixtures::dashboard);
@@ -3513,7 +3456,6 @@ mod tests {
             &checks_key
         ));
     }
-
     #[test]
     fn dashboard_search_filters_the_three_sections() {
         let mut runtime = render(fixtures::dashboard);
@@ -3565,7 +3507,6 @@ mod tests {
             assert!(runtime.find(key).is_some(), "{key} should render");
         }
     }
-
     #[test]
     fn dashboard_render_only_reads_cached_release_data() {
         let mut runtime = render(fixtures::dashboard);
@@ -3590,7 +3531,6 @@ mod tests {
         assert_eq!(runtime.state.sync.in_flight, 0);
         assert!(runtime.find("dashboard-releases-empty").is_some());
     }
-
     #[test]
     fn sidebar_pull_requests_has_no_count_badge() {
         let runtime = render(fixtures::pr_activity);
@@ -3607,7 +3547,6 @@ mod tests {
         assert!(runtime.find("pr-activity-view-all").is_none());
         assert!(runtime.find("pr-activity-empty").is_none());
     }
-
     #[test]
     fn pull_request_rows_show_new_and_updated_badges() {
         let runtime = render(fixtures::pr_activity);
@@ -3636,7 +3575,6 @@ mod tests {
         assert_eq!(runtime.state.new_pr_count(), 3);
         assert_eq!(runtime.state.updated_pr_count(), 2);
     }
-
     #[test]
     fn hide_unread_markers_setting_changes_display_without_marking_read() {
         let mut runtime = render(fixtures::pr_activity);
@@ -3662,7 +3600,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find(&new.kind.badge_key(&new.pr)).is_some());
     }
-
     #[test]
     fn mark_all_read_and_unread_actions_round_trip() {
         let mut runtime = render(fixtures::pull_requests_inbox);
@@ -3681,7 +3618,6 @@ mod tests {
         assert_eq!(runtime.state.unread_pr_count(), 9);
         assert!(runtime.find("pr-mark-all-read").is_some());
     }
-
     #[test]
     fn opening_a_pull_request_clears_its_unread_badge() {
         let mut runtime = render(fixtures::pr_activity);
@@ -3707,7 +3643,6 @@ mod tests {
         assert!(runtime.find(&badge_key).is_none());
         assert_eq!(runtime.state.unread_pr_count(), 4);
     }
-
     fn alt_arrow(key: rune::Key) -> rune::KeyEvent {
         rune::KeyEvent {
             key,
@@ -3717,25 +3652,21 @@ mod tests {
             },
         }
     }
-
     fn press(runtime: &mut Runtime<State>, ev: rune::KeyEvent) {
         runtime.key(ev);
         runtime.frame(1.0 / 60.0);
     }
-
     fn type_text(runtime: &mut Runtime<State>, text: &str) {
         for ch in text.chars() {
             press(runtime, plain_key(rune::Key::Text(ch.to_string())));
         }
     }
-
     fn click(runtime: &mut Runtime<State>, key: &str) {
         let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key}"));
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
     }
-
     /// The diff composer's current target, if a draft is open.
     fn diff_composer_target(runtime: &Runtime<State>) -> Option<crate::comments::ThreadTarget> {
         runtime
@@ -3745,7 +3676,6 @@ mod tests {
             .and_then(|view| view.composer.as_ref())
             .map(|composer| composer.target.clone())
     }
-
     /// The composer's one-line scope label, e.g. `Lines 3–5 in Program.cs`.
     fn diff_composer_scope(runtime: &Runtime<State>) -> Option<String> {
         runtime
@@ -3755,13 +3685,11 @@ mod tests {
             .and_then(|view| view.composer.as_ref())
             .map(|composer| composer.scope_label())
     }
-
     /// Shift-click the centre of a keyed row without first clicking elsewhere.
     fn shift_click_key(runtime: &mut Runtime<State>, key: &str) {
         let rect = keyed_rect(runtime, key);
         shift_click_at(runtime, (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0));
     }
-
     /// Open the diff file-header View menu if it is closed. Menu items only mount while open.
     fn open_diff_view_menu(runtime: &mut Runtime<State>) {
         if !runtime
@@ -3773,13 +3701,11 @@ mod tests {
             click(runtime, "diff-view-menu");
         }
     }
-
     /// Pick one View menu item and wait for the menu to close.
     fn choose_diff_view(runtime: &mut Runtime<State>, key: &str) {
         open_diff_view_menu(runtime);
         click(runtime, key);
     }
-
     fn open_diff_review_menu(runtime: &mut Runtime<State>) {
         if !runtime
             .state
@@ -3790,12 +3716,10 @@ mod tests {
             click(runtime, "diff-review-menu");
         }
     }
-
     fn choose_diff_review(runtime: &mut Runtime<State>, key: &str) {
         open_diff_review_menu(runtime);
         click(runtime, key);
     }
-
     fn open_diff_comments_menu(runtime: &mut Runtime<State>) {
         if !runtime
             .state
@@ -3806,7 +3730,6 @@ mod tests {
             click(runtime, "diff-comments-menu");
         }
     }
-
     fn open_diff_file_menu(runtime: &mut Runtime<State>) {
         if !runtime
             .state
@@ -3817,14 +3740,12 @@ mod tests {
             click(runtime, "diff-file-menu");
         }
     }
-
     /// Move the pointer over a keyed element and let Rune's hover reveal settle.
     fn hover(runtime: &mut Runtime<State>, key: &str) {
         let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key}"));
         runtime.pointer_move(x, y);
         settle(runtime);
     }
-
     /// The queue rail can be taller than the viewport when Overview comments expand. Click its
     /// visible top rather than the geometric centre.
     fn click_rail(runtime: &mut Runtime<State>, key: &str) {
@@ -3835,27 +3756,23 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
     }
-
     /// Advance enough frames for Rune's fill/hover transitions to settle before inspecting colors.
     fn settle(runtime: &mut Runtime<State>) {
         for _ in 0..30 {
             runtime.frame(1.0 / 60.0);
         }
     }
-
     fn visible_keys(state: &State) -> Vec<String> {
         ui::prs::visible_prs(state)
             .iter()
             .map(|pr| pr.key())
             .collect()
     }
-
     fn disabled(runtime: &Runtime<State>, key: &str) -> bool {
         a11y_states(&runtime.accessibility_json(), key)
             .iter()
             .any(|state| state == "disabled")
     }
-
     fn element_text(runtime: &Runtime<State>, key: &str) -> Option<String> {
         runtime
             .elements()
@@ -3863,7 +3780,6 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(key))
             .and_then(|element| element.text)
     }
-
     fn element_label(runtime: &Runtime<State>, key: &str) -> Option<String> {
         runtime
             .elements()
@@ -3871,7 +3787,6 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(key))
             .and_then(|element| element.label)
     }
-
     fn element_role(runtime: &Runtime<State>, key: &str) -> Option<&'static str> {
         runtime
             .elements()
@@ -3879,7 +3794,6 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(key))
             .map(|element| element.role)
     }
-
     fn element_opacity(runtime: &Runtime<State>, key: &str) -> Option<f32> {
         runtime
             .elements()
@@ -3887,7 +3801,6 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(key))
             .map(|element| element.opacity)
     }
-
     fn keyed_rect(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
         runtime
             .elements()
@@ -3897,7 +3810,6 @@ mod tests {
             .map(|element| element.rect)
             .unwrap_or_else(|| panic!("missing keyed element {key}"))
     }
-
     fn element_info(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
         runtime
             .elements()
@@ -3905,7 +3817,6 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
             .unwrap_or_else(|| panic!("missing keyed element {key}"))
     }
-
     fn keyed_prefix_elements(runtime: &Runtime<State>, prefix: &str) -> Vec<rune::ElementInfo> {
         runtime
             .elements()
@@ -3919,7 +3830,6 @@ mod tests {
             })
             .collect()
     }
-
     /// Whether any text equal to `text` sits inside the keyed row. This catches a context label
     /// leaking back into a content bar even when the row itself has no text of its own.
     fn text_in_keyed_row(runtime: &Runtime<State>, text: &str, row_key: &str) -> bool {
@@ -3940,7 +3850,6 @@ mod tests {
             cx >= x && cx <= x + w && cy >= y && cy <= y + h
         })
     }
-
     /// Whether any text equal to `text` sits outside the keyed row. Page-level context must live
     /// only in the topbar; this catches a subtitle left behind in a removed content heading.
     fn text_outside_keyed_row(runtime: &Runtime<State>, text: &str, row_key: &str) -> bool {
@@ -3961,7 +3870,6 @@ mod tests {
             !(cx >= x && cx <= x + w && cy >= y && cy <= y + h)
         })
     }
-
     /// Assert the topbar identity and that its full context is not repeated in page content.
     fn assert_topbar(runtime: &Runtime<State>, title: &str, context_parts: &[&str]) -> String {
         assert!(
@@ -3986,7 +3894,6 @@ mod tests {
         );
         context
     }
-
     fn assert_repository_identity_in_topbar(runtime: &Runtime<State>) {
         let repo = runtime
             .state
@@ -4028,7 +3935,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_mode_shortcuts_work_and_are_navigable() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4106,7 +4012,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn alt_arrows_walk_the_global_pull_request_inbox() {
         let mut runtime = render(fixtures::pull_requests);
@@ -4161,7 +4066,6 @@ mod tests {
             "next clamps at the bottom"
         );
     }
-
     #[test]
     fn global_pr_rows_have_quick_approve_and_policy_aware_completion() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4303,7 +4207,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_row_actions_hide_inapplicable_states() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4380,7 +4283,6 @@ mod tests {
             assert!(runtime.find(&row_key).is_some(), "{size:?}");
         }
     }
-
     #[test]
     fn pr_row_action_strip_is_visible_without_hover_and_state_driven() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4492,7 +4394,6 @@ mod tests {
             assert!(runtime.state.selected_pr.is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn pull_request_inbox_row_copy_link_copies_the_plain_url() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4588,7 +4489,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pull_request_inbox_row_menu_copy_link_copies_the_plain_url_and_closes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4638,7 +4538,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn pull_request_inbox_row_menu_copy_web_link_copies_the_web_url_and_closes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4702,7 +4601,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn pull_request_inbox_row_actions_fit_at_larger_text_scales() {
         for scale in [1.0f32, 1.25] {
@@ -4743,7 +4641,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pull_request_inbox_row_actions_and_updated_column_fit_at_both_widths() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4805,7 +4702,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_row_review_progress_uses_readable_text_and_state_markers() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -4864,7 +4760,6 @@ mod tests {
                 .is_some_and(|label| label.contains("rejected by Alex Morgan"))
         );
     }
-
     #[test]
     fn pr_row_readiness_consolidates_merge_and_cached_checks() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5055,7 +4950,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_row_title_leads_with_the_number_and_clamps_to_two_lines_at_compact() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5125,7 +5019,6 @@ mod tests {
             wide_title[3]
         );
     }
-
     #[test]
     fn pr_filter_summary_chips_clear_one_or_all_filters() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5169,7 +5062,6 @@ mod tests {
             assert!(runtime.find("pr-filters").is_some(), "{size:?}");
         }
     }
-
     #[test]
     fn pr_sort_and_group_controls_change_order_and_headers() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5257,7 +5149,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_keyboard_shortcuts_open_approve_and_show_row_actions_on_focus() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5334,7 +5225,6 @@ mod tests {
             assert!(runtime.state.pr_row_menu.is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn pr_keyboard_shortcuts_do_not_approve_from_a_text_field_or_drafts() {
         let mut runtime = render(fixtures::pull_requests_inbox);
@@ -5365,7 +5255,6 @@ mod tests {
         assert!(runtime.state.toast.is_none());
         assert!(runtime.state.selected_pr.is_none());
     }
-
     #[test]
     fn compact_pr_rows_keep_actions_visible_and_hide_branches() {
         let mut runtime = render_sized(fixtures::pull_requests_inbox, (1040.0, 680.0));
@@ -5421,7 +5310,6 @@ mod tests {
                 && runtime.find(&format!("pr-row-more-{}", pr.id)).is_some()
         );
     }
-
     #[test]
     fn pull_request_inbox_render_starts_no_worker_or_network_work() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5444,7 +5332,6 @@ mod tests {
             assert!(runtime.state.selected_pr.is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn pull_request_table_header_and_project_group_stay_sticky() {
         let mut runtime = render(fixtures::pull_requests_inbox);
@@ -5473,7 +5360,6 @@ mod tests {
             header_after[1] + header_after[3]
         );
     }
-
     #[test]
     fn pull_request_view_tabs_fit_the_page_and_select_every_view() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5543,7 +5429,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pull_request_view_tabs_handle_keyboard_focus() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5571,7 +5456,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_inbox_filter_is_local_and_covers_row_fields() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5690,7 +5574,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn lazy_inbox_history_appends_deduped_pages_and_respects_scope() {
         let mut runtime = render(fixtures::pull_requests_inbox);
@@ -5804,7 +5687,6 @@ mod tests {
             "history follows the repository sync selection"
         );
     }
-
     #[test]
     fn lazy_inbox_history_states_and_retry_render() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -5864,7 +5746,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn lazy_inbox_history_waits_for_scroll_and_typing_disarms_it() {
         let mut runtime = render(fixtures::pull_requests_inbox);
@@ -5947,7 +5828,6 @@ mod tests {
             "scrolling the footer into view loads the next page"
         );
     }
-
     #[test]
     fn lazy_inbox_open_pages_join_the_view_counts_and_footer_states() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -6065,7 +5945,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_open_pages_show_missed_rows_and_footer_states() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -6166,7 +6045,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_pr_history_scene_shows_abandoned_rows_and_end_footer() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -6262,7 +6140,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn selecting_a_repository_history_filter_shows_loading_not_an_empty_cache() {
         let mut runtime = render(fixtures::repository_prs);
@@ -6290,7 +6167,6 @@ mod tests {
         );
         assert!(runtime.find("repo-pr-clear-filters").is_none());
     }
-
     #[test]
     fn abandoned_history_respects_the_queue_search() {
         let mut runtime = render(fixtures::repository_prs_history);
@@ -6302,7 +6178,6 @@ mod tests {
         assert!(runtime.find("repo-abandoned-pr-31842").is_none());
         assert!(runtime.find("repo-pr-clear-filters").is_some());
     }
-
     #[test]
     fn repository_history_keyboard_walks_open_merged_and_abandoned_rows() {
         let mut runtime = render(fixtures::repository_prs_history);
@@ -6324,7 +6199,6 @@ mod tests {
             "Alt+Up leaves the abandoned row again"
         );
     }
-
     #[test]
     fn repository_history_error_offers_retry_without_dropping_rows() {
         let mut runtime = render(fixtures::repository_prs_history);
@@ -6344,7 +6218,6 @@ mod tests {
         assert!(runtime.state.repo_pr_history.abandoned.error.is_none());
         assert!(runtime.state.repo_pr_history.abandoned.loading);
     }
-
     #[test]
     fn repository_queue_rows_have_no_quick_approve() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -6397,7 +6270,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn alt_arrows_walk_open_then_merged_in_the_repository_workspace() {
         let mut runtime = render(fixtures::repository_prs);
@@ -6449,7 +6321,6 @@ mod tests {
         );
         assert_eq!(runtime.state.screen, Screen::Repositories);
     }
-
     #[test]
     fn pr_navigation_starts_cleanly_when_the_selection_is_filtered_out_or_empty() {
         let mut runtime = render(fixtures::pull_requests);
@@ -6485,7 +6356,6 @@ mod tests {
         );
         assert_eq!(runtime.state.screen, Screen::PullRequests);
     }
-
     #[test]
     fn pipelines_releases_and_dashboard_focus_their_first_items() {
         let mut runtime = render(fixtures::releases);
@@ -6563,7 +6433,6 @@ mod tests {
             "Return on a dashboard entry should open its destination"
         );
     }
-
     #[test]
     fn repository_navigation_focuses_files_then_switches_to_pull_requests() {
         let mut runtime = render(fixtures::dashboard);
@@ -6610,7 +6479,6 @@ mod tests {
         assert!(runtime.state.selected_pr.is_some());
         assert!(runtime.find("pr-detail").is_some());
     }
-
     #[test]
     fn navigation_keeps_the_new_view_at_its_top() {
         // Baseline: the same repository view with no focus handoff, so nothing can scroll it.
@@ -6644,7 +6512,6 @@ mod tests {
             "opening a view should keep its top position: {top} -> {after}"
         );
     }
-
     #[test]
     fn pull_request_navigation_focuses_the_first_row_and_enter_opens_detail() {
         let mut runtime = render(fixtures::dashboard);
@@ -6690,7 +6557,6 @@ mod tests {
             "Enter on the focused PR action should run it"
         );
     }
-
     #[test]
     fn j_and_k_keep_working_while_a_pull_request_row_has_focus() {
         let mut runtime = render(fixtures::dashboard);
@@ -6716,7 +6582,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Text("k".into())));
         assert_eq!(runtime.state.pr_cursor.as_deref(), Some(order[1].as_str()));
     }
-
     #[test]
     fn filter_queries_paint_matches_on_filtered_lists() {
         let mut dashboard = render(fixtures::dashboard);
@@ -6743,7 +6608,6 @@ mod tests {
             "multi-term settings search paints a matching category term"
         );
     }
-
     #[test]
     fn typing_and_arrows_in_the_page_filter_do_not_move_list_focus() {
         let mut runtime = render(fixtures::dashboard);
@@ -6770,7 +6634,6 @@ mod tests {
             "typing and arrowing inside the filter must keep its focus"
         );
     }
-
     #[test]
     fn mod_f_focuses_the_page_filter_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -6790,7 +6653,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_detail_hides_the_page_filter_and_the_inbox_keeps_it() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -6823,7 +6685,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn topbar_page_filter_hides_where_the_surface_already_owns_its_filter() {
         let files = render(fixtures::repository_files);
@@ -6855,7 +6716,6 @@ mod tests {
         assert!(landing.find("screen-repositories").is_some());
         assert!(landing.find("search").is_none());
     }
-
     #[test]
     fn diff_image_viewer_compares_before_and_after_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -7004,7 +6864,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_image_modes_zoom_and_escape_share_one_ab_camera() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -7144,7 +7003,6 @@ mod tests {
             assert_eq!(runtime.state.diff_image_viewer.viewer.camera().zoom, 1.0);
         }
     }
-
     #[test]
     fn image_viewers_render_in_both_themes_and_sizes() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
@@ -7201,7 +7059,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_image_large_pair_fills_and_downscales_at_both_sizes() {
         const LARGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#2f81f7"/></svg>"##;
@@ -7255,7 +7112,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_image_added_and_deleted_files_show_one_side() {
         for change_type in ["add", "delete"] {
@@ -7304,7 +7160,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_image_loading_state_renders_without_fetching() {
         let mut state = State::init();
@@ -7321,7 +7176,6 @@ mod tests {
         assert!(!view.image_loading, "render must not start an image read");
         assert!(runtime.find("diff-image-empty").is_some());
     }
-
     #[test]
     fn diff_image_stale_reply_is_ignored() {
         let mut state = State::init();
@@ -7343,7 +7197,6 @@ mod tests {
         assert!(view.image.is_none(), "a stale reply never paints");
         assert!(view.image_loading, "the current read is still pending");
     }
-
     #[test]
     fn mod_f_focuses_the_diff_source_search() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -7373,7 +7226,6 @@ mod tests {
             "the source tree search paints the matching entry"
         );
     }
-
     #[test]
     fn mod_f_finds_in_the_selected_diff_and_escape_only_closes_find() {
         let mut runtime = render(fixtures::diff_viewer);
@@ -7486,7 +7338,6 @@ mod tests {
         );
         assert!(!keyed_prefix_elements(&runtime, "diff-find-hit-").is_empty());
     }
-
     /// Deterministic whole-file text for find tests: normal context lines with case-mixed
     /// `needle` lines at the requested 1-based numbers.
     fn whole_file_find_text(
@@ -7511,7 +7362,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n")
     }
-
     fn whole_file_find_diff(path: &str, base: &str, source: &str) -> crate::diff::FileDiff {
         let change = crate::diff::PrChange {
             path: path.into(),
@@ -7524,7 +7374,6 @@ mod tests {
             crate::diff::FileContent::text(source),
         )
     }
-
     fn whole_file_search_state(
         layout: crate::state::DiffLayout,
         wrap: bool,
@@ -7559,7 +7408,6 @@ mod tests {
         view.file_content_error = None;
         (state, size)
     }
-
     /// Assert the single keyed active find highlight is painted and its centre sits inside the
     /// viewport that owns its rendered line. Split unwrapped picks the pane for the active part.
     fn assert_active_whole_file_find_visible(runtime: &Runtime<State>, path: &str, context: &str) {
@@ -7598,7 +7446,6 @@ mod tests {
             hit.rect
         );
     }
-
     #[test]
     fn whole_file_find_scrolls_and_steps_in_every_layout_wrap_size_and_theme() {
         let path = "src/Catalog.Api/Program.cs";
@@ -7731,7 +7578,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn whole_file_find_handles_no_match_clearing_buttons_and_close() {
         let (state, size) = whole_file_search_state(
@@ -7828,7 +7674,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.find("diff-whole-file-text").is_some());
     }
-
     #[test]
     fn whole_file_find_reveals_matches_when_async_content_arrives() {
         let path = "src/Catalog.Api/Program.cs";
@@ -7942,7 +7787,6 @@ mod tests {
             assert_active_whole_file_find_visible(&runtime, path, &context);
         }
     }
-
     #[test]
     fn whole_file_find_works_when_whole_file_is_the_remembered_default() {
         let path = "/src/Catalog.Api/Program.cs";
@@ -8043,7 +7887,6 @@ mod tests {
             "the old first-diff reveal never overrides find"
         );
     }
-
     #[test]
     fn diff_mode_split_unwrapped_find_still_scrolls() {
         let path = "src/Catalog.Api/Program.cs";
@@ -8088,7 +7931,6 @@ mod tests {
             Some(count.as_str())
         );
     }
-
     #[test]
     fn mod_f_finds_in_the_whole_file_view() {
         let mut runtime = render(fixtures::diff_viewer_file);
@@ -8108,7 +7950,6 @@ mod tests {
         assert!(runtime.find("diff-find-input").is_none());
         assert!(runtime.find("diff-whole-file-text").is_some());
     }
-
     #[test]
     fn mod_f_finds_in_the_split_whole_file_view() {
         let mut runtime = render(fixtures::diff_viewer_file);
@@ -8127,7 +7968,6 @@ mod tests {
             "the active split whole-file match carries a keyed highlight"
         );
     }
-
     #[test]
     fn mod_f_finds_in_the_repository_file_preview() {
         let mut runtime = render_sized(fixtures::repository_files, (1040.0, 680.0));
@@ -8185,7 +8025,6 @@ mod tests {
         assert!(explorer.find.query.text.is_empty());
         assert!(runtime.find("repo-find-input").is_none());
     }
-
     #[test]
     fn find_scrolls_a_long_repository_preview_to_the_first_active_match() {
         let mut runtime = render_sized(fixtures::repository_files, (1040.0, 680.0));
@@ -8225,7 +8064,6 @@ mod tests {
             "find should scroll the active match into the preview viewport: hit {hit:?}, viewport {viewport:?}"
         );
     }
-
     #[test]
     fn find_survives_content_mode_switches_without_stale_highlights() {
         let mut runtime = render(fixtures::diff_viewer);
@@ -8266,7 +8104,6 @@ mod tests {
                 .open
         );
     }
-
     #[test]
     fn open_find_bar_keeps_diff_view_controls_inside_the_header_at_minimum_size() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -8295,7 +8132,6 @@ mod tests {
         );
         assert!(find[0] >= header[0] && find[0] + find[2] <= header[0] + header[2]);
     }
-
     #[test]
     fn command_palette_keeps_focus_and_blocks_list_navigation() {
         let mut runtime = render(fixtures::dashboard);
@@ -8315,7 +8151,6 @@ mod tests {
         assert_eq!(runtime.state.palette.text, "j");
         assert!(runtime.state.palette.focused);
     }
-
     #[test]
     fn history_restores_focus_to_the_first_item_in_each_context() {
         let mut runtime = render(fixtures::dashboard);
@@ -8347,7 +8182,6 @@ mod tests {
         assert_eq!(runtime.state.screen, Screen::PullRequests);
         assert_eq!(runtime.presented_focus_key(), Some(first.as_str()));
     }
-
     #[test]
     fn plain_j_and_k_walk_pull_requests_only_without_focus() {
         let mut runtime = render(fixtures::pull_requests);
@@ -8373,7 +8207,6 @@ mod tests {
             "previous clamps at the top"
         );
     }
-
     #[test]
     fn typing_in_the_search_field_never_navigates_but_alt_arrows_do() {
         let mut runtime = render(fixtures::pull_requests);
@@ -8416,7 +8249,6 @@ mod tests {
             "preview navigation must leave filter focus alone"
         );
     }
-
     #[test]
     fn the_command_palette_swallows_pull_request_navigation_keys() {
         let mut runtime = render(fixtures::pull_requests);
@@ -8435,7 +8267,6 @@ mod tests {
         assert_eq!(runtime.state.palette.text, "jk");
         assert_eq!(runtime.state.selected_pr, before);
     }
-
     #[test]
     fn settings_blocks_pull_request_navigation_keys() {
         let mut runtime = render(fixtures::pull_requests);
@@ -8448,7 +8279,6 @@ mod tests {
         assert_eq!(runtime.state.selected_pr, before);
         assert!(runtime.state.settings_open);
     }
-
     #[test]
     fn back_control_restores_the_previous_screen_and_disables_at_the_start() {
         let mut runtime = render(fixtures::dashboard);
@@ -8486,7 +8316,6 @@ mod tests {
         );
         assert!(runtime.state.can_go_forward());
     }
-
     #[test]
     fn browser_mouse_buttons_navigate_history() {
         let mut runtime = render(fixtures::dashboard);
@@ -8506,7 +8335,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.screen, Screen::PullRequests);
     }
-
     #[test]
     fn repository_rows_open_the_detail_pane() {
         let mut runtime = render(fixtures::repositories);
@@ -8531,7 +8359,6 @@ mod tests {
             Some(expected.as_str())
         );
     }
-
     #[test]
     fn pull_request_views_and_author_filters_work() {
         let mut runtime = render(fixtures::pull_requests);
@@ -8561,7 +8388,6 @@ mod tests {
             Some("alex@contoso.com")
         );
     }
-
     #[test]
     fn pull_requests_are_cross_project_grouped_and_filterable() {
         let mut runtime = render(fixtures::pull_requests);
@@ -8640,7 +8466,6 @@ mod tests {
         let keys = visible_keys(&runtime.state);
         assert!(keys.len() > 3);
     }
-
     #[test]
     fn global_pull_request_filters_hide_while_a_pr_is_open() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -8672,7 +8497,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn global_pull_request_filters_are_searchable_selects_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -8882,7 +8706,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_filter_multi_select_combines_or_within_and_across_dimensions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -9090,7 +8913,6 @@ mod tests {
             assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
         }
     }
-
     #[test]
     fn global_pull_request_filter_selects_handle_keyboard_focus_and_escape() {
         let mut runtime = render(fixtures::pull_requests);
@@ -9136,7 +8958,6 @@ mod tests {
             "keyboard filtering starts no worker work"
         );
     }
-
     #[test]
     fn pr_keyboard_navigation_matches_grouped_and_filtered_order() {
         let mut runtime = render(fixtures::pull_requests);
@@ -9196,7 +9017,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn saving_an_org_persists_project_selection() {
         use crate::model::{Org, Project};
@@ -9233,7 +9053,6 @@ mod tests {
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].1.name, "Platform");
     }
-
     #[test]
     fn snapshots_are_cached_and_sync_state_settles() {
         let mut state = State::init();
@@ -9257,7 +9076,6 @@ mod tests {
                 .is_some()
         );
     }
-
     #[test]
     fn triggering_defaults_to_the_last_branch() {
         let mut state = State::init();
@@ -9273,7 +9091,6 @@ mod tests {
         assert_eq!(form.branch.text, "main");
         assert_eq!(form.pipeline_name, "Catalog CI");
     }
-
     #[test]
     fn sidebar_groups_repositories_by_project() {
         let mut runtime = render(fixtures::dashboard);
@@ -9287,7 +9104,6 @@ mod tests {
         assert_eq!(runtime.state.screen, Screen::Repositories);
         assert!(runtime.state.selected_repo.is_some());
     }
-
     #[test]
     fn all_synced_repositories_are_visible_in_the_sidebar() {
         let mut runtime = render(fixtures::repositories);
@@ -9342,7 +9158,6 @@ mod tests {
         assert!(runtime.find("repo-nav-repo-gateway").is_none());
         assert!(runtime.find("repo-nav-repo-catalog").is_some());
     }
-
     #[test]
     fn sidebar_filter_narrows_auto_expands_and_restores_collapse() {
         let mut runtime = render(fixtures::dashboard);
@@ -9372,7 +9187,6 @@ mod tests {
             "the persisted collapse state returns when the filter clears"
         );
     }
-
     #[test]
     fn sidebar_pinned_facet_lists_pinned_repos_and_pipelines() {
         let mut runtime = render(fixtures::dashboard);
@@ -9400,7 +9214,6 @@ mod tests {
         assert!(!runtime.state.sidebar_pinned_only);
         assert!(runtime.find("repo-nav-repo-gateway").is_some());
     }
-
     #[test]
     fn sidebar_keyboard_walk_toggles_and_filters() {
         let mut runtime = render(fixtures::dashboard);
@@ -9442,7 +9255,6 @@ mod tests {
             "typing on a tree row starts the filter without navigating"
         );
     }
-
     #[test]
     fn sidebar_alt_arrows_reorder_the_focused_repository() {
         let mut runtime = render(fixtures::dashboard);
@@ -9473,7 +9285,6 @@ mod tests {
             .collect();
         assert_eq!(projects, ["Web", "Platform", "Mobile"]);
     }
-
     #[test]
     fn sidebar_star_pins_without_opening_the_repository() {
         let mut runtime = render(fixtures::dashboard);
@@ -9491,7 +9302,6 @@ mod tests {
             "the nested star action must not bubble to the row's open action"
         );
     }
-
     #[test]
     fn sidebar_row_menus_open_and_pin() {
         let mut runtime = render_sized(fixtures::dashboard, (1360.0, 860.0));
@@ -9512,7 +9322,6 @@ mod tests {
             "repo-gateway"
         ));
     }
-
     #[test]
     fn sidebar_copy_link_menus_offer_plain_and_web_variants() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -9631,7 +9440,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn sidebar_repo_copy_link_items_disable_an_empty_url() {
         let mut runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
@@ -9663,7 +9471,6 @@ mod tests {
         }
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn rail_repositories_popover_filters_and_opens_a_repository() {
         let mut runtime = render(fixtures::sidebar_collapsed);
@@ -9695,7 +9502,6 @@ mod tests {
         );
         assert!(runtime.find("rail-repos-card").is_none());
     }
-
     #[test]
     fn rail_workspace_popover_opens_from_the_footer() {
         let mut runtime = render(fixtures::sidebar_collapsed);
@@ -9709,7 +9515,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.find("workspace-menu-card").is_none());
     }
-
     #[test]
     fn workspace_popover_closes_on_escape() {
         let mut runtime = render(fixtures::dashboard);
@@ -9721,7 +9526,6 @@ mod tests {
             "Escape closes the Workspace popover"
         );
     }
-
     #[test]
     fn rail_repositories_popover_closes_on_escape() {
         let mut runtime = render(fixtures::sidebar_collapsed);
@@ -9734,7 +9538,6 @@ mod tests {
             "Escape from the focused filter closes the rail jump list"
         );
     }
-
     #[test]
     fn sidebar_projects_collapse_and_expand() {
         let mut runtime = render(fixtures::repositories);
@@ -9779,7 +9582,6 @@ mod tests {
         assert!(!runtime.state.is_sidebar_project_collapsed(project_key));
         assert!(runtime.find("repo-nav-repo-catalog").is_some());
     }
-
     #[test]
     fn sidebar_resizes_with_drag_clamps_and_persists_width() {
         let mut runtime = render(fixtures::repositories);
@@ -9842,7 +9644,6 @@ mod tests {
             Some(state::SIDEBAR_WIDTH_MAX)
         );
     }
-
     #[test]
     fn sidebar_header_has_its_own_collapse_button_without_the_app_name() {
         let mut runtime = render(fixtures::dashboard);
@@ -9855,7 +9656,6 @@ mod tests {
         assert!(runtime.state.sidebar_collapsed);
         assert!(runtime.find("sidebar-rail-expand").is_some());
     }
-
     #[test]
     fn sidebar_collapse_frees_content_and_persists() {
         let mut runtime = render(fixtures::repositories);
@@ -9904,7 +9704,6 @@ mod tests {
             "expanding restores the persisted width"
         );
     }
-
     #[test]
     fn sidebar_rail_keeps_navigation_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -9957,7 +9756,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn sidebar_shortcut_toggles_without_eating_typed_b() {
         let mut runtime = render(fixtures::dashboard);
@@ -9991,7 +9789,6 @@ mod tests {
             "the shortcut sheet advertises the sidebar toggle"
         );
     }
-
     #[test]
     fn sidebar_widths_fit_the_minimum_window() {
         for width in [
@@ -10032,7 +9829,6 @@ mod tests {
             assert!(collapsed[2] > topbar[2] + 100.0);
         }
     }
-
     #[test]
     fn sidebar_header_and_facet_controls_fit_the_minimum_width() {
         let mut runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
@@ -10062,7 +9858,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn sidebar_max_width_keeps_each_screen_inside_the_minimum_window() {
         for (name, scene, screen_key) in [
@@ -10104,7 +9899,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn dragging_reorders_projects_and_repositories() {
         let mut runtime = render(fixtures::repositories);
@@ -10206,7 +10000,6 @@ mod tests {
             &["Catalog", "Shared", "GatewayApi"]
         );
     }
-
     #[test]
     fn sidebar_drag_with_continuous_motion_commits_and_keeps_every_row_mounted() {
         let mut runtime = render(fixtures::repositories);
@@ -10242,7 +10035,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn sidebar_reorder_under_a_filter_persists_without_losing_rows() {
         let mut runtime = render(fixtures::repositories);
@@ -10343,7 +10135,6 @@ mod tests {
             &["Catalog", "Shared", "GatewayApi"]
         );
     }
-
     #[test]
     fn sidebar_project_reorder_survives_the_pinned_facet() {
         let mut runtime = render(fixtures::repositories);
@@ -10395,7 +10186,6 @@ mod tests {
             "the facet still shows each matching project exactly once"
         );
     }
-
     #[test]
     fn repository_sync_selection_filters_app_data() {
         let mut state = State::init();
@@ -10439,7 +10229,6 @@ mod tests {
         state.set_all_repos_synced(&project.org_url, &project.name, &all_repos, false);
         assert!(state.all_runs().iter().all(|run| run.project != "Platform"));
     }
-
     #[test]
     fn workspace_can_toggle_repository_sync() {
         let mut runtime = render(fixtures::dashboard);
@@ -10454,7 +10243,6 @@ mod tests {
             "GatewayApi"
         ));
     }
-
     #[test]
     fn pipeline_run_and_cancel_actions_open_their_dialogs() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -10498,7 +10286,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.state.trigger.is_none());
     }
-
     #[test]
     fn pipeline_folder_headers_collapse_and_persist() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -10559,7 +10346,6 @@ mod tests {
         assert!(!runtime.state.is_pipeline_folder_collapsed(&services));
         assert!(runtime.find(&api_header).is_some());
     }
-
     #[test]
     fn pipeline_run_filter_narrows_runs_and_clears() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -10613,7 +10399,6 @@ mod tests {
             "the page filter paints the matching project tree"
         );
     }
-
     #[test]
     fn pipeline_overview_is_run_first_and_removes_failure_sort() {
         let runtime = render(fixtures::pipelines_overview);
@@ -10635,7 +10420,6 @@ mod tests {
             "the folder tree remains the scope control"
         );
     }
-
     #[test]
     fn run_list_starts_with_the_newest_run_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -10653,7 +10437,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn run_list_status_badge_is_rightmost_and_aligned_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -10701,7 +10484,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pipeline_status_facets_and_only_problems_filter_runs() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -10770,7 +10552,6 @@ mod tests {
             Some("0")
         );
     }
-
     #[test]
     fn selecting_a_project_row_does_not_collapse_its_tree() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -10799,7 +10580,6 @@ mod tests {
         click(&mut runtime, &toggle);
         assert!(!runtime.state.is_pipeline_project_collapsed(&platform));
     }
-
     #[test]
     fn pipelines_view_has_no_favourites_filter() {
         let runtime = render(fixtures::pipelines_overview);
@@ -10812,7 +10592,6 @@ mod tests {
             "the Favourites filter is removed from the Pipelines view"
         );
     }
-
     #[test]
     fn pipeline_collapse_and_expand_all_keep_tree_counts() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -10855,7 +10634,6 @@ mod tests {
                 .is_pipeline_folder_collapsed(&format!("{platform_project}|Services"))
         );
     }
-
     #[test]
     fn pipeline_master_detail_flows_from_runs_to_definition_at_the_minimum_size() {
         let mut runtime = render_sized(fixtures::pipelines_overview, (1040.0, 680.0));
@@ -10963,7 +10741,6 @@ mod tests {
             "recent run rows open detail directly"
         );
     }
-
     #[test]
     fn clicking_a_run_previews_inspector_and_focus_updates_it() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11031,7 +10808,6 @@ mod tests {
         );
         assert!(runtime.find("screen-run").is_some());
     }
-
     #[test]
     fn definition_shows_five_recent_runs_and_highlights_the_clicked_run() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11079,7 +10855,6 @@ mod tests {
             "the clicked run is highlighted in the definition"
         );
     }
-
     #[test]
     fn pipeline_definition_can_pin_and_unpin() {
         let mut runtime = render(fixtures::pipelines_detail);
@@ -11116,7 +10891,6 @@ mod tests {
             initial
         );
     }
-
     #[test]
     fn definition_open_run_action_opens_the_run_detail() {
         let mut runtime = render(fixtures::pipelines_detail);
@@ -11133,7 +10907,6 @@ mod tests {
         );
         assert!(runtime.find("screen-run").is_some());
     }
-
     #[test]
     fn pipeline_favourite_at_compact_focuses_the_visible_detail() {
         let mut runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
@@ -11172,7 +10945,6 @@ mod tests {
             "focus lands on a control the compact detail actually shows"
         );
     }
-
     #[test]
     fn pipeline_keyboard_navigation_moves_between_tree_and_runs() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11213,7 +10985,6 @@ mod tests {
             "Right on a project row filters and focuses its first run"
         );
     }
-
     #[test]
     fn pipeline_folder_row_filters_and_the_active_chip_clears_it() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11285,7 +11056,6 @@ mod tests {
         assert!(runtime.state.pipeline_project.is_none());
         assert!(a11y_find(&runtime.accessibility_json(), &mobile_libraries).is_some());
     }
-
     #[test]
     fn pipelines_are_cross_project_and_grouped_by_project() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11352,7 +11122,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.pipeline_project.is_none());
     }
-
     #[test]
     fn identical_folder_paths_stay_separate_per_project() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11393,7 +11162,6 @@ mod tests {
             "Mobile/Libraries keeps its own collapse state"
         );
     }
-
     #[test]
     fn pipelines_overview_fits_the_minimum_window_and_keeps_folders_usable() {
         for (width, height) in [(1040.0, 680.0), (1360.0, 860.0)] {
@@ -11470,7 +11238,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pipeline_inspector_default_lists_attention_and_pinned_without_fetch() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -11507,7 +11274,6 @@ mod tests {
         assert!(runtime.find("pipeline-inspector-run").is_some());
         assert!(runtime.find("pipeline-open-run").is_some());
     }
-
     #[test]
     fn pipeline_inspector_groups_run_info_actions_pipeline_and_parameters() {
         let runtime = render(fixtures::pipelines_overview);
@@ -11558,7 +11324,6 @@ mod tests {
         assert!(compact.find("pipeline-inspector-actions").is_some());
         assert!(compact.find("pipeline-open-run").is_some());
     }
-
     #[test]
     fn pipeline_runs_associated_with_a_pr_navigate_to_it() {
         fn mark_run_pr(runtime: &mut Runtime<State>, run_id: i64, pr_id: i64) {
@@ -11672,7 +11437,6 @@ mod tests {
             assert!(menu.state.pipeline_run_menu.is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn pipeline_inspector_and_run_detail_show_run_parameters() {
         let mut overview = render(fixtures::pipelines_overview);
@@ -11799,7 +11563,6 @@ mod tests {
         assert!(empty.find("run-parameters").is_some());
         assert!(has_text(&empty, "No runtime parameters"));
     }
-
     #[test]
     fn pipeline_preview_poll_is_lazy_and_ignores_stale_replies() {
         let mut state = State::init();
@@ -11869,7 +11632,6 @@ mod tests {
             "polling without a provider starts no worker or request"
         );
     }
-
     #[test]
     fn pipelines_pages_fill_the_viewport_and_light_rows_stay_clean() {
         for (width, height) in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -11931,7 +11693,6 @@ mod tests {
             "the run list should scroll inside the full-height pane: {before} -> {after}"
         );
     }
-
     #[test]
     fn pipeline_filter_toolbar_popover_chips_and_reset_fit_at_compact() {
         let runtime = render(fixtures::pipelines_overview);
@@ -12018,7 +11779,6 @@ mod tests {
         assert!(runtime.state.pipeline_project.is_none());
         assert!(runtime.state.pipeline_filter.text.is_empty());
     }
-
     #[test]
     fn pipeline_tree_pinned_summary_and_no_run_definition_are_reachable() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -12078,7 +11838,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.state.trigger.is_none());
     }
-
     #[test]
     fn pipeline_run_rows_show_state_hints_and_row_actions() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -12150,7 +11909,6 @@ mod tests {
             "row menus and hints never fetch"
         );
     }
-
     #[test]
     fn run_detail_stage_stepper_failure_callout_jump_and_timeline_collapse() {
         let mut runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
@@ -12199,7 +11957,6 @@ mod tests {
         }
         assert!(runtime.find("run-record-6").is_some());
     }
-
     #[test]
     fn stage_less_pipelines_unwrap_the_implicit_default_stage() {
         fn stage_less_records(running: bool) -> Vec<crate::model::TimelineRecord> {
@@ -12357,7 +12114,6 @@ mod tests {
         assert!(has_text(&running, "Run pipeline: 0/1 tasks"));
         assert!(!has_default_text(&running));
     }
-
     #[test]
     fn run_log_find_navigation_highlights_the_current_match_and_clears_without_fetch() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -12387,7 +12143,6 @@ mod tests {
             assert!(runtime.take_url_requests().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn run_detail_compact_switches_between_timeline_and_log_and_cancels() {
         let mut runtime = render_sized(fixtures::pipelines, (1040.0, 680.0));
@@ -12416,7 +12171,6 @@ mod tests {
         press(&mut live, plain_key(rune::Key::Escape));
         assert!(live.state.confirm_cancel.is_none());
     }
-
     #[test]
     fn returning_from_run_detail_preserves_filters_tree_state_and_selection() {
         let mut runtime = render(fixtures::pipelines_overview);
@@ -12460,7 +12214,6 @@ mod tests {
         assert!(runtime.find("pipeline-run-selected").is_some());
         assert!(runtime.find("pipeline-project-filter-active").is_some());
     }
-
     #[test]
     fn branch_suggestions_fill_the_trigger_form() {
         let mut runtime = render(fixtures::trigger);
@@ -12474,7 +12227,6 @@ mod tests {
         let form = runtime.state.trigger.as_ref().expect("trigger form");
         assert_eq!(form.branch.text, "release/7.2");
     }
-
     #[test]
     fn run_dialog_renders_parsed_parameters_as_fields() {
         let mut runtime = render(fixtures::trigger);
@@ -12518,7 +12270,6 @@ mod tests {
             "true"
         );
     }
-
     #[test]
     fn run_dialog_hydrates_runtime_parameters_from_the_yaml_wrapper() {
         let mut runtime = render(fixtures::trigger);
@@ -12564,7 +12315,6 @@ mod tests {
         );
         assert!(has_text(&runtime, "Additional parameters"));
     }
-
     #[test]
     fn run_dialog_keeps_manual_parameters_as_the_optional_fallback() {
         let mut runtime = render(fixtures::trigger);
@@ -12581,7 +12331,6 @@ mod tests {
         let form = runtime.state.trigger.as_ref().expect("trigger form");
         assert_eq!(form.parameters.text.as_str(), "releaseNotes=ship it");
     }
-
     #[test]
     fn run_again_opens_the_trigger_dialog_with_the_run_branch() {
         let mut runtime = render(fixtures::pipelines);
@@ -12602,7 +12351,6 @@ mod tests {
         assert_eq!(form.repo, run.repo);
         assert_eq!(form.pipeline_id, run.pipeline_id);
     }
-
     #[test]
     fn active_run_detail_shows_the_live_indicator_and_auto_selected_log() {
         let runtime = render(fixtures::pipelines_live);
@@ -12624,7 +12372,6 @@ mod tests {
         assert!(log.auto_selected);
         assert!(!log.lines.is_empty());
     }
-
     #[test]
     fn run_log_search_filters_case_insensitively_and_clears_without_requests() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -12756,7 +12503,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn run_log_search_escape_clears_before_closing_the_run() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -12821,7 +12567,6 @@ mod tests {
             assert!(runtime.find("screen-run").is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn project_search_filters_and_scrolls_the_onboarding_list() {
         let mut runtime = render(fixtures::onboarding_projects);
@@ -12841,7 +12586,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("project-Security").is_none());
     }
-
     #[test]
     fn the_project_list_scrolls() {
         let mut runtime = render(fixtures::onboarding_projects);
@@ -12864,7 +12608,6 @@ mod tests {
             "list should scroll: {before} -> {after}"
         );
     }
-
     #[test]
     fn jira_keys_respect_configured_projects() {
         let mut state = State::init();
@@ -12881,7 +12624,6 @@ mod tests {
         );
         assert!(state.jira_keys("ABC-9 cleanup", "feature/ABC-9").is_empty());
     }
-
     #[test]
     fn declared_shortcuts_parse() {
         for (chord, label) in ui::SHORTCUTS.iter() {
@@ -12894,7 +12636,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn shortcuts_modal_fits_both_window_sizes_and_scrolls() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -12955,7 +12696,6 @@ mod tests {
             assert!(runtime.find("shortcuts-modal").is_none());
         }
     }
-
     #[test]
     fn settings_modal_scrolls_at_the_minimum_size() {
         let mut runtime = render_sized(fixtures::settings_connections, (1040.0, 680.0));
@@ -12971,7 +12711,6 @@ mod tests {
             "settings should scroll: {before} -> {after}"
         );
     }
-
     #[test]
     fn diff_viewer_is_always_available_and_closes() {
         let mut state = State::init();
@@ -12994,7 +12733,6 @@ mod tests {
         state.close_diff_view();
         assert!(state.diff_view.is_none());
     }
-
     #[test]
     fn diff_viewer_renders_a_large_file_list_and_selects_a_file() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -13078,7 +12816,6 @@ mod tests {
         assert!(runtime.state.diff_view.is_none());
         assert!(runtime.find("pr-detail").is_some());
     }
-
     #[test]
     fn diff_view_compact_is_master_detail_for_files() {
         let mut runtime = render_sized(fixtures::diff_viewer_files, (1040.0, 680.0));
@@ -13115,7 +12852,6 @@ mod tests {
         assert!(wide.find("diff-files-toggle").is_none());
         assert!(wide.find("diff-folder-/src").is_some());
     }
-
     #[test]
     fn diff_view_compact_starts_on_the_tree_when_no_file_is_selected() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -13149,7 +12885,6 @@ mod tests {
             "the chosen file takes the full width"
         );
     }
-
     #[test]
     fn diff_view_has_no_bottom_comments_panel_or_compose_actions_at_either_size() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13165,7 +12900,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_comments_toggle_hides_threads_and_keeps_the_change_map() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13224,7 +12958,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn every_inline_comment_can_collapse_independently() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13321,7 +13054,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_update_scope_selectbox_chooses_a_push_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13404,7 +13136,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_change_map_places_added_and_removed_lines_on_the_scroll_bar() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13497,7 +13228,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_change_map_works_in_split_view_whole_file_and_stays_out_of_source_mode() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13548,7 +13278,6 @@ mod tests {
             "source preview render starts no work"
         );
     }
-
     #[test]
     fn diff_intraline_spans_render_on_changed_words_in_unified_and_split() {
         for scene in [fixtures::diff_viewer, fixtures::diff_viewer_split] {
@@ -13592,7 +13321,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_find_hits_paint_over_intraline_word_changes() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -13618,7 +13346,6 @@ mod tests {
             "find highlighting keeps the raw text"
         );
     }
-
     #[test]
     fn diff_file_header_keeps_path_and_refresh_inside_at_narrow_widths() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13698,7 +13425,6 @@ mod tests {
             "wide view controls share the path row: {controls:?} vs {overflow:?}"
         );
     }
-
     #[test]
     fn wrap_toggle_lives_in_the_file_header_view_menu() {
         type SceneSize = (fn(&mut State), (f32, f32));
@@ -13736,7 +13462,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_wrap_off_scrolls_sideways_under_a_fixed_gutter() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13828,7 +13553,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn whole_file_wrap_toggle_reaches_both_whole_file_layouts() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -13918,7 +13642,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn whole_file_split_no_wrap_scrolls_each_pane_sideways() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -14040,7 +13763,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn split_no_wrap_gives_each_pane_its_own_sideways_scroll() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -14153,7 +13875,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn split_no_wrap_keeps_inline_cards_inside_their_pane_and_rows_level() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -14216,7 +13937,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_change_map_is_bounded_for_large_files() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -14277,7 +13997,6 @@ mod tests {
             "large change map render starts no work"
         );
     }
-
     #[test]
     fn diff_view_marks_the_selected_file_viewed_from_the_keyboard() {
         let mut runtime = render(fixtures::diff_viewer);
@@ -14334,7 +14053,6 @@ mod tests {
         );
         assert!(runtime.state.diff_view_open());
     }
-
     #[test]
     fn diff_file_search_filters_files_and_escape_clears_it_first() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -14465,7 +14183,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_view_empty_loading_and_error_states_start_no_network() {
         let mut runtime = render(fixtures::diff_viewer);
@@ -14510,7 +14227,6 @@ mod tests {
             "empty and error states are read-only"
         );
     }
-
     /// Drag from the start of one keyed text to the end of another and return the selected text.
     fn drag_select_text(runtime: &mut Runtime<State>, start_key: &str, end_key: &str) -> String {
         let start = keyed_rect(runtime, start_key);
@@ -14522,7 +14238,6 @@ mod tests {
         );
         runtime.selected_text().unwrap_or_default()
     }
-
     #[test]
     fn pr_detail_header_selects_and_copies_text_at_both_sizes_and_themes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -14603,7 +14318,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_detail_checks_and_reviewer_text_selects_copies_and_keeps_actions_working() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -14671,7 +14385,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_detail_selection_highlight_is_visible_in_both_themes() {
         for dark in [true, false] {
@@ -14694,7 +14407,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn accessibility_kits_hold_wcag_text_floors() {
         fn ratio(foreground: rune::Color, background: rune::Color) -> f32 {
@@ -14740,7 +14452,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn app_kit_follows_increased_contrast_and_system_text_scale() {
         let size = (1360.0, 860.0);
@@ -14790,7 +14501,6 @@ mod tests {
             "the app kit applies the OS text scale: {base_size} -> {scaled_size}"
         );
     }
-
     #[test]
     fn every_text_scale_fits_the_key_surfaces_at_both_sizes() {
         for scale in [1.0, 1.1, 1.25] {
@@ -14810,7 +14520,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn increased_contrast_fits_the_key_surfaces_in_both_themes() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
@@ -14831,7 +14540,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_controls_stay_inside_the_window_at_every_text_scale() {
         for scale in [1.0, 1.1, 1.25] {
@@ -14906,7 +14614,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn settings_text_size_choice_persists_without_starting_work() {
         let mut runtime = render_sized(fixtures::settings, (1360.0, 860.0));
@@ -14950,7 +14657,6 @@ mod tests {
             Some("system")
         );
     }
-
     #[test]
     fn pr_detail_shows_description_merge_actions_and_diff_progress() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -14993,7 +14699,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(!runtime.state.pr_description_open);
     }
-
     #[test]
     fn pr_detail_shows_grouped_comments_and_a_pr_composer() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -15088,7 +14793,6 @@ mod tests {
         );
         click(&mut runtime, "pr-comment-cancel");
     }
-
     #[test]
     fn pr_detail_comment_thread_actions_are_explicit() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -15168,7 +14872,6 @@ mod tests {
             "a missing backend never starts a status request"
         );
     }
-
     #[test]
     fn comment_thread_menus_are_closed_by_default_and_open_explicitly() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15261,7 +14964,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn collapsed_overview_threads_build_no_comment_bodies() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15328,7 +15030,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn collapsed_inline_threads_build_no_comment_bodies() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15378,7 +15079,6 @@ mod tests {
             assert!(runtime.find("diff-comment-body-9101-91012").is_some());
         }
     }
-
     #[test]
     fn pr_detail_comments_loading_empty_and_error_states_start_no_network() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -15414,7 +15114,6 @@ mod tests {
             "loading, empty and error states are read-only"
         );
     }
-
     #[test]
     fn pr_detail_comments_render_under_the_description_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15479,7 +15178,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_detail_page_tabs_fit_one_row_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15528,7 +15226,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_shell_tabs_switch_in_both_pr_contexts_and_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15617,7 +15314,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_shell_header_height_is_identical_on_every_tab() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15647,7 +15343,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_shell_updated_time_is_visible_on_every_tab() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -15673,7 +15368,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_header_actions_follow_azure_state_matrix() {
         #[derive(Clone, Copy)]
@@ -16046,7 +15740,6 @@ mod tests {
             "busy rendering starts no network work"
         );
     }
-
     #[test]
     fn policy_rerun_and_open_run_actions_are_failed_and_build_scoped() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16172,7 +15865,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn policy_actions_require_a_failed_evaluation_and_a_reported_build() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -16229,7 +15921,6 @@ mod tests {
         assert!(runtime.find("policy-rerun-eval-review").is_none());
         assert!(runtime.find("policy-open-run-eval-build").is_none());
     }
-
     #[test]
     fn pr_checks_and_reviewers_handle_long_names_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16408,7 +16099,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn pr_review_actions_are_right_aligned_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16446,7 +16136,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_review_action_and_utility_clusters_align() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16486,7 +16175,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_shell_header_uses_stable_identity_title_meta_and_status_rows() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16528,7 +16216,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_header_auto_complete_offers_cancel_instead_of_set() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16585,7 +16272,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_header_cancel_auto_complete_replaces_complete_without_clipping() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16649,7 +16335,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_view_controls_share_segmented_style_and_selection_at_both_sizes() {
         let color_of = |runtime: &Runtime<State>, key: &str| {
@@ -16826,7 +16511,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn diff_code_selection_copies_source_lines_in_unified_and_split_layouts() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16899,7 +16583,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_folder_viewed_toggles_nested_files_without_collapsing_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -16987,7 +16670,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn diff_file_header_chevrons_navigate_changes_and_roll_to_neighbor_file() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -17116,7 +16798,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_change_shortcuts_navigate_within_and_across_files() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -17186,7 +16867,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_chevrons_scroll_within_diff_mode_layouts() {
         let path = "src/Catalog.Api/Program.cs";
@@ -17282,7 +16962,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_chevrons_scroll_within_whole_file_layouts() {
         let path = "src/Catalog.Api/Program.cs";
@@ -17405,7 +17084,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_viewed_shortcut_works_from_tree_focus_and_respects_fields_and_menus() {
         let program = "/src/Catalog.Api/Program.cs";
@@ -17478,7 +17156,6 @@ mod tests {
             "the shortcut sheet advertises V for marking the open file viewed"
         );
     }
-
     #[test]
     fn command_refresh_in_pr_overview_reloads_pr_page_and_description() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -17545,7 +17222,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn command_refresh_reloads_pr_page_from_every_pr_tab() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -17623,7 +17299,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_shell_header_drops_navigation_and_keeps_review_actions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -17657,7 +17332,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn commits_and_updates_tabs_render_read_only_data_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -17680,7 +17354,6 @@ mod tests {
             assert!(updates.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn background_pr_replies_render_on_hidden_tabs_without_extra_requests() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -17753,7 +17426,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn commits_and_updates_loading_empty_and_error_states_are_read_only() {
         let mut runtime = render_sized(fixtures::pr_detail, (1040.0, 680.0));
@@ -17786,7 +17458,6 @@ mod tests {
         assert!(runtime.find("pr-updates-empty").is_some());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_side_by_side_and_ignore_whitespace_modes_use_loaded_data() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -17892,7 +17563,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_one_sided_files_force_unified_without_losing_split() {
         let added = "/src/Catalog.Modules/Gastro/GastroModule.cs".to_string();
@@ -18075,7 +17745,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_gutter_comment_action_opens_an_explicit_inline_composer() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -18124,7 +17793,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn linked_jira_issues_card_shows_work_item_fields_and_external_link() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -18168,7 +17836,6 @@ mod tests {
             "the work-item row opens the issue in Jira"
         );
     }
-
     #[test]
     fn inline_jira_link_search_and_unlink_are_explicit_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -18274,7 +17941,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn inline_jira_search_has_no_button_and_enter_submits_immediately() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -18328,7 +17994,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn jira_create_modal_validates_and_shows_busy_and_error_states_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -18526,7 +18191,6 @@ mod tests {
             assert!(runtime.find("jira-create-open").is_some(), "{size:?}");
         }
     }
-
     #[test]
     fn jira_create_prefills_the_summary_and_validates_after_editing() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -18603,7 +18267,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_link_search_displays_at_most_five_results() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -18644,7 +18307,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn jira_create_epic_is_a_searchable_selectbox_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -18724,7 +18386,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn jira_create_metadata_selects_filter_with_keyboard_and_click() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 1400.0));
@@ -18860,7 +18521,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_link_success_updates_the_card_and_shared_header_title() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -18904,7 +18564,6 @@ mod tests {
         assert!(runtime.find("jira-issue-more-PROJ-41053").is_some());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_link_success_keeps_the_search_and_previews_the_next_title() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -18964,7 +18623,6 @@ mod tests {
         assert!(notice.contains(updated.title.as_str()), "{notice}");
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_create_success_updates_the_linked_card_and_shared_header_title() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -19027,7 +18685,6 @@ mod tests {
             "the test injects the completed result instead of calling Jira"
         );
     }
-
     #[test]
     fn linked_jira_issues_loading_empty_and_error_states_are_read_only() {
         let mut runtime = render_sized(fixtures::jira_prs, (1040.0, 680.0));
@@ -19067,14 +18724,12 @@ mod tests {
             "empty, loading and error states never start a request"
         );
     }
-
     #[test]
     fn narrow_pr_detail_shows_the_linked_jira_card_and_fix_version() {
         let runtime = render_sized(fixtures::jira_prs, (1040.0, 680.0));
         assert!(runtime.find("jira-detail").is_some());
         assert!(runtime.find("jira-fix-version-PROJ-41851").is_some());
     }
-
     #[test]
     fn linked_jira_issue_card_shows_rich_fields_in_both_themes_and_sizes() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
@@ -19157,7 +18812,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn linked_jira_issue_links_and_description_toggle_are_explicit_and_local() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -19260,7 +18914,6 @@ mod tests {
         assert!(runtime.state.shared.drain().is_empty());
         assert!(runtime.take_url_requests().is_empty());
     }
-
     #[test]
     fn linked_jira_issue_card_handles_missing_fields_and_long_descriptions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -19354,7 +19007,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn linked_jira_issue_card_stays_in_the_rail_with_many_chips_in_both_themes() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
@@ -19428,7 +19080,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_overview_shows_jira_identifier_link_and_fix_version() {
         let mut runtime = render(fixtures::jira_prs);
@@ -19445,7 +19096,6 @@ mod tests {
             "overview rows show the fix version"
         );
     }
-
     #[test]
     fn pr_detail_copies_the_plain_azure_devops_link() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19465,7 +19115,6 @@ mod tests {
         );
         assert!(!copied.contains("devbridge"));
     }
-
     #[test]
     fn pr_detail_copy_link_menu_offers_plain_and_web_variants() {
         for (scene, theme) in [
@@ -19556,7 +19205,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_detail_copy_link_controls_disable_an_empty_url() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19573,7 +19221,6 @@ mod tests {
         assert!(runtime.state.pr_copy_link_menu.is_none());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn pr_detail_copies_the_source_branch() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19588,7 +19235,6 @@ mod tests {
             Some("feat/PROJ-41851-catalog-pagination")
         );
     }
-
     #[test]
     fn pr_complete_opens_the_strategy_confirmation_and_cancel_closes_it() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19660,7 +19306,6 @@ mod tests {
         assert!(runtime.state.merge_form.is_none());
         assert!(runtime.find("merge-pr-modal").is_none());
     }
-
     #[test]
     fn pr_complete_messages_close_or_keep_the_confirmation() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19717,7 +19362,6 @@ mod tests {
         assert!(runtime.state.selected_pr.is_none());
         assert!(runtime.find("merge-pr-modal").is_none());
     }
-
     #[test]
     fn open_in_azure_devops_forces_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19733,7 +19377,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn pr_checks_link_opens_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19745,7 +19388,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn azure_devops_pull_request_links_inside_a_pull_request_description_open_in_the_app() {
         let mut runtime = render(fixtures::pr_detail);
@@ -19786,7 +19428,6 @@ mod tests {
             "opening a cached pull request stays in the app"
         );
     }
-
     #[test]
     fn repository_link_opens_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::repositories);
@@ -19799,7 +19440,6 @@ mod tests {
             vec!["https://dev.azure.com/contoso/Platform/_git/Catalog?devbridge=web".to_string()]
         );
     }
-
     #[test]
     fn pipeline_run_link_opens_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::pipelines);
@@ -19811,7 +19451,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn release_manifest_and_commit_links_open_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::releases_detail);
@@ -19830,7 +19469,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn release_pull_request_evidence_falls_back_to_the_browser_when_it_cannot_resolve() {
         // No cached snapshot entry and no backend in fixtures: the direct fetch cannot start, so
@@ -19905,7 +19543,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn release_service_pull_request_link_falls_back_to_the_browser_when_it_cannot_resolve() {
         let mut runtime = render(fixtures::releases_detail);
@@ -19921,7 +19558,6 @@ mod tests {
             ]
         );
     }
-
     /// Put a release evidence pull request into the Platform snapshot so link resolution finds
     /// it in the cache instead of falling back to the browser.
     fn cache_release_pr(state: &mut State, id: i64, repo: &str) {
@@ -19946,7 +19582,6 @@ mod tests {
             ..crate::model::PullRequest::default()
         });
     }
-
     #[test]
     fn release_pull_request_rows_open_inside_devbridge() {
         // Services tab, Jira-paired evidence row.
@@ -19998,7 +19633,6 @@ mod tests {
         );
         assert!(runtime.state.pending_external_url.is_none());
     }
-
     #[test]
     fn release_jira_badges_open_the_payload_url_or_the_configured_base() {
         let mut runtime = render(fixtures::releases_detail);
@@ -20045,7 +19679,6 @@ mod tests {
             vec!["https://jira.example.test/jira/browse/PROJ-41851".to_string()]
         );
     }
-
     #[test]
     fn release_jira_badges_without_a_payload_url_or_base_stay_non_clickable() {
         let mut runtime = render(fixtures::releases_detail);
@@ -20077,7 +19710,6 @@ mod tests {
             "a Jira badge without a URL must not open anything"
         );
     }
-
     #[test]
     fn v_opens_the_diff_for_the_selected_pull_request() {
         let mut runtime = render(fixtures::pull_requests);
@@ -20094,7 +19726,6 @@ mod tests {
             Some(selected.as_str())
         );
     }
-
     #[test]
     fn diff_viewer_alt_arrows_move_between_changed_files() {
         let mut runtime = render(fixtures::diff_viewer);
@@ -20125,7 +19756,6 @@ mod tests {
             "file navigation never closes the viewer"
         );
     }
-
     #[test]
     fn diff_viewer_escape_returns_to_pr_detail_and_global_chords_still_work() {
         let mut runtime = render(fixtures::diff_viewer);
@@ -20147,7 +19777,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.state.diff_view.is_none());
     }
-
     #[test]
     fn diff_tab_navigates_to_the_diff_view_and_history_returns() {
         let mut runtime = render_sized(fixtures::pull_requests, (1360.0, 860.0));
@@ -20208,7 +19837,6 @@ mod tests {
         assert!(!runtime.state.diff_view_open());
         assert!(runtime.find("pr-detail").is_some());
     }
-
     #[test]
     fn diff_viewer_next_unreviewed_button_and_keyboard_follow_the_order() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20282,7 +19910,6 @@ mod tests {
             Some("All files reviewed")
         );
     }
-
     #[test]
     fn diff_hide_viewed_composes_with_search_and_keeps_the_open_file() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20388,7 +20015,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_auto_advance_only_runs_for_the_open_file_toggle() {
         let mut runtime = render_sized(fixtures::diff_viewer_files, (1040.0, 680.0));
@@ -20438,7 +20064,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_review_controls_never_start_work_from_render_or_search() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20457,7 +20082,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_review_cluster_sits_on_the_scope_bar_and_fits_both_sizes() {
         for scene in [
@@ -20513,7 +20137,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_review_menu_toggles_and_bulk_actions_update_the_tree() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20575,7 +20198,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_comments_split_control_and_menu_filter_threads() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20629,7 +20251,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_file_overflow_reloads_without_network() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20670,7 +20291,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_toolbar_controls_stay_inside_their_bars_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -20726,7 +20346,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_toolbar_menus_are_keyboard_accessible_and_close_on_outside_press() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -20782,7 +20401,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_toolbar_menus_traverse_with_arrows_home_end_and_return_focus() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -20826,7 +20444,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_toolbar_menus_block_global_shortcuts() {
         type Opener = fn(&mut Runtime<State>);
@@ -20873,7 +20490,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn diff_viewer_comments_and_viewed_toggles_render() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -20935,7 +20551,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn diff_viewer_new_line_comment_and_inline_reply_never_post_without_a_backend() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -21030,7 +20645,6 @@ mod tests {
         press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(runtime.state.diff_view.is_none());
     }
-
     #[test]
     fn diff_viewer_has_no_secondary_window_action() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -21053,7 +20667,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_viewer_thread_reply_and_status_actions_are_explicit() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -21121,7 +20734,6 @@ mod tests {
             "a missing backend never starts a status request"
         );
     }
-
     #[test]
     fn diff_viewer_thread_actions_show_busy_state() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -21140,7 +20752,6 @@ mod tests {
             "a busy thread starts no extra request"
         );
     }
-
     #[test]
     fn diff_viewer_inline_reply_composer_renders_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -21153,7 +20764,6 @@ mod tests {
             assert!(runtime.find("diff-inline-9101").is_some());
         }
     }
-
     #[test]
     fn diff_viewer_renders_line_threads_inline_only() {
         let runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -21188,7 +20798,6 @@ mod tests {
             "general PR threads are not rendered inside the diff"
         );
     }
-
     #[test]
     fn many_inline_threads_collapse_and_expand() {
         let mut state = State::init();
@@ -21304,7 +20913,6 @@ mod tests {
         );
         assert_eq!(inline_cards(&runtime), 24);
     }
-
     #[test]
     fn diff_viewer_scrolls_and_resets_to_the_top_for_a_new_file() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -21386,7 +20994,6 @@ mod tests {
             "switching files starts the new diff at the top: {first_new_line:?} vs {viewport:?}"
         );
     }
-
     fn explorer_entry(path: &str, is_folder: bool) -> crate::explorer::RepoTreeEntry {
         crate::explorer::RepoTreeEntry {
             path: path.into(),
@@ -21395,7 +21002,6 @@ mod tests {
             ..crate::explorer::RepoTreeEntry::default()
         }
     }
-
     fn install_diff_source_browser(runtime: &mut Runtime<State>) {
         runtime.update(|s, _| {
             let Some(view) = &mut s.diff_view else {
@@ -21448,7 +21054,6 @@ mod tests {
             view.source = Some(source);
         });
     }
-
     #[test]
     fn diff_viewer_groups_changed_files_into_collapsible_folders() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -21497,7 +21102,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     /// A whole-file source/base text whose lines 84–89 and 112–116 line up with the fixture's
     /// `catalog_diff`, so changed-line marks can be checked against real line numbers.
     fn program_whole_file_text(base: bool) -> String {
@@ -21526,7 +21130,6 @@ mod tests {
         }
         lines.join("\n")
     }
-
     #[test]
     fn diff_viewer_whole_file_switches_source_and_base_without_network() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -21594,21 +21197,18 @@ mod tests {
         assert!(runtime.find("diff-lines").is_some());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     fn poll_whole_file_scroll(runtime: &mut Runtime<State>) {
         runtime.update(|s, tx| {
             s.poll(0.1, tx);
         });
         runtime.frame(1.0 / 60.0);
     }
-
     fn poll_diff_change(runtime: &mut Runtime<State>) {
         runtime.update(|s, tx| {
             s.poll(0.1, tx);
         });
         runtime.frame(1.0 / 60.0);
     }
-
     fn alt_shift_arrow(key: rune::Key) -> rune::KeyEvent {
         rune::KeyEvent {
             key,
@@ -21619,7 +21219,6 @@ mod tests {
             },
         }
     }
-
     fn long_change_diff(path: &str) -> crate::diff::FileDiff {
         let mut lines = vec![crate::diff::DiffLine {
             kind: crate::diff::DiffLineKind::Hunk,
@@ -21661,14 +21260,12 @@ mod tests {
             ..crate::diff::FileDiff::default()
         }
     }
-
     fn long_change_text() -> String {
         (1..=180)
             .map(|number| format!("line {number}"))
             .collect::<Vec<_>>()
             .join("\n")
     }
-
     fn install_long_change_view(
         runtime: &mut Runtime<State>,
         layout: state::DiffLayout,
@@ -21712,7 +21309,6 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
     }
-
     fn install_whole_file_program_texts(runtime: &mut Runtime<State>) {
         runtime.state.backend = None;
         runtime.update(|s, _| {
@@ -21736,7 +21332,6 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
     }
-
     fn scroll_test_diff(
         path: &str,
         added: Option<u32>,
@@ -21773,7 +21368,6 @@ mod tests {
             ..crate::diff::FileDiff::default()
         }
     }
-
     fn long_changed_text(change_line: u32, needle_lines: &[u32]) -> String {
         (1..=220)
             .map(|line| {
@@ -21788,7 +21382,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n")
     }
-
     fn assert_whole_file_line_near_top(
         runtime: &Runtime<State>,
         line_key: &str,
@@ -21804,7 +21397,6 @@ mod tests {
         );
         relative
     }
-
     fn wheel_whole_file_to_top(runtime: &mut Runtime<State>, viewport_key: &str, line_key: &str) {
         let viewport = keyed_rect(runtime, viewport_key);
         let center = (
@@ -21829,7 +21421,6 @@ mod tests {
             "manual scroll reaches the top: line {line:?}, viewport {viewport:?}"
         );
     }
-
     #[test]
     fn whole_file_first_diff_scrolls_unified_from_diff_action_at_both_sizes_and_themes() {
         let path = "src/Catalog.Api/Program.cs";
@@ -21888,7 +21479,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn whole_file_first_diff_scrolls_for_endpoint_whole_file_default_open() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -21979,7 +21569,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn whole_file_selection_side_switch_and_async_content_scroll_to_the_first_diff() {
         let path = "src/Catalog.Api/Program.cs";
@@ -22112,7 +21701,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn whole_file_first_diff_waits_for_cache_miss_content_before_scrolling() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -22182,7 +21770,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn whole_file_split_first_diff_scrolls_both_panes_wrapped_and_unwrapped() {
         let path = "src/Catalog.Api/Program.cs";
@@ -22288,7 +21875,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn whole_file_first_diff_does_nothing_for_unchanged_empty_binary_or_truncated_files() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -22418,7 +22004,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn whole_file_first_diff_does_not_override_find_or_explicit_line_selection() {
         let long = long_changed_text(120, &[180, 190]);
@@ -22551,7 +22136,6 @@ mod tests {
         assert!(composer.find("diff-comment-input").is_some());
         assert!(composer.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_whole_file_split_shows_both_sides_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -22779,7 +22363,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_viewer_whole_file_split_loads_the_missing_side_once() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -22848,7 +22431,6 @@ mod tests {
             "reopening Split reuses both cached sides and never duplicates a read"
         );
     }
-
     #[test]
     fn diff_viewer_whole_file_marks_source_additions_without_moving_line_numbers() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -22923,7 +22505,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_whole_file_marks_base_removals() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -22981,7 +22562,6 @@ mod tests {
         assert!(line_86[1] < line_87[1], "marks follow file order");
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_whole_file_unified_line_comments_open_and_extend() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -23096,7 +22676,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_viewer_whole_file_split_comments_stay_in_their_pane() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -23192,7 +22771,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_line_comment_affordance_is_hover_only_and_threads_stay_visible() {
         for theme in [state::ThemeChoice::Light, state::ThemeChoice::Dark] {
@@ -23285,7 +22863,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_selection_range_comments_open_from_the_gutter_and_reset() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -23489,7 +23066,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn whole_file_selection_ranges_work_in_unified_and_split_at_both_sizes_themes() {
         for theme in [state::ThemeChoice::Light, state::ThemeChoice::Dark] {
@@ -23798,7 +23374,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_viewer_whole_file_comments_hidden_removes_affordance_and_composer() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -23842,7 +23417,6 @@ mod tests {
             assert!(runtime.find("diff-comment-composer").is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_viewer_whole_file_comment_affordance_holds_in_both_themes() {
         for theme in [state::ThemeChoice::Light, state::ThemeChoice::Dark] {
@@ -23876,7 +23450,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_viewer_whole_file_never_guesses_marks_without_a_complete_diff() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -23942,7 +23515,6 @@ mod tests {
             "marking never fetches anything"
         );
     }
-
     #[test]
     fn repository_source_browser_does_not_gain_diff_marks() {
         let runtime = render_sized(fixtures::repository_files, (1360.0, 860.0));
@@ -23957,7 +23529,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_whole_file_defaults_to_the_base_side_for_deleted_files() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -24017,7 +23588,6 @@ mod tests {
         assert!(runtime.find("diff-side-source").is_some());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_whole_file_handles_binary_and_oversize_content() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -24049,7 +23619,6 @@ mod tests {
         assert!(runtime.find("diff-whole-file-too-large").is_some());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_whole_file_loading_state_starts_no_network() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -24070,7 +23639,6 @@ mod tests {
             "rendering a pending whole-file read never starts another request"
         );
     }
-
     #[test]
     fn diff_viewer_tree_and_source_modes_fit_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -24254,7 +23822,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn diff_viewer_source_mode_without_a_backend_reports_a_local_error() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -24283,7 +23850,6 @@ mod tests {
             "the failure path must not start a hidden network request"
         );
     }
-
     #[test]
     fn diff_source_auto_expansion_notice_renders_without_work() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -24316,7 +23882,6 @@ mod tests {
             "render starts no directory or file read"
         );
     }
-
     #[test]
     fn diff_viewer_source_browser_highlights_changes_and_previews_read_only() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -24411,7 +23976,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_viewer_thread_fetch_failure_keeps_the_diff_usable() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1040.0, 680.0));
@@ -24427,7 +23991,6 @@ mod tests {
         assert!(runtime.find("diff-comments").is_none());
         assert!(runtime.find("diff-comment-reload").is_none());
     }
-
     #[test]
     fn settings_categories_switch_without_persisting_view_state() {
         let mut runtime = render_sized(fixtures::settings, (1040.0, 680.0));
@@ -24460,7 +24023,6 @@ mod tests {
         click(&mut runtime, "settings-cat-about");
         assert!(runtime.find("about-version").is_some());
     }
-
     #[test]
     fn release_jira_settings_actions_open_settings_on_releases() {
         let mut runtime = render(fixtures::releases_detail_jira);
@@ -24510,7 +24072,6 @@ mod tests {
             state::SettingsCategory::Releases
         );
     }
-
     #[test]
     fn settings_theme_startup_and_unread_controls_save_immediately() {
         let mut runtime = render_sized(fixtures::settings, (1040.0, 680.0));
@@ -24569,7 +24130,6 @@ mod tests {
             Some("0")
         );
     }
-
     #[test]
     fn settings_diff_defaults_render_and_save_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -24721,7 +24281,6 @@ mod tests {
             "Settings never shows the diff preference hint"
         );
     }
-
     #[test]
     fn rendering_diff_fixtures_never_writes_presentation_preferences() {
         for scene in [
@@ -24757,7 +24316,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn diff_toolbar_changes_are_remembered_and_show_the_hint_once() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -24924,7 +24482,6 @@ mod tests {
         assert!(view.comments_hidden);
         assert_eq!(view.thread_filter, crate::comments::PrThreadFilter::Mine);
     }
-
     #[test]
     fn settings_search_filters_categories_and_shows_a_clear_no_match() {
         let mut runtime = render_sized(fixtures::settings, (1040.0, 680.0));
@@ -24989,7 +24546,6 @@ mod tests {
             "the text-size control is findable under Appearance"
         );
     }
-
     #[test]
     fn settings_connections_and_releases_place_each_setting_once() {
         let mut runtime = render_sized(fixtures::settings_connections, (1360.0, 860.0));
@@ -25048,7 +24604,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn settings_storage_and_about_hold_information_not_duplicate_controls() {
         let mut runtime = render_sized(fixtures::settings_storage, (1040.0, 680.0));
@@ -25077,7 +24632,6 @@ mod tests {
         assert!(runtime.state.shortcuts_open);
         assert!(runtime.find("shortcuts-modal").is_some());
     }
-
     #[test]
     fn settings_render_starts_no_network_or_preference_writes() {
         for scene in [
@@ -25119,7 +24673,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn update_modal_renders_fits_and_later_or_skip_dismiss_without_network() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25196,7 +24749,6 @@ mod tests {
             assert!(one_click.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn whats_new_modal_renders_fits_and_dismisses_without_network() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25253,7 +24805,6 @@ mod tests {
             assert!(enter.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn update_modal_escape_waits_out_a_download_and_ready_shows_install() {
         let mut downloading = available_update_state("v9.0.0");
@@ -25285,7 +24836,6 @@ mod tests {
             "Later keeps the verified build staged"
         );
     }
-
     #[test]
     fn update_modal_error_offers_retry_and_close() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25314,7 +24864,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn about_updates_card_exposes_manual_check_and_auto_toggle() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25350,7 +24899,6 @@ mod tests {
             assert_eq!(runtime.state.update.phase, state::UpdatePhase::Idle);
         }
     }
-
     #[test]
     fn settings_modal_fits_and_closes_with_escape_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25379,7 +24927,6 @@ mod tests {
             assert!(runtime.find("settings-modal").is_none());
         }
     }
-
     #[test]
     fn diff_viewer_is_available_without_a_settings_toggle() {
         let mut runtime = render_sized(fixtures::pull_requests, (1360.0, 860.0));
@@ -25394,7 +24941,6 @@ mod tests {
         assert!(settings.find("settings-cat-experimental").is_none());
         assert!(settings.find("settings-cat-pull-requests").is_none());
     }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn links_settings_explain_finicky_before_installing() {
@@ -25424,7 +24970,6 @@ mod tests {
         assert!(!runtime.state.deep_links.confirm);
         assert!(runtime.find("deep-links-confirm").is_none());
     }
-
     #[cfg(windows)]
     #[test]
     fn windows_links_settings_offer_browser_picker_and_scheme_setup() {
@@ -25470,7 +25015,6 @@ mod tests {
         assert!(runtime.find("deep-links-confirm").is_some());
         assert!(runtime.find("deep-links-install").is_some());
     }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn links_settings_show_the_default_browser_warning_until_finicky_is_default() {
@@ -25491,7 +25035,6 @@ mod tests {
         assert!(runtime.find("deep-links-default-warning").is_none());
         assert!(runtime.find("deep-links-disable").is_some());
     }
-
     #[test]
     fn deep_link_setup_messages_persist_the_user_choice() {
         let mut state = State::init();
@@ -25543,7 +25086,6 @@ mod tests {
         );
         assert!(state.deep_links.notice.as_ref().is_some_and(|(ok, _)| !*ok));
     }
-
     #[test]
     fn deep_link_disable_message_clears_busy_and_reports_success() {
         let mut state = State::init();
@@ -25552,7 +25094,6 @@ mod tests {
         assert!(!state.deep_links.busy);
         assert!(state.deep_links.notice.as_ref().is_some_and(|(ok, _)| *ok));
     }
-
     #[test]
     fn pr_detail_actions_open_diff_and_reject_asks_first() {
         let runtime = render(fixtures::pull_requests);
@@ -25590,7 +25131,6 @@ mod tests {
                 .is_some_and(|key| key == pr.key())
         );
     }
-
     #[test]
     fn jira_followup_section_renders_in_auto_complete_and_complete_modals_both_sizes_and_themes() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
@@ -25671,7 +25211,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn jira_followup_is_optional_and_invalid_time_spent_blocks_submit() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25743,7 +25282,6 @@ mod tests {
             assert!(runtime.state.pr_action.is_none());
         }
     }
-
     #[test]
     fn jira_followup_section_hides_when_unavailable_and_withholds_unknown_details() {
         let open_auto_complete = |runtime: &mut Runtime<State>| {
@@ -25850,7 +25388,6 @@ mod tests {
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_followup_controls_disable_while_busy_in_both_modals() {
         let mut auto = render_sized(fixtures::pr_jira_followup, (1040.0, 680.0));
@@ -25897,7 +25434,6 @@ mod tests {
         assert!(complete.state.jira_followup_report.is_none());
         assert!(complete.state.shared.drain().is_empty());
     }
-
     #[test]
     fn jira_followup_report_is_visible_with_retry_and_dismiss_in_pr_detail() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -25952,7 +25488,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn protected_source_branch_locks_auto_complete_and_complete_forms() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -26027,7 +25562,6 @@ mod tests {
             click(&mut runtime, "merge-cancel");
         }
     }
-
     #[test]
     fn branch_pickers_show_default_and_protected_branches() {
         let mut create = render_sized(fixtures::repository_files, (1360.0, 860.0));
@@ -26116,7 +25650,6 @@ mod tests {
             "repo-branch-feature/catalog-cache"
         ));
     }
-
     fn scramble_catalog_branches(runtime: &mut Runtime<State>) -> String {
         let repo = runtime.state.selected_repo_ref().expect("repo").clone();
         let key = state::branch_key(&repo.org_url, &repo.project, &repo.name);
@@ -26138,7 +25671,6 @@ mod tests {
         runtime.frame(0.0);
         key
     }
-
     #[test]
     fn branch_pickers_order_protected_branches_first() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -26306,6 +25838,7 @@ mod tests {
                             "release/7.2".into(),
                             "main".into(),
                         ],
+                        commits: std::collections::HashMap::new(),
                         protected: vec!["main".into(), "release/7.2".into()],
                         protection_loaded: true,
                     }),
@@ -26320,7 +25853,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_action_menu_lists_all_actions_and_opens_management_forms() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -26471,7 +26003,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn force_complete_menu_requires_policy_only_blockers() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -26560,7 +26091,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_action_menu_hides_inapplicable_vote_and_auto_complete_actions() {
         let set_pr = |runtime: &mut Runtime<State>,
@@ -26681,7 +26211,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn force_complete_confirmation_sends_explicit_bypass_or_stays_open() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -26732,7 +26261,6 @@ mod tests {
             assert!(runtime.find("merge-pr-modal").is_none(), "{size:?}");
         }
     }
-
     #[test]
     fn force_complete_busy_and_permission_errors_keep_the_confirmation() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -26786,7 +26314,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_action_menu_votes_and_cancel_auto_complete_are_explicit() {
         let mut runtime = render_sized(fixtures::pr_actions_menu, (1040.0, 680.0));
@@ -26890,7 +26417,6 @@ mod tests {
         ));
         click(&mut runtime, "pr-action-cancel");
     }
-
     #[test]
     fn cancel_auto_complete_is_direct_busy_safe_and_never_opens_a_dialog() {
         let auto = crate::model::PrAutoComplete {
@@ -27015,7 +26541,6 @@ mod tests {
             assert!(inbox.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn reapprove_matches_azure_states_on_header_row_menu_and_reviewers() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -27163,7 +26688,6 @@ mod tests {
             assert!(inbox.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn change_target_branch_menu_dialog_picker_and_state_updates() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -27365,7 +26889,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn change_target_branch_loading_and_manual_fallback_are_explicit() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -27422,6 +26945,7 @@ mod tests {
                     key: branch_key.clone(),
                     result: Ok(state::BranchLoad {
                         branches: vec!["main".into(), "release/7.2".into()],
+                        commits: std::collections::HashMap::new(),
                         protected: vec!["release/7.2".into()],
                         protection_loaded: true,
                     }),
@@ -27484,7 +27008,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn change_target_branch_menu_visibility_follows_pr_state() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -27534,7 +27057,6 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn reviewer_modal_add_and_remove_require_explicit_actions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -27596,7 +27118,6 @@ mod tests {
             assert!(runtime.state.pr_reviewers_form.is_none());
         }
     }
-
     #[test]
     fn repository_pr_workspace_also_shows_the_pr_actions() {
         let mut runtime = render(fixtures::repository_prs_detail);
@@ -27626,7 +27147,6 @@ mod tests {
         assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
         assert!(runtime.find("pr-detail").is_some());
     }
-
     #[test]
     fn vote_actions_accept_all_ado_values_and_refuse_invalid_or_duplicate_votes() {
         let mut state = State::init();
@@ -27704,7 +27224,6 @@ mod tests {
         assert!(!toast.error);
         assert!(toast.text.contains("already set"));
     }
-
     #[test]
     fn azure_cli_auth_is_all_that_is_required() {
         let mut state = State::init();
@@ -27715,7 +27234,6 @@ mod tests {
             "REST only needs `az` and a signed-in session"
         );
     }
-
     #[test]
     fn jira_is_opt_in_and_persisted() {
         let mut state = State::init();
@@ -27726,7 +27244,6 @@ mod tests {
         state.set_jira_enabled(false);
         assert_eq!(state.db.pref("jira_enabled").unwrap().as_deref(), Some("0"));
     }
-
     #[test]
     fn jira_card_collapses() {
         let mut runtime = render(fixtures::jira_prs);
@@ -27747,7 +27264,6 @@ mod tests {
         assert!(runtime.find("jira-detail").is_some());
         assert!(runtime.find("jira-issue-PROJ-41851").is_none());
     }
-
     #[test]
     fn jira_link_search_collapses_to_a_header_action() {
         let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
@@ -27767,7 +27283,6 @@ mod tests {
         assert!(runtime.find("jira-link-search").is_some());
         assert!(runtime.find("jira-link-close").is_some());
     }
-
     #[test]
     fn cached_detail_data_renders_immediately() {
         let mut s = State::init();
@@ -27827,7 +27342,6 @@ mod tests {
         assert_eq!(tags.tags.len(), 1);
         assert_eq!(tags.tags[0].name, "v9.9.9");
     }
-
     #[test]
     fn repository_pull_requests_open_in_repo_context() {
         let mut runtime = render(fixtures::repository_files);
@@ -27906,7 +27420,6 @@ mod tests {
         settle(&mut runtime);
         assert!(runtime.state.selected_repo.is_none());
     }
-
     #[test]
     fn repository_pr_mode_auto_opens_first_visible_pr_and_respects_empty_queue() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -27958,7 +27471,6 @@ mod tests {
         assert!(empty.find("repo-pr-list").is_some());
         assert!(empty.find("repo-pr-clear-filters").is_some());
     }
-
     #[test]
     fn repository_topbar_mode_switch_is_compact_and_removes_the_tab_row() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28072,7 +27584,6 @@ mod tests {
             assert!(runtime.find("repo-detail-tabs").is_none());
         }
     }
-
     #[test]
     fn repository_files_scenes_open_their_sub_view_at_both_sizes() {
         for (name, scene, view, key) in [
@@ -28135,7 +27646,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn repository_files_sub_switch_routes_browse_history_and_refs() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28216,7 +27726,6 @@ mod tests {
             assert!(runtime.find("repo-explorer-tree").is_some());
         }
     }
-
     #[test]
     fn repository_history_card_is_bounded_at_the_minimum_window() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28261,7 +27770,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn repository_files_sub_switch_escape_returns_to_browse() {
         let mut runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
@@ -28291,7 +27799,6 @@ mod tests {
         assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
         assert!(runtime.find("repo-explorer").is_some());
     }
-
     #[test]
     fn repository_history_view_renders_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28359,7 +27866,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_commit_cursor_moves_with_arrows_and_enter_opens_the_detail() {
         let mut runtime = render_sized(fixtures::repository_commits, (1360.0, 860.0));
@@ -28415,7 +27921,6 @@ mod tests {
             Some(ids[0].as_str())
         );
     }
-
     #[test]
     fn repository_commit_file_preview_opens_and_closes_inside_the_detail() {
         let mut runtime = render_sized(fixtures::repository_commits, (1360.0, 860.0));
@@ -28447,7 +27952,6 @@ mod tests {
         );
         assert!(runtime.find("repo-commit-file-header").is_none());
     }
-
     #[test]
     fn repository_file_history_action_hands_off_to_history_view() {
         let mut runtime = render_sized(fixtures::repository_files, (1360.0, 860.0));
@@ -28480,7 +27984,6 @@ mod tests {
         let commits = runtime.state.repo_commits(&repo).expect("commits state");
         assert!(commits.path_filter.is_none());
     }
-
     #[test]
     fn repository_refs_view_renders_search_tabs_and_stats_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28548,7 +28051,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_branch_row_browses_files_at_the_selected_ref() {
         let mut runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
@@ -28566,7 +28068,6 @@ mod tests {
         assert!(runtime.find("repo-explorer").is_some());
         assert!(runtime.find("repo-explorer-ref-toggle").is_some());
     }
-
     #[test]
     fn repository_commit_and_branch_shortcuts_open_the_files_sub_views() {
         let mut runtime = render_sized(fixtures::repositories, (1360.0, 860.0));
@@ -28586,7 +28087,6 @@ mod tests {
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
         assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
     }
-
     #[test]
     fn repository_centred_topbar_keeps_actions_at_the_widest_sidebar() {
         let mut runtime = render_sized(fixtures::repositories, (1040.0, 680.0));
@@ -28616,7 +28116,6 @@ mod tests {
             "the centred switch and title stay separate at the widest sidebar"
         );
     }
-
     #[test]
     fn repository_overflow_holds_favourite_azure_devops_and_refresh() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28682,7 +28181,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_readme_landing_renders_content_loading_empty_and_error() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28736,7 +28234,6 @@ mod tests {
         assert!(error.find("repo-readme-error").is_some());
         assert!(error.find("repo-readme-retry").is_some());
     }
-
     #[test]
     fn repository_readme_landing_yields_to_selection_and_returns() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28780,7 +28277,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_readme_fills_the_preview_pane() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28828,7 +28324,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_files_toolbar_owns_the_branch_picker_and_search() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -28877,7 +28372,6 @@ mod tests {
             assert!(runtime.find("repo-explorer-ref-picker").is_none());
         }
     }
-
     #[test]
     fn repository_source_bar_fits_the_card_with_a_long_branch_and_both_scopes() {
         let long_branch = "feature/proj-41851-catalog-pricing-and-availability-rewrite";
@@ -28977,7 +28471,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_code_search_renders_the_scope_and_results_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29058,7 +28551,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_search_scope_menu_swaps_queries_without_starting_work() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29136,7 +28628,6 @@ mod tests {
             crate::explorer::RepoCodeSearchMode::Code
         );
     }
-
     #[test]
     fn repository_code_search_result_click_opens_the_file_and_seeds_find() {
         let mut runtime = render(fixtures::repository_code_search);
@@ -29170,7 +28661,6 @@ mod tests {
             "opening a result keeps Code mode"
         );
     }
-
     #[test]
     fn repository_code_search_escape_clears_then_leaves_code_mode() {
         let mut runtime = render(fixtures::repository_code_search);
@@ -29208,7 +28698,6 @@ mod tests {
         assert!(runtime.find("repo-explorer-tree").is_some());
         assert!(runtime.find("repo-code-search-input").is_none());
     }
-
     #[test]
     fn repository_code_search_notes_that_tags_are_not_indexed() {
         let mut state = State::init();
@@ -29222,7 +28711,6 @@ mod tests {
         let runtime = render_state(state, (1360.0, 860.0));
         assert!(runtime.find("repo-code-ref-note").is_some());
     }
-
     #[test]
     fn repository_code_search_states_are_actionable_and_never_search_on_render() {
         let mut state = State::init();
@@ -29254,7 +28742,6 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("repo-code-empty").is_some());
     }
-
     #[test]
     fn repository_new_pull_request_form_falls_back_to_typed_branches_when_the_cache_is_empty() {
         let mut runtime = render_sized(fixtures::repository_files, (1040.0, 680.0));
@@ -29279,7 +28766,6 @@ mod tests {
             "a typed branch is kept only when no cached branch list is available"
         );
     }
-
     #[test]
     fn compact_repository_diff_tab_keeps_the_queue_rail() {
         let mut runtime = render_sized(fixtures::repository_prs_detail, (1040.0, 680.0));
@@ -29304,7 +28790,6 @@ mod tests {
         assert!(runtime.find("repo-pr-list").is_some());
         assert!(runtime.find("pr-detail").is_none());
     }
-
     #[test]
     fn repository_queue_rail_opens_the_pane_in_detail_and_diff() {
         let mut runtime = render_sized(fixtures::repository_prs_detail, (1360.0, 860.0));
@@ -29385,7 +28870,6 @@ mod tests {
             "compact master-detail has no topbar queue controls"
         );
     }
-
     #[test]
     fn repository_pr_list_header_can_close_the_queue() {
         let mut runtime = render_sized(fixtures::repository_prs_detail, (1360.0, 860.0));
@@ -29421,7 +28905,6 @@ mod tests {
             "compact master-detail has no side-by-side queue to close"
         );
     }
-
     #[test]
     fn compact_repository_pr_workspace_uses_master_detail() {
         let mut runtime = render_sized(fixtures::repository_prs, (1040.0, 680.0));
@@ -29446,7 +28929,6 @@ mod tests {
         assert!(runtime.find("repo-pr-list").is_some());
         assert!(runtime.find("pr-detail").is_none());
     }
-
     #[test]
     fn repository_pr_queue_collapses_and_resizes() {
         let mut runtime = render(fixtures::repository_prs);
@@ -29488,7 +28970,6 @@ mod tests {
             "reopening the queue restores the dragged width"
         );
     }
-
     #[test]
     fn repository_pr_queue_splitter_tracks_the_persisted_width() {
         let mut runtime = render(fixtures::repository_prs_detail);
@@ -29547,7 +29028,6 @@ mod tests {
         assert!(compact.find("repo-pr-queue-rail").is_some());
         assert!(compact.find("pr-detail").is_some());
     }
-
     #[test]
     fn repository_pr_queue_splitter_steps_with_the_keyboard() {
         let mut runtime = render(fixtures::repository_prs_detail);
@@ -29616,7 +29096,6 @@ mod tests {
             "keyboard narrowing stops at the 220 pt clamp"
         );
     }
-
     #[test]
     fn repository_pr_detail_hides_the_repository_tab_header() {
         let runtime = render(fixtures::repository_prs);
@@ -29647,7 +29126,6 @@ mod tests {
             "the workspace renders its own filter"
         );
     }
-
     #[test]
     fn repository_pr_workspace_defaults_to_open_and_filters_merged() {
         let mut runtime = render(fixtures::repository_prs);
@@ -29748,7 +29226,6 @@ mod tests {
             "the repository queue can reverse its sort"
         );
     }
-
     #[test]
     fn repository_files_tab_renders_the_source_browser() {
         let runtime = render(fixtures::repository_files);
@@ -29763,7 +29240,6 @@ mod tests {
         );
         assert!(runtime.find("repo-pr-list").is_none());
     }
-
     #[test]
     fn dashboard_uses_the_topbar_as_its_only_page_heading() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29784,7 +29260,6 @@ mod tests {
             assert_topbar(&empty, "Dashboard", &["No projects monitored"]);
         }
     }
-
     #[test]
     fn pull_request_inbox_and_detail_use_the_topbar_as_their_page_heading() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29809,7 +29284,6 @@ mod tests {
             assert_topbar(&runtime, "Pull requests", &[&total_label]);
         }
     }
-
     #[test]
     fn pipelines_overview_and_selected_pipeline_keep_one_page_heading() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29824,7 +29298,6 @@ mod tests {
             assert!(runtime.find("pipeline-detail").is_some());
         }
     }
-
     #[test]
     fn pipeline_run_detail_moves_its_identity_into_the_topbar() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29846,7 +29319,6 @@ mod tests {
             assert!(runtime.find("run-again").is_some());
         }
     }
-
     #[test]
     fn repository_list_moves_its_counts_into_the_topbar() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29870,7 +29342,6 @@ mod tests {
             assert!(runtime.find("screen-repositories").is_some());
         }
     }
-
     #[test]
     fn platform_releases_list_uses_the_topbar_summary() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29882,7 +29353,6 @@ mod tests {
             assert!(runtime.find("release-list").is_some());
         }
     }
-
     #[test]
     fn platform_release_detail_keeps_the_section_title_and_version_context() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29902,7 +29372,6 @@ mod tests {
             assert!(runtime.find("release-header").is_some());
         }
     }
-
     #[test]
     fn repository_files_show_the_repository_in_the_topbar_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29912,7 +29381,6 @@ mod tests {
             assert_repository_identity_in_topbar(&runtime);
         }
     }
-
     #[test]
     fn repository_pull_requests_show_the_repository_in_the_topbar_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -29931,7 +29399,6 @@ mod tests {
             assert_repository_identity_in_topbar(&runtime);
         }
     }
-
     #[test]
     fn connection_views_are_rest_only() {
         let setup = render(fixtures::onboarding);
@@ -29954,7 +29421,6 @@ mod tests {
         assert!(general.find("settings-appearance").is_some());
         assert!(general.find("rest-connection").is_none());
     }
-
     #[test]
     fn onboarding_steps_advance_to_repository_selection() {
         let checking = render(fixtures::onboarding_checking);
@@ -30005,7 +29471,6 @@ mod tests {
             "Select all checks every repository"
         );
     }
-
     #[test]
     fn setup_repository_tree_is_tri_state_keyboard_driven_and_fits_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -30135,7 +29600,6 @@ mod tests {
             "Clear unchecks every repository"
         );
     }
-
     #[test]
     fn onboarding_organization_prefills_the_cli_default_and_the_pat_base_url() {
         // CLI sign-in carries the discovered default organization into the field on entry.
@@ -30185,7 +29649,6 @@ mod tests {
         assert!(pat.find("org-input").is_some());
         assert!(pat.take_url_requests().is_empty());
     }
-
     #[test]
     fn onboarding_organization_keeps_user_input_when_a_probe_lands() {
         let mut runtime = render(fixtures::onboarding_organization);
@@ -30210,7 +29673,6 @@ mod tests {
         );
         assert!(runtime.take_url_requests().is_empty());
     }
-
     #[test]
     fn onboarding_bare_base_url_shows_an_error_without_fetching() {
         let mut runtime = render(fixtures::onboarding_pat);
@@ -30235,7 +29697,6 @@ mod tests {
         assert!(runtime.state.org_form.org.is_none());
         assert!(runtime.state.org_form.projects.is_empty());
     }
-
     #[test]
     fn personal_access_token_views_render_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -30257,7 +29718,6 @@ mod tests {
             assert!(has_text(&settings, "Token stored in the OS keychain."));
         }
     }
-
     #[test]
     fn onboarding_links_open_the_guides_not_install_scripts() {
         let mut setup = render(fixtures::onboarding_cli_missing);
@@ -30289,7 +29749,6 @@ mod tests {
             vec!["https://dev.azure.com/contoso/_usersSettings/tokens?devbridge=web".to_string()]
         );
     }
-
     #[test]
     fn welcome_modal_offers_optional_link_routing_setup() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -30301,7 +29760,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn welcome_modal_appears_after_repository_selection() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -30330,7 +29788,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn welcome_modal_skip_dismisses_without_network_or_saved_connections() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -30382,7 +29839,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn welcome_modal_saves_optional_connections_through_settings_paths() {
         let mut runtime = render_sized(fixtures::setup_welcome_configured, (1360.0, 860.0));
@@ -30430,7 +29886,6 @@ mod tests {
         );
         assert!(runtime.take_url_requests().is_empty());
     }
-
     #[test]
     fn welcome_modal_escape_skips_without_network_work() {
         let mut runtime = render_sized(fixtures::setup_welcome, (1040.0, 680.0));
@@ -30442,7 +29897,6 @@ mod tests {
         assert!(runtime.take_url_requests().is_empty());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn welcome_modal_requires_a_complete_jira_connection_when_enabled() {
         let mut runtime = render_sized(fixtures::setup_welcome, (1040.0, 680.0));
@@ -30459,7 +29913,6 @@ mod tests {
         assert!(runtime.state.db.pref("jira_url").unwrap().is_none());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn tips_modal_follows_the_welcome_and_dismisses_without_network_work() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -30494,7 +29947,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn tips_modal_renders_from_the_fixture_scene() {
         let mut runtime = render_sized(fixtures::setup_tips, (1040.0, 680.0));
@@ -30508,7 +29960,6 @@ mod tests {
         assert!(runtime.find("setup-tips-modal").is_none());
         assert!(runtime.take_url_requests().is_empty());
     }
-
     #[test]
     fn tips_modal_can_open_the_full_shortcut_sheet() {
         let mut runtime = render_sized(fixtures::setup_tips, (1360.0, 860.0));
@@ -30520,7 +29971,6 @@ mod tests {
         assert!(runtime.take_url_requests().is_empty());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn removing_an_organization_asks_for_confirmation() {
         let mut runtime = render(fixtures::org_form);
@@ -30564,14 +30014,12 @@ mod tests {
                 .any(|key| key.contains("contoso"))
         );
     }
-
     fn plain_key(key: rune::Key) -> rune::KeyEvent {
         rune::KeyEvent {
             key,
             mods: rune::Mods::default(),
         }
     }
-
     fn command_key(c: char) -> rune::KeyEvent {
         rune::KeyEvent {
             key: rune::Key::Command(c),
@@ -30581,7 +30029,6 @@ mod tests {
             },
         }
     }
-
     fn mod_r_key() -> rune::KeyEvent {
         if cfg!(target_os = "macos") {
             command_key('r')
@@ -30595,7 +30042,6 @@ mod tests {
             }
         }
     }
-
     fn command_shift_key(c: char) -> rune::KeyEvent {
         rune::KeyEvent {
             key: rune::Key::Text(c.to_string()),
@@ -30606,7 +30052,6 @@ mod tests {
             },
         }
     }
-
     /// The platform `mod`-modified key for the sidebar chord (`⌘B` on macOS, `Ctrl+B` elsewhere).
     fn mod_b_key() -> rune::KeyEvent {
         if cfg!(target_os = "macos") {
@@ -30621,19 +30066,16 @@ mod tests {
             }
         }
     }
-
     fn open_palette(runtime: &mut Runtime<State>) {
         runtime.key(command_key('k'));
         runtime.frame(1.0 / 60.0);
     }
-
     fn type_in_palette(runtime: &mut Runtime<State>, text: &str) {
         for ch in text.chars() {
             runtime.key(plain_key(rune::Key::Text(ch.to_string())));
             runtime.frame(1.0 / 60.0);
         }
     }
-
     #[test]
     fn command_palette_opens_with_mod_k_and_focuses_its_search_field() {
         let mut runtime = render(fixtures::dashboard);
@@ -30655,7 +30097,6 @@ mod tests {
         );
         assert!(runtime.find("palette-command-dashboard").is_some());
     }
-
     #[test]
     fn typing_in_the_palette_filters_cached_repositories_and_pull_requests() {
         let mut runtime = render(fixtures::dashboard);
@@ -30671,7 +30112,6 @@ mod tests {
         );
         assert!(runtime.find("palette-command-settings").is_none());
     }
-
     #[test]
     fn command_palette_opens_from_the_focused_page_filter() {
         let mut runtime = render(fixtures::dashboard);
@@ -30687,7 +30127,6 @@ mod tests {
         assert!(runtime.state.palette.focused);
         assert!(!runtime.state.search.focused);
     }
-
     #[test]
     fn palette_stays_open_with_an_empty_state_and_enter_is_a_no_op() {
         let mut runtime = render(fixtures::dashboard);
@@ -30701,7 +30140,6 @@ mod tests {
         assert!(runtime.state.palette_open);
         assert_eq!(runtime.state.screen, Screen::Dashboard);
     }
-
     #[test]
     fn selecting_a_repository_result_navigates_there_and_records_history() {
         let mut runtime = render(fixtures::dashboard);
@@ -30731,7 +30169,6 @@ mod tests {
         );
         assert!(runtime.state.can_go_back());
     }
-
     #[test]
     fn enter_runs_the_highlighted_result() {
         let mut runtime = render(fixtures::repositories);
@@ -30743,7 +30180,6 @@ mod tests {
         assert!(!runtime.state.palette_open);
         assert_eq!(runtime.state.screen, Screen::Dashboard);
     }
-
     #[test]
     fn escape_closes_the_palette_without_changing_the_screen() {
         let mut runtime = render(fixtures::dashboard);
@@ -30758,7 +30194,6 @@ mod tests {
         assert!(runtime.state.palette.text.is_empty());
         assert!(runtime.find("palette").is_none());
     }
-
     #[test]
     fn selecting_a_command_executes_it_and_closes_the_palette() {
         let mut runtime = render(fixtures::dashboard);
@@ -30776,7 +30211,6 @@ mod tests {
         assert!(runtime.state.settings_open);
         assert!(runtime.find("settings-modal").is_some());
     }
-
     #[test]
     fn arrow_keys_move_the_palette_selection_and_navigation_shortcuts_stay_contained() {
         let mut runtime = render(fixtures::dashboard);
@@ -30796,7 +30230,6 @@ mod tests {
         assert!(runtime.state.palette_open);
         assert_eq!(runtime.state.screen, Screen::Dashboard);
     }
-
     #[test]
     fn palette_results_scroll_at_the_minimum_window_size() {
         let mut runtime = render_sized(fixtures::palette_empty, (1040.0, 680.0));
@@ -30824,7 +30257,6 @@ mod tests {
             "the palette must fit the minimum window: {panel:?}"
         );
     }
-
     #[test]
     fn platform_releases_is_primary_navigation_four() {
         let mut runtime = render(fixtures::dashboard);
@@ -30843,7 +30275,6 @@ mod tests {
         assert_eq!(runtime.state.screen, Screen::Releases);
         assert!(runtime.state.can_go_back());
     }
-
     #[test]
     fn releases_detail_groups_pull_requests_by_service() {
         let list = render(fixtures::releases);
@@ -30949,7 +30380,6 @@ mod tests {
         // The Jira tab is separate from the service view.
         assert!(runtime.find("release-jira-list").is_none());
     }
-
     #[test]
     fn release_service_jira_issue_lists_every_paired_pr() {
         let mut runtime = render(fixtures::releases_detail);
@@ -30996,7 +30426,6 @@ mod tests {
             "a PR with Jira is not repeated in the no-Jira section"
         );
     }
-
     #[test]
     fn release_service_cards_fit_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -31036,7 +30465,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn release_jira_tab_shows_platform_items_and_paired_pull_requests() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31089,7 +30517,6 @@ mod tests {
         assert!(runtime.find("release-jira-PROJ-43011").is_some());
         assert!(runtime.find("release-jira-PROJ-41851").is_none());
     }
-
     #[test]
     fn release_jira_tab_rows_show_issue_and_pr_identity() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31132,7 +30559,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn release_jira_rows_fit_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -31164,7 +30590,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn release_pull_request_filters_narrow_state_jira_and_search() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31266,7 +30691,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.search.text.is_empty());
     }
-
     #[test]
     fn release_jira_filters_narrow_fix_version_status_and_search() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31316,7 +30740,6 @@ mod tests {
         assert!(!runtime.state.release_show_maintenance_prs);
         assert!(runtime.find("release-jira-clear-filters").is_none());
     }
-
     #[test]
     fn rc_selector_releases_are_candidates_without_rc_warnings() {
         let runtime = render(fixtures::releases);
@@ -31330,7 +30753,6 @@ mod tests {
             "non-RC manifest warnings should still be visible"
         );
     }
-
     #[test]
     fn release_detail_actions_fit_the_minimum_window() {
         let runtime = render_sized(fixtures::releases_detail, (1040.0, 680.0));
@@ -31350,7 +30772,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn release_header_is_compact_and_contains_its_actions() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -31387,7 +30808,6 @@ mod tests {
             assert!(runtime.find("release-header-jira").is_some());
         }
     }
-
     #[test]
     fn release_service_groups_collapse_and_expand_their_pull_requests() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31417,7 +30837,6 @@ mod tests {
         assert!(runtime.find("release-service-jira-0-PROJ-41851").is_some());
         assert!(runtime.find("release-service-no-jira-section-0").is_some());
     }
-
     #[test]
     fn maintenance_pull_requests_are_hidden_by_default_and_toggle_shows_them() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31465,7 +30884,6 @@ mod tests {
         assert!(has_text(&runtime, "With 3"));
         assert!(runtime.find("release-service-jira-2-PROJ-43014").is_none());
     }
-
     #[test]
     fn maintenance_toggle_controls_jira_pairings() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31491,7 +30909,6 @@ mod tests {
         assert!(runtime.find("release-jira-pr-PROJ-43014-29843-0").is_some());
         assert!(runtime.find("release-jira-unpaired-PROJ-43014").is_none());
     }
-
     #[test]
     fn release_detail_has_no_readiness_summary_tiles_at_either_size() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -31533,7 +30950,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn release_filter_toolbars_disclose_groups_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -31628,7 +31044,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn release_filter_toolbars_show_active_chips_and_clear() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31699,7 +31114,6 @@ mod tests {
         assert!(!runtime.state.release_show_maintenance_prs);
         assert!(runtime.find("release-jira-clear-filters").is_none());
     }
-
     #[test]
     fn release_filter_clear_restores_defaults_and_clears_search() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31730,7 +31144,6 @@ mod tests {
         assert!(!runtime.state.release_show_maintenance_prs);
         assert!(runtime.find("release-service-clear-filter").is_none());
     }
-
     #[test]
     fn release_service_filters_narrow_the_matrix() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31794,7 +31207,6 @@ mod tests {
             state::ReleaseServiceFilter::Changed
         );
     }
-
     #[test]
     fn releases_list_filters_by_version_and_fix_version() {
         let mut runtime = render(fixtures::releases);
@@ -31816,7 +31228,6 @@ mod tests {
             "the releases list paints a matching Jira key"
         );
     }
-
     #[test]
     fn release_jira_tab_explains_missing_configuration_and_empty_states() {
         let mut runtime = render(fixtures::releases_detail);
@@ -31857,7 +31268,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("release-jira-no-match").is_some());
     }
-
     #[test]
     fn release_jira_platform_components_persist_and_detail_filters_reset() {
         let mut state = State::init();
@@ -31922,7 +31332,6 @@ mod tests {
         assert_eq!(state.release_jira_fix_filter, None);
         assert_eq!(state.release_jira_status_filter, None);
     }
-
     #[test]
     fn release_tracker_settings_validate_and_persist_the_url() {
         let mut state = State::init();
@@ -31957,11 +31366,9 @@ mod tests {
         assert!(message.contains("Network checks are disabled in tests"));
         assert!(state.release_tracker_verified_at.is_some());
     }
-
     fn typed(url: &str) -> rune::TextEdit {
         rune::TextEdit::new(url)
     }
-
     fn open_ado_link(runtime: &mut Runtime<State>, url: &str) {
         runtime.update(|state, tx| {
             state.open_link_form();
@@ -31971,7 +31378,6 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
     }
-
     fn linked_pr(id: i64, status: &str) -> crate::model::PullRequest {
         crate::model::PullRequest {
             org_url: "https://dev.azure.com/contoso".into(),
@@ -31990,7 +31396,6 @@ mod tests {
             ..crate::model::PullRequest::default()
         }
     }
-
     fn pending_link(id: i64) -> crate::ado_link::AdoPrLink {
         crate::ado_link::AdoPrLink {
             org_name: "contoso".into(),
@@ -32003,7 +31408,6 @@ mod tests {
             ),
         }
     }
-
     #[test]
     fn cached_ado_links_open_the_right_project_view_and_pull_request() {
         let mut runtime = render(fixtures::dashboard);
@@ -32070,7 +31474,6 @@ mod tests {
         );
         assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
     }
-
     #[test]
     fn invalid_ado_links_show_an_error_and_do_not_navigate() {
         let mut runtime = render(fixtures::dashboard);
@@ -32094,7 +31497,6 @@ mod tests {
         assert_eq!(runtime.state.screen, Screen::Dashboard);
         assert!(runtime.state.link_form.error.is_some());
     }
-
     #[test]
     fn deep_link_pipeline_runs_open_the_run_detail() {
         let mut runtime = render(fixtures::settings);
@@ -32114,7 +31516,6 @@ mod tests {
         assert_eq!(view.key, "https://dev.azure.com/contoso|Platform|8842");
         assert!(runtime.find("screen-run").is_some());
     }
-
     #[test]
     fn deep_link_repositories_open_the_repository_workspace() {
         let mut runtime = render(fixtures::dashboard);
@@ -32138,7 +31539,6 @@ mod tests {
         assert!(runtime.find("repo-detail-tabs").is_none());
         assert!(runtime.find("repo-mode-switch").is_some());
     }
-
     #[test]
     fn deep_link_unsynced_repositories_open_in_the_browser() {
         let mut runtime = render(fixtures::dashboard);
@@ -32166,7 +31566,6 @@ mod tests {
             vec!["https://dev.azure.com/contoso/Platform/_git/Catalog?devbridge=web".to_string()]
         );
     }
-
     #[test]
     fn deep_link_unconnected_pipelines_open_in_the_browser() {
         let mut runtime = render(fixtures::dashboard);
@@ -32190,7 +31589,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn ado_links_open_unsynced_targets_in_the_browser() {
         let mut runtime = render(fixtures::dashboard);
@@ -32262,7 +31660,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn ado_link_form_submit_opens_an_unsynced_repository_in_the_browser() {
         let mut runtime = render(fixtures::dashboard);
@@ -32289,7 +31686,6 @@ mod tests {
         assert_eq!(runtime.state.screen, Screen::Dashboard);
         assert!(runtime.state.selected_pr.is_none());
     }
-
     #[test]
     fn ado_link_shortcut_and_palette_command_open_the_modal() {
         let mut runtime = render(fixtures::dashboard);
@@ -32311,7 +31707,6 @@ mod tests {
         assert!(runtime.state.link_form.url.focused);
         assert!(runtime.find("ado-link-modal").is_some());
     }
-
     #[test]
     fn ado_link_shortcut_works_from_the_focused_page_filter() {
         let mut runtime = render(fixtures::dashboard);
@@ -32326,7 +31721,6 @@ mod tests {
         assert!(runtime.state.link_form.url.focused);
         assert!(!runtime.state.search.focused);
     }
-
     #[test]
     fn ado_link_shortcut_is_blocked_by_other_modals() {
         let mut runtime = render(fixtures::dashboard);
@@ -32343,7 +31737,6 @@ mod tests {
         assert!(!runtime.state.link_form.open);
         assert_eq!(state::PaletteCommand::OpenAdoLink.shortcut(), Some("mod+l"));
     }
-
     #[test]
     fn ado_link_loading_state_marks_the_open_button_busy() {
         let runtime = render(fixtures::ado_link_loading);
@@ -32351,7 +31744,6 @@ mod tests {
         assert!(disabled(&runtime, "ado-link-submit"));
         assert!(runtime.find("ado-link-error").is_none());
     }
-
     #[test]
     fn enter_submits_and_escape_closes_the_ado_link_modal() {
         let mut runtime = render(fixtures::dashboard);
@@ -32376,7 +31768,6 @@ mod tests {
         assert!(!runtime.state.link_form.open);
         assert_eq!(runtime.state.screen, Screen::Repositories);
     }
-
     #[test]
     fn ado_link_without_a_backend_opens_in_the_browser() {
         let mut runtime = render(fixtures::dashboard);
@@ -32401,7 +31792,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn direct_ado_link_results_fill_the_snapshot_and_stale_replies_are_ignored() {
         let mut state = State::init();
@@ -32498,7 +31888,6 @@ mod tests {
         let error = state.link_form.error.clone().expect("fetch failure");
         assert!(error.contains("may not exist") && error.contains("HTTP 404"));
     }
-
     #[test]
     fn ado_link_modal_fits_both_window_sizes() {
         for (width, height) in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -32517,7 +31906,6 @@ mod tests {
             assert!(runtime.find("ado-link-error").is_some());
         }
     }
-
     #[test]
     fn the_shortcut_sheet_lists_the_ado_link_command() {
         assert!(
@@ -32526,7 +31914,6 @@ mod tests {
                 .any(|(chord, label)| *chord == "mod+l" && *label == "Open Azure DevOps link")
         );
     }
-
     fn drag_between(runtime: &mut Runtime<State>, start: (f32, f32), end: (f32, f32)) {
         runtime.pointer_move(start.0, start.1);
         runtime.pointer_down(start.0, start.1);
@@ -32536,7 +31923,6 @@ mod tests {
         runtime.pointer_up(end.0, end.1);
         runtime.frame(1.0 / 60.0);
     }
-
     /// Bring a keyed diff row back into the code viewport after a composer closes or scrolls.
     fn reveal_key(runtime: &mut Runtime<State>, key: &str) {
         runtime.update(|_, tx| tx.scroll_into_view(key));
@@ -32544,7 +31930,6 @@ mod tests {
             runtime.frame(1.0 / 60.0);
         }
     }
-
     /// Drag across two rendered code texts so Rune selects both lines' text in tree order.
     fn drag_select_keys(runtime: &mut Runtime<State>, start_key: &str, end_key: &str) {
         let start = runtime
@@ -32563,7 +31948,6 @@ mod tests {
         // Let the selection-change callback commit its tracked range.
         runtime.frame(1.0 / 60.0);
     }
-
     /// Wheel the page until `key` is actually under the pointer, not merely laid out below the
     /// viewport. Tall previews stay partially clipped, so test a point in their visible part.
     /// The pick is restricted to input targets: passive overlays, such as a split pane's
@@ -32591,14 +31975,12 @@ mod tests {
         }
         panic!("could not scroll {key} into view");
     }
-
     fn click_at(runtime: &mut Runtime<State>, point: (f32, f32)) {
         runtime.pointer_move(point.0, point.1);
         runtime.pointer_down(point.0, point.1);
         runtime.pointer_up(point.0, point.1);
         runtime.frame(1.0 / 60.0);
     }
-
     fn shift_click_at(runtime: &mut Runtime<State>, point: (f32, f32)) {
         runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
             shift: true,
@@ -32610,7 +31992,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::default()));
     }
-
     fn copy_selection(
         runtime: &mut Runtime<State>,
         clipboard: &rune::clipboard::MemoryClipboard,
@@ -32621,13 +32002,11 @@ mod tests {
             .map(|text| text.to_string())
             .unwrap_or_default()
     }
-
     /// The drawn selection carries zero-width sentinels for blank source lines; copying removes
     /// them. Compare against the copied form when asserting on source text.
     fn plain_selection_text(text: &str) -> String {
         text.replace('\u{200B}', "")
     }
-
     #[test]
     fn pipeline_run_log_drag_selects_copies_and_extends_with_shift() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -32705,7 +32084,6 @@ mod tests {
             );
         }
     }
-
     fn select_gastro_module(runtime: &mut Runtime<State>) {
         runtime.update(|s, _| {
             if let Some(view) = &mut s.diff_view {
@@ -32717,7 +32095,6 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
     }
-
     /// The split test needs a two-sided change with the fixture's blank line; the added file is
     /// unified-only now.
     fn select_modified_gastro_module(runtime: &mut Runtime<State>) {
@@ -32734,7 +32111,6 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
     }
-
     fn gastro_expected_text(runtime: &Runtime<State>) -> String {
         runtime
             .state
@@ -32751,7 +32127,6 @@ mod tests {
             })
             .expect("fixture diff")
     }
-
     #[test]
     fn diff_unified_drag_shift_and_copy_keep_blank_lines_without_gutter() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -32874,7 +32249,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn diff_split_drag_shift_and_copy_stay_in_the_focused_pane() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -32971,7 +32345,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn repository_file_explorer_preview_shift_click_extends_and_copies_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33031,7 +32404,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn pr_create_form_shows_selected_reviewers_and_a_bounded_picker_at_both_sizes_and_themes() {
         for light in [false, true] {
@@ -33219,7 +32591,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn pr_thread_filters_render_and_filter_overview_threads_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33264,7 +32635,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn markdown_prose_pills_links_and_decorates_cached_tokens_in_both_themes() {
         let content = "See [the runbook](https://example.com/runbook), PROJ-41851, #31915 \
@@ -33361,7 +32731,6 @@ and @Alex Morgan. Unknown PROJ-99999, #99999 and @Nobody stay plain.";
             }
         }
     }
-
     #[test]
     fn pr_description_decorates_resolved_tokens_and_routes_links() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33411,7 +32780,6 @@ PROJ-41851 / #31915 / @Marta Kovač. PROJ-99999 stays plain."
             );
         }
     }
-
     #[test]
     fn repository_readme_renders_pill_links_and_resolved_tokens() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33469,7 +32837,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn diff_comment_prose_resolves_tokens_without_network_work() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33561,7 +32928,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn pr_inbox_page_filter_matches_a_pull_request_number() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33629,7 +32995,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn pr_create_form_applies_a_template_hint_and_never_starts_network_work_on_render() {
         let mut state = State::init();
@@ -33675,7 +33040,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "the create action stays inside the minimum window: {submit:?}"
         );
     }
-
     #[test]
     fn pr_copy_as_markdown_renders_in_both_menus_and_copies_cached_state() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -33736,7 +33100,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(copied.starts_with("#31915 feat: PROJ-41851"), "{copied}");
         assert!(runtime.state.pr_action_menu.is_none());
     }
-
     #[test]
     fn inline_copy_controls_confirm_only_after_the_clipboard_acknowledges() {
         let mut runtime = render(fixtures::pr_detail);
@@ -33801,7 +33164,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             Some("winner")
         );
     }
-
     #[test]
     fn copy_as_markdown_sends_markdown_text_and_an_html_rendering() {
         let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
@@ -33838,7 +33200,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         clipboard.fail_writes(None);
     }
-
     #[test]
     fn prose_selection_menu_offers_look_up_and_translate_but_source_code_keeps_its_own() {
         let mut runtime = render(fixtures::pr_detail);
@@ -33903,7 +33264,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(menu.find(ui::TRANSLATE_MENU_ID).is_none());
         assert!(menu.find(ui::LOOK_UP_MENU_ID).is_none());
     }
-
     #[test]
     fn panic_fallback_keeps_the_window_and_reload_recovers_from_the_cache() {
         PANIC_ONCE.store(true, Ordering::SeqCst);
@@ -33951,7 +33311,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert!(runtime.state.last_panic.is_none());
     }
-
     #[test]
     fn pr_saved_view_summary_compacts_multiple_filter_values() {
         let preset = state::PrFilterPreset {
@@ -33973,7 +33332,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "Open, Platform +2, Catalog +1, alex@contoso.com, Updated Desc, Project"
         );
     }
-
     #[test]
     fn pr_saved_views_panel_saves_applies_deletes_and_fits_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34075,7 +33433,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert_eq!(runtime.state.selected_pr, None, "{size:?}");
         }
     }
-
     #[test]
     fn pr_saved_view_chips_render_apply_and_follow_active_state() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34223,7 +33580,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn pr_saved_view_chips_activate_with_enter_and_space() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34257,7 +33613,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert_eq!(runtime.state.pr_group, state::PrGroup::Project, "{size:?}");
         }
     }
-
     #[test]
     fn pr_saved_view_strip_scrolls_twenty_long_names_in_one_row() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34355,7 +33710,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn pr_row_rerun_checks_requires_a_cached_failed_evaluation() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34453,7 +33807,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn pr_following_filter_markers_and_clear_all_are_app_local() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34536,7 +33889,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(runtime.state.pr_action_menu.is_none());
         assert!(runtime.state.db.load_followed_prs().unwrap().is_empty());
     }
-
     #[test]
     fn repository_branch_rows_browse_on_press_and_copy_stays_in_place() {
         let mut runtime = render_sized(fixtures::repository_branches, (1040.0, 680.0));
@@ -34573,7 +33925,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             ))
         );
     }
-
     #[test]
     fn repository_tag_rows_browse_on_press() {
         let mut runtime = render_sized(fixtures::repository_branches, (1040.0, 680.0));
@@ -34592,7 +33943,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             ))
         );
     }
-
     #[test]
     fn own_comments_offer_inline_edit_and_delete_without_requests() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -34673,7 +34023,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .is_none()
         );
     }
-
     #[test]
     fn abandoned_pull_request_detail_menu_offers_reactivate() {
         let mut runtime = render_sized(fixtures::pr_detail, (1360.0, 860.0));
@@ -34706,7 +34055,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         click(&mut runtime, "pr-action-cancel");
     }
-
     #[test]
     fn abandoned_inbox_row_menu_offers_reactivate() {
         let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
@@ -34735,7 +34083,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_thread_filters_and_mention_results_render_without_requests() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34811,7 +34158,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "Down moves the selection and Enter inserts it"
         );
     }
-
     #[test]
     fn sidebar_open_pr_count_opens_the_repository_pull_requests() {
         let mut runtime = render(fixtures::repositories);
@@ -34851,7 +34197,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             "the repository PR workspace is open"
         );
     }
-
     #[test]
     fn inbox_pr_keyboard_back_returns_to_the_pull_request_list() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34880,7 +34225,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
         }
     }
-
     #[test]
     fn pull_request_inbox_action_slots_align_and_detail_hides_list_chrome() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34922,13 +34266,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     }
 
     // ---- Pull-request visual merge-conflict resolver -------------------------------------
-
     fn conflicts_state() -> State {
         let mut state = State::init();
         fixtures::pr_conflicts(&mut state);
         state
     }
-
     fn conflict_by_id(state: &State, id: i64) -> crate::conflicts::PrConflict {
         state
             .pr_conflicts
@@ -34938,7 +34280,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             .cloned()
             .expect("conflict")
     }
-
     fn resolved_conflict(conflict: &crate::conflicts::PrConflict) -> crate::conflicts::PrConflict {
         let mut raw = conflict.raw.clone();
         raw["resolutionStatus"] = serde_json::json!(2);
@@ -34950,7 +34291,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         });
         crate::conflicts::parse_conflict(&raw).expect("updated conflict")
     }
-
     #[test]
     fn conflicts_scene_renders_loaded_conflict_workspace_at_both_sizes_and_themes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -34996,7 +34336,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(compact.find("conflict-detail").is_some());
         assert!(compact.find("conflict-detail-back").is_some());
     }
-
     #[test]
     fn conflicts_scene_fits_text_scale_and_theme_bounds() {
         for scale in [1.0, 1.1, 1.25] {
@@ -35013,7 +34352,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             }
         }
     }
-
     #[test]
     fn conflicts_tab_is_visible_for_conflict_prs_and_hidden_for_clean_or_completed_prs() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -35093,7 +34431,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(with_state.find("conflicts-workspace").is_some());
         }
     }
-
     #[test]
     fn conflicts_show_tab_action_starts_one_load_and_back_forward_restores_it() {
         let mut state = State::init();
@@ -35135,7 +34472,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn conflicts_state_clears_on_pr_switch_and_scope_reset_and_ignores_stale_replies() {
         let mut state = conflicts_state();
@@ -35182,7 +34518,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(scoped.pr_conflicts.is_none());
         assert_eq!(scoped.pr_tab, crate::state::PrTab::Overview);
     }
-
     #[test]
     fn conflicts_loading_error_empty_and_all_resolved_states_are_read_only() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -35249,7 +34584,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(resolved.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn conflicts_selecting_file_reads_blobs_lazily_and_applies_stale_guarded_messages() {
         let mut state = conflicts_state();
@@ -35389,7 +34723,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn conflicts_region_choices_manual_edit_and_reset_only_mutate_local_draft() {
         let mut state = conflicts_state();
@@ -35508,7 +34841,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(runtime.state.shared.drain().is_empty());
         let _ = key;
     }
-
     #[test]
     fn conflicts_apply_failure_keeps_draft_and_success_updates_state_and_summary() {
         let mut state = conflicts_state();
@@ -35646,7 +34978,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert_eq!(runtime.state.pr_tab, crate::state::PrTab::Conflicts);
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn conflicts_pick_one_binary_and_unsupported_states_guidel_and_only_expose_safe_actions() {
         // Pick-one conflict: explanation, side preview/deleted metadata, choose buttons, no regions.
@@ -35729,7 +35060,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn conflicts_apply_bodies_cover_target_source_both_and_pick_one() {
         let state = conflicts_state();
@@ -35817,7 +35147,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             .is_err()
         );
     }
-
     #[test]
     fn conflicts_compact_master_detail_controls_stay_reachable() {
         for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
@@ -35873,7 +35202,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn conflicts_workspace_renders_in_repository_context_and_escape_returns_to_overview() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -35912,7 +35240,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     fn drag_splitter_by(runtime: &mut Runtime<State>, key: &str, dx: f32) {
         let rect = keyed_rect(runtime, key);
         let x = rect[0] + rect[2] / 2.0;
@@ -35924,7 +35251,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             runtime.frame(1.0 / 60.0);
         }
     }
-
     fn saved_pref(runtime: &Runtime<State>, key: &str) -> Option<f32> {
         runtime
             .state
@@ -35933,7 +35259,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             .expect("pref read")
             .and_then(|value| value.parse::<f32>().ok())
     }
-
     #[test]
     fn diff_files_splitter_drags_clamps_and_persists_width() {
         let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -36026,7 +35351,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_columns_splitter_resizes_every_mode_and_clamps_both_sides() {
         let path = "src/Catalog.Api/Program.cs";
@@ -36157,7 +35481,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             }
         }
     }
-
     #[test]
     fn diff_columns_splitter_steps_with_the_keyboard_in_wrapped_and_unwrapped_split() {
         let path = "src/Catalog.Api/Program.cs";
@@ -36246,7 +35569,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.state.shared.drain().is_empty());
         }
     }
-
     #[test]
     fn diff_columns_ratio_survives_window_and_queue_changes() {
         let path = "src/Catalog.Api/Program.cs";
@@ -36358,7 +35680,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         assert!(repo.state.shared.drain().is_empty());
     }
-
     #[test]
     fn diff_source_mode_keeps_its_search_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -36443,7 +35764,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.find("diff-source-error").is_some(), "{size:?}");
         }
     }
-
     #[test]
     fn whole_file_find_is_visible_and_works_without_network() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -36490,7 +35810,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn diff_source_preview_supports_visible_in_file_find() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -36685,7 +36004,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             runtime.state.confirm_run_approval = None;
         }
     }
-
     #[test]
     fn pipeline_inspector_shows_pending_approval_and_test_summary() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
@@ -36740,7 +36058,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
         }
     }
-
     #[test]
     fn pipeline_evidence_unavailable_messages_are_concise() {
         let mut runtime = render_sized(fixtures::pipelines_evidence, (1360.0, 860.0));
@@ -36766,7 +36083,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(has_text(&runtime, "Test results unavailable"));
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn pipeline_evidence_caps_long_artifact_lists_with_show_all() {
         let mut runtime = render_sized(fixtures::pipelines_evidence, (1360.0, 860.0));
@@ -36802,7 +36118,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(runtime.state.shared.drain().is_empty());
         assert!(runtime.state.shared.drain().is_empty());
     }
-
     #[test]
     fn pipeline_run_log_save_uses_the_dialog_and_writes_the_full_log() {
         let mut runtime = render_sized(fixtures::pipelines, (1360.0, 860.0));
@@ -36880,5 +36195,255 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .is_some_and(|toast| !toast.error && toast.text.starts_with("Log saved"))
         );
         assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn repository_code_search_local_fallback_states_fit_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_code_search_local, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let results = keyed_rect(&runtime, "repo-code-results");
+            let notice = keyed_rect(&runtime, "repo-code-local-notice");
+            assert!(
+                notice[0] >= card[0] - 1.0
+                    && notice[0] + notice[2] <= card[0] + card[2] + 1.0
+                    && notice[1] >= 0.0,
+                "local notice fits the card at {size:?}: {notice:?} vs {card:?}"
+            );
+            assert!(
+                results[0] >= card[0] - 1.0
+                    && results[0] + results[2] <= card[0] + card[2] + 1.0
+                    && results[1] + results[3] <= card[1] + card[3] + 1.0,
+                "local results fit the card at {size:?}: {results:?} vs {card:?}"
+            );
+            assert!(runtime.find("repo-code-note").is_some());
+            assert!(runtime.find("repo-code-unavailable").is_none());
+            assert!(
+                runtime
+                    .find("repo-code-match-/src/Catalog.Api/Startup.cs")
+                    .is_some(),
+                "local matches use the shared result rows at {size:?}"
+            );
+            let code = runtime.state.repo_code_search(&repo).expect("code");
+            assert!(code.unavailable && code.local);
+
+            runtime.update(|state, _| {
+                let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+                code.results.clear();
+                code.loaded = false;
+                code.loading = true;
+                code.note = None;
+                code.exhausted = false;
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("repo-code-local-notice").is_some());
+            assert!(runtime.find("repo-code-loading").is_some());
+
+            runtime.update(|state, _| {
+                let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+                code.loading = false;
+                code.loaded = true;
+                code.results.clear();
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("repo-code-local-notice").is_some());
+            assert!(runtime.find("repo-code-empty").is_some());
+
+            runtime.update(|state, _| {
+                let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+                code.error = Some("Could not read the repository tree.".into());
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("repo-code-local-notice").is_some());
+            assert!(runtime.find("repo-code-error").is_some());
+            assert!(runtime.find("repo-code-retry").is_some());
+        }
+    }
+    #[test]
+    fn repository_ref_create_and_delete_modals_fit_at_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (scene, modal) in [
+                (
+                    fixtures::repo_create_branch as fn(&mut State),
+                    "repo-create-modal",
+                ),
+                (fixtures::repo_create_tag_from_commit, "repo-create-modal"),
+            ] {
+                let runtime = render_sized(scene, size);
+                let frame = keyed_rect(&runtime, modal);
+                assert!(
+                    frame[0] >= 0.0
+                        && frame[1] >= 0.0
+                        && frame[0] + frame[2] <= size.0 + 1.0
+                        && frame[1] + frame[3] <= size.1 + 1.0,
+                    "{modal} fits the window at {size:?}: {frame:?}"
+                );
+                for key in [
+                    "repo-create-name",
+                    "repo-create-commit",
+                    "repo-create-submit",
+                    "repo-create-cancel",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= frame[0] - 1.0 && rect[0] + rect[2] <= frame[0] + frame[2] + 1.0,
+                        "{key} stays in the create modal at {size:?}: {rect:?} vs {frame:?}"
+                    );
+                }
+            }
+            let create = render_sized(fixtures::repo_create_branch, size);
+            assert_eq!(
+                create
+                    .state
+                    .repo_create_form
+                    .as_ref()
+                    .map(|form| form.commit.text.as_str()),
+                Some("9f2c4e1a00000000000000000000000000000000")
+            );
+            assert!(create.find("repo-create-source-picker-trigger").is_some());
+            assert!(
+                create
+                    .elements()
+                    .iter()
+                    .any(|element| element.text.as_deref() == Some("Create branch")),
+                "the create submit names the exact action at {size:?}"
+            );
+            let error = render_sized(fixtures::repo_create_error, size);
+            assert!(error.find("repo-create-error").is_some());
+
+            for (scene, modal, consequence) in [
+                (
+                    fixtures::repo_delete_branch as fn(&mut State),
+                    "repo-delete-modal",
+                    "Deletes branch feature/catalog-cache",
+                ),
+                (
+                    fixtures::repo_delete_tag,
+                    "repo-delete-modal",
+                    "Deletes tag v2.4.0",
+                ),
+            ] {
+                let runtime = render_sized(scene, size);
+                let frame = keyed_rect(&runtime, modal);
+                assert!(
+                    frame[0] >= 0.0
+                        && frame[1] >= 0.0
+                        && frame[0] + frame[2] <= size.0 + 1.0
+                        && frame[1] + frame[3] <= size.1 + 1.0,
+                    "{modal} fits the window at {size:?}: {frame:?}"
+                );
+                for key in ["repo-delete-confirm", "repo-delete-cancel"] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= frame[0] - 1.0 && rect[0] + rect[2] <= frame[0] + frame[2] + 1.0,
+                        "{key} stays in the delete modal at {size:?}: {rect:?} vs {frame:?}"
+                    );
+                }
+                let text = element_text(&runtime, "repo-delete-consequence").unwrap_or_default();
+                assert!(
+                    text.contains(consequence),
+                    "delete consequence explains the action at {size:?}: {text}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn repository_ref_actions_open_prefilled_forms_and_confirm_deletes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_branches, size);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+
+            click(&mut runtime, "repo-branch-new");
+            assert!(runtime.find("repo-create-modal").is_some());
+            let form = runtime
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("branch form");
+            assert_eq!(form.kind, state::RepoWriteKind::Branch);
+            assert_eq!(form.source, "branch|main");
+            assert_eq!(form.commit.text, "9f2c4e1a00000000000000000000000000000000");
+            assert!(runtime.state.shared.drain().is_empty());
+            click(&mut runtime, "repo-create-cancel");
+            assert!(runtime.state.repo_create_form.is_none());
+
+            click(&mut runtime, "repo-tag-new");
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_create_form
+                    .as_ref()
+                    .map(|form| form.kind),
+                Some(state::RepoWriteKind::Tag)
+            );
+            click(&mut runtime, "repo-create-cancel");
+
+            click(&mut runtime, "repo-branch-delete-main");
+            assert!(
+                runtime.find("repo-delete-modal").is_none(),
+                "the default branch delete action is refused at {size:?}"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.error && toast.text.contains("default branch"))
+            );
+
+            click(&mut runtime, "repo-branch-delete-feature/catalog-cache");
+            assert!(runtime.find("repo-delete-modal").is_some());
+            click(&mut runtime, "repo-delete-confirm");
+            let form = runtime
+                .state
+                .repo_delete_form
+                .as_ref()
+                .expect("delete form");
+            assert!(form.error.is_some());
+            assert!(!form.busy);
+            assert!(
+                runtime.find("repo-delete-modal").is_some(),
+                "a failed delete keeps the confirmation open at {size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+            click(&mut runtime, "repo-delete-cancel");
+            assert!(runtime.state.repo_delete_form.is_none());
+
+            // A tag row also confirms deletion with its cached object id.
+            click(&mut runtime, "repo-branches-tab-tags");
+            click(&mut runtime, "repo-tag-delete-v2.4.0");
+            let form = runtime.state.repo_delete_form.as_ref().expect("tag delete");
+            assert_eq!(form.kind, state::RepoWriteKind::Tag);
+            assert_eq!(form.object_id, "9f2c4e1a00000000000000000000000000000000");
+            click(&mut runtime, "repo-delete-cancel");
+
+            // History commit row actions prefill that commit id.
+            let mut history = render_sized(fixtures::repository_commits, size);
+            let selected_id = history
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
+                .expect("selected commit");
+            click(
+                &mut history,
+                &format!("repo-commit-new-branch-{selected_id}"),
+            );
+            let form = history
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("commit branch form");
+            assert_eq!(form.kind, state::RepoWriteKind::Branch);
+            assert_eq!(form.commit.text, selected_id);
+            click(&mut history, "repo-create-cancel");
+            click(&mut history, &format!("repo-commit-new-tag-{selected_id}"));
+            let form = history
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("commit tag form");
+            assert_eq!(form.kind, state::RepoWriteKind::Tag);
+            assert_eq!(form.commit.text, selected_id);
+        }
     }
 }
