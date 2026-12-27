@@ -2127,7 +2127,7 @@ fn validate_pr_create(
 
 /// Validate a target-branch change before a request is allowed to leave the process. The REST
 /// body repeats the non-empty and length checks so a malformed form can never become a write.
-fn validate_pr_target_change(pr: &PullRequest, target: &str) -> Result<(), String> {
+pub(crate) fn validate_pr_target_change(pr: &PullRequest, target: &str) -> Result<(), String> {
     let target = strip_ref(target.trim()).trim().to_string();
     if target.is_empty() {
         return Err("Choose a target branch.".into());
@@ -18789,9 +18789,10 @@ impl State {
             })
     }
 
-    /// Open the explicit Change target branch dialog prefilled with the PR's current target.
-    /// Cached branches start loading through the existing read-only path; nothing is written
-    /// until the user confirms.
+    /// Open the explicit Change target branch dialog with no new target preselected. The current
+    /// target stays visible as context while the picker offers only branches that differ from the
+    /// current target and source. Cached branches start loading through the existing read-only
+    /// path; nothing is written until the user confirms.
     pub fn open_pr_change_target(&mut self, pr: &PullRequest) {
         if !pr.is_active() {
             self.toast("Only active pull requests can be changed.", true);
@@ -18801,7 +18802,7 @@ impl State {
         self.open_pr_action(
             pr,
             PrActionKind::ChangeTarget {
-                branch: Box::new(TextEdit::new(pr.target.clone())),
+                branch: Box::new(TextEdit::default()),
                 picker: Box::default(),
             },
         );
@@ -41525,7 +41526,9 @@ stages:
         let action = state.pr_action.as_ref().expect("change target dialog");
         assert_eq!(action.pr.key(), pr.key());
         match &action.kind {
-            PrActionKind::ChangeTarget { branch, .. } => assert_eq!(branch.text, "main"),
+            PrActionKind::ChangeTarget { branch, .. } => {
+                assert!(branch.text.is_empty(), "no new target is preselected")
+            }
             other => panic!("unexpected action: {other:?}"),
         }
         state.shared.drain();
