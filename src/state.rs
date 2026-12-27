@@ -49,11 +49,11 @@ use crate::jira::{
     JiraProjectMetadata, JiraUser,
 };
 use crate::model::{
-    Environment, Favorite, IdentityRef, Me, MergeStrategy, NewPullRequest, Org, Pipeline,
-    PipelineRun, Policy, PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme,
-    RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord, age_secs, branch_matches_search,
-    favorite_key, normalize_pipeline_folder, now_iso, protected_branches, relative_time,
-    sort_tags_newest_first, strip_ref,
+    ApprovalDecision, Environment, Favorite, IdentityRef, Me, MergeStrategy, NewPullRequest, Org,
+    Pipeline, PipelineApproval, PipelineRun, Policy, PrAutoComplete, PrSeen, Project, PullRequest,
+    Recent, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot, TimelineRecord, age_secs,
+    branch_matches_search, favorite_key, log_text, normalize_pipeline_folder, now_iso,
+    protected_branches, relative_time, sort_tags_newest_first, strip_ref, suggested_log_file_name,
 };
 use crate::release_tracker::{
     DEFAULT_BASE_URL, DEFAULT_PLATFORM_COMPONENTS, ReleaseDetail, ReleaseJiraItem,
@@ -4444,6 +4444,18 @@ impl DiffView {
     }
 }
 
+/// The full-log save lifecycle for one selected task log. Busy covers both the full-log fetch
+/// and the open save dialog; `dialog_pending` hands the fetched lines to `poll` to open the
+/// explicit OS file dialog once without doing any dialog work during render.
+#[derive(Clone, Debug, Default)]
+pub struct LogSaveState {
+    pub busy: bool,
+    pub dialog_pending: bool,
+    pub pending_lines: Option<Vec<String>>,
+    pub error: Option<String>,
+    pub saved_path: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RunLog {
     pub record: String,
@@ -4468,6 +4480,8 @@ pub struct RunLog {
     pub error_jump: Option<usize>,
     /// Original line indexes that matched the query, in visible order.
     matched_original: Vec<usize>,
+    /// Save-as-text state for the selected log; never persisted.
+    pub save: LogSaveState,
 }
 
 impl RunLog {
@@ -4601,6 +4615,8 @@ pub struct RunView {
     /// Explicit expand/collapse overrides for timeline stage groups. Succeeded stages start
     /// collapsed; failed and running paths stay open unless the user toggles them.
     pub stage_overrides: HashMap<String, bool>,
+    /// Whether the run detail's artifact list shows past the initial capped rows.
+    pub artifacts_expanded: bool,
 }
 
 impl RunView {
@@ -4609,6 +4625,16 @@ impl RunView {
         self.detail
             .as_ref()
             .is_some_and(|detail| detail.run.running())
+    }
+
+    /// Background polling continues while the run is active or a pending approval on it may
+    /// change state in Azure DevOps.
+    pub fn needs_refresh(&self) -> bool {
+        self.active()
+            || self
+                .detail
+                .as_ref()
+                .is_some_and(RunDetail::has_pending_approvals)
     }
 
     /// A stage group is expanded when the user toggled it, otherwise every non-succeeded stage
@@ -4636,6 +4662,25 @@ pub struct RunPreview {
     pub need_log: bool,
     pub detail_requested: bool,
     pub log_requested: bool,
+}
+
+/// The explicit approve/reject confirmation for one pipeline approval. The modal owns the
+/// optional comment and the busy/error state so nothing is written until confirm.
+#[derive(Clone, Debug)]
+pub struct RunApprovalModal {
+    pub key: String,
+    pub org_url: String,
+    pub project: String,
+    pub run_label: String,
+    pub approval_id: String,
+    pub approval_label: String,
+    pub instructions: String,
+    pub approvers: Vec<String>,
+    pub decision: ApprovalDecision,
+    pub comment: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub request: u64,
 }
 
 /// The compact run detail's Timeline / Log switch.
@@ -4771,6 +4816,19 @@ pub enum Msg {
         record: String,
         cache_key: String,
         result: Result<Vec<String>, String>,
+    },
+    RunLogFull {
+        key: String,
+        record: String,
+        log_id: i64,
+        result: Result<Vec<String>, String>,
+    },
+    RunApprovalUpdated {
+        key: String,
+        approval_id: String,
+        decision: ApprovalDecision,
+        request: u64,
+        result: Result<(), String>,
     },
     RunPreviewDetail {
         key: String,
@@ -5494,6 +5552,8 @@ pub struct State {
     pub run_view: Option<RunView>,
     pub trigger: Option<TriggerForm>,
     pub confirm_cancel: Option<PipelineRun>,
+    pub confirm_run_approval: Option<RunApprovalModal>,
+    run_approval_seq: u64,
     pub org_form: OrgForm,
     pub setup_step: SetupStep,
     pub setup_repos: Vec<SetupRepoGroup>,
@@ -6356,6 +6416,8 @@ impl State {
             run_view: None,
             trigger: None,
             confirm_cancel: None,
+            confirm_run_approval: None,
+            run_approval_seq: 0,
             org_form: OrgForm::reset(),
             setup_step: SetupStep::SignIn,
             setup_repos: Vec::new(),
@@ -6980,6 +7042,7 @@ impl State {
         self.run_view = None;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.confirm_run_approval = None;
         self.diff_view = None;
         self.pr_tab = PrTab::Overview;
         // Keep the per-PR Commits/Updates snapshots: the tab renderers filter them by key, and
@@ -9483,9 +9546,11 @@ impl State {
             error: None,
             log: None,
             stage_overrides: HashMap::new(),
+            artifacts_expanded: false,
         });
         self.next_run_refresh = None;
         self.confirm_cancel = None;
+        self.confirm_run_approval = None;
         self.auto_select_log();
         self.load_run(&key, org_url, project, id);
     }
@@ -10963,6 +11028,7 @@ impl State {
         self.run_view = None;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.confirm_run_approval = None;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
@@ -11110,6 +11176,7 @@ impl State {
             || self.confirm_remove_org.is_some()
             || self.trigger.is_some()
             || self.confirm_cancel.is_some()
+            || self.confirm_run_approval.is_some()
             || self.org_form.open
             || self.confirm_reject.is_some()
             || self.pr_action_menu.is_some()
@@ -18547,6 +18614,7 @@ impl State {
         self.next_run_refresh = None;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.confirm_run_approval = None;
         self.diff_view = None;
         self.pr_comments = None;
         self.pr_tab = PrTab::Overview;
@@ -23368,6 +23436,7 @@ impl State {
             error: None,
             log: None,
             stage_overrides: HashMap::new(),
+            artifacts_expanded: false,
         });
         self.run_detail_tab = RunDetailTab::Timeline;
         self.run_detail_tab_user = false;
@@ -23375,6 +23444,7 @@ impl State {
         self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
         self.confirm_cancel = None;
+        self.confirm_run_approval = None;
         self.auto_select_log();
         self.load_run(&key, run.org_url.clone(), run.project.clone(), run.id);
         self.request_focus(FocusTarget::RunDetail);
@@ -23419,6 +23489,7 @@ impl State {
         self.next_run_refresh = None;
         self.run_failed_scroll_pending = None;
         self.run_log_scroll_pending = false;
+        self.confirm_run_approval = None;
         self.request_focus(FocusTarget::PipelineList);
     }
 
@@ -23901,6 +23972,342 @@ impl State {
         self.toast("Cancelling run…", false);
     }
 
+    /// Open the explicit approve/reject confirmation for one pending pipeline approval. This
+    /// only reads local state and never starts a write; the PATCH starts from submit.
+    pub fn request_run_approval(
+        &mut self,
+        approval: &PipelineApproval,
+        decision: ApprovalDecision,
+        run: &PipelineRun,
+    ) {
+        if !approval.is_pending() || approval.id.trim().is_empty() {
+            return;
+        }
+        let key = run.key();
+        let approval_label = self
+            .run_detail_for_key(&key)
+            .and_then(|detail| {
+                detail
+                    .records
+                    .iter()
+                    .find(|record| record.id.eq_ignore_ascii_case(approval.id.trim()))
+                    .map(|record| record.name.clone())
+            })
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "Checkpoint approval".into());
+        self.confirm_run_approval = Some(RunApprovalModal {
+            key,
+            org_url: run.org_url.clone(),
+            project: run.project.clone(),
+            run_label: format!(
+                "{} in {} (#{})",
+                run.pipeline_name, run.project, run.build_number
+            ),
+            approval_id: approval.id.trim().to_string(),
+            approval_label,
+            instructions: approval.instructions.clone(),
+            approvers: approval.approver_names(),
+            decision,
+            comment: TextEdit::default(),
+            busy: false,
+            error: None,
+            request: 0,
+        });
+        self.pipeline_run_menu = None;
+        self.clear_pending_focus();
+    }
+
+    /// Close the approval confirmation without writing. Busy requests stay open until answered.
+    pub fn cancel_run_approval(&mut self) {
+        if self
+            .confirm_run_approval
+            .as_ref()
+            .is_some_and(|modal| modal.busy)
+        {
+            return;
+        }
+        self.confirm_run_approval = None;
+    }
+
+    /// Send the confirmed approve/reject PATCH on a worker thread. Concurrent submits are
+    /// refused, and only a matching request reply can update the modal or the cached run.
+    pub fn submit_run_approval(&mut self) {
+        let Some(modal) = &self.confirm_run_approval else {
+            return;
+        };
+        if modal.busy {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            if let Some(modal) = &mut self.confirm_run_approval {
+                modal.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        let modal = self
+            .confirm_run_approval
+            .as_mut()
+            .expect("checked approval modal");
+        let approval_id = modal.approval_id.trim().to_string();
+        if approval_id.is_empty() {
+            modal.error = Some("Choose a pending approval before deciding it.".into());
+            return;
+        }
+        modal.busy = true;
+        modal.error = None;
+        self.run_approval_seq = self.run_approval_seq.wrapping_add(1);
+        let request = self.run_approval_seq;
+        modal.request = request;
+        let key = modal.key.clone();
+        let org_url = modal.org_url.clone();
+        let project = modal.project.clone();
+        let decision = modal.decision;
+        let comment = modal.comment.text.trim().to_string();
+        let shared = Arc::clone(&self.shared);
+        let worker_approval = approval_id.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-approval-update".into())
+            .spawn(move || {
+                let result = backend
+                    .update_approval(&org_url, &project, &worker_approval, decision, &comment)
+                    .map_err(|err| err.message());
+                shared.post(Msg::RunApprovalUpdated {
+                    key,
+                    approval_id: worker_approval,
+                    decision,
+                    request,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(modal) = &mut self.confirm_run_approval
+        {
+            modal.busy = false;
+            modal.error = Some("Could not start the approval update worker.".into());
+        }
+    }
+
+    /// Expand or collapse the run detail's artifact list.
+    pub fn toggle_run_artifacts(&mut self) {
+        if let Some(view) = &mut self.run_view {
+            view.artifacts_expanded = !view.artifacts_expanded;
+        }
+    }
+
+    /// Start the explicit Save log action: fetch the full server log in the background, then
+    /// open the save dialog from `poll`. Nothing is written to disk until the user confirms it.
+    pub fn request_save_run_log(&mut self) {
+        let prepared = {
+            let Some(view) = &self.run_view else { return };
+            let Some(detail) = &view.detail else { return };
+            let Some(log) = &view.log else { return };
+            if log.save.busy
+                || log.loading
+                || log.error.is_some()
+                || log.lines.is_empty()
+                || view.loading
+            {
+                return;
+            }
+            let Some(record) = detail.records.iter().find(|r| r.id == log.record) else {
+                if let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+                    log.save.error = Some("Select a task log before saving it.".into());
+                }
+                return;
+            };
+            let Some(log_id) = record.log_id else {
+                if let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+                    log.save.error = Some("This task has no log to save.".into());
+                }
+                return;
+            };
+            Some((
+                view.key.clone(),
+                log.record.clone(),
+                detail.run.org_url.clone(),
+                detail.run.project.clone(),
+                detail.run.id,
+                log_id,
+            ))
+        };
+        let Some((key, record, org_url, project, build_id, log_id)) = prepared else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            if let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+                log.save.error = Some("No Azure DevOps provider is available.".into());
+            }
+            return;
+        };
+        if let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+            log.save.busy = true;
+            log.save.error = None;
+            log.save.saved_path = None;
+            log.save.dialog_pending = false;
+            log.save.pending_lines = None;
+        }
+        let shared = Arc::clone(&self.shared);
+        let worker_key = key.clone();
+        let worker_record = record.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-run-log-full".into())
+            .spawn(move || {
+                let result = backend
+                    .run_log_full(&org_url, &project, build_id, log_id)
+                    .map_err(|err| err.message());
+                shared.post(Msg::RunLogFull {
+                    key: worker_key,
+                    record: worker_record,
+                    log_id,
+                    result,
+                });
+            });
+        if spawned.is_err()
+            && let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut())
+        {
+            log.save.busy = false;
+            log.save.error = Some("Could not start the log reader.".into());
+        }
+    }
+
+    /// Hand a fetched full log to Rune's save dialog once. Runs from `poll` with the transaction
+    /// so render stays free of dialog side effects.
+    fn start_pending_log_save(&mut self, tx: &mut Tx) -> bool {
+        let prepared = {
+            let Some(view) = &mut self.run_view else {
+                return false;
+            };
+            let Some(detail) = &view.detail else {
+                return false;
+            };
+            let Some(log) = &mut view.log else {
+                return false;
+            };
+            if !log.save.dialog_pending {
+                return false;
+            }
+            log.save.dialog_pending = false;
+            let Some(lines) = log.save.pending_lines.take() else {
+                return false;
+            };
+            let key = view.key.clone();
+            let record = log.record.clone();
+            let (build_number, record_name, log_id) = detail
+                .records
+                .iter()
+                .find(|entry| entry.id == record)
+                .map(|entry| {
+                    (
+                        detail.run.build_number.clone(),
+                        entry.name.clone(),
+                        entry.log_id.unwrap_or(0),
+                    )
+                })
+                .unwrap_or_else(|| (detail.run.build_number.clone(), record.clone(), 0));
+            (
+                key,
+                record,
+                build_number,
+                record_name,
+                log_id,
+                log_text(&lines),
+            )
+        };
+        let (key, record, build_number, record_name, log_id, text) = prepared;
+        let mut options = rune::FileDialogOptions::new().filter("Text file", &["txt"]);
+        options.title = "Save log".into();
+        options.file_name = Some(suggested_log_file_name(&build_number, &record_name, log_id));
+        tx.save_file(options, move |s: &mut State, result, _tx| {
+            s.finish_save_run_log(&key, &record, text, result);
+        });
+        true
+    }
+
+    /// Write the chosen log file from the save-dialog callback and record busy/error/saved
+    /// feedback on the still-selected log.
+    fn finish_save_run_log(
+        &mut self,
+        key: &str,
+        record: &str,
+        text: String,
+        result: rune::FileDialogResult,
+    ) {
+        let (error, toast_message) = match result {
+            Ok(Some(path)) => match std::fs::write(&path, text) {
+                Ok(()) => {
+                    let saved = path.to_string_lossy().to_string();
+                    if let Some(log) = self.matching_run_log_mut(key, record) {
+                        log.save.busy = false;
+                        log.save.dialog_pending = false;
+                        log.save.pending_lines = None;
+                        log.save.error = None;
+                        log.save.saved_path = Some(saved);
+                    }
+                    self.toast(format!("Log saved to {}", path.display()), false);
+                    return;
+                }
+                Err(err) => (
+                    Some(format!("Could not save log: {err}")),
+                    Some((format!("Could not save log: {err}"), true)),
+                ),
+            },
+            Ok(None) => {
+                if let Some(log) = self.matching_run_log_mut(key, record) {
+                    log.save.busy = false;
+                    log.save.dialog_pending = false;
+                    log.save.pending_lines = None;
+                }
+                return;
+            }
+            Err(err) => {
+                let message = format!("Could not open the save dialog: {err}");
+                (Some(message.clone()), Some((message, true)))
+            }
+        };
+        if let Some(log) = self.matching_run_log_mut(key, record) {
+            log.save.busy = false;
+            log.save.dialog_pending = false;
+            log.save.pending_lines = None;
+            log.save.error = error;
+        }
+        if let Some((message, is_error)) = toast_message {
+            self.toast(message, is_error);
+        }
+    }
+
+    fn matching_run_log_mut(&mut self, key: &str, record: &str) -> Option<&mut RunLog> {
+        self.run_view
+            .as_mut()
+            .filter(|view| view.key == key)
+            .and_then(|view| view.log.as_mut())
+            .filter(|log| log.record == record)
+    }
+
+    /// Remove a resolved approval from the local run detail/preview after the server accepted
+    /// the PATCH; the following refresh reconciles the full server state.
+    fn remove_run_approval(&mut self, key: &str, approval_id: &str) {
+        if let Some(detail) = self
+            .run_view
+            .as_mut()
+            .filter(|view| view.key == key)
+            .and_then(|view| view.detail.as_mut())
+        {
+            detail
+                .approvals
+                .retain(|approval| !approval.id.eq_ignore_ascii_case(approval_id));
+        }
+        if let Some(detail) = self
+            .pipeline_preview
+            .as_mut()
+            .filter(|preview| preview.key == key)
+            .and_then(|preview| preview.detail.as_mut())
+        {
+            detail
+                .approvals
+                .retain(|approval| !approval.id.eq_ignore_ascii_case(approval_id));
+        }
+    }
+
     /// Returns true when the state changed.
     pub fn apply(&mut self, msg: Msg) -> bool {
         match msg {
@@ -24211,7 +24618,7 @@ impl State {
                 let current = self.run_view.as_ref().is_some_and(|v| v.key == key);
                 match result {
                     Ok(detail) => {
-                        let active = detail.run.running();
+                        let keep_polling = detail.run.running() || detail.has_pending_approvals();
                         if let Ok(payload) = serde_json::to_string(&detail) {
                             let _ = self.db.cache_put(&format!("run|{key}"), &payload);
                         }
@@ -24221,10 +24628,11 @@ impl State {
                                 view.loading = false;
                                 view.error = None;
                             }
-                            // Only a successful reply arms the next poll; a completed run clears
-                            // the deadline so the UI stops refreshing on its own.
+                            // Only a successful reply arms the next poll; a completed run with no
+                            // pending approvals clears the deadline so the UI stops refreshing on
+                            // its own.
                             self.next_run_refresh =
-                                active.then_some(self.last_poll + RUN_REFRESH_SECS);
+                                keep_polling.then_some(self.last_poll + RUN_REFRESH_SECS);
                             self.auto_select_log();
                         }
                     }
@@ -24267,6 +24675,94 @@ impl State {
                         Err(err) => {
                             log.loading = false;
                             log.error = Some(err);
+                        }
+                    }
+                }
+                true
+            }
+            Msg::RunLogFull {
+                key,
+                record,
+                log_id,
+                result,
+            } => {
+                let current = self.run_view.as_ref().is_some_and(|view| {
+                    view.key == key
+                        && view.log.as_ref().is_some_and(|log| {
+                            log.record == record
+                                && log.save.busy
+                                && view.detail.as_ref().is_some_and(|detail| {
+                                    detail.records.iter().any(|entry| {
+                                        entry.id == record && entry.log_id == Some(log_id)
+                                    })
+                                })
+                        })
+                });
+                if !current {
+                    return true;
+                }
+                if let Some(log) = self.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+                    match result {
+                        Ok(lines) => {
+                            log.save.pending_lines = Some(lines);
+                            log.save.dialog_pending = true;
+                            log.save.error = None;
+                        }
+                        Err(err) => {
+                            log.save.busy = false;
+                            log.save.dialog_pending = false;
+                            log.save.pending_lines = None;
+                            log.save.error = Some(err);
+                        }
+                    }
+                }
+                true
+            }
+            Msg::RunApprovalUpdated {
+                key,
+                approval_id,
+                decision,
+                request,
+                result,
+            } => {
+                let current = self.confirm_run_approval.as_ref().is_some_and(|modal| {
+                    modal.request == request
+                        && modal.key == key
+                        && modal.approval_id == approval_id
+                        && modal.busy
+                });
+                if !current {
+                    return true;
+                }
+                match result {
+                    Ok(()) => {
+                        self.confirm_run_approval = None;
+                        self.toast(decision.done_message(), false);
+                        self.remove_run_approval(&key, &approval_id);
+                        if self
+                            .run_view
+                            .as_ref()
+                            .is_some_and(|view| view.key == key && !view.needs_refresh())
+                        {
+                            self.next_run_refresh = None;
+                        }
+                        if self.run_view.as_ref().is_some_and(|view| view.key == key)
+                            && self.backend.is_some()
+                        {
+                            self.refresh_open_run();
+                        }
+                        if let Some(preview) = &mut self.pipeline_preview
+                            && preview.key == key
+                            && self.backend.is_some()
+                        {
+                            preview.need_detail = true;
+                            preview.detail_requested = false;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(modal) = &mut self.confirm_run_approval {
+                            modal.busy = false;
+                            modal.error = Some(err);
                         }
                     }
                 }
@@ -26981,7 +27477,7 @@ impl State {
     /// schedule so polling stops. The deadline is consumed before the request starts, which
     /// keeps a slow reply from overlapping the next poll.
     fn run_refresh_due(&mut self, now: f64) -> bool {
-        if !self.run_view.as_ref().is_some_and(RunView::active) {
+        if !self.run_view.as_ref().is_some_and(RunView::needs_refresh) {
             self.next_run_refresh = None;
             return false;
         }
@@ -27115,6 +27611,7 @@ impl State {
         }
         changed |= self.poll_open_pr_background();
         changed |= self.poll_pipeline_preview();
+        changed |= self.start_pending_log_save(tx);
         if self.screen == Screen::Pipelines && self.run_view.is_some() {
             if let Some(record_id) = self.run_failed_scroll_pending.take() {
                 tx.scroll_into_view(format!("run-record-{record_id}"));
@@ -28216,6 +28713,7 @@ mod tests {
             records,
             fetched_at: now_iso(),
             error: None,
+            ..RunDetail::default()
         }
     }
 
@@ -41220,5 +41718,345 @@ stages:
             state.diff_view.as_ref().map(|view| view.thread_filter),
             Some(PrThreadFilter::All)
         );
+    }
+    fn test_pending_approval(id: &str) -> PipelineApproval {
+        PipelineApproval {
+            id: id.into(),
+            status: "pending".into(),
+            instructions: "Check the smoke tests before approving.".into(),
+            execution_order: "anyOrder".into(),
+            min_required_approvers: 1,
+            steps: vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-marta".into(),
+                    display_name: "Marta Kovač".into(),
+                    unique_name: "marta.kovac@contoso.com".into(),
+                },
+                ..crate::model::ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        }
+    }
+
+    fn test_pending_approval_detail() -> RunDetail {
+        let mut detail = detail_run(
+            "completed",
+            "failed",
+            vec![
+                timeline_record("stage", "Stage", "Deploy", "failed", None),
+                timeline_record(
+                    "approval-id",
+                    "Checkpoint.Approval",
+                    "Approve production deployment",
+                    "",
+                    None,
+                ),
+            ],
+        );
+        detail.approvals = vec![test_pending_approval("approval-id")];
+        detail
+    }
+
+    #[test]
+    fn pending_approvals_keep_a_completed_run_polling_until_resolved() {
+        let mut state = State::init();
+        state.backend = None;
+        state.last_poll = 100.0;
+        let detail = test_pending_approval_detail();
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail.clone()),
+            ..RunView::default()
+        });
+        state.next_run_refresh = Some(110.0);
+        assert!(state.run_view.as_ref().is_some_and(RunView::needs_refresh));
+        assert!(!state.run_view.as_ref().is_some_and(RunView::active));
+        assert!(state.run_refresh_due(110.0));
+        assert_eq!(state.next_run_refresh, None);
+
+        // A fresh reply with the same pending approval re-arms the deadline.
+        assert!(state.apply(Msg::RunDetail {
+            key: key.clone(),
+            result: Ok(detail),
+        }));
+        assert_eq!(state.next_run_refresh, Some(110.0));
+
+        // Resolving the approval stops the schedule because the run itself is completed.
+        let mut resolved = test_pending_approval_detail();
+        resolved.approvals.clear();
+        assert!(state.apply(Msg::RunDetail {
+            key: key.clone(),
+            result: Ok(resolved),
+        }));
+        assert_eq!(state.next_run_refresh, None);
+        assert!(!state.run_view.as_ref().is_some_and(RunView::needs_refresh));
+        state.next_run_refresh = Some(120.0);
+        assert!(!state.run_refresh_due(120.0));
+        assert_eq!(state.next_run_refresh, None);
+    }
+
+    #[test]
+    fn approval_confirmation_opens_adds_no_write_and_guards_stale_replies() {
+        let mut state = State::init();
+        state.backend = None;
+        let detail = test_pending_approval_detail();
+        let key = detail.run.key();
+        let approval = detail.approvals[0].clone();
+        let run = detail.run.clone();
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            ..RunView::default()
+        });
+
+        state.request_run_approval(&approval, ApprovalDecision::Approve, &run);
+        let modal = state.confirm_run_approval.as_ref().expect("approval modal");
+        assert_eq!(modal.approval_id, "approval-id");
+        assert_eq!(modal.approval_label, "Approve production deployment");
+        assert_eq!(modal.approvers, vec!["Marta Kovač".to_string()]);
+        assert!(modal.instructions.contains("smoke tests"));
+        assert_eq!(modal.decision, ApprovalDecision::Approve);
+        assert!(!modal.busy);
+        assert!(modal.error.is_none());
+        assert!(state.shared.drain().is_empty(), "opening never writes");
+        assert!(state.toast.is_none());
+
+        // Busy modals ignore cancellation until their reply arrives.
+        state.confirm_run_approval.as_mut().unwrap().busy = true;
+        state.confirm_run_approval.as_mut().unwrap().request = 7;
+        state.cancel_run_approval();
+        assert!(state.confirm_run_approval.is_some());
+        state.confirm_run_approval.as_mut().unwrap().busy = false;
+        state.cancel_run_approval();
+        assert!(state.confirm_run_approval.is_none());
+
+        // Re-open for a stale reply: a different request id must not close the modal or mutate.
+        state.request_run_approval(&approval, ApprovalDecision::Reject, &run);
+        state.confirm_run_approval.as_mut().unwrap().busy = true;
+        state.confirm_run_approval.as_mut().unwrap().request = 8;
+        assert!(state.apply(Msg::RunApprovalUpdated {
+            key: key.clone(),
+            approval_id: "approval-id".into(),
+            decision: ApprovalDecision::Reject,
+            request: 7,
+            result: Ok(()),
+        }));
+        assert!(state.confirm_run_approval.is_some(), "stale reply ignored");
+        assert!(state.toast.is_none());
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .is_some_and(|detail| detail.has_pending_approvals())
+        );
+
+        // A matching failure keeps the modal open with the error and does not refresh.
+        assert!(state.apply(Msg::RunApprovalUpdated {
+            key: key.clone(),
+            approval_id: "approval-id".into(),
+            decision: ApprovalDecision::Reject,
+            request: 8,
+            result: Err("denied".into()),
+        }));
+        let modal = state.confirm_run_approval.as_ref().expect("still open");
+        assert!(!modal.busy);
+        assert_eq!(modal.error.as_deref(), Some("denied"));
+        assert!(state.toast.is_none());
+
+        // A matching success closes the modal, removes the approval and reports success.
+        state.confirm_run_approval.as_mut().unwrap().busy = true;
+        state.confirm_run_approval.as_mut().unwrap().request = 9;
+        state.confirm_run_approval.as_mut().unwrap().error = None;
+        assert!(state.apply(Msg::RunApprovalUpdated {
+            key,
+            approval_id: "approval-id".into(),
+            decision: ApprovalDecision::Approve,
+            request: 9,
+            result: Ok(()),
+        }));
+        assert!(state.confirm_run_approval.is_none());
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Approval approved")
+        );
+        assert!(
+            !state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .is_some_and(|detail| detail.has_pending_approvals())
+        );
+    }
+
+    #[test]
+    fn approval_submit_without_a_provider_stays_local_and_reports_the_error() {
+        let mut state = State::init();
+        state.backend = None;
+        let detail = test_pending_approval_detail();
+        let key = detail.run.key();
+        let approval = detail.approvals[0].clone();
+        let run = detail.run.clone();
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            ..RunView::default()
+        });
+        state.request_run_approval(&approval, ApprovalDecision::Approve, &run);
+        state.submit_run_approval();
+        let modal = state
+            .confirm_run_approval
+            .as_ref()
+            .expect("modal stays open");
+        assert!(!modal.busy);
+        assert!(
+            modal
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        assert!(state.shared.drain().is_empty());
+        assert!(state.toast.is_none());
+        state.confirm_run_approval = None;
+    }
+
+    #[test]
+    fn full_log_save_reply_is_guarded_then_written_through_the_dialog_callback() {
+        let mut state = State::init();
+        state.backend = None;
+        let detail = detail_run(
+            "completed",
+            "failed",
+            vec![timeline_record(
+                "6",
+                "Task",
+                "Build solution",
+                "failed",
+                Some(1640),
+            )],
+        );
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            loading: false,
+            log: Some(RunLog::new(
+                "6".into(),
+                vec!["capped".into()],
+                false,
+                None,
+                true,
+            )),
+            ..RunView::default()
+        });
+
+        state.request_save_run_log();
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.save.busy);
+        assert!(
+            log.save
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+
+        // A stale reply does not replace the selected log's save state.
+        if let Some(log) = state.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+            log.save.error = None;
+            log.save.busy = true;
+        }
+        assert!(state.apply(Msg::RunLogFull {
+            key: format!("stale|{key}"),
+            record: "6".into(),
+            log_id: 1640,
+            result: Ok(vec!["wrong".into()]),
+        }));
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| log.save.pending_lines.is_none())
+        );
+
+        assert!(state.apply(Msg::RunLogFull {
+            key: key.clone(),
+            record: "6".into(),
+            log_id: 1640,
+            result: Ok(vec!["line one".into(), "line two".into()]),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(log.save.busy);
+        assert!(log.save.dialog_pending);
+        assert_eq!(
+            log.save.pending_lines.as_deref(),
+            Some(&["line one".to_string(), "line two".to_string()][..])
+        );
+
+        let mut tx = rune::Tx::default();
+        assert!(state.poll(1.0, &mut tx));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.save.dialog_pending);
+        assert!(log.save.pending_lines.is_none());
+
+        let path = std::env::temp_dir().join(format!(
+            "devbridge-log-save-{}-{}.txt",
+            std::process::id(),
+            now_iso().replace([':', '.'], "-")
+        ));
+        state.finish_save_run_log(
+            &key,
+            "6",
+            "line one\nline two\n".into(),
+            Ok(Some(path.clone())),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("written log"),
+            "line one\nline two\n"
+        );
+        let _ = std::fs::remove_file(&path);
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.save.busy);
+        assert!(log.save.error.is_none());
+        assert_eq!(
+            log.save.saved_path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| !toast.error && toast.text.starts_with("Log saved"))
+        );
+
+        // Cancelling the dialog clears busy without an error or a success message.
+        if let Some(log) = state.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+            log.save.busy = true;
+        }
+        state.finish_save_run_log(&key, "6", "ignored".into(), Ok(None));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.save.busy);
+        assert!(log.save.error.is_none());
     }
 }

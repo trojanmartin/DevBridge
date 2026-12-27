@@ -35,10 +35,12 @@ use crate::explorer::{
     RepoCommitChange, RepoRefKind, RepoTreeEntry, RepoTreePage, item_name, normalize_item_path,
 };
 use crate::model::{
-    BranchPolicyScope, IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineRun,
+    ApprovalDecision, ApprovalIdentity, ApprovalStep, BranchPolicyScope, BuildArtifact,
+    IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineApproval, PipelineRun,
     Policy, PrAutoComplete, Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer, RunDetail,
-    RunParameter, Snapshot, TimelineRecord, encode_component, now_iso, order_timeline,
-    pipeline_web_url, pr_web_url, repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
+    RunParameter, Snapshot, TestSummary, TimelineRecord, approvals_for_run, encode_component,
+    now_iso, order_timeline, pipeline_web_url, pr_web_url, repo_web_url, run_web_url,
+    sort_tags_newest_first, strip_ref,
 };
 
 /// Azure DevOps' well-known resource id, used when asking the CLI for a token.
@@ -49,6 +51,16 @@ const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 const USER_AGENT: &str = "DevBridge/0.1";
 const MAX_LOG_LINES: usize = 2_000;
+/// Saving a log fetches the full server log with a higher, still bounded safety cap.
+const MAX_FULL_LOG_LINES: usize = 50_000;
+/// Pending approvals and their steps are bounded per project response.
+const MAX_PENDING_APPROVALS: usize = 100;
+const MAX_APPROVAL_STEPS: usize = 100;
+const MAX_APPROVAL_COMMENTS: usize = 20;
+/// Build artifact lists are bounded so one large build cannot exhaust memory.
+const MAX_ARTIFACTS: usize = 200;
+/// Fallback test-run summaries read at most this many runs for one build.
+const MAX_TEST_RUNS: usize = 100;
 /// Changed-file lists are capped so a pathologically large PR cannot exhaust memory.
 const MAX_DIFF_FILES: usize = 2_000;
 const DIFF_CHANGES_PAGE: usize = 2_000;
@@ -914,11 +926,147 @@ impl AzRest {
             project,
             &format!("build/builds/{id}/timeline?api-version=7.1"),
         );
-        match self.request(Method::GET, &url, None) {
-            Ok(value) => detail.records = parse_timeline(&value),
-            Err(err) => detail.error = Some(format!("Timeline unavailable: {}", err.message())),
+        let timeline_loaded = match self.request(Method::GET, &url, None) {
+            Ok(value) => {
+                detail.records = parse_timeline(&value);
+                true
+            }
+            Err(err) => {
+                detail.error = Some(format!("Timeline unavailable: {}", err.message()));
+                false
+            }
+        };
+
+        // Approvals are a separate service and must never fail the run itself. Azure DevOps'
+        // documented Approval object has no build/pipeline id, so query pending approvals for the
+        // project and keep only those whose id appears on this run's timeline (the
+        // Checkpoint.Approval record carries the approval id).
+        match self.pending_approvals(org_url, project) {
+            Ok(approvals) => {
+                if timeline_loaded {
+                    detail.approvals = approvals_for_run(approvals, &detail.run, &detail.records);
+                } else if approvals.is_empty() {
+                    detail.approvals.clear();
+                } else {
+                    detail.approvals_error = Some(
+                        "The timeline is unavailable, so approvals could not be matched to this run."
+                            .into(),
+                    );
+                }
+            }
+            Err(err) => detail.approvals_error = Some(err.message()),
         }
+
+        match self.run_artifacts(org_url, project, id) {
+            Ok(artifacts) => detail.artifacts = artifacts,
+            Err(err) => detail.artifacts_error = Some(err.message()),
+        }
+
+        match self.test_summary(org_url, project, id, &detail.run.build_uri) {
+            Ok(summary) => detail.tests = summary.filter(|summary| !summary.is_empty()),
+            Err(err) => detail.tests_error = Some(err.message()),
+        }
+
         Ok(detail)
+    }
+
+    /// Pending approvals for one project, expanded with steps so assigned approvers are known.
+    /// Bounded to [`MAX_PENDING_APPROVALS`] rows; state is fixed to `pending` and the project is
+    /// the server-side scope because the documented Approvals Query endpoint has no build filter.
+    pub fn pending_approvals(
+        &self,
+        org_url: &str,
+        project: &str,
+    ) -> Result<Vec<PipelineApproval>, AzRestError> {
+        let url = pending_approvals_url(org_url, project);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_pending_approvals(&value))
+    }
+
+    /// Pending approvals matched to one build through its timeline. Best-effort read for callers
+    /// that do not already hold the run detail.
+    #[allow(dead_code)]
+    pub fn run_approvals(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+    ) -> Result<Vec<PipelineApproval>, AzRestError> {
+        let run = self.run(org_url, project, build_id)?;
+        let timeline_url = project_api(
+            org_url,
+            project,
+            &format!("build/builds/{build_id}/timeline?api-version=7.1"),
+        );
+        let timeline = self.request(Method::GET, &timeline_url, None)?;
+        let records = parse_timeline(&timeline);
+        let approvals = self.pending_approvals(org_url, project)?;
+        Ok(approvals_for_run(approvals, &run, &records))
+    }
+
+    /// Approve or reject one pipeline approval after explicit user confirmation. Mutating; sends
+    /// the documented `ApprovalUpdateParameters[]` PATCH body. Empty comments are omitted.
+    pub fn update_approval(
+        &self,
+        org_url: &str,
+        project: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        comment: &str,
+    ) -> Result<(), AzRestError> {
+        let (method, url, body) =
+            approval_update_request(org_url, project, approval_id, decision, comment)?;
+        self.request(method, &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Build artifacts for one run. Bounded to [`MAX_ARTIFACTS`] rows.
+    pub fn run_artifacts(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+    ) -> Result<Vec<BuildArtifact>, AzRestError> {
+        let url = artifacts_url(org_url, project, build_id);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_artifacts(&value))
+    }
+
+    /// Test result counts for one build. Tries the documented Test Results summary endpoint,
+    /// then its legacy org-host route, then a bounded summary over the build's test runs.
+    pub fn test_summary(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+        build_uri: &str,
+    ) -> Result<Option<TestSummary>, AzRestError> {
+        let modern_url = test_summary_url(org_url, project, build_id);
+        let modern_result = self.request(Method::GET, &modern_url, None);
+        if let Ok(value) = &modern_result
+            && let Some(summary) = parse_test_result_summary(value)
+        {
+            return Ok(Some(summary));
+        }
+        let legacy_url = legacy_test_summary_url(org_url, project, build_id);
+        let legacy_result = self.request(Method::GET, &legacy_url, None);
+        if let Ok(value) = &legacy_result
+            && let Some(summary) = parse_test_result_summary(value)
+        {
+            return Ok(Some(summary));
+        }
+        if !build_uri.trim().is_empty() {
+            let runs_url = test_runs_url(org_url, project, build_uri);
+            let runs_result = self.request(Method::GET, &runs_url, None);
+            if let Ok(value) = &runs_result
+                && let Some(summary) = parse_test_runs_summary(value)
+            {
+                return Ok(Some(summary));
+            }
+        }
+        // The summary endpoint's failure is the most useful message; fallback failures are only
+        // reported when the primary parsed but the fallbacks did not (which yields no error).
+        modern_result.map(|_| None)
     }
 
     pub fn run_log(
@@ -928,13 +1076,22 @@ impl AzRest {
         build_id: i64,
         log_id: i64,
     ) -> Result<Vec<String>, AzRestError> {
-        let url = project_api(
-            org_url,
-            project,
-            &format!("build/builds/{build_id}/logs/{log_id}?api-version=7.1"),
-        );
+        let url = build_log_url(org_url, project, build_id, log_id);
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_log_lines(&value))
+    }
+
+    /// Fetch the complete server log for saving, with a higher bounded safety cap.
+    pub fn run_log_full(
+        &self,
+        org_url: &str,
+        project: &str,
+        build_id: i64,
+        log_id: i64,
+    ) -> Result<Vec<String>, AzRestError> {
+        let url = build_log_url(org_url, project, build_id, log_id);
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_log_lines_capped(&value, MAX_FULL_LOG_LINES))
     }
 
     pub fn policies(
@@ -2308,6 +2465,92 @@ fn project_api(org_url: &str, project: &str, path: &str) -> String {
         "{}/{}/_apis/{path}",
         trim_org(org_url),
         encode_component(project)
+    )
+}
+
+/// Documented Approvals Query endpoint. Azure DevOps has no build filter on this route, so the
+/// query stays scoped to the project, asks for pending rows only, expands steps for approvers,
+/// and caps the page with `top`.
+fn pending_approvals_url(org_url: &str, project: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "pipelines/approvals?state=pending&$expand=steps&top={MAX_PENDING_APPROVALS}&api-version=7.1"
+        ),
+    )
+}
+
+fn approval_update_request(
+    org_url: &str,
+    project: &str,
+    approval_id: &str,
+    decision: ApprovalDecision,
+    comment: &str,
+) -> Result<(Method, String, Value), AzRestError> {
+    let approval_id = approval_id.trim();
+    if approval_id.is_empty() {
+        return Err(AzRestError::Command(
+            "Choose a pending approval before approving or rejecting it.".into(),
+        ));
+    }
+    let mut item = Map::new();
+    item.insert("approvalId".into(), json!(approval_id));
+    item.insert("status".into(), json!(decision.api_status()));
+    let comment = comment.trim();
+    if !comment.is_empty() {
+        item.insert("comment".into(), json!(comment));
+    }
+    let url = project_api(org_url, project, "pipelines/approvals?api-version=7.1");
+    Ok((Method::PATCH, url, Value::Array(vec![Value::Object(item)])))
+}
+
+fn artifacts_url(org_url: &str, project: &str, build_id: i64) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!("build/builds/{build_id}/artifacts?api-version=7.1"),
+    )
+}
+
+/// The documented Test Results summary host (`vstmr.dev.azure.com`) with the `-preview.1`
+/// version the service requires.
+fn test_summary_url(org_url: &str, project: &str, build_id: i64) -> String {
+    let org = org_name_from_url(org_url);
+    format!(
+        "https://vstmr.dev.azure.com/{}/{}/_apis/testresults/resultsummarybybuild?buildId={build_id}&api-version=7.1-preview.1",
+        encode_component(&org),
+        encode_component(project)
+    )
+}
+
+/// Legacy org-host route with the same response shape; some organizations and PAT scopes reach
+/// only this one.
+fn legacy_test_summary_url(org_url: &str, project: &str, build_id: i64) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!("test/ResultSummaryByBuild?buildId={build_id}&api-version=7.1"),
+    )
+}
+
+/// Bounded fallback over the documented Test Runs - List endpoint scoped by build URI.
+fn test_runs_url(org_url: &str, project: &str, build_uri: &str) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "test/runs?buildUri={}&$top={MAX_TEST_RUNS}&includeRunDetails=true&api-version=7.1",
+            encode_component(build_uri.trim())
+        ),
+    )
+}
+
+fn build_log_url(org_url: &str, project: &str, build_id: i64, log_id: i64) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!("build/builds/{build_id}/logs/{log_id}?api-version=7.1"),
     )
 }
 
@@ -3927,6 +4170,7 @@ fn parse_run_value(item: &Value, org_url: &str, org_name: &str, project: &str) -
         web_url: run_web_url(org_url, project, id),
         parameters: parse_run_parameters(item),
         pr_id: parse_run_pr_id(item, &source_branch),
+        build_uri: opt_s(item, "uri").unwrap_or_default(),
     }
 }
 
@@ -4085,6 +4329,10 @@ fn parse_timeline(value: &Value) -> Vec<TimelineRecord> {
 }
 
 fn parse_log_lines(value: &Value) -> Vec<String> {
+    parse_log_lines_capped(value, MAX_LOG_LINES)
+}
+
+fn parse_log_lines_capped(value: &Value, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = value
         .get("value")
         .and_then(Value::as_array)
@@ -4097,11 +4345,291 @@ fn parse_log_lines(value: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if lines.len() > MAX_LOG_LINES {
-        lines = lines.split_off(lines.len() - MAX_LOG_LINES);
+    if lines.len() > max {
+        lines = lines.split_off(lines.len() - max);
         lines.insert(0, "… earlier lines omitted …".into());
     }
     lines
+}
+
+fn parse_approval_identity(value: Option<&Value>) -> ApprovalIdentity {
+    let Some(value) = value.filter(|value| value.is_object()) else {
+        return ApprovalIdentity::default();
+    };
+    let display_name = s(value, "displayName");
+    let unique_name = s(value, "uniqueName");
+    let id = s(value, "id");
+    ApprovalIdentity {
+        id: truncate(id.trim(), 200),
+        display_name: truncate(display_name.trim(), 200),
+        unique_name: truncate(unique_name.trim(), 260),
+    }
+}
+
+fn parse_pending_approvals(value: &Value) -> Vec<PipelineApproval> {
+    let mut out = Vec::new();
+    for item in array_items(value).iter().take(MAX_PENDING_APPROVALS) {
+        let id = opt_s(item, "id")
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        let Some(id) = id else {
+            continue;
+        };
+        let approval_type = match item.get("approvalType") {
+            Some(Value::String(text)) => text.trim().to_string(),
+            Some(Value::Number(number)) => number.to_string(),
+            _ => String::new(),
+        };
+        let mut steps = Vec::new();
+        let mut comments = Vec::new();
+        if let Some(raw_steps) = item.get("steps").and_then(Value::as_array) {
+            for step in raw_steps.iter().take(MAX_APPROVAL_STEPS) {
+                let assigned = parse_approval_identity(step.get("assignedApprover"));
+                let actual = parse_approval_identity(step.get("actualApprover"));
+                let comment = opt_s(step, "comment")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !comment.is_empty() && comments.len() < MAX_APPROVAL_COMMENTS {
+                    comments.push(truncate(&comment, 2_000));
+                }
+                if let Some(history) = step.get("history").and_then(Value::as_array) {
+                    for entry in history.iter().take(MAX_APPROVAL_COMMENTS) {
+                        let comment = opt_s(entry, "comment")
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if !comment.is_empty() && comments.len() < MAX_APPROVAL_COMMENTS {
+                            comments.push(truncate(&comment, 2_000));
+                        }
+                    }
+                }
+                steps.push(ApprovalStep {
+                    assigned_approver: assigned,
+                    actual_approver: (!actual.is_empty()).then_some(actual),
+                    status: opt_s(step, "status").unwrap_or_default(),
+                    comment: truncate(&comment, 2_000),
+                    order: as_i64(step.get("order"))
+                        .unwrap_or(0)
+                        .clamp(0, i32::MAX as i64) as i32,
+                    initiated_on: opt_s(step, "initiatedOn").unwrap_or_default(),
+                    last_modified_on: opt_s(step, "lastModifiedOn").unwrap_or_default(),
+                });
+            }
+        }
+        if let Some(extra) = item.get("comments").and_then(Value::as_array) {
+            for comment in extra.iter().take(MAX_APPROVAL_COMMENTS) {
+                if let Some(comment) = comment.as_str().map(str::trim).filter(|c| !c.is_empty())
+                    && comments.len() < MAX_APPROVAL_COMMENTS
+                {
+                    comments.push(truncate(comment, 2_000));
+                }
+            }
+        }
+        let blocked_approvers: Vec<ApprovalIdentity> = item
+            .get("blockedApprovers")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .take(MAX_APPROVAL_STEPS)
+                    .map(|row| parse_approval_identity(Some(row)))
+                    .filter(|identity| !identity.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let build_id = as_i64(item.get("buildId"))
+            .or_else(|| item.get("build").and_then(|build| as_i64(build.get("id"))));
+        let pipeline_id = as_i64(item.get("pipelineId")).or_else(|| {
+            item.get("pipeline")
+                .and_then(|pipeline| as_i64(pipeline.get("id")))
+        });
+        out.push(PipelineApproval {
+            id: truncate(&id, 200),
+            status: opt_s(item, "status").unwrap_or_default(),
+            approval_type,
+            instructions: truncate(
+                opt_s(item, "instructions").unwrap_or_default().trim(),
+                2_000,
+            ),
+            created_on: opt_s(item, "createdOn").unwrap_or_default(),
+            last_modified_on: opt_s(item, "lastModifiedOn").unwrap_or_default(),
+            execution_order: opt_s(item, "executionOrder").unwrap_or_default(),
+            min_required_approvers: as_i64(item.get("minRequiredApprovers"))
+                .unwrap_or(0)
+                .clamp(0, u32::MAX as i64) as u32,
+            steps,
+            comments,
+            blocked_approvers,
+            build_id,
+            pipeline_id,
+        });
+    }
+    out
+}
+
+/// Only server-provided http(s) URLs are usable for an artifact row; other schemes (for example
+/// `vstfs://`) are ignored instead of being guessed or handed to the browser.
+fn safe_artifact_url(value: Option<&Value>) -> String {
+    let Some(url) = value.and_then(Value::as_str).map(str::trim) else {
+        return String::new();
+    };
+    if url.is_empty() || url.chars().any(char::is_control) {
+        return String::new();
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        truncate(url, 2_000)
+    } else {
+        String::new()
+    }
+}
+
+fn parse_artifacts(value: &Value) -> Vec<BuildArtifact> {
+    let mut out = Vec::new();
+    for item in array_items(value).iter().take(MAX_ARTIFACTS) {
+        let resource = item.get("resource").unwrap_or(&Value::Null);
+        let name = opt_s(item, "name")
+            .or_else(|| opt_s(resource, "name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let artifact_type = opt_s(resource, "type")
+            .or_else(|| opt_s(item, "type"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let source = opt_s(item, "source").unwrap_or_default().trim().to_string();
+        let open_url = safe_artifact_url(resource.get("url"));
+        let download_url = safe_artifact_url(resource.get("downloadUrl"));
+        if name.is_empty()
+            && artifact_type.is_empty()
+            && source.is_empty()
+            && open_url.is_empty()
+            && download_url.is_empty()
+        {
+            continue;
+        }
+        out.push(BuildArtifact {
+            id: as_i64(item.get("id")).unwrap_or(0),
+            name: truncate(&name, 300),
+            artifact_type: truncate(&artifact_type, 120),
+            source: truncate(&source, 300),
+            download_url,
+            open_url,
+        });
+    }
+    out
+}
+
+fn outcome_bucket(outcome: &str) -> &'static str {
+    let lower = outcome.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "passed" => "passed",
+        "failed" | "error" => "failed",
+        "notexecuted" | "skipped" | "blocked" | "notapplicable" => "skipped",
+        _ => "other",
+    }
+}
+
+fn add_outcome_bucket(buckets: &mut TestSummary, outcomes: &Value) {
+    if let Some(map) = outcomes.as_object() {
+        for (outcome, value) in map {
+            let count = as_i64(Some(value))
+                .or_else(|| value.get("count").and_then(|count| as_i64(Some(count))))
+                .unwrap_or(0)
+                .max(0) as i32;
+            if count == 0 {
+                continue;
+            }
+            match outcome_bucket(outcome) {
+                "passed" => buckets.passed = buckets.passed.saturating_add(count),
+                "failed" => buckets.failed = buckets.failed.saturating_add(count),
+                "skipped" => buckets.skipped = buckets.skipped.saturating_add(count),
+                _ => buckets.other = buckets.other.saturating_add(count),
+            }
+        }
+    }
+}
+
+fn finish_test_summary(mut buckets: TestSummary, reported_total: i32) -> TestSummary {
+    let counted = buckets
+        .passed
+        .saturating_add(buckets.failed)
+        .saturating_add(buckets.skipped)
+        .saturating_add(buckets.other);
+    buckets.total = reported_total.max(counted).max(0);
+    buckets.other = buckets
+        .other
+        .saturating_add(buckets.total.saturating_sub(counted));
+    buckets
+}
+
+/// Parse `TestResultSummary` from the documented Resultsummarybybuild response. Returns `None`
+/// when the payload has no aggregated analysis object at all.
+fn parse_test_result_summary(value: &Value) -> Option<TestSummary> {
+    let analysis = value.get("aggregatedResultsAnalysis")?.as_object()?;
+    let mut buckets = TestSummary::default();
+    if let Some(outcomes) = analysis.get("resultsByOutcome") {
+        add_outcome_bucket(&mut buckets, outcomes);
+    }
+    let reported_total = analysis
+        .get("totalTests")
+        .and_then(|value| as_i64(Some(value)))
+        .unwrap_or(0)
+        .clamp(0, i32::MAX as i64) as i32;
+    Some(finish_test_summary(buckets, reported_total))
+}
+
+/// Parse a bounded `TestRun[]` fallback summary. Prefers each run's `runStatistics`, then falls
+/// back to total/passed/unanalyzed/notApplicable counts when statistics are absent.
+fn parse_test_runs_summary(value: &Value) -> Option<TestSummary> {
+    let runs = array_items(value);
+    if runs.is_empty() {
+        return None;
+    }
+    let mut buckets = TestSummary::default();
+    let mut reported_total = 0i32;
+    for run in runs.iter().take(MAX_TEST_RUNS) {
+        let total = as_i64(run.get("totalTests"))
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32;
+        reported_total = reported_total.saturating_add(total);
+        let statistics = run
+            .get("runStatistics")
+            .and_then(Value::as_array)
+            .filter(|rows| !rows.is_empty());
+        if let Some(stats) = statistics {
+            for stat in stats {
+                let outcome = opt_s(stat, "outcome").unwrap_or_default();
+                let count = as_i64(stat.get("count"))
+                    .unwrap_or(0)
+                    .clamp(0, i32::MAX as i64) as i32;
+                if count == 0 {
+                    continue;
+                }
+                match outcome_bucket(&outcome) {
+                    "passed" => buckets.passed = buckets.passed.saturating_add(count),
+                    "failed" => buckets.failed = buckets.failed.saturating_add(count),
+                    "skipped" => buckets.skipped = buckets.skipped.saturating_add(count),
+                    _ => buckets.other = buckets.other.saturating_add(count),
+                }
+            }
+        } else {
+            let passed = as_i64(run.get("passedTests"))
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32;
+            let failed = as_i64(run.get("unanalyzedTests"))
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32;
+            let skipped = as_i64(run.get("notApplicableTests"))
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32;
+            buckets.passed = buckets.passed.saturating_add(passed.min(total));
+            buckets.failed = buckets.failed.saturating_add(failed.min(total));
+            buckets.skipped = buckets.skipped.saturating_add(skipped.min(total));
+        }
+    }
+    Some(finish_test_summary(buckets, reported_total))
 }
 
 fn parse_policies(value: &Value) -> Vec<Policy> {
@@ -6595,5 +7123,349 @@ mod tests {
             !rest.code_search_is_off("contoso"),
             "an explicit retry forgets the answer"
         );
+    }
+    #[test]
+    fn pending_approvals_query_is_project_scoped_pending_and_bounded() {
+        let url = pending_approvals_url("https://dev.azure.com/contoso", "Platform Ops");
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform%20Ops/_apis/pipelines/approvals?state=pending&$expand=steps&top=100&api-version=7.1"
+        );
+        assert!(url.contains("state=pending"));
+        assert!(url.contains("$expand=steps"));
+        assert!(url.contains(&format!("top={MAX_PENDING_APPROVALS}")));
+        assert!(
+            !url.contains("buildId"),
+            "the documented endpoint has no build filter"
+        );
+    }
+
+    #[test]
+    fn parses_pending_approvals_with_steps_identities_and_comments() {
+        let value = json!({
+            "count": 4,
+            "value": [
+                {
+                    "id": "a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b",
+                    "status": "pending",
+                    "approvalType": "preDeploy",
+                    "instructions": "  Check smoke tests  ",
+                    "createdOn": "2026-11-29T08:00:00Z",
+                    "lastModifiedOn": "2026-11-29T08:05:00Z",
+                    "executionOrder": "anyOrder",
+                    "minRequiredApprovers": 2,
+                    "steps": [
+                        {
+                            "assignedApprover": {
+                                "id": "id-1",
+                                "displayName": "Marta Kovač",
+                                "uniqueName": "marta@contoso.com"
+                            },
+                            "actualApprover": {
+                                "id": "id-3",
+                                "displayName": "Sam Lee"
+                            },
+                            "status": "approved",
+                            "comment": "Looks good",
+                            "order": 1,
+                            "initiatedOn": "2026-11-29T08:01:00Z",
+                            "lastModifiedOn": "2026-11-29T08:02:00Z",
+                            "history": [
+                                { "comment": "Reassigned" }
+                            ]
+                        },
+                        {
+                            "assignedApprover": { "displayName": "Alex Morgan" },
+                            "status": "pending",
+                            "order": 2
+                        }
+                    ],
+                    "blockedApprovers": [
+                        { "id": "id-9", "displayName": "Requester" },
+                        { "displayName": " " }
+                    ],
+                    "buildId": 3120,
+                    "pipelineId": 102,
+                    "_links": { "self": { "href": "https://example.test/approval" } }
+                },
+                { "status": "pending" },
+                { "id": "second", "status": "pending" }
+            ]
+        });
+        let approvals = parse_pending_approvals(&value);
+        assert_eq!(approvals.len(), 2);
+        let first = &approvals[0];
+        assert_eq!(first.id, "a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b");
+        assert_eq!(first.status, "pending");
+        assert_eq!(first.approval_type, "preDeploy");
+        assert_eq!(first.instructions, "Check smoke tests");
+        assert_eq!(first.execution_order, "anyOrder");
+        assert_eq!(first.min_required_approvers, 2);
+        assert_eq!(first.created_on, "2026-11-29T08:00:00Z");
+        assert_eq!(first.last_modified_on, "2026-11-29T08:05:00Z");
+        assert_eq!(first.steps.len(), 2);
+        assert_eq!(first.steps[0].assigned_approver.label(), "Marta Kovač");
+        assert_eq!(
+            first.steps[0].actual_approver.as_ref().map(|id| id.label()),
+            Some("Sam Lee".into())
+        );
+        assert_eq!(first.steps[0].comment, "Looks good");
+        assert_eq!(first.steps[0].order, 1);
+        assert_eq!(first.steps[0].initiated_on, "2026-11-29T08:01:00Z");
+        assert_eq!(first.comments, vec!["Looks good", "Reassigned"]);
+        assert_eq!(first.approver_names(), vec!["Marta Kovač", "Alex Morgan"]);
+        assert_eq!(first.blocked_approvers.len(), 1);
+        assert_eq!(first.blocked_approvers[0].label(), "Requester");
+        assert_eq!(first.build_id, Some(3120));
+        assert_eq!(first.pipeline_id, Some(102));
+        assert!(first.is_pending());
+        assert_eq!(approvals[1].id, "second");
+        assert!(approvals[1].steps.is_empty());
+    }
+
+    #[test]
+    fn approval_update_request_uses_the_documented_batch_body() {
+        let (method, url, body) = approval_update_request(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            " a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b ",
+            ApprovalDecision::Approve,
+            "  Ready to deploy  ",
+        )
+        .expect("approve request");
+        assert_eq!(method, Method::PATCH);
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_apis/pipelines/approvals?api-version=7.1"
+        );
+        assert_eq!(
+            body,
+            json!([
+                {
+                    "approvalId": "a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b",
+                    "status": "approved",
+                    "comment": "Ready to deploy"
+                }
+            ])
+        );
+        let (_, _, reject) = approval_update_request(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "approval-1",
+            ApprovalDecision::Reject,
+            "   ",
+        )
+        .expect("reject request");
+        assert_eq!(
+            reject,
+            json!([{ "approvalId": "approval-1", "status": "rejected" }])
+        );
+        assert!(
+            approval_update_request(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "  ",
+                ApprovalDecision::Approve,
+                ""
+            )
+            .is_err()
+        );
+        assert_eq!(ApprovalDecision::Reject.api_status(), "rejected");
+    }
+
+    #[test]
+    fn artifacts_url_and_parser_keep_only_server_http_urls() {
+        assert_eq!(
+            artifacts_url("https://dev.azure.com/contoso", "Platform", 3120),
+            "https://dev.azure.com/contoso/Platform/_apis/build/builds/3120/artifacts?api-version=7.1"
+        );
+        let value = json!({
+            "value": [
+                {
+                    "id": 1,
+                    "name": "drop",
+                    "source": "Publish artifacts",
+                    "resource": {
+                        "type": "Container",
+                        "url": "https://dev.azure.com/contoso/_apis/resources/drop",
+                        "downloadUrl": "https://dev.azure.com/contoso/_apis/resources/drop/download"
+                    }
+                },
+                {
+                    "id": "2",
+                    "name": "vstfs only",
+                    "source": "Publish",
+                    "resource": {
+                        "type": "FileContainer",
+                        "url": "vstfs:///Build/Artifact/2",
+                        "downloadUrl": "javascript:alert(1)"
+                    }
+                },
+                {
+                    "name": "relative",
+                    "resource": { "url": "/_apis/resources/relative" }
+                },
+                { "name": "  " }
+            ]
+        });
+        let artifacts = parse_artifacts(&value);
+        assert_eq!(artifacts.len(), 3);
+        assert_eq!(artifacts[0].id, 1);
+        assert_eq!(artifacts[0].name, "drop");
+        assert_eq!(artifacts[0].artifact_type, "Container");
+        assert_eq!(artifacts[0].source, "Publish artifacts");
+        assert_eq!(
+            artifacts[0].open_url,
+            "https://dev.azure.com/contoso/_apis/resources/drop"
+        );
+        assert_eq!(
+            artifacts[0].download_url,
+            "https://dev.azure.com/contoso/_apis/resources/drop/download"
+        );
+        assert_eq!(artifacts[1].id, 2);
+        assert!(artifacts[1].open_url.is_empty());
+        assert!(artifacts[1].download_url.is_empty());
+        assert_eq!(artifacts[2].name, "relative");
+        assert!(artifacts[2].open_url.is_empty());
+        assert!(parse_artifacts(&json!([])).is_empty());
+        let many: Vec<Value> = (0..MAX_ARTIFACTS + 5)
+            .map(|i| json!({ "id": i, "name": format!("a{i}") }))
+            .collect();
+        assert_eq!(
+            parse_artifacts(&json!({ "value": many })).len(),
+            MAX_ARTIFACTS
+        );
+    }
+
+    #[test]
+    fn test_result_summary_parses_counts_and_is_bounded() {
+        let value = json!({
+            "aggregatedResultsAnalysis": {
+                "totalTests": 142,
+                "resultsByOutcome": {
+                    "Passed": { "count": 137 },
+                    "Failed": { "count": 2 },
+                    "Error": { "count": 1 },
+                    "NotExecuted": { "count": 2 }
+                }
+            },
+            "totalRunsCount": 3
+        });
+        let summary = parse_test_result_summary(&value).expect("summary");
+        assert_eq!(
+            summary,
+            TestSummary {
+                total: 142,
+                passed: 137,
+                failed: 3,
+                skipped: 2,
+                other: 0
+            }
+        );
+        assert!(summary.has_failures());
+        let missing_total = json!({
+            "aggregatedResultsAnalysis": {
+                "resultsByOutcome": {
+                    "Passed": 10,
+                    "Failed": { "count": 2 },
+                    "Blocked": { "count": 1 }
+                }
+            }
+        });
+        let summary = parse_test_result_summary(&missing_total).expect("derived total");
+        assert_eq!(summary.total, 13);
+        assert_eq!(summary.other, 0);
+        assert_eq!(summary.skipped, 1);
+        assert!(parse_test_result_summary(&json!({})).is_none());
+        assert!(parse_test_result_summary(&json!({ "aggregatedResultsAnalysis": null })).is_none());
+
+        let test_summary_url =
+            test_summary_url("https://dev.azure.com/contoso", "Platform Ops", 3120);
+        assert_eq!(
+            test_summary_url,
+            "https://vstmr.dev.azure.com/contoso/Platform%20Ops/_apis/testresults/resultsummarybybuild?buildId=3120&api-version=7.1-preview.1"
+        );
+        let legacy = legacy_test_summary_url("https://dev.azure.com/contoso", "Platform Ops", 3120);
+        assert_eq!(
+            legacy,
+            "https://dev.azure.com/contoso/Platform%20Ops/_apis/test/ResultSummaryByBuild?buildId=3120&api-version=7.1"
+        );
+        let runs = test_runs_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "vstfs:///Build/Build/3120",
+        );
+        assert!(runs.contains("_apis/test/runs?buildUri=vstfs%3A%2F%2F%2FBuild%2FBuild%2F3120"));
+        assert!(runs.contains("$top=100"));
+        assert!(runs.contains("includeRunDetails=true"));
+    }
+
+    #[test]
+    fn fallback_test_runs_summary_prefers_statistics_and_handles_missing_fields() {
+        let value = json!({
+            "value": [
+                {
+                    "id": 1,
+                    "totalTests": 10,
+                    "passedTests": 8,
+                    "runStatistics": [
+                        { "outcome": "Passed", "count": 8 },
+                        { "outcome": "Failed", "count": 1 },
+                        { "outcome": "NotExecuted", "count": 1 }
+                    ]
+                },
+                {
+                    "id": 2,
+                    "totalTests": 5,
+                    "passedTests": 4,
+                    "unanalyzedTests": 1,
+                    "notApplicableTests": 0
+                },
+                {
+                    "id": 3,
+                    "totalTests": 2,
+                    "passedTests": 1
+                }
+            ]
+        });
+        let summary = parse_test_runs_summary(&value).expect("fallback summary");
+        assert_eq!(summary.total, 17);
+        assert_eq!(summary.passed, 13);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.other, 1);
+        assert!(parse_test_runs_summary(&json!({ "value": [] })).is_none());
+        assert!(parse_test_runs_summary(&json!({})).is_none());
+        let malformed = parse_test_runs_summary(&json!({
+            "value": [{ "totalTests": -4, "passedTests": "bad" }]
+        }))
+        .expect("defensive zero summary");
+        assert_eq!(malformed.total, 0);
+        assert_eq!(malformed.passed, 0);
+    }
+
+    #[test]
+    fn full_log_parsing_uses_the_higher_cap_and_text_serialization_is_plain() {
+        let lines: Vec<String> = (0..MAX_LOG_LINES + 50)
+            .map(|i| format!("line {i}"))
+            .collect();
+        let value = json!({ "count": lines.len(), "value": lines });
+        let short = parse_log_lines(&value);
+        assert_eq!(short.len(), MAX_LOG_LINES + 1);
+        assert_eq!(short[0], "… earlier lines omitted …");
+        let full = parse_log_lines_capped(&value, MAX_FULL_LOG_LINES);
+        assert_eq!(full.len(), MAX_LOG_LINES + 50);
+        assert_eq!(full[0], "line 0");
+
+        let huge: Vec<String> = (0..MAX_FULL_LOG_LINES + 5)
+            .map(|i| format!("line {i}"))
+            .collect();
+        let value = json!({ "value": huge });
+        let bounded = parse_log_lines_capped(&value, MAX_FULL_LOG_LINES);
+        assert_eq!(bounded.len(), MAX_FULL_LOG_LINES + 1);
+        assert_eq!(bounded[0], "… earlier lines omitted …");
+        assert_eq!(bounded[1], "line 5");
+
+        assert_eq!(crate::model::log_text(&full[..2]), "line 0\nline 1\n");
     }
 }

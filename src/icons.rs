@@ -109,6 +109,10 @@ icon!(
     FILE,
     r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6zm0 2.5L16.5 7H14V4.5zM8 12h8v2H8v-2zm0 4h8v2H8v-2z"/>"#
 );
+icon!(
+    DOWNLOAD,
+    r#"<path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>"#
+);
 icon!(PLAY, r#"<path d="M8 5v14l11-7z"/>"#);
 icon!(STOP, r#"<path d="M6 6h12v12H6z"/>"#);
 icon!(

@@ -40,6 +40,9 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.confirm_cancel.is_some() {
         out.push(cancel_modal(s, k));
     }
+    if s.confirm_run_approval.is_some() {
+        out.push(run_approval_modal(s, k));
+    }
     if s.org_form.open && s.screen != Screen::Setup {
         out.push(org_modal(s, k));
     }
@@ -811,6 +814,115 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
         );
     modal_frame(k, "cancel-modal", 440.0, content, |s: &mut State| {
         s.confirm_cancel = None
+    })
+}
+
+fn run_approval_modal(s: &State, k: &Kit) -> El {
+    let Some(modal) = &s.confirm_run_approval else {
+        return el();
+    };
+    let decision = modal.decision;
+    let busy = modal.busy;
+    let danger = decision == crate::model::ApprovalDecision::Reject;
+    let mut content = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(decision.modal_title())
+                .font(subpage(k))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(modal.run_label.clone())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        )
+        .child(
+            text(modal.approval_label.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .wrap_anywhere(),
+        );
+    if !modal.approvers.is_empty() {
+        content = content.child(
+            text(format!("Assigned to {}", modal.approvers.join(", ")))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        );
+    }
+    if !modal.instructions.trim().is_empty() {
+        content = content.child(
+            text(modal.instructions.trim().to_string())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+                .help("Instructions from Azure DevOps"),
+        );
+    }
+    content = content.child(
+        Field::new()
+            .label("Comment")
+            .control(
+                TextInput::new(&modal.comment)
+                    .label("Comment")
+                    .placeholder("Optional")
+                    .width(None)
+                    .disabled(busy)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .confirm_run_approval
+                            .as_mut()
+                            .expect("approval modal")
+                            .comment
+                    })
+                    .build(k)
+                    .key("run-approval-comment")
+                    .help("Optional comment recorded with the approval decision"),
+            )
+            .build(k),
+    );
+    if let Some(error) = &modal.error {
+        content = content.child(compact_modal_note(
+            k,
+            Tone::Danger,
+            format!("Could not update approval: {error}"),
+            "run-approval-error",
+        ));
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .pt(4.0)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.cancel_run_approval())
+                    .build(k)
+                    .key("run-approval-cancel"),
+            )
+            .child(
+                Button::new(if busy {
+                    decision.busy_label()
+                } else {
+                    decision.confirm_label()
+                })
+                .variant(if danger {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .disabled(busy)
+                .on_press(|s: &mut State| s.submit_run_approval())
+                .build(k)
+                .key("run-approval-confirm"),
+            ),
+    );
+    modal_frame(k, "run-approval-modal", 480.0, content, |s: &mut State| {
+        s.cancel_run_approval()
     })
 }
 
