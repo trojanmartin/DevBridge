@@ -672,6 +672,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_installers_unregister_dist_and_register_the_installed_bundle() {
         for script in [
@@ -696,6 +697,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_packaging_prevents_duplicate_instances_and_declares_url_schemes() {
         for script in [
