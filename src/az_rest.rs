@@ -1577,6 +1577,43 @@ impl AzRest {
         sides
     }
 
+    /// Read one image attached to a pull request (images pasted into the description or a
+    /// comment). GET-only and bounded by [`diff::MAX_IMAGE_BYTES`]; a missing attachment is
+    /// reported as [`diff::ImageFetch::Missing`], never as an error. The attachment API takes the
+    /// project and repository ids from the pasted-image URL, which may be GUIDs.
+    pub fn pr_attachment_image(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        file_name: &str,
+    ) -> Result<diff::ImageFetch, AzRestError> {
+        let file_name = file_name.trim();
+        if file_name.is_empty()
+            || file_name.contains(['/', '\\'])
+            || !diff::is_image_path(file_name)
+        {
+            return Err(AzRestError::Command(format!(
+                "{file_name} is not a previewable pull request image."
+            )));
+        }
+        let url = pr_attachment_url(org_url, project, repository, pull_request_id, file_name);
+        let response = match self.request_limited(&url, IMAGE_ACCEPT, MAX_IMAGE_RESPONSE_BYTES) {
+            Ok(response) => response,
+            Err(AzRestError::Http { status, .. }) if status == 404 || status == 400 => {
+                return Ok(diff::ImageFetch::Missing);
+            }
+            Err(err) => return Err(err),
+        };
+        parse_image_body(
+            file_name,
+            &response.content_type,
+            &response.body,
+            response.truncated,
+        )
+    }
+
     /// The shared bounded raster read. `version_type` is `commit`, `branch` or `tag`.
     fn file_bytes_at(
         &self,
@@ -3244,6 +3281,24 @@ fn repo_file_url(
 
 /// The same Items endpoint, asked for raw octet-stream bytes instead of a JSON GitItem wrapper.
 /// Azure DevOps honours `$format=octet-stream` by streaming the blob directly.
+fn pr_attachment_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    pull_request_id: i64,
+    file_name: &str,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/pullRequests/{pull_request_id}/attachments/{}?api-version=7.1",
+            encode_component(repository.trim()),
+            encode_component(file_name.trim())
+        ),
+    )
+}
+
 fn repo_file_bytes_url(
     org_url: &str,
     project: &str,
@@ -5616,6 +5671,20 @@ mod tests {
     fn tiny_png() -> Vec<u8> {
         STANDARD.decode(TINY_PNG_BASE64).expect("tiny PNG fixture")
     }
+    #[test]
+    fn pr_attachment_url_encodes_nested_identifiers_and_file_name() {
+        assert_eq!(
+            pr_attachment_url(
+                "https://dev.azure.com/contoso",
+                "proj-guid",
+                "repo-guid",
+                31_915,
+                "shot final.png",
+            ),
+            "https://dev.azure.com/contoso/proj-guid/_apis/git/repositories/repo-guid/pullRequests/31915/attachments/shot%20final.png?api-version=7.1"
+        );
+    }
+
     #[test]
     fn repo_file_bytes_url_requests_octet_stream() {
         let url = repo_file_bytes_url(

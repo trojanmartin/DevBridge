@@ -4,8 +4,9 @@
 //! (`email:api_token`). Reads are `GET` requests. The only writes this module can make are
 //! explicit, user-initiated actions: creating an issue ([`JiraClient::create_issue`]), moving a
 //! linked issue to a resolved workflow status ([`JiraClient::transition_issue`], with the
-//! transition id resolved first from `GET /issue/{key}/transitions`), and logging work
-//! ([`JiraClient::log_work`]). Nothing in a refresh, render or test path calls a write method,
+//! transition id resolved first from `GET /issue/{key}/transitions`), logging work
+//! ([`JiraClient::log_work`]), and commenting with the pull request link
+//! ([`JiraClient::add_comment`]). Nothing in a refresh, render or test path calls a write method,
 //! and tests never contact a real Jira instance. The caller owns caching (SQLite);
 //! [`JiraClient`] is stateless apart from its HTTP connection pool and the in-memory auth header.
 //!
@@ -318,7 +319,8 @@ pub fn create_issue_body_with_epic(
 }
 
 /// The resolved workflow destination for a linked Jira issue when its pull request succeeds.
-/// Tasks and Stories move to Done; Bugs move to Fixed. Type matching is case-insensitive.
+/// Bugs default to Fixed; every other non-empty issue type defaults to Done. Type matching is
+/// case-insensitive and the user may override the target per linked issue in the follow-up form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum JiraFollowupTarget {
     Done,
@@ -326,6 +328,8 @@ pub enum JiraFollowupTarget {
 }
 
 impl JiraFollowupTarget {
+    pub const ALL: [JiraFollowupTarget; 2] = [JiraFollowupTarget::Done, JiraFollowupTarget::Fixed];
+
     pub fn status_name(self) -> &'static str {
         match self {
             JiraFollowupTarget::Done => "Done",
@@ -333,13 +337,18 @@ impl JiraFollowupTarget {
         }
     }
 
-    /// Map a Jira issue type name to its target status. Only Task, Story and Bug receive an
-    /// automatic transition; any other issue type is left untouched.
+    /// Map a Jira issue type name to its default target status. Every non-empty issue type gets
+    /// a usable target: Bug moves to Fixed and all other types, including Epic and custom types,
+    /// move to Done. An empty issue type yields no target.
     pub fn for_issue_type(issue_type: &str) -> Option<Self> {
-        match issue_type.trim().to_ascii_lowercase().as_str() {
-            "task" | "story" => Some(JiraFollowupTarget::Done),
-            "bug" => Some(JiraFollowupTarget::Fixed),
-            _ => None,
+        let issue_type = issue_type.trim();
+        if issue_type.is_empty() {
+            return None;
+        }
+        if issue_type.eq_ignore_ascii_case("bug") {
+            Some(JiraFollowupTarget::Fixed)
+        } else {
+            Some(JiraFollowupTarget::Done)
         }
     }
 
@@ -690,12 +699,59 @@ pub fn worklog_body(draft: &JiraWorklogDraft) -> Value {
     Value::Object(body)
 }
 
+/// Maximum length of the follow-up pull request comment posted to Jira. Kept well below Jira's
+/// server limit so a long pull request title can never make the request unreadable.
+pub const MAX_FOLLOWUP_COMMENT_CHARS: usize = 4_000;
+
+/// Build the concise Jira comment containing the pull request title and canonical Azure DevOps
+/// URL. Kept pure so request-shape tests never touch Jira; the URL must be an absolute HTTP(S)
+/// link and the title is collapsed to one line.
+pub fn followup_comment_text(pr_title: &str, pr_url: &str) -> Result<String, JiraError> {
+    let url = pr_url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().count() > 2_000 {
+        return Err(JiraError::Config(
+            "The Azure DevOps pull request URL is missing or invalid.".into(),
+        ));
+    }
+    let title = pr_title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if title.is_empty() {
+        "Pull request".to_string()
+    } else {
+        title
+    };
+    let text = format!("Pull request: {title}\n{url}");
+    if text.chars().count() > MAX_FOLLOWUP_COMMENT_CHARS {
+        return Err(JiraError::Config(
+            "The Jira pull request comment is too long. Shorten the pull request title.".into(),
+        ));
+    }
+    Ok(text)
+}
+
+/// Build the `POST /rest/api/2/issue/{key}/comment` body. Kept pure for request tests.
+pub fn comment_issue_body(comment: &str) -> Result<Value, JiraError> {
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return Err(JiraError::Config(
+            "Add a Jira comment before posting it.".into(),
+        ));
+    }
+    if comment.chars().count() > MAX_FOLLOWUP_COMMENT_CHARS {
+        return Err(JiraError::Config(
+            "The Jira comment is too long. Shorten it before posting.".into(),
+        ));
+    }
+    Ok(json!({ "body": comment }))
+}
+
 /// One linked issue's selected follow-up actions, captured when the user confirms the modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JiraCompletionItem {
     pub key: String,
     pub transition: Option<JiraFollowupTarget>,
     pub log_work: bool,
+    /// Post a concise Jira comment with the pull request title and canonical Azure DevOps URL.
+    pub comment: bool,
 }
 
 /// The explicit Jira follow-up plan for one successful Azure DevOps PR action.
@@ -703,6 +759,9 @@ pub struct JiraCompletionItem {
 pub struct JiraCompletionPlan {
     pub time_spent: String,
     pub comment: String,
+    /// Pull request title and canonical URL used for the optional Jira comment.
+    pub pr_title: String,
+    pub pr_url: String,
     pub items: Vec<JiraCompletionItem>,
 }
 
@@ -719,6 +778,7 @@ pub struct JiraFollowupResult {
     pub key: String,
     pub transition: Option<Result<(), String>>,
     pub worklog: Option<Result<(), String>>,
+    pub comment: Option<Result<(), String>>,
 }
 
 impl JiraFollowupResult {
@@ -728,6 +788,9 @@ impl JiraFollowupResult {
             count += 1;
         }
         if matches!(self.worklog, Some(Err(_))) {
+            count += 1;
+        }
+        if matches!(self.comment, Some(Err(_))) {
             count += 1;
         }
         count
@@ -747,6 +810,7 @@ pub fn failed_followup_results(plan: &JiraCompletionPlan, error: &str) -> Vec<Ji
             key: item.key.clone(),
             transition: item.transition.map(|_| Err(error.to_string())),
             worklog: item.log_work.then(|| Err(error.to_string())),
+            comment: item.comment.then(|| Err(error.to_string())),
         })
         .collect()
 }
@@ -764,17 +828,22 @@ pub fn retry_failed_plan(
             && !matches!(result.and_then(|r| r.transition.as_ref()), Some(Ok(())));
         let worklog_failed =
             item.log_work && !matches!(result.and_then(|r| r.worklog.as_ref()), Some(Ok(())));
-        if transition_failed || worklog_failed {
+        let comment_failed =
+            item.comment && !matches!(result.and_then(|r| r.comment.as_ref()), Some(Ok(())));
+        if transition_failed || worklog_failed || comment_failed {
             items.push(JiraCompletionItem {
                 key: item.key.clone(),
                 transition: transition_failed.then_some(item.transition).flatten(),
                 log_work: worklog_failed,
+                comment: comment_failed,
             });
         }
     }
     (!items.is_empty()).then(|| JiraCompletionPlan {
         time_spent: plan.time_spent.clone(),
         comment: plan.comment.clone(),
+        pr_title: plan.pr_title.clone(),
+        pr_url: plan.pr_url.clone(),
         items,
     })
 }
@@ -785,12 +854,14 @@ pub trait JiraFollowupApi {
     fn issue_transitions(&self, key: &str) -> Result<Vec<JiraTransition>, JiraError>;
     fn transition_issue(&self, key: &str, transition_id: &str) -> Result<(), JiraError>;
     fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError>;
+    fn add_comment(&self, key: &str, body: &str) -> Result<(), JiraError>;
 }
 
 /// Run the plan sequentially per issue: resolve and apply the requested transition first, then
-/// log work if requested. Transition and worklog are independent, so a failed transition still
-/// lets the requested worklog run; every issue is attempted and every outcome is reported. The
-/// caller runs this on a background worker after Azure DevOps accepted the PR action.
+/// log work and post the optional pull request comment. The three actions are independent, so a
+/// failed transition still lets the requested worklog and comment run; every issue is attempted
+/// and every outcome is reported. The caller runs this on a background worker after Azure DevOps
+/// accepted the PR action.
 pub fn run_completion_followups<A: JiraFollowupApi>(
     api: &A,
     plan: &JiraCompletionPlan,
@@ -799,6 +870,10 @@ pub fn run_completion_followups<A: JiraFollowupApi>(
         time_spent: plan.time_spent.clone(),
         comment: plan.comment.clone(),
     };
+    let comment_body =
+        plan.items.iter().any(|item| item.comment).then(|| {
+            followup_comment_text(&plan.pr_title, &plan.pr_url).map_err(|err| err.message())
+        });
     let mut results = Vec::with_capacity(plan.items.len());
     for item in &plan.items {
         let transition = item.transition.map(|target| {
@@ -810,10 +885,22 @@ pub fn run_completion_followups<A: JiraFollowupApi>(
         } else {
             None
         };
+        let comment = if item.comment {
+            Some(match comment_body.as_ref() {
+                Some(Ok(body)) => api
+                    .add_comment(&item.key, body)
+                    .map_err(|err| err.message()),
+                Some(Err(error)) => Err(error.clone()),
+                None => Err("The Jira comment could not be prepared.".into()),
+            })
+        } else {
+            None
+        };
         results.push(JiraFollowupResult {
             key: item.key.clone(),
             transition,
             worklog,
+            comment,
         });
     }
     results
@@ -937,8 +1024,9 @@ impl fmt::Display for JiraError {
 impl std::error::Error for JiraError {}
 
 /// A Jira client. Reads are `GET` requests; [`create_issue`](Self::create_issue),
-/// [`transition_issue`](Self::transition_issue) and [`log_work`](Self::log_work) are the only
-/// writes and must only run from an explicit user action. Cheap to clone; clones share the HTTP
+/// [`transition_issue`](Self::transition_issue), [`log_work`](Self::log_work) and
+/// [`add_comment`](Self::add_comment) are the only writes and must only run from an explicit user
+/// action. Cheap to clone; clones share the HTTP
 /// connection pool.
 ///
 /// The token is only kept as a derived Basic auth header and is redacted from `Debug`.
@@ -1279,6 +1367,15 @@ impl JiraClient {
         self.post_json(&path, &body).map(|_| ())
     }
 
+    /// `POST /rest/api/2/issue/{key}/comment` for an explicit, user-initiated pull request
+    /// follow-up comment. The comment is validated before any request is sent.
+    pub fn add_comment(&self, key: &str, comment: &str) -> Result<(), JiraError> {
+        let key = normalize_issue_key(key)?;
+        let body = comment_issue_body(comment)?;
+        let path = format!("issue/{}/comment", encode_component(&key));
+        self.post_json(&path, &body).map(|_| ())
+    }
+
     fn post_json(&self, path: &str, body: &Value) -> Result<Value, JiraError> {
         let url = endpoint_url(&self.base_url, self.api_version, path, &[]);
         let response = self
@@ -1334,6 +1431,10 @@ impl JiraFollowupApi for JiraClient {
 
     fn log_work(&self, key: &str, draft: &JiraWorklogDraft) -> Result<(), JiraError> {
         JiraClient::log_work(self, key, draft)
+    }
+
+    fn add_comment(&self, key: &str, body: &str) -> Result<(), JiraError> {
+        JiraClient::add_comment(self, key, body)
     }
 }
 
@@ -2607,8 +2708,11 @@ mod tests {
             ("STORY", Some(JiraFollowupTarget::Done)),
             ("Bug", Some(JiraFollowupTarget::Fixed)),
             ("bUg", Some(JiraFollowupTarget::Fixed)),
-            ("Epic", None),
-            ("Sub-task", None),
+            ("Epic", Some(JiraFollowupTarget::Done)),
+            ("Sub-task", Some(JiraFollowupTarget::Done)),
+            ("Custom type", Some(JiraFollowupTarget::Done)),
+            ("Spike", Some(JiraFollowupTarget::Done)),
+            ("  ", None),
             ("", None),
         ] {
             assert_eq!(
@@ -2763,11 +2867,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn followup_comment_text_and_body_validate_and_bound_requests() {
+        let text = followup_comment_text(
+            "  feat: PROJ-41851\n pagination  ",
+            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915",
+        )
+        .expect("comment text");
+        assert_eq!(
+            text,
+            "Pull request: feat: PROJ-41851 pagination\nhttps://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915"
+        );
+        assert!(
+            followup_comment_text("", "https://example.test/pr/1")
+                .unwrap()
+                .starts_with("Pull request: Pull request\n")
+        );
+        assert!(followup_comment_text("x", "").is_err());
+        assert!(followup_comment_text("x", "javascript:alert(1)").is_err());
+        assert!(followup_comment_text(&"x".repeat(4_100), "https://example.test/pr/1").is_err());
+
+        assert_eq!(
+            comment_issue_body("  Pull request: fix cache\nhttps://example.test/pr/1  ").unwrap(),
+            json!({ "body": "Pull request: fix cache\nhttps://example.test/pr/1" })
+        );
+        assert!(comment_issue_body("   ").is_err());
+        assert!(comment_issue_body(&"y".repeat(MAX_FOLLOWUP_COMMENT_CHARS + 1)).is_err());
+    }
+
     struct FakeJiraApi {
         calls: std::cell::RefCell<Vec<String>>,
         transitions: std::collections::HashMap<String, Result<Vec<JiraTransition>, JiraError>>,
         transition_results: std::collections::HashMap<String, Result<(), JiraError>>,
         worklog_results: std::collections::HashMap<String, Result<(), JiraError>>,
+        comment_results: std::collections::HashMap<String, Result<(), JiraError>>,
     }
 
     impl FakeJiraApi {
@@ -2777,6 +2910,7 @@ mod tests {
                 transitions: std::collections::HashMap::new(),
                 transition_results: std::collections::HashMap::new(),
                 worklog_results: std::collections::HashMap::new(),
+                comment_results: std::collections::HashMap::new(),
             }
         }
 
@@ -2809,6 +2943,13 @@ mod tests {
                 draft.time_spent, draft.comment
             ));
             self.worklog_results.get(key).cloned().unwrap_or(Ok(()))
+        }
+
+        fn add_comment(&self, key: &str, body: &str) -> Result<(), JiraError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("POST comment {key} {body}"));
+            self.comment_results.get(key).cloned().unwrap_or(Ok(()))
         }
     }
 
@@ -2873,6 +3014,13 @@ mod tests {
             ));
             Ok(())
         }
+
+        fn add_comment(&self, key: &str, body: &str) -> Result<(), JiraError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("POST comment {key} {body}"));
+            Ok(())
+        }
     }
 
     #[test]
@@ -2891,10 +3039,13 @@ mod tests {
         let plan = JiraCompletionPlan {
             time_spent: String::new(),
             comment: String::new(),
+            pr_title: String::new(),
+            pr_url: String::new(),
             items: vec![JiraCompletionItem {
                 key: "PROJ-42599".into(),
                 transition: Some(JiraFollowupTarget::Fixed),
                 log_work: false,
+                comment: false,
             }],
         };
         let results = run_completion_followups(&api, &plan);
@@ -2975,16 +3126,20 @@ mod tests {
         let plan = JiraCompletionPlan {
             time_spent: "1h 30m".into(),
             comment: "cache warmup".into(),
+            pr_title: "feat: PROJ-1 pagination".into(),
+            pr_url: "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/42".into(),
             items: vec![
                 JiraCompletionItem {
                     key: "PROJ-1".into(),
                     transition: Some(JiraFollowupTarget::Done),
                     log_work: true,
+                    comment: true,
                 },
                 JiraCompletionItem {
                     key: "PROJ-2".into(),
                     transition: Some(JiraFollowupTarget::Fixed),
                     log_work: false,
+                    comment: false,
                 },
             ],
         };
@@ -2995,6 +3150,7 @@ mod tests {
                 "GET transitions PROJ-1".to_string(),
                 "POST transition PROJ-1 31".to_string(),
                 "POST worklog PROJ-1 1h 30m|cache warmup".to_string(),
+                "POST comment PROJ-1 Pull request: feat: PROJ-1 pagination\nhttps://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/42".to_string(),
                 "GET transitions PROJ-2".to_string(),
                 "POST transition PROJ-2 41".to_string(),
             ]
@@ -3003,8 +3159,10 @@ mod tests {
         assert_eq!(results[0].key, "PROJ-1");
         assert_eq!(results[0].transition, Some(Ok(())));
         assert_eq!(results[0].worklog, Some(Ok(())));
+        assert_eq!(results[0].comment, Some(Ok(())));
         assert_eq!(results[1].transition, Some(Ok(())));
         assert_eq!(results[1].worklog, None);
+        assert_eq!(results[1].comment, None);
         assert_eq!(
             results
                 .iter()
@@ -3031,41 +3189,58 @@ mod tests {
         let plan = JiraCompletionPlan {
             time_spent: "30m".into(),
             comment: String::new(),
+            pr_title: "fix: retries".into(),
+            pr_url: "https://example.test/pr/2".into(),
             items: vec![
                 JiraCompletionItem {
                     key: "PROJ-1".into(),
                     transition: Some(JiraFollowupTarget::Done),
                     log_work: true,
+                    comment: true,
                 },
                 JiraCompletionItem {
                     key: "PROJ-2".into(),
                     transition: Some(JiraFollowupTarget::Fixed),
                     log_work: true,
+                    comment: true,
                 },
             ],
         };
+        api.comment_results.insert(
+            "PROJ-2".into(),
+            Err(JiraError::Http("Jira comments unavailable".into())),
+        );
         let results = run_completion_followups(&api, &plan);
+        let expected_comment = "Pull request: fix: retries\nhttps://example.test/pr/2";
         assert_eq!(
             api.calls(),
             vec![
                 "GET transitions PROJ-1".to_string(),
                 "POST worklog PROJ-1 30m|".to_string(),
+                format!("POST comment PROJ-1 {expected_comment}"),
                 "GET transitions PROJ-2".to_string(),
                 "POST transition PROJ-2 41".to_string(),
                 "POST worklog PROJ-2 30m|".to_string(),
+                format!("POST comment PROJ-2 {expected_comment}"),
             ]
         );
         assert!(matches!(results[0].transition, Some(Err(_))));
         assert_eq!(results[0].worklog, Some(Ok(())));
+        assert_eq!(results[0].comment, Some(Ok(())));
         assert!(matches!(results[1].transition, Some(Err(_))));
         assert_eq!(results[1].worklog, Some(Ok(())));
-        let retry = retry_failed_plan(&plan, &results).expect("failed transitions retry");
+        assert!(matches!(results[1].comment, Some(Err(_))));
+        let retry = retry_failed_plan(&plan, &results).expect("failed actions retry");
         assert_eq!(retry.time_spent, "30m");
+        assert_eq!(retry.pr_title, "fix: retries");
+        assert_eq!(retry.pr_url, "https://example.test/pr/2");
         assert_eq!(retry.items.len(), 2);
         assert!(retry.items[0].transition.is_some());
         assert!(!retry.items[0].log_work);
+        assert!(!retry.items[0].comment);
         assert!(retry.items[1].transition.is_some());
         assert!(!retry.items[1].log_work);
+        assert!(retry.items[1].comment);
 
         let failed = failed_followup_results(&plan, "worker unavailable");
         assert_eq!(failed.len(), 2);
@@ -3075,6 +3250,31 @@ mod tests {
             other => panic!("unexpected transition result: {other:?}"),
         };
         assert!(transition_error.contains("worker unavailable"));
+        assert!(matches!(failed[0].comment, Some(Err(_))));
+    }
+
+    #[test]
+    fn followup_worker_reports_invalid_comment_text_without_posting() {
+        let api = FakeJiraApi::new();
+        let plan = JiraCompletionPlan {
+            time_spent: String::new(),
+            comment: String::new(),
+            pr_title: "invalid url".into(),
+            pr_url: String::new(),
+            items: vec![JiraCompletionItem {
+                key: "PROJ-1".into(),
+                transition: None,
+                log_work: false,
+                comment: true,
+            }],
+        };
+        let results = run_completion_followups(&api, &plan);
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0].comment, Some(Err(_))));
+        assert!(
+            api.calls().is_empty(),
+            "an invalid comment never posts to Jira"
+        );
     }
 
     #[test]

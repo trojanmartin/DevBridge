@@ -453,6 +453,20 @@ impl Backend {
             .repo_file_bytes(org_url, project, repository, path, reference, kind)
     }
 
+    /// One bounded pull-request attachment image (an image pasted into the description or a
+    /// comment) through the authenticated REST attachment endpoint. GET-only.
+    pub fn pr_attachment_image(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        pull_request_id: i64,
+        file_name: &str,
+    ) -> Result<crate::diff::ImageFetch, AzRestError> {
+        self.rest
+            .pr_attachment_image(org_url, project, repository, pull_request_id, file_name)
+    }
+
     /// The before/after image sides for one changed file. The provider reads at most two blobs.
     pub fn pr_image_sides(
         &self,

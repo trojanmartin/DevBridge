@@ -21,6 +21,7 @@ mod jira;
 mod model;
 mod pat;
 mod pr_markdown;
+mod pr_media;
 mod pr_title;
 mod prose;
 mod release_tracker;
@@ -243,6 +244,7 @@ fn main() {
             ("jira-prs", fixtures::jira_prs),
             ("jira-linked", fixtures::jira_linked),
             ("jira-link", fixtures::jira_link),
+            ("jira-link-many", fixtures::jira_link_many),
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
             ("pr-actions-menu", fixtures::pr_actions_menu),
@@ -258,12 +260,25 @@ fn main() {
             ("pr-merge", fixtures::pr_merge),
             ("pr-jira-followup", fixtures::pr_jira_followup),
             ("pr-jira-followup-light", fixtures::pr_jira_followup_light),
+            (
+                "pr-jira-followup-targets",
+                fixtures::pr_jira_followup_targets,
+            ),
+            (
+                "pr-jira-followup-targets-light",
+                fixtures::pr_jira_followup_targets_light,
+            ),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
             ("pr-conflicts", fixtures::pr_conflicts),
             ("pr-conflicts-light", fixtures::pr_conflicts_light),
-            ("pr-conflicts", fixtures::pr_conflicts),
-            ("pr-conflicts-light", fixtures::pr_conflicts_light),
+            ("pr-conflicts-rename", fixtures::pr_conflicts_rename),
+            (
+                "pr-conflicts-rename-light",
+                fixtures::pr_conflicts_rename_light,
+            ),
+            ("pr-images", fixtures::pr_images),
+            ("pr-images-light", fixtures::pr_images_light),
             ("empty", fixtures::empty),
             ("error", fixtures::error),
             ("light", fixtures::light),
@@ -2529,6 +2544,7 @@ mod tests {
             ("jira-prs", fixtures::jira_prs),
             ("jira-linked", fixtures::jira_linked),
             ("jira-link", fixtures::jira_link),
+            ("jira-link-many", fixtures::jira_link_many),
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
             ("pr-actions-menu", fixtures::pr_actions_menu),
@@ -2544,10 +2560,25 @@ mod tests {
             ("pr-merge", fixtures::pr_merge),
             ("pr-jira-followup", fixtures::pr_jira_followup),
             ("pr-jira-followup-light", fixtures::pr_jira_followup_light),
+            (
+                "pr-jira-followup-targets",
+                fixtures::pr_jira_followup_targets,
+            ),
+            (
+                "pr-jira-followup-targets-light",
+                fixtures::pr_jira_followup_targets_light,
+            ),
             ("pr-commits-tab", fixtures::pr_commits_tab),
             ("pr-updates-tab", fixtures::pr_updates_tab),
             ("pr-conflicts", fixtures::pr_conflicts),
             ("pr-conflicts-light", fixtures::pr_conflicts_light),
+            ("pr-conflicts-rename", fixtures::pr_conflicts_rename),
+            (
+                "pr-conflicts-rename-light",
+                fixtures::pr_conflicts_rename_light,
+            ),
+            ("pr-images", fixtures::pr_images),
+            ("pr-images-light", fixtures::pr_images_light),
             ("empty", fixtures::empty),
             ("error", fixtures::error),
             ("light", fixtures::light),
@@ -18268,43 +18299,50 @@ mod tests {
         assert!(runtime.state.shared.drain().is_empty());
     }
     #[test]
-    fn jira_link_search_displays_at_most_five_results() {
-        let mut runtime = render_sized(fixtures::jira_prs, (1360.0, 860.0));
-        runtime.state.backend = None;
-        runtime.update(|s, _| {
-            let base = s
-                .jira_issues
-                .get("PROJ-41053")
-                .cloned()
-                .expect("fixture issue");
-            s.jira_link.loading = false;
-            s.jira_link.error = None;
-            s.jira_link.query = rune::TextEdit::new("catalog");
-            s.jira_link.results = (1..=7)
-                .map(|index| {
-                    let mut issue = base.clone();
-                    issue.key = format!("PROJ-{index}");
-                    issue.summary = format!("Issue {index}");
-                    issue
-                })
-                .collect();
-        });
-        runtime.frame(1.0 / 60.0);
-        for index in 1..=5 {
+    fn jira_link_search_displays_up_to_twenty_five_scrollable_results() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::jira_prs, size);
+            runtime.state.backend = None;
+            runtime.update(|s, _| {
+                let base = s
+                    .jira_issues
+                    .get("PROJ-41053")
+                    .cloned()
+                    .expect("fixture issue");
+                s.jira_link.loading = false;
+                s.jira_link.error = None;
+                s.jira_link.query = rune::TextEdit::new("catalog");
+                s.jira_link.results = (1..=30)
+                    .map(|index| {
+                        let mut issue = base.clone();
+                        issue.key = format!("PROJ-{index}");
+                        issue.summary = format!("Issue {index}");
+                        issue
+                    })
+                    .collect();
+            });
+            runtime.frame(1.0 / 60.0);
             assert!(
-                runtime
-                    .find(&format!("jira-link-result-PROJ-{index}"))
-                    .is_some(),
-                "result {index} should be visible"
+                runtime.find("jira-link-results-scroll").is_some(),
+                "{size:?}"
             );
-        }
-        for index in 6..=7 {
-            assert!(
-                runtime
-                    .find(&format!("jira-link-result-PROJ-{index}"))
-                    .is_none(),
-                "result {index} should not be rendered"
-            );
+            for index in 1..=25 {
+                assert!(
+                    runtime
+                        .find(&format!("jira-link-result-PROJ-{index}"))
+                        .is_some(),
+                    "result {index} should be rendered at {size:?}"
+                );
+            }
+            for index in 26..=30 {
+                assert!(
+                    runtime
+                        .find(&format!("jira-link-result-PROJ-{index}"))
+                        .is_none(),
+                    "result {index} should not be rendered at {size:?}"
+                );
+            }
+            assert!(runtime.state.shared.drain().is_empty());
         }
     }
     #[test]
@@ -25160,6 +25198,17 @@ mod tests {
                 assert!(runtime.find("jira-followup-log-PROJ-41053").is_some());
                 assert!(runtime.find("jira-followup-time-spent").is_some());
                 assert!(runtime.find("jira-followup-comment").is_some());
+                assert!(runtime.find("jira-followup-pr-comment").is_some());
+                assert!(
+                    runtime
+                        .find("jira-followup-target-PROJ-41851-done")
+                        .is_some()
+                );
+                assert!(
+                    runtime
+                        .find("jira-followup-target-PROJ-41053-fixed")
+                        .is_some()
+                );
                 assert!(has_text(&runtime, "Move to Done"), "{theme:?} {size:?}");
                 assert!(has_text(&runtime, "Move to Fixed"), "{theme:?} {size:?}");
                 assert!(
@@ -25364,12 +25413,14 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(
             runtime
-                .find("jira-followup-unsupported-PROJ-41851")
-                .is_some()
+                .find("jira-followup-transition-PROJ-41851")
+                .is_some(),
+            "Epic issues receive a Done transition by default"
         );
+        assert!(has_text(&runtime, "Move to Done"), "Epic defaults to Done");
         assert!(
             runtime
-                .find("jira-followup-transition-PROJ-41851")
+                .find("jira-followup-unsupported-PROJ-41851")
                 .is_none()
         );
 
@@ -25385,6 +25436,24 @@ mod tests {
             runtime
                 .find("jira-followup-transition-PROJ-41851")
                 .is_none()
+        );
+        assert!(
+            runtime
+                .find("jira-followup-target-PROJ-41851-fixed")
+                .is_some(),
+            "an issue already at its default target can still choose the other target"
+        );
+
+        runtime.update(|s, _| {
+            if let Some(issue) = s.jira_issues.get_mut("PROJ-41851") {
+                issue.issue_type = String::new();
+            }
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .find("jira-followup-unsupported-PROJ-41851")
+                .is_some()
         );
         assert!(runtime.state.shared.drain().is_empty());
     }
@@ -25447,16 +25516,23 @@ mod tests {
                     plan: crate::jira::JiraCompletionPlan {
                         time_spent: "1h 30m".into(),
                         comment: "Warm cache".into(),
+                        pr_title: "feat: PROJ-41851 expose catalog pagination in the public API"
+                            .into(),
+                        pr_url:
+                            "https://dev.azure.com/contoso/Platform/_git/Catalog/pullrequest/31915"
+                                .into(),
                         items: vec![crate::jira::JiraCompletionItem {
                             key: "PROJ-41851".into(),
                             transition: Some(crate::jira::JiraFollowupTarget::Done),
                             log_work: true,
+                            comment: true,
                         }],
                     },
                     results: Some(vec![crate::jira::JiraFollowupResult {
                         key: "PROJ-41851".into(),
                         transition: Some(Ok(())),
                         worklog: Some(Err("Jira rejected the worklog".into())),
+                        comment: Some(Ok(())),
                     }]),
                     running: false,
                 });
@@ -25483,10 +25559,108 @@ mod tests {
                 "{size:?}"
             );
             assert!(
+                runtime
+                    .elements()
+                    .iter()
+                    .any(|element| element.text.as_deref().is_some_and(
+                        |text| text.contains("PROJ-41851 commented with the pull request link")
+                    )),
+                "{size:?}"
+            );
+            assert!(
                 runtime.state.shared.drain().is_empty(),
                 "rendering the report never starts work at {size:?}"
             );
         }
+    }
+    #[test]
+    fn jira_followup_targets_cover_all_issue_types_and_comment_opt_in_at_both_sizes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(fixtures::pr_jira_followup_targets, size, theme);
+                assert!(runtime.find("jira-followup-section").is_some(), "{size:?}");
+                for key in ["PROJ-41851", "PROJ-41053", "PROJ-40000", "PROJ-42100"] {
+                    assert!(
+                        runtime
+                            .find(&format!("jira-followup-issue-{key}"))
+                            .is_some(),
+                        "{key} at {size:?} {theme:?}"
+                    );
+                    assert!(
+                        runtime
+                            .find(&format!("jira-followup-transition-{key}"))
+                            .is_some(),
+                        "{key} transition at {size:?} {theme:?}"
+                    );
+                }
+                assert!(
+                    runtime
+                        .find("jira-followup-target-PROJ-41851-fixed")
+                        .is_some()
+                );
+                assert!(
+                    runtime
+                        .find("jira-followup-target-PROJ-41851-done")
+                        .is_some()
+                );
+                assert!(runtime.find("jira-followup-pr-comment").is_some());
+                assert!(has_text(&runtime, "Move to Done"), "{size:?} {theme:?}");
+                assert!(has_text(&runtime, "Move to Fixed"), "{size:?} {theme:?}");
+                assert!(
+                    runtime
+                        .find("jira-followup-unsupported-PROJ-40000")
+                        .is_none(),
+                    "Epic issue types receive a transition"
+                );
+                assert!(
+                    runtime
+                        .find("jira-followup-unsupported-PROJ-42100")
+                        .is_none(),
+                    "custom issue types receive a transition"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+
+        let mut runtime = render_sized(fixtures::pr_jira_followup_targets, (1040.0, 680.0));
+        click(&mut runtime, "jira-followup-target-PROJ-41851-done");
+        settle(&mut runtime);
+        let action = runtime.state.pr_action.as_ref().expect("modal");
+        assert_eq!(
+            action.jira_followup.targets.get("PROJ-41851"),
+            Some(&crate::jira::JiraFollowupTarget::Done)
+        );
+        assert!(has_text(&runtime, "Move to Done"));
+        assert!(runtime.find("jira-followup-pr-comment").is_some());
+        click(&mut runtime, "jira-followup-pr-comment");
+        settle(&mut runtime);
+        let action = runtime.state.pr_action.as_ref().expect("modal");
+        assert!(!action.jira_followup.pr_comment);
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn jira_followup_comment_opt_in_never_writes_before_azure_devops_succeeds() {
+        let mut runtime = render_sized(fixtures::pr_detail, (1040.0, 680.0));
+        runtime.state.backend = None;
+        click(&mut runtime, "pr-action-menu");
+        click(&mut runtime, "pr-menu-auto-complete");
+        settle(&mut runtime);
+        click(&mut runtime, "jira-followup-pr-comment");
+        settle(&mut runtime);
+        assert!(
+            runtime
+                .state
+                .pr_action
+                .as_ref()
+                .is_some_and(|action| action.jira_followup.pr_comment)
+        );
+        click(&mut runtime, "pr-action-confirm");
+        settle(&mut runtime);
+        assert!(runtime.find("pr-action-error").is_some());
+        let action = runtime.state.pr_action.as_ref().expect("modal stays open");
+        assert!(action.pending_jira_followup.is_none());
+        assert!(runtime.state.jira_followup_report.is_none());
+        assert!(runtime.state.shared.drain().is_empty());
     }
     #[test]
     fn protected_source_branch_locks_auto_complete_and_complete_forms() {
@@ -35057,6 +35231,113 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .apply_error
                 .as_deref()
                 .is_some_and(|error| error.contains("Azure DevOps"))
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn conflicts_rename_and_add_types_render_pick_one_choices_at_both_sizes_and_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::pr_conflicts_rename, size, theme);
+                for (id, type_name) in [
+                    (201, "Added / renamed"),
+                    (202, "Rename (1 → 2)"),
+                    (203, "Rename (2 → 1)"),
+                    (204, "Renamed / added"),
+                ] {
+                    if runtime.find(&format!("conflict-file-{id}")).is_none() {
+                        click(&mut runtime, "conflict-detail-back");
+                        settle(&mut runtime);
+                    }
+                    click(&mut runtime, &format!("conflict-file-{id}"));
+                    settle(&mut runtime);
+                    assert!(
+                        runtime.find("conflict-pick-target").is_some(),
+                        "{type_name} target at {size:?} {theme:?}"
+                    );
+                    assert!(
+                        runtime.find("conflict-pick-source").is_some(),
+                        "{type_name} source at {size:?} {theme:?}"
+                    );
+                    assert!(
+                        runtime
+                            .find(&format!("conflict-unsupported-{id}"))
+                            .is_none(),
+                        "{type_name} is resolvable in DevBridge"
+                    );
+                    assert!(
+                        has_text(&runtime, "Choose which side to keep"),
+                        "{type_name} explanation at {size:?} {theme:?}"
+                    );
+                    assert!(runtime.find(&format!("conflict-apply-{id}")).is_none());
+                }
+                if runtime.find("conflict-file-205").is_none() {
+                    click(&mut runtime, "conflict-detail-back");
+                    settle(&mut runtime);
+                }
+                click(&mut runtime, "conflict-file-205");
+                settle(&mut runtime);
+                assert!(runtime.find("conflict-unsupported-205").is_some());
+                assert!(runtime.find("conflict-open-ado-205").is_some());
+                assert!(runtime.find("conflict-use-target-205").is_none());
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+    }
+    #[test]
+    fn pr_inline_images_render_bounded_previews_and_open_external_at_both_sizes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(fixtures::pr_images, size, theme);
+                assert!(
+                    runtime.find("pr-description-image-0").is_some(),
+                    "ready preview at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-description-image-1-loading").is_some(),
+                    "loading fallback at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-description-image-2-external").is_some(),
+                    "external fallback at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-description-image-2-open").is_some(),
+                    "external open action at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime
+                        .find("pr-comment-9106-91061-image-0-error")
+                        .is_some(),
+                    "error fallback at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.find("pr-comment-9106-91061-image-0-open").is_some(),
+                    "error open action at {size:?} {theme:?}"
+                );
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "rendering images starts no work at {size:?} {theme:?}"
+                );
+            }
+        }
+
+        let mut runtime = render_sized(fixtures::pr_images, (1360.0, 860.0));
+        let urls = click_and_take_urls(&mut runtime, "pr-description-image-0");
+        assert!(
+            urls.iter().any(|url| url.contains("catalog-list.png")),
+            "clicking a preview opens the full-size attachment: {urls:?}"
+        );
+        let urls = click_and_take_urls(&mut runtime, "pr-description-image-2-open");
+        assert!(
+            urls.iter()
+                .any(|url| url.contains("example.test/catalog-diagram.png")),
+            "unsupported external image opens externally: {urls:?}"
+        );
+        let urls = click_and_take_urls(&mut runtime, "pr-comment-9106-91061-image-0-open");
+        assert!(
+            urls.iter().any(|url| url.contains("wireframe.png")),
+            "failed attachment opens externally: {urls:?}"
         );
         assert!(runtime.state.shared.drain().is_empty());
     }

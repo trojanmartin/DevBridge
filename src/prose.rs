@@ -12,7 +12,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use rune::{Color, El, InlineAlign, InlineBox, PillStyle, TextStyle, Tx, row, text};
-use rune_kit::{InlineBoxItem, InlineDecorations, InlineTextCtx, Markdown, MarkdownStyle};
+use rune_kit::{
+    InlineBoxItem, InlineDecorations, InlineTextCtx, Markdown, MarkdownStyle, MissingImage,
+};
 
 use crate::model::{PullRequest, external_web_url};
 use crate::state::State;
@@ -425,6 +427,18 @@ pub fn styled(
 ) -> Markdown {
     let style = MarkdownStyle::from_kit(k).body_font(k.ty.text_small);
     markdown(k, body, links, key_prefix).style(style)
+}
+
+/// Like [`styled`], but hides Markdown images so a caller can render bounded inline image
+/// previews (with loading/error fallbacks) directly beneath the prose instead of showing the
+/// renderer's broken-image placeholder.
+pub fn styled_hiding_images(
+    k: &rune_kit::Kit,
+    body: impl Into<String>,
+    links: &ProseLinks,
+    key_prefix: &str,
+) -> Markdown {
+    styled(k, body, links, key_prefix).missing_image(MissingImage::Hidden)
 }
 
 #[cfg(test)]

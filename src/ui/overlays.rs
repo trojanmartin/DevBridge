@@ -4248,7 +4248,9 @@ fn jira_followup_section(
 ) -> El {
     let keys = s.linked_jira_keys(pr);
     let any_log = draft.has_log_work_for(&keys);
-    let selected_count = draft.transition.len() + draft.log_work.len();
+    let selected_count = draft.transition.len()
+        + draft.log_work.len()
+        + if draft.pr_comment { keys.len() } else { 0 };
     let header_note = if selected_count > 0 {
         format!("{selected_count} selected, runs after the pull request succeeds")
     } else {
@@ -4348,44 +4350,120 @@ fn jira_followup_section(
             Some(issue) => {
                 let transition_key = key.clone();
                 match JiraFollowupTarget::for_issue(issue) {
-                    Some(target)
-                        if issue
-                            .status
-                            .trim()
-                            .eq_ignore_ascii_case(target.status_name()) =>
-                    {
-                        controls = controls.child(
-                            text(format!("Already in {}", target.status_name()))
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
-                                .key(format!("jira-followup-already-{key}")),
-                        );
-                    }
-                    Some(target) => {
-                        controls = controls.child(
-                            Checkbox::new(draft.transition.contains(key))
-                                .label(format!("Move to {}", target.status_name()))
-                                .disabled(busy)
-                                .on_toggle(move |s: &mut State| {
-                                    s.toggle_jira_followup_transition(surface, &transition_key)
+                    Some(default_target) => {
+                        let selected_target =
+                            draft.targets.get(key).copied().unwrap_or(default_target);
+                        let opted_in = draft.transition.contains(key);
+                        let current = issue.status.trim();
+                        if current.eq_ignore_ascii_case(selected_target.status_name()) && !opted_in
+                        {
+                            controls = controls.child(
+                                text(format!("Already in {}", selected_target.status_name()))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint)
+                                    .key(format!("jira-followup-already-{key}")),
+                            );
+                            if let Some(alternative) =
+                                JiraFollowupTarget::ALL.into_iter().find(|candidate| {
+                                    !current.eq_ignore_ascii_case(candidate.status_name())
                                 })
-                                .build(k)
-                                .key(format!("jira-followup-transition-{key}"))
-                                .help(format!(
-                                    "{} → {} after the pull request action succeeds",
-                                    jira_followup_status(issue),
-                                    target.status_name()
-                                )),
-                        );
+                            {
+                                controls = controls.child(
+                                    k.interactive(
+                                        row()
+                                            .h(20.0)
+                                            .center_y()
+                                            .radius(k.radius.sm)
+                                            .child(
+                                                text(format!(
+                                                    "Move to {}",
+                                                    alternative.status_name()
+                                                ))
+                                                .font(k.ty.small_medium)
+                                                .color(k.c.text_accent),
+                                            ),
+                                    )
+                                    .role("button")
+                                    .focusable(true)
+                                    .press_on_return()
+                                    .help(format!(
+                                        "Move this issue to {} after the pull request action succeeds",
+                                        alternative.status_name()
+                                    ))
+                                    .on_press(move |s: &mut State| {
+                                        s.set_jira_followup_target(
+                                            surface,
+                                            &transition_key,
+                                            alternative,
+                                        )
+                                    })
+                                    .key(format!(
+                                        "jira-followup-target-{key}-{}",
+                                        alternative.status_name().to_ascii_lowercase()
+                                    )),
+                                );
+                            }
+                        } else {
+                            let toggle_key = key.clone();
+                            controls = controls.child(
+                                Checkbox::new(opted_in)
+                                    .label(format!("Move to {}", selected_target.status_name()))
+                                    .disabled(busy)
+                                    .on_toggle(move |s: &mut State| {
+                                        s.toggle_jira_followup_transition(surface, &toggle_key)
+                                    })
+                                    .build(k)
+                                    .key(format!("jira-followup-transition-{key}"))
+                                    .help(format!(
+                                        "{} → {} after the pull request action succeeds",
+                                        jira_followup_status(issue),
+                                        selected_target.status_name()
+                                    )),
+                            );
+                            if opted_in {
+                                let mut picker = segmented_compact(k)
+                                    .key(format!("jira-followup-targets-{key}"));
+                                for candidate in JiraFollowupTarget::ALL {
+                                    let target_key = key.clone();
+                                    let candidate_status = candidate.status_name();
+                                    let unavailable =
+                                        current.eq_ignore_ascii_case(candidate_status);
+                                    picker = picker.child(
+                                        segment_button(
+                                            k,
+                                            candidate_status,
+                                            candidate == selected_target,
+                                            format!(
+                                                "jira-followup-target-{key}-{}",
+                                                candidate_status.to_ascii_lowercase()
+                                            ),
+                                            move |s: &mut State| {
+                                                s.set_jira_followup_target(
+                                                    surface,
+                                                    &target_key,
+                                                    candidate,
+                                                )
+                                            },
+                                        )
+                                        .disabled(busy || unavailable)
+                                        .help(
+                                            if unavailable {
+                                                format!(
+                                                    "The issue is already in {candidate_status}"
+                                                )
+                                            } else {
+                                                format!("Move this issue to {candidate_status}")
+                                            },
+                                        ),
+                                    );
+                                }
+                                controls = controls.child(picker);
+                            }
+                        }
                     }
                     None => {
-                        let issue_type = if issue.issue_type.trim().is_empty() {
-                            "this type".to_string()
-                        } else {
-                            issue.issue_type.trim().to_string()
-                        };
                         controls = controls.child(
-                            text(format!("No transition for {issue_type}"))
+                            text("No issue type")
                                 .font(k.ty.small)
                                 .color(k.c.text_faint)
                                 .key(format!("jira-followup-unsupported-{key}")),
@@ -4431,6 +4509,17 @@ fn jira_followup_section(
         list = list.child(card);
     }
     block = block.child(list);
+    block = block.child(
+        Checkbox::new(draft.pr_comment)
+            .label("Comment with pull request link")
+            .disabled(busy)
+            .on_toggle(move |s: &mut State| s.toggle_jira_followup_pr_comment(surface))
+            .build(k)
+            .key("jira-followup-pr-comment")
+            .help(
+                "Posts the pull request title and Azure DevOps link to every linked issue after the action succeeds",
+            ),
+    );
     if any_log {
         let log_count = seen
             .iter()

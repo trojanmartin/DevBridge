@@ -35,11 +35,11 @@ use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, ConflictBlobState, ConflictDraft, DashboardChecks,
     DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode,
     DiffStats, DiffView, MergeForm, OrgForm, PipelineParameter, PrComments, PrCommitsState,
-    PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrSort, PrTab, PrUpdatesState, PrView,
-    ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
-    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState, RunLog,
-    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
-    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInlineImageState, PrSort, PrTab,
+    PrUpdatesState, PrView, ReleaseDetailState, ReleaseJiraGapState, ReleaseListState,
+    RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState,
+    RepoTagState, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State,
+    SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
 };
 use crate::updater;
 
@@ -4582,6 +4582,165 @@ pub fn pr_conflicts_light(s: &mut State) {
     s.theme = ThemeChoice::Light;
 }
 
+/// Conflict workspace with every rename/add pick-one type plus a directory/file conflict that
+/// stays external. All blobs are preloaded so rendering never starts a read.
+pub fn pr_conflicts_rename(s: &mut State) {
+    pr_conflicts(s);
+    let target_text = "namespace Catalog.Api;\n\npublic static class TargetCatalog {}\n";
+    let source_text = "namespace Catalog.Api;\n\npublic static class SourceCatalog {}\n";
+    let raw = serde_json::json!([
+        {
+            "conflictId": 201,
+            "conflictPath": "src/Catalog.Api/AddRename.cs",
+            "conflictType": "addRename",
+            "resolutionStatus": "unresolved",
+            "targetBlob": { "objectId": "1010101010101010101010101010101010101010", "size": target_text.len() },
+            "sourceBlob": { "objectId": "2020202020202020202020202020202020202020", "size": source_text.len() }
+        },
+        {
+            "conflictId": 202,
+            "conflictPath": "src/Catalog.Api/Rename1to2.cs",
+            "conflictType": "rename1to2",
+            "resolutionStatus": "unresolved",
+            "targetBlob": { "objectId": "3030303030303030303030303030303030303030", "size": target_text.len() },
+            "sourceBlob": { "objectId": "4040404040404040404040404040404040404040", "size": source_text.len() }
+        },
+        {
+            "conflictId": 203,
+            "conflictPath": "src/Catalog.Api/Rename2to1.cs",
+            "conflictType": "rename2to1",
+            "resolutionStatus": "unresolved",
+            "targetBlob": { "objectId": "5050505050505050505050505050505050505050", "size": target_text.len() },
+            "sourceBlob": { "objectId": "6060606060606060606060606060606060606060", "size": source_text.len() }
+        },
+        {
+            "conflictId": 204,
+            "conflictPath": "src/Catalog.Api/RenameAdd.cs",
+            "conflictType": "renameAdd",
+            "resolutionStatus": "unresolved",
+            "targetBlob": { "objectId": "7070707070707070707070707070707070707070", "size": target_text.len() },
+            "sourceBlob": { "objectId": "8080808080808080808080808080808080808080", "size": source_text.len() }
+        },
+        {
+            "conflictId": 205,
+            "conflictPath": "src/Catalog.Api/Generated",
+            "conflictType": "directoryFile",
+            "resolutionStatus": "unresolved"
+        }
+    ]);
+    let conflicts = conflicts::parse_conflicts(&raw);
+    let mut blobs = std::collections::HashMap::new();
+    for (text_index, ids) in [
+        (
+            target_text,
+            [
+                "1010101010101010101010101010101010101010",
+                "3030303030303030303030303030303030303030",
+                "5050505050505050505050505050505050505050",
+                "7070707070707070707070707070707070707070",
+            ],
+        ),
+        (
+            source_text,
+            [
+                "2020202020202020202020202020202020202020",
+                "4040404040404040404040404040404040404040",
+                "6060606060606060606060606060606060606060",
+                "8080808080808080808080808080808080808080",
+            ],
+        ),
+    ] {
+        for id in ids {
+            blobs.insert(
+                id.to_string(),
+                ConflictBlobState::Ready(ConflictBlob::Text(text_index.to_string())),
+            );
+        }
+    }
+    if let Some(state) = s.pr_conflicts.as_mut() {
+        state.conflicts = conflicts;
+        state.blobs = blobs;
+        state.blob_requests.clear();
+        state.selected = Some(201);
+        state.show_detail = true;
+        state.draft = None;
+        state.saving = None;
+        state.apply_error = None;
+        state.notice = None;
+    }
+    s.recompute_selected_conflict_draft();
+}
+
+/// Light-theme variant of the rename/add conflict pick-one scene.
+pub fn pr_conflicts_rename_light(s: &mut State) {
+    pr_conflicts_rename(s);
+    s.theme = ThemeChoice::Light;
+}
+
+/// PR detail with bounded inline image previews in the description and comments: one decoded
+/// image, a loading placeholder, an external image link and a failed attachment. The images are
+/// placed directly so rendering never fetches.
+pub fn pr_images(s: &mut State) {
+    pr_detail(s);
+    let Some(mut pr) = catalog_pr() else {
+        return;
+    };
+    let base = format!(
+        "https://dev.azure.com/contoso/proj-platform/_apis/git/repositories/Catalog/pullRequests/{}/attachments",
+        pr.id
+    );
+    let ready_url = format!("{base}/catalog-list.png");
+    let loading_url = format!("{base}/retry-state.png");
+    let error_url = format!("{base}/wireframe.png");
+    pr.description = format!(
+        "Expose catalog pagination through the public API.\n\n![Catalog list]({ready_url})\n\n![Retry state]({loading_url})\n\n![External diagram](https://example.test/catalog-diagram.png)"
+    );
+    let key = pr.key();
+    for snapshot in s.snapshots.values_mut() {
+        if let Some(row) = snapshot.prs_open.iter_mut().find(|row| row.key() == key) {
+            *row = pr.clone();
+        }
+    }
+    let mut comments = fixture_pr_comments(&pr);
+    let mut threads: Vec<PrThread> = comments.threads.threads().cloned().collect();
+    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == 9_106)
+        && let Some(comment) = thread.comments.first_mut()
+    {
+        comment.content = Some(format!(
+            "Deployment steps are in a follow-up PR; this one stays focused.\n\n![Wireframe]({error_url})"
+        ));
+    }
+    comments.threads = ThreadIndex::from_threads(threads);
+    s.pr_comments = Some(comments);
+    let bytes = fixture_image_bytes(FIXTURE_IMAGE_BASE_B64);
+    let ready = s.load_image_bytes(bytes.clone());
+    if let Some(image) = ready {
+        s.pr_inline_images.insert(
+            ready_url,
+            PrInlineImageState::Ready {
+                image,
+                bytes: bytes.len(),
+            },
+        );
+    }
+    s.pr_inline_images
+        .insert(loading_url, PrInlineImageState::Loading { request: 1 });
+    s.pr_inline_images.insert(
+        error_url,
+        PrInlineImageState::Error("The attachment is no longer available.".into()),
+    );
+    s.pr_description_open = true;
+    s.pr_tab = PrTab::Overview;
+    s.screen = Screen::Repositories;
+    s.repo_mode = RepoMode::PullRequests;
+}
+
+/// Light-theme variant of the PR inline image preview scene.
+pub fn pr_images_light(s: &mut State) {
+    pr_images(s);
+    s.theme = ThemeChoice::Light;
+}
+
 pub fn diff_viewer_comments(s: &mut State) {
     diff_viewer(s);
     if let Some(view) = &mut s.diff_view {
@@ -4682,6 +4841,53 @@ pub fn pr_jira_followup_light(s: &mut State) {
     s.theme = ThemeChoice::Light;
 }
 
+/// Auto-complete confirmation with linked Story, Bug, Epic and custom issue types. The Story
+/// overrides its default Done target to Fixed, the Epic keeps the Done default, and the shared
+/// pull-request comment opt-in is enabled.
+pub fn pr_jira_followup_targets(s: &mut State) {
+    pr_jira_followup(s);
+    let mut epic = s.jira_issues.get("PROJ-41053").cloned().unwrap_or_default();
+    epic.key = "PROJ-40000".into();
+    epic.summary = "Catalog API foundations".into();
+    epic.issue_type = "Epic".into();
+    epic.status = "In Progress".into();
+    let mut custom = epic.clone();
+    custom.key = "PROJ-42100".into();
+    custom.summary = "Catalog latency spike".into();
+    custom.issue_type = "Spike".into();
+    s.jira_issues.insert("PROJ-40000".into(), epic);
+    s.jira_issues.insert("PROJ-42100".into(), custom);
+    if let Some(pr) = catalog_pr() {
+        s.jira_links.insert(
+            pr.key(),
+            vec![
+                "PROJ-41851".into(),
+                "PROJ-41053".into(),
+                "PROJ-40000".into(),
+                "PROJ-42100".into(),
+            ],
+        );
+        s.open_pr_auto_complete(&pr);
+        if let Some(action) = s.pr_action.as_mut() {
+            action.jira_followup.transition.clear();
+            action.jira_followup.targets.clear();
+            for key in ["PROJ-41851", "PROJ-41053", "PROJ-40000", "PROJ-42100"] {
+                action.jira_followup.transition.insert(key.into());
+            }
+            action
+                .jira_followup
+                .targets
+                .insert("PROJ-41851".into(), crate::jira::JiraFollowupTarget::Fixed);
+            action.jira_followup.pr_comment = true;
+        }
+    }
+}
+
+pub fn pr_jira_followup_targets_light(s: &mut State) {
+    pr_jira_followup_targets(s);
+    s.theme = ThemeChoice::Light;
+}
+
 /// Linked Jira issues with the inline search collapsed, so the issue list is the card's focus.
 pub fn jira_linked(s: &mut State) {
     jira_prs(s);
@@ -4700,6 +4906,29 @@ pub fn jira_link(s: &mut State) {
         s.jira_link.pr_key = pr.key();
         s.jira_link.query = rune::TextEdit::new("catalog");
         s.jira_link.results = results;
+    }
+}
+
+/// The inline Jira link search with the raised twenty-five result bound and enough rows to
+/// exercise the scrollable results list.
+pub fn jira_link_many(s: &mut State) {
+    jira_prs(s);
+    if let Some(pr) = catalog_pr() {
+        let base = s.jira_issues.get("PROJ-41053").cloned().unwrap_or_default();
+        s.jira_detail_open = true;
+        s.jira_link.pr_key = pr.key();
+        s.jira_link.query = rune::TextEdit::new("catalog");
+        s.jira_link.loading = false;
+        s.jira_link.error = None;
+        s.jira_link.results = (1..=28)
+            .map(|index| {
+                let mut issue = base.clone();
+                issue.key = format!("PROJ-{}", 41000 + index);
+                issue.summary = format!("Catalog search result {index}");
+                issue.web_url = format!("https://contoso.atlassian.net/browse/{}", issue.key);
+                issue
+            })
+            .collect();
     }
 }
 

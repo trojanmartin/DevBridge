@@ -3,8 +3,8 @@
 //! The left pane lists server conflicts with their resolution status. Selecting a file lazily
 //! reads its bounded blobs through the state layer and shows either per-region three-way merge
 //! cards (AddAdd / EditEdit / RenameRename text), a binary/oversized whole-file choice, a pick-one
-//! explanation for delete/edit conflicts, or an "open in Azure DevOps" notice for unsupported
-//! path conflicts. All region choices and manual result edits are local draft state; only the
+//! explanation for delete/edit and rename/add conflicts, or an "open in Azure DevOps" notice for
+//! directory/file path conflicts. All region choices and manual result edits are local draft state; only the
 //! explicit Apply / Use target / Use source actions start a PATCH worker. Render never writes or
 //! fetches.
 

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, CopyButton,
     IconButton, IconButtonVariant, Kit, Placement, ScrollBar, Spinner, TextArea, TextInput,
@@ -3629,6 +3629,213 @@ fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool) -> El {
     }
 }
 
+/// Bounded inline previews for the Markdown images referenced by one pull-request description or
+/// comment body. Ready images come from Rune's image cache and open the attachment externally at
+/// full size on press; loading and failure states stay neutral and never start work in render.
+/// Non-Azure-DevOps or otherwise unsupported image URLs skip authenticated fetching and offer an
+/// external open action instead. Returns the preview element and how many image slots were used.
+fn pr_inline_images_block(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    body: &str,
+    key_prefix: &str,
+    limit: usize,
+) -> (Option<El>, usize) {
+    let images = crate::pr_media::extract_markdown_images(body, limit);
+    let used = images.len();
+    if images.is_empty() {
+        return (None, 0);
+    }
+    let mut block = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .key(format!("{key_prefix}-images"));
+    for (index, image) in images.into_iter().enumerate() {
+        let key = format!("{key_prefix}-image-{index}");
+        let label = if image.alt.trim().is_empty() {
+            "Image".to_string()
+        } else {
+            image.alt.trim().to_string()
+        };
+        let open_action = |key_suffix: &str, help: String, url: String| {
+            let action_key = format!("{key}-{key_suffix}");
+            text_action_tx(
+                k,
+                "Open image",
+                k.c.text_accent,
+                move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &url);
+                },
+            )
+            .key(action_key)
+            .help(help)
+            .focusable(true)
+            .press_on_return()
+        };
+        let attachment = crate::pr_media::parse_pr_attachment(&image.url, pr);
+        let Some(_) = attachment else {
+            block = block.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .key(format!("{key}-external"))
+                    .child(selectable_text(
+                        k,
+                        text(label.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .help(image.url.clone()),
+                    ))
+                    .child(open_action(
+                        "open",
+                        "Open this image in the browser".into(),
+                        image.url.clone(),
+                    )),
+            );
+            continue;
+        };
+        match s.pr_inline_images.get(&image.url) {
+            None | Some(crate::state::PrInlineImageState::Loading { .. }) => {
+                block = block.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .center_y()
+                        .key(format!("{key}-loading"))
+                        .child(Spinner::new().size(11.0).build(k))
+                        .child(
+                            text("Loading image…")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(open_action(
+                            "open",
+                            "Open this image in the browser".into(),
+                            image.url.clone(),
+                        )),
+                );
+            }
+            Some(crate::state::PrInlineImageState::Error(error)) => {
+                block = block.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .key(format!("{key}-error"))
+                        .child(
+                            text("Image unavailable")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .help(format!("{label}: {error}")),
+                        )
+                        .child(open_action(
+                            "open",
+                            format!("Open the full-size image in the browser ({error})"),
+                            image.url.clone(),
+                        )),
+                );
+            }
+            Some(crate::state::PrInlineImageState::Ready {
+                image: picture,
+                bytes,
+            }) => {
+                if let Some([width, height]) = picture.size() {
+                    let width = width.max(1) as f32;
+                    let height = height.max(1) as f32;
+                    let scale = (440.0 / width).min(220.0 / height).min(1.0);
+                    let url = image.url.clone();
+                    let description = format!(
+                        "{label}, {width:.0} by {height:.0} pixels, {}",
+                        crate::diff::human_size(*bytes)
+                    );
+                    let preview = el()
+                        .key(key.clone())
+                        .size(width * scale, height * scale)
+                        .pixels_fit(picture.pixels(), SurfaceFit::Fit)
+                        .radius(k.radius.sm)
+                        .cursor(Cursor::ZoomIn)
+                        .role("img")
+                        .label(label.clone())
+                        .description(description.clone());
+                    block = block.child(
+                        k.interactive(preview)
+                            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                                open_external(tx, &url);
+                            })
+                            .role("button")
+                            .label(format!("Open image {label}"))
+                            .focusable(true)
+                            .press_on_return()
+                            .help(format!(
+                                "Open the full-size image in the browser. {description}"
+                            )),
+                    );
+                } else if let Some(error) = picture.error() {
+                    block = block.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .key(format!("{key}-error"))
+                            .child(
+                                text("Image unavailable")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help(format!("{label}: {error}")),
+                            )
+                            .child(open_action(
+                                "open",
+                                format!("Open the full-size image in the browser ({error})"),
+                                image.url.clone(),
+                            )),
+                    );
+                } else {
+                    block = block.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(7.0)
+                            .center_y()
+                            .key(format!("{key}-loading"))
+                            .child(Spinner::new().size(11.0).build(k))
+                            .child(
+                                text("Loading image…")
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(open_action(
+                                "open",
+                                "Open this image in the browser".into(),
+                                image.url.clone(),
+                            )),
+                    );
+                }
+            }
+        }
+    }
+    (Some(block), used)
+}
+
 /// Links in PR prose open Azure DevOps pull requests inside DevBridge through the shared
 /// deep-link path (cached PRs navigate at once, uncached ones fetch in the background, with the
 /// browser as the fallback). Every other Markdown link keeps opening externally as before.
@@ -3654,11 +3861,37 @@ pub(crate) fn comment_markdown(
     key: String,
     links: &crate::prose::ProseLinks,
 ) -> El {
+    comment_markdown_inner(k, body, key, links, false)
+}
+
+/// Render a pull-request detail comment body with Markdown images hidden, so the caller can draw
+/// the bounded inline image previews directly beneath it.
+pub(crate) fn comment_markdown_hiding_images(
+    k: &Kit,
+    body: &str,
+    key: String,
+    links: &crate::prose::ProseLinks,
+) -> El {
+    comment_markdown_inner(k, body, key, links, true)
+}
+
+fn comment_markdown_inner(
+    k: &Kit,
+    body: &str,
+    key: String,
+    links: &crate::prose::ProseLinks,
+    hide_images: bool,
+) -> El {
     if body.trim().is_empty() {
         return text("—").font(k.ty.small).color(k.c.text_faint).key(key);
     }
-    prose_selection(
+    let markdown = if hide_images {
+        crate::prose::styled_hiding_images(k, body.to_string(), links, &key)
+    } else {
         crate::prose::styled(k, body.to_string(), links, &key)
+    };
+    prose_selection(
+        markdown
             .selectable(true)
             .on_link_tx(open_prose_link)
             .build(k)
@@ -3898,7 +4131,7 @@ fn pr_comments_section(
         section = section
             .child(pr_comment_group_header(k, "Pull request").key("pr-comments-group-general"));
         for thread in &general_threads {
-            section = section.child(pr_thread_card(k, pr, comments, thread, links));
+            section = section.child(pr_thread_card(s, k, pr, comments, thread, links));
         }
     }
 
@@ -3928,7 +4161,7 @@ fn pr_comments_section(
                     )),
             );
             for thread in threads {
-                section = section.child(pr_thread_card(k, pr, comments, thread, links));
+                section = section.child(pr_thread_card(s, k, pr, comments, thread, links));
             }
         }
     }
@@ -4033,6 +4266,7 @@ fn pr_comment_group_header(k: &Kit, label: &str) -> El {
 }
 
 fn pr_thread_card(
+    s: &State,
     k: &Kit,
     pr: &PullRequest,
     comments: &crate::state::PrComments,
@@ -4107,6 +4341,7 @@ fn pr_thread_card(
 
     let editor = comments.comment_edit.as_ref();
     let mut replies: Vec<El> = Vec::new();
+    let mut thread_image_budget = crate::pr_media::MAX_INLINE_IMAGES_PER_THREAD;
     for (index, comment) in thread.comments.iter().enumerate() {
         let body = comment.body();
         let own = !thread.is_system()
@@ -4281,12 +4516,24 @@ fn pr_thread_card(
                 block = block.child(edit);
             }
         } else {
-            block = block.child(comment_markdown(
+            block = block.child(comment_markdown_hiding_images(
                 k,
                 body,
                 format!("pr-comment-body-{}-{}", thread.id, comment.id),
                 links,
             ));
+            let (images, used) = pr_inline_images_block(
+                s,
+                k,
+                pr,
+                body,
+                &format!("pr-comment-{}-{}", thread.id, comment.id),
+                thread_image_budget,
+            );
+            thread_image_budget = thread_image_budget.saturating_sub(used);
+            if let Some(images) = images {
+                block = block.child(images);
+            }
         }
         if index == 0 {
             card = card.child(block);
@@ -4880,19 +5127,35 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
             ));
         } else {
             let description_key = format!("pr-description-{}", pr.id);
+            let mut body = col().w_full().gap(8.0).child(prose_selection(
+                crate::prose::styled_hiding_images(
+                    k,
+                    description_text.clone(),
+                    &prose_links,
+                    &description_key,
+                )
+                .selectable(true)
+                .on_link_tx(open_prose_link)
+                .build(k)
+                .w_full()
+                .key(description_key),
+            ));
+            if let (Some(images), _) = pr_inline_images_block(
+                s,
+                k,
+                pr,
+                &description_text,
+                "pr-description",
+                crate::pr_media::MAX_INLINE_IMAGES_PER_CARD,
+            ) {
+                body = body.child(images);
+            }
             description = description.child(
                 col()
                     .w_full()
-                    .max_h(180.0)
+                    .max_h(240.0)
                     .scroll(ScrollSpec::default())
-                    .child(prose_selection(
-                        crate::prose::styled(k, description_text, &prose_links, &description_key)
-                            .selectable(true)
-                            .on_link_tx(open_prose_link)
-                            .build(k)
-                            .w_full()
-                            .key(description_key),
-                    ))
+                    .child(body)
                     .scroll_bar(k),
             );
         }
@@ -5696,7 +5959,15 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
             }
             results = results.child(item);
         }
-        block = block.child(results);
+        block = block.child(
+            col()
+                .w_full()
+                .max_h(280.0)
+                .scroll(ScrollSpec::default())
+                .key("jira-link-results-scroll")
+                .child(results)
+                .scroll_bar(k),
+        );
         if link
             .results
             .iter()
