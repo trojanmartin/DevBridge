@@ -1943,10 +1943,6 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.close_pipeline_detail();
                         return true;
                     }
-                    if s.pipeline_inspector_open {
-                        s.close_pipeline_inspector();
-                        return true;
-                    }
                     if s.selected_pipeline_run.is_some() || s.selected_pipeline.is_some() {
                         s.clear_pipeline_selection();
                         return true;

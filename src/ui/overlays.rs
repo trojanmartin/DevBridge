@@ -109,6 +109,9 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.pipeline_filters_open && s.screen == Screen::Pipelines && s.run_view.is_none() {
         out.push(pipeline_filters_popover(s, k));
     }
+    if s.pipeline_tree_menu && s.screen == Screen::Pipelines && s.run_view.is_none() {
+        out.push(pipeline_tree_menu_popover(s, k));
+    }
     if let Some(run) = &s.pipeline_run_menu
         && s.screen == Screen::Pipelines
         && s.run_view.is_none()
@@ -1352,6 +1355,55 @@ fn pipeline_filters_popover(s: &State, k: &Kit) -> El {
         popover::raised(k, body, k.radius.md)
             .modal(true, |s: &mut State| s.close_pipeline_filters()),
         "pipeline-filters-toggle",
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// The grouped run list's collapse/expand overflow menu, anchored to the list header.
+fn pipeline_tree_menu_popover(_s: &State, k: &Kit) -> El {
+    let body = col()
+        .key("pipeline-tree-menu-panel")
+        .w(220.0)
+        .padding(6.0)
+        .gap(2.0)
+        .child(action_menu_item(
+            k,
+            &icons::CHEVRON_UP,
+            "Collapse all",
+            "",
+            false,
+            false,
+            false,
+            "pipeline-collapse-all",
+            "Collapse every project and folder",
+            |s: &mut State| {
+                s.set_all_pipeline_projects_collapsed(true);
+                s.set_all_pipeline_folders_collapsed(true);
+                s.close_pipeline_tree_menu();
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::CHEVRON_DOWN,
+            "Expand all",
+            "",
+            false,
+            false,
+            false,
+            "pipeline-expand-all",
+            "Expand every project and folder",
+            |s: &mut State| {
+                s.set_all_pipeline_projects_collapsed(false);
+                s.set_all_pipeline_folders_collapsed(false);
+                s.close_pipeline_tree_menu();
+            },
+        ));
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_pipeline_tree_menu()),
+        "pipeline-tree-menu",
         Placement::BottomEnd,
         6.0,
     )
