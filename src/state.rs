@@ -2516,6 +2516,20 @@ pub struct RepoDeleteForm {
     pub request: u64,
 }
 
+/// Which commit surface owns the open `⋯` menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoCommitMenu {
+    Row(String),
+    Detail,
+}
+
+/// The branch or tag row whose `⋯` menu is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoRefMenu {
+    pub kind: RepoWriteKind,
+    pub name: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RepoTagCache {
     fetched_at: String,
@@ -4835,19 +4849,35 @@ pub struct RunApprovalModal {
     pub request: u64,
 }
 
-/// The compact run detail's Timeline / Log switch.
+/// The run detail's Timeline / Evidence / Log switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunDetailTab {
     #[default]
     Timeline,
+    Evidence,
     Log,
 }
 
 impl RunDetailTab {
+    pub const ALL: [RunDetailTab; 3] = [
+        RunDetailTab::Timeline,
+        RunDetailTab::Evidence,
+        RunDetailTab::Log,
+    ];
+
     pub fn slug(self) -> &'static str {
         match self {
             RunDetailTab::Timeline => "timeline",
+            RunDetailTab::Evidence => "evidence",
             RunDetailTab::Log => "log",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RunDetailTab::Timeline => "Timeline",
+            RunDetailTab::Evidence => "Evidence",
+            RunDetailTab::Log => "Log",
         }
     }
 }
@@ -5655,6 +5685,12 @@ pub struct State {
     pub repo_readme: HashMap<String, RepoReadmeState>,
     /// The topbar `⋯` repository actions popover. Transient.
     pub repo_actions_menu: bool,
+    /// The Refs toolbar More actions menu. Transient.
+    pub repo_refs_menu: bool,
+    /// The commit row or detail overflow menu. Transient.
+    pub repo_commit_menu: Option<RepoCommitMenu>,
+    /// The branch/tag row overflow menu. Transient.
+    pub repo_ref_menu: Option<RepoRefMenu>,
     pub repo_pr_filter: RepoPrFilter,
     pub repo_pr_sort: RepoPrSort,
     pub repo_pr_sort_direction: SortDirection,
@@ -5732,7 +5768,7 @@ pub struct State {
     /// Wide overview inspector preview, populated from focus/selection and poll reads only.
     pub pipeline_preview: Option<RunPreview>,
     pipeline_preview_seq: u64,
-    /// Compact run detail Timeline / Log switch; user tab choices survive later polls.
+    /// Run detail Timeline / Evidence / Log switch; user tab choices survive later polls.
     pub run_detail_tab: RunDetailTab,
     run_detail_tab_user: bool,
     run_log_scroll_pending: bool,
@@ -6582,6 +6618,9 @@ impl State {
             repo_search_scope_open: false,
             repo_readme: HashMap::new(),
             repo_actions_menu: false,
+            repo_refs_menu: false,
+            repo_commit_menu: None,
+            repo_ref_menu: None,
             repo_pr_filter: RepoPrFilter::Open,
             repo_pr_history: RepoPrHistory::default(),
             repo_pr_sort: RepoPrSort::Recent,
@@ -8163,6 +8202,9 @@ impl State {
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_create_form = None;
         self.repo_delete_form = None;
         self.sidebar_menu = None;
@@ -9973,18 +10015,73 @@ impl State {
         );
     }
 
+    fn close_other_repo_menus(&mut self) {
+        self.repo_actions_menu = false;
+        self.repo_search_scope_open = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
+    }
+
     pub fn toggle_repo_actions_menu(&mut self) {
-        self.repo_actions_menu = !self.repo_actions_menu;
+        let open = !self.repo_actions_menu;
+        self.close_other_repo_menus();
+        self.repo_actions_menu = open;
     }
 
     pub fn close_repo_actions_menu(&mut self) {
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
+    }
+
+    pub fn toggle_repo_refs_menu(&mut self) {
+        let open = !self.repo_refs_menu;
+        self.close_other_repo_menus();
+        self.repo_refs_menu = open;
+    }
+
+    pub fn close_repo_refs_menu(&mut self) {
+        self.repo_refs_menu = false;
+    }
+
+    pub fn toggle_repo_commit_menu(&mut self, menu: RepoCommitMenu) {
+        if self.repo_commit_menu.as_ref() == Some(&menu) {
+            self.repo_commit_menu = None;
+        } else {
+            self.close_other_repo_menus();
+            self.repo_commit_menu = Some(menu);
+        }
+    }
+
+    pub fn close_repo_commit_menu(&mut self) {
+        self.repo_commit_menu = None;
+    }
+
+    pub fn toggle_repo_ref_menu(&mut self, kind: RepoWriteKind, name: &str) {
+        let menu = RepoRefMenu {
+            kind,
+            name: name.to_string(),
+        };
+        if self.repo_ref_menu.as_ref() == Some(&menu) {
+            self.repo_ref_menu = None;
+        } else {
+            self.close_other_repo_menus();
+            self.repo_ref_menu = Some(menu);
+        }
+    }
+
+    pub fn close_repo_ref_menu(&mut self) {
+        self.repo_ref_menu = None;
     }
 
     /// Open or close the in-field Files search scope menu (`Names` / `Code`). The menu only
     /// changes which of the two existing queries the field shows; it never fetches.
     pub fn toggle_repo_search_scope(&mut self) {
-        self.repo_search_scope_open = !self.repo_search_scope_open;
+        let open = !self.repo_search_scope_open;
+        self.close_other_repo_menus();
+        self.repo_search_scope_open = open;
     }
 
     pub fn close_repo_search_scope(&mut self) {
@@ -11768,6 +11865,9 @@ impl State {
         self.reset_pr_inbox_open_history();
         self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
@@ -11794,6 +11894,9 @@ impl State {
         self.reset_pr_inbox_open_history();
         self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
@@ -11848,6 +11951,9 @@ impl State {
             || self.pr_copy_link_menu.is_some()
             || self.pr_row_menu.is_some()
             || self.repo_actions_menu
+            || self.repo_refs_menu
+            || self.repo_commit_menu.is_some()
+            || self.repo_ref_menu.is_some()
             || self.repo_search_scope_open
             || self.workspace_menu
             || self.sidebar_rail_repos
@@ -18202,6 +18308,9 @@ impl State {
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.pr_action = None;
         self.pr_reviewers_form = None;
@@ -19284,6 +19393,9 @@ impl State {
         self.reset_repo_pr_history();
         self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
@@ -20748,6 +20860,9 @@ impl State {
         self.reset_repo_pr_history();
         self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
@@ -21055,6 +21170,9 @@ impl State {
                 self.selected_repo = None;
                 self.repo_mode = RepoMode::Files;
                 self.repo_actions_menu = false;
+                self.repo_refs_menu = false;
+                self.repo_commit_menu = None;
+                self.repo_ref_menu = None;
                 self.repo_search_scope_open = false;
                 self.reset_open_pr_background();
                 self.selected_pr = None;
@@ -21105,6 +21223,9 @@ impl State {
             self.selected_repo = None;
             self.repo_mode = RepoMode::Files;
             self.repo_actions_menu = false;
+            self.repo_refs_menu = false;
+            self.repo_commit_menu = None;
+            self.repo_ref_menu = None;
             self.repo_search_scope_open = false;
         }
         if self
@@ -21275,6 +21396,9 @@ impl State {
         self.repo_mode = RepoMode::Files;
         self.repo_files_view = RepoFilesView::Browse;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.reset_open_pr_background();
         self.selected_pr = None;
@@ -21328,6 +21452,9 @@ impl State {
     /// there is no second repository tab row. Transient popovers close first.
     pub fn set_repo_mode(&mut self, mode: RepoMode) {
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         if self.repo_mode == mode {
             if mode == RepoMode::PullRequests
@@ -21410,6 +21537,9 @@ impl State {
     /// Forward restore it.
     pub fn set_repo_files_view(&mut self, view: RepoFilesView) {
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         if self.repo_mode == RepoMode::Files && self.repo_files_view == view {
             return;
@@ -21428,6 +21558,9 @@ impl State {
     pub fn show_repo_pull_requests(&mut self) {
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         if let Some(repo_key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&repo_key)
@@ -21451,6 +21584,9 @@ impl State {
         }
         self.repo_mode = RepoMode::Files;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         match self.repo_files_view {
             RepoFilesView::Browse => {
@@ -21494,6 +21630,9 @@ impl State {
         self.repo_mode = RepoMode::Files;
         self.reset_repo_pr_history();
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.repo_create_form = None;
         self.repo_delete_form = None;
@@ -21503,6 +21642,9 @@ impl State {
     pub fn open_repo_pr(&mut self, pr: &PullRequest) {
         self.repo_mode = RepoMode::PullRequests;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         let status = RepoPrStatus::for_pr(pr);
         if !self.repo_pr_filter.includes(status) {
@@ -22728,6 +22870,9 @@ impl State {
         self.repo_mode = RepoMode::Files;
         self.repo_files_view = RepoFilesView::History;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
@@ -23107,6 +23252,9 @@ impl State {
         self.repo_mode = RepoMode::Files;
         self.repo_files_view = RepoFilesView::Refs;
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
@@ -23271,6 +23419,9 @@ impl State {
         commit: Option<&str>,
     ) -> bool {
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.repo_delete_form = None;
         let default = repo.default_branch.trim();
@@ -23504,6 +23655,9 @@ impl State {
             return false;
         };
         self.repo_actions_menu = false;
+        self.repo_refs_menu = false;
+        self.repo_commit_menu = None;
+        self.repo_ref_menu = None;
         self.repo_search_scope_open = false;
         self.repo_create_form = None;
         self.repo_delete_form = Some(RepoDeleteForm {
@@ -24851,6 +25005,31 @@ impl State {
         self.request_focus(FocusTarget::RunDetail);
     }
 
+    /// Open the run detail on its Evidence tab from an inspector hint, reusing the preview's
+    /// already loaded detail/log instead of showing an empty shell while a refresh runs.
+    pub fn open_pipeline_run_evidence(&mut self, run: &PipelineRun) {
+        let key = run.key();
+        let preview = self
+            .pipeline_preview
+            .as_ref()
+            .filter(|preview| preview.key == key)
+            .cloned();
+        self.select_run(run);
+        if let Some(preview) = preview
+            && let Some(view) = &mut self.run_view
+        {
+            if view.detail.is_none() {
+                view.detail = preview.detail;
+                view.loading = false;
+                view.error = None;
+            }
+            if view.log.is_none() {
+                view.log = preview.log;
+            }
+        }
+        self.set_run_detail_tab(RunDetailTab::Evidence);
+    }
+
     /// Leave the run detail. Background polling stops with it; the last loaded detail and log
     /// seed the overview inspector so returning keeps the selection, scroll and failure hint.
     pub fn close_run(&mut self) {
@@ -24975,7 +25154,7 @@ impl State {
         }
     }
 
-    /// Select the compact run detail's Timeline or Log panel.
+    /// Select the run detail's Timeline, Evidence or Log tab.
     pub fn set_run_detail_tab(&mut self, tab: RunDetailTab) {
         self.run_detail_tab = tab;
         self.run_detail_tab_user = true;
@@ -44675,5 +44854,80 @@ stages:
             state.notification_log[0].target,
             NotificationTarget::PullRequest { id: 99_020, .. }
         ));
+    }
+    #[test]
+    fn run_detail_tab_defaults_auto_selects_failed_log_and_preserves_evidence_choice() {
+        let mut state = State::init();
+        state.backend = None;
+        let detail = detail_run(
+            "completed",
+            "failed",
+            vec![timeline_record(
+                "6",
+                "Task",
+                "Build solution",
+                "failed",
+                Some(1640),
+            )],
+        );
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key,
+            detail: Some(detail),
+            ..RunView::default()
+        });
+        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
+        state.auto_select_log();
+        assert_eq!(
+            state.run_detail_tab,
+            RunDetailTab::Log,
+            "a failed run still auto-selects its log"
+        );
+        state.set_run_detail_tab(RunDetailTab::Evidence);
+        state.auto_select_log();
+        assert_eq!(
+            state.run_detail_tab,
+            RunDetailTab::Evidence,
+            "a user Evidence choice survives later automatic log selection"
+        );
+        assert_eq!(RunDetailTab::Evidence.slug(), "evidence");
+        assert_eq!(RunDetailTab::Evidence.label(), "Evidence");
+        assert_eq!(
+            RunDetailTab::ALL,
+            [
+                RunDetailTab::Timeline,
+                RunDetailTab::Evidence,
+                RunDetailTab::Log
+            ]
+        );
+    }
+
+    #[test]
+    fn inspector_evidence_hint_opens_the_run_on_evidence_without_a_fetch() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_inspector_evidence(&mut state);
+        let run = state
+            .pipeline_preview
+            .as_ref()
+            .and_then(|preview| preview.detail.as_ref())
+            .map(|detail| detail.run.clone())
+            .expect("previewed run");
+        state.open_pipeline_run_evidence(&run);
+        assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .is_some_and(|detail| detail.has_pending_approvals()),
+            "the preview's evidence is reused immediately"
+        );
+        assert!(
+            !state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.loading || view.error.is_some())
+        );
+        assert!(state.shared.drain().is_empty());
     }
 }

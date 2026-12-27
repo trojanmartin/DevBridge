@@ -16,8 +16,8 @@ use crate::model::{
     MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url,
 };
 use crate::state::{
-    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoWriteKind, Screen, SidebarMenu,
-    State, TriggerForm, UpdatePhase,
+    JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoCommitMenu, RepoWriteKind, Screen,
+    SidebarMenu, State, TriggerForm, UpdatePhase,
 };
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
@@ -62,10 +62,34 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
         out.push(pr_create_modal(s, k, popover_layers));
     }
     if s.repo_create_form.is_some() {
-        out.push(repo_create_modal(s, k, popover_layers));
+        out.push(repo_create_sheet(s, k, popover_layers));
     }
     if s.repo_delete_form.is_some() {
-        out.push(repo_delete_modal(s, k));
+        out.push(repo_delete_sheet(s, k));
+    }
+    if s.repo_refs_menu
+        && s.screen == Screen::Repositories
+        && s.repo_mode == crate::state::RepoMode::Files
+        && s.repo_files_view == crate::state::RepoFilesView::Refs
+        && s.selected_repo_ref().is_some()
+    {
+        out.push(repo_refs_menu(s, k));
+    }
+    if s.repo_commit_menu.is_some()
+        && s.screen == Screen::Repositories
+        && s.repo_mode == crate::state::RepoMode::Files
+        && s.repo_files_view == crate::state::RepoFilesView::History
+        && s.selected_repo_ref().is_some()
+    {
+        out.push(repo_commit_menu(s, k));
+    }
+    if s.repo_ref_menu.is_some()
+        && s.screen == Screen::Repositories
+        && s.repo_mode == crate::state::RepoMode::Files
+        && s.repo_files_view == crate::state::RepoFilesView::Refs
+        && s.selected_repo_ref().is_some()
+    {
+        out.push(repo_ref_menu(s, k));
     }
     if s.jira_create.is_some() && s.selected_pr.is_some() {
         out.push(super::prs::jira_create_modal(s, k, popover_layers));
@@ -161,6 +185,49 @@ pub(super) fn modal_frame<S: 'static>(
                 })
                 .modal(true, dismiss)
                 .child(content),
+        )
+}
+
+/// A right-side sheet on the same dimmed backdrop as [`modal_frame`]. The panel owns the
+/// modal dismissal, so Escape, an outside click and the close button all route through the
+/// form's own close callback and its busy guard.
+pub(super) fn sheet_frame<S: 'static>(
+    k: &Kit,
+    key: &str,
+    panel_key: &str,
+    width: f32,
+    content: El,
+    dismiss: impl Fn(&mut S) + 'static,
+) -> El {
+    el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(0.52)),
+        )
+        .child(
+            row().w_full().h_full().justify_end().child(
+                col()
+                    .key(panel_key)
+                    .w(width)
+                    .h_full()
+                    .padding(20.0)
+                    .gap(12.0)
+                    .fill(k.c.layer_01)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_strong)
+                    .box_shadow(rune::Shadow {
+                        y: 0.0,
+                        blur: 40.0,
+                        color: Color::BLACK.alpha(0.32),
+                        ..Default::default()
+                    })
+                    .modal(true, dismiss)
+                    .child(content),
+            ),
         )
 }
 
@@ -1991,6 +2058,244 @@ fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
     )
 }
 
+/// The Refs toolbar's single More actions menu. Opening it never writes; each item is an
+/// explicit action and closes the menu before opening its form or refresh.
+fn repo_refs_menu(s: &State, k: &Kit) -> El {
+    let Some(repo) = s.selected_repo_ref() else {
+        return el();
+    };
+    let branch_repo = repo.clone();
+    let tag_repo = repo.clone();
+    let refresh_repo = repo.clone();
+    let rows = col()
+        .w_full()
+        .gap(1.0)
+        .child(action_menu_item(
+            k,
+            &icons::BRANCH,
+            "New branch",
+            "",
+            false,
+            false,
+            false,
+            "repo-branch-new",
+            "Create a branch in this repository",
+            move |s: &mut State| {
+                s.close_repo_refs_menu();
+                s.open_repo_create_form(&branch_repo, RepoWriteKind::Branch, None);
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::TAG,
+            "New tag",
+            "",
+            false,
+            false,
+            false,
+            "repo-tag-new",
+            "Create a tag in this repository",
+            move |s: &mut State| {
+                s.close_repo_refs_menu();
+                s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, None);
+            },
+        ))
+        .child(divider(k).my(3.0))
+        .child(action_menu_item(
+            k,
+            &icons::REFRESH,
+            "Refresh refs",
+            "",
+            false,
+            false,
+            false,
+            "repo-branches-refresh",
+            "Reload branches, tags and ahead/behind",
+            move |s: &mut State| {
+                s.close_repo_refs_menu();
+                s.refresh_repo_branches(&refresh_repo);
+            },
+        ));
+    let body = col()
+        .key("repo-refs-menu-card")
+        .w(240.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Ref actions")
+        .child(
+            row().w_full().padding(6.0).pb(2.0).child(
+                text(repo.name.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+        )
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_repo_refs_menu()),
+        "repo-refs-more",
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// The commit row or detail overflow menu holding New branch and New tag. The branch/tag keys
+/// stay on the item, so the explicit choice is what triggers the form.
+fn repo_commit_menu(s: &State, k: &Kit) -> El {
+    let Some(menu) = &s.repo_commit_menu else {
+        return el();
+    };
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return el();
+    };
+    let (commit_id, detail, trigger) = match menu {
+        RepoCommitMenu::Row(id) => (id.clone(), false, format!("repo-commit-more-{id}")),
+        RepoCommitMenu::Detail => {
+            let id = s
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .map(|detail| detail.id.clone())
+                .unwrap_or_default();
+            (id, true, "repo-commit-detail-more".to_string())
+        }
+    };
+    let short: String = commit_id.chars().take(8).collect();
+    let branch_repo = repo.clone();
+    let branch_id = commit_id.clone();
+    let tag_repo = repo;
+    let tag_id = commit_id.clone();
+    let branch_key = if detail {
+        "repo-commit-new-branch".to_string()
+    } else {
+        format!("repo-commit-new-branch-{commit_id}")
+    };
+    let tag_key = if detail {
+        "repo-commit-new-tag".to_string()
+    } else {
+        format!("repo-commit-new-tag-{commit_id}")
+    };
+    let rows = col()
+        .w_full()
+        .gap(1.0)
+        .child(action_menu_item(
+            k,
+            &icons::BRANCH,
+            "New branch",
+            "",
+            false,
+            false,
+            false,
+            branch_key,
+            "Create a branch at this commit",
+            move |s: &mut State| {
+                s.close_repo_commit_menu();
+                s.open_repo_create_form(&branch_repo, RepoWriteKind::Branch, Some(&branch_id));
+            },
+        ))
+        .child(action_menu_item(
+            k,
+            &icons::TAG,
+            "New tag",
+            "",
+            false,
+            false,
+            false,
+            tag_key,
+            "Create a tag at this commit",
+            move |s: &mut State| {
+                s.close_repo_commit_menu();
+                s.open_repo_create_form(&tag_repo, RepoWriteKind::Tag, Some(&tag_id));
+            },
+        ));
+    let body = col()
+        .key("repo-commit-menu-card")
+        .w(220.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Commit actions")
+        .child(
+            row().w_full().padding(6.0).pb(2.0).child(
+                text(short)
+                    .font(k.ty.mono)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+        )
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_repo_commit_menu()),
+        &trigger,
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// One branch/tag row's overflow menu. Delete stays an explicit menu item and still passes
+/// through the existing default-branch refusal and confirmation sheet.
+fn repo_ref_menu(s: &State, k: &Kit) -> El {
+    let Some(menu) = &s.repo_ref_menu else {
+        return el();
+    };
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return el();
+    };
+    let kind = menu.kind;
+    let name = menu.name.clone();
+    let delete_repo = repo.clone();
+    let delete_name = name.clone();
+    let trigger = format!("repo-{}-more-{name}", kind.noun());
+    let rows = col().w_full().gap(1.0).child(action_menu_item(
+        k,
+        &icons::DELETE,
+        kind.delete_action(),
+        "",
+        false,
+        false,
+        true,
+        format!("repo-{}-delete-{name}", kind.noun()),
+        if kind == RepoWriteKind::Branch {
+            "Delete this branch"
+        } else {
+            "Delete this tag"
+        },
+        move |s: &mut State| {
+            s.close_repo_ref_menu();
+            s.open_repo_delete_form(&delete_repo, kind, &delete_name);
+        },
+    ));
+    let body = col()
+        .key("repo-ref-menu-card")
+        .w(220.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Ref actions")
+        .child(
+            row().w_full().padding(6.0).pb(2.0).child(
+                text(name)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+        )
+        .child(rows);
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_repo_ref_menu()),
+        &trigger,
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
 fn repo_actions_menu(s: &State, k: &Kit) -> El {
     let Some(repo) = s.selected_repo_ref() else {
         return el();
@@ -3596,13 +3901,13 @@ fn repo_create_picker(s: &mut State) -> &mut ComboboxState {
         .source_picker
 }
 
-fn repo_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
+fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     let Some(form) = &s.repo_create_form else {
         return el();
     };
     let busy = form.busy;
     let kind = form.kind;
-    let mut content = col().w_full().gap(12.0).child(modal_header(
+    let mut content = col().w_full().h_full().gap(12.0).child(modal_header(
         k,
         kind.new_action(),
         &form.repo.name,
@@ -3637,7 +3942,7 @@ fn repo_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         .on_change(|s: &mut State, _: &mut rune::Tx| s.clear_repo_create_error())
         .build(k)
         .key("repo-create-name");
-    content = content.child(
+    let mut fields = col().w_full().gap(12.0).child(
         Field::new()
             .label(match kind {
                 RepoWriteKind::Branch => "Branch name",
@@ -3697,8 +4002,17 @@ fn repo_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         .build(k)
         .key("repo-create-commit");
     source_field = source_field.child(Field::new().label("Commit").control(commit_field).build(k));
-    content = content.child(source_field);
+    fields = fields.child(source_field);
 
+    content = content.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .child(fields),
+    );
     let actions = row()
         .w_full()
         .gap(8.0)
@@ -3725,35 +4039,28 @@ fn repo_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 .build(k)
                 .key("repo-create-cancel"),
         );
-    let content = col()
-        .w_full()
-        .gap(12.0)
-        .max_h(520.0)
-        .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0)
-        .child(content)
-        .child(actions);
-    modal_frame(k, "repo-create-modal", 520.0, content, |s: &mut State| {
-        s.close_repo_create_form();
-    })
+    content = content.child(actions);
+    sheet_frame(
+        k,
+        "repo-create-modal",
+        "repo-create-sheet",
+        400.0,
+        content,
+        |s: &mut State| {
+            s.close_repo_create_form();
+        },
+    )
 }
 
-fn repo_delete_modal(s: &State, k: &Kit) -> El {
+fn repo_delete_sheet(s: &State, k: &Kit) -> El {
     let Some(form) = &s.repo_delete_form else {
         return el();
     };
     let busy = form.busy;
     let kind = form.kind;
-    let mut content = col().w_full().gap(12.0).child(modal_header(
-        k,
-        kind.delete_action(),
-        &form.repo.name,
-        |s: &mut State| {
-            s.close_repo_delete_form();
-        },
-    ));
+    let mut body = col().w_full().gap(12.0);
     if let Some(error) = &form.error {
-        content = content.child(
+        body = body.child(
             banner(
                 k,
                 Tone::Danger,
@@ -3774,7 +4081,7 @@ fn repo_delete_modal(s: &State, k: &Kit) -> El {
             form.name
         ),
     };
-    content = content.child(
+    body = body.child(
         text(consequence)
             .font(k.ty.ui)
             .color(k.c.text_muted)
@@ -3807,10 +4114,38 @@ fn repo_delete_modal(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("repo-delete-cancel"),
         );
-    content = content.child(actions);
-    modal_frame(k, "repo-delete-modal", 460.0, content, |s: &mut State| {
-        s.close_repo_delete_form();
-    })
+    let content = col()
+        .w_full()
+        .h_full()
+        .gap(12.0)
+        .child(modal_header(
+            k,
+            kind.delete_action(),
+            &form.repo.name,
+            |s: &mut State| {
+                s.close_repo_delete_form();
+            },
+        ))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(12.0)
+                .child(body),
+        )
+        .child(actions);
+    sheet_frame(
+        k,
+        "repo-delete-modal",
+        "repo-delete-sheet",
+        400.0,
+        content,
+        |s: &mut State| {
+            s.close_repo_delete_form();
+        },
+    )
 }
 
 fn reviewers_modal(s: &State, k: &Kit) -> El {

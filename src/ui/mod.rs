@@ -1541,6 +1541,27 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    if s.repo_refs_menu {
+        if ev.key == rune::Key::Escape {
+            s.close_repo_refs_menu();
+        }
+        return true;
+    }
+
+    if s.repo_commit_menu.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.close_repo_commit_menu();
+        }
+        return true;
+    }
+
+    if s.repo_ref_menu.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.close_repo_ref_menu();
+        }
+        return true;
+    }
+
     // The diff toolbar's Review/View/Comments/file menus are modal popovers too. Their focused
     // rows consume Up/Down/Home/End/Enter before this window handler; everything else stops here
     // so screen shortcuts, refresh and find never fire behind an open menu.
