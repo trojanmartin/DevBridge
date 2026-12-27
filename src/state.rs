@@ -4813,8 +4813,8 @@ impl RunView {
     }
 }
 
-/// The wide overview inspector's lazily loaded run summary. Kept apart from `run_view` so
-/// keyboard focus through the run list never opens the full detail surface.
+/// The inline overview run summary. Kept apart from `run_view` so keyboard focus through the
+/// grouped run list never opens the full detail surface.
 #[derive(Clone, Debug, Default)]
 pub struct RunPreview {
     pub key: String,
@@ -5754,18 +5754,16 @@ pub struct State {
     /// Include Azure DevOps system (`system.*`) parameters in run parameter lists. Hidden by
     /// default; the explicit toggle persists this preference.
     pub show_system_run_parameters: bool,
-    /// Explicit pipeline definition surface opened from the tree leaf, inspector or a favourite.
+    /// Explicit pipeline definition surface opened from a pinned pipeline, inline run action or a
+    /// favourite.
     pub pipeline_detail_open: bool,
-    /// Compact layout's run inspector surface, opened by activating a run row. Clicking a run
-    /// previews it here; the full run detail only opens from an explicit Open run action.
-    pub pipeline_inspector_open: bool,
-    /// Transient Pipelines filter popover, tree overflow menu and run-row action menu.
+    /// Transient Pipelines filter popover, grouped-list overflow menu and run-row action menu.
     pub pipeline_filters_open: bool,
     pub pipeline_tree_menu: bool,
     pub pipeline_run_menu: Option<PipelineRun>,
-    /// Compact layout's collapsible Projects drawer.
-    pub pipeline_compact_tree_open: bool,
-    /// Wide overview inspector preview, populated from focus/selection and poll reads only.
+    /// Whether the pinned pipelines group in the grouped run list is collapsed.
+    pub pipeline_pinned_collapsed: bool,
+    /// Inline run preview, populated from focus/selection and poll reads only.
     pub pipeline_preview: Option<RunPreview>,
     pipeline_preview_seq: u64,
     /// Run detail Timeline / Evidence / Log switch; user tab choices survive later polls.
@@ -6658,11 +6656,10 @@ impl State {
             pipeline_problems_only,
             show_system_run_parameters,
             pipeline_detail_open: false,
-            pipeline_inspector_open: false,
             pipeline_filters_open: false,
             pipeline_tree_menu: false,
             pipeline_run_menu: None,
-            pipeline_compact_tree_open: false,
+            pipeline_pinned_collapsed: false,
             pipeline_preview: None,
             pipeline_preview_seq: 0,
             run_detail_tab: RunDetailTab::Timeline,
@@ -8790,7 +8787,6 @@ impl State {
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = false;
         self.pipeline_run_menu = None;
         self.pipeline_tree_menu = false;
         self.pipeline_preview = None;
@@ -8825,13 +8821,12 @@ impl State {
     }
 
     /// Escape from the definition returns to the overview; Escape again clears the selected
-    /// preview run so the inspector shows its default attention list.
+    /// preview run so the inline details collapse.
     pub fn clear_pipeline_selection(&mut self) {
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = false;
         self.pipeline_preview = None;
         self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.pipeline_run_menu = None;
@@ -8860,8 +8855,8 @@ impl State {
         self.pipeline_tree_menu = false;
     }
 
-    pub fn toggle_pipeline_compact_tree(&mut self) {
-        self.pipeline_compact_tree_open = !self.pipeline_compact_tree_open;
+    pub fn toggle_pipeline_pinned(&mut self) {
+        self.pipeline_pinned_collapsed = !self.pipeline_pinned_collapsed;
     }
 
     pub fn open_pipeline_run_menu(&mut self, run: &PipelineRun) {
@@ -8983,12 +8978,6 @@ impl State {
     pub fn pipeline_matches_scope_filters(&self, pipeline: &Pipeline) -> bool {
         self.pipeline_matches_group_filters(pipeline)
             && self.pipeline_matches_facet_filters(pipeline)
-    }
-
-    /// The pinned/attention facets without the project or folder narrowing. The left tree uses
-    /// this so selecting a project filters the list without erasing the other projects' context.
-    pub fn pipeline_matches_tree_filters(&self, pipeline: &Pipeline) -> bool {
-        self.pipeline_matches_query(pipeline) && self.pipeline_matches_facet_filters(pipeline)
     }
 
     fn pipeline_matches_facet_filters(&self, pipeline: &Pipeline) -> bool {
@@ -11795,7 +11784,6 @@ impl State {
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = false;
         if screen == Screen::Setup {
             self.clear_history();
         }
@@ -23949,7 +23937,6 @@ impl State {
         self.selected_pipeline = Some(pipeline.key());
         self.run_view = None;
         self.pipeline_detail_open = true;
-        self.pipeline_inspector_open = false;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
@@ -23963,31 +23950,12 @@ impl State {
         self.request_focus(FocusTarget::PipelineDefinition);
     }
 
-    /// Primary run activation previews the run in the inspector. The full run detail is only
-    /// opened from the explicit Open run action. On compact layouts the inspector is a dedicated
-    /// surface with its own Back control, so activation also opens that surface.
-    pub fn open_pipeline_inspector(&mut self, run: &PipelineRun, compact: bool) {
+    /// Primary run activation selects and expands the run inline in the grouped list. The full
+    /// run detail only opens from the explicit Open run details action in the inline panel.
+    pub fn open_pipeline_inline(&mut self, run: &PipelineRun) {
         self.preview_pipeline_run(run);
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = compact;
         self.request_focus(FocusTarget::PipelineList);
-    }
-
-    /// Leave the compact inspector surface and return to the run list.
-    pub fn close_pipeline_inspector(&mut self) {
-        self.pipeline_inspector_open = false;
-        self.request_focus(FocusTarget::PipelineList);
-    }
-
-    /// Whether the selected preview run still exists in the cached runs.
-    pub fn pipeline_inspector_has_run(&self) -> bool {
-        let Some(key) = self.selected_pipeline_run.as_deref() else {
-            return false;
-        };
-        self.snapshots
-            .values()
-            .flat_map(|snapshot| snapshot.runs.iter())
-            .any(|run| run.key() == key && self.repo_allowed(&run.org_url, &run.project, &run.repo))
     }
 
     /// Open a pipeline from a favourite. The definition opens beside the run list, which keeps
@@ -24023,9 +23991,9 @@ impl State {
         true
     }
 
-    /// Update the wide overview's inspector preview from keyboard focus or a cursor move. This
-    /// only touches local state and the SQLite cache; any missing REST read is started by
-    /// `poll`, so focus changes and render never start network work.
+    /// Update the inline overview preview from keyboard focus or selection. This only touches
+    /// local state and the SQLite cache; any missing REST read is started by `poll`, so focus
+    /// changes and render never start network work.
     pub fn preview_pipeline_run(&mut self, run: &PipelineRun) {
         let key = run.key();
         let pipeline_key = format!("{}|{}|{}", run.org_url, run.project, run.pipeline_id);
@@ -25005,8 +24973,8 @@ impl State {
         self.request_focus(FocusTarget::RunDetail);
     }
 
-    /// Open the run detail on its Evidence tab from an inspector hint, reusing the preview's
-    /// already loaded detail/log instead of showing an empty shell while a refresh runs.
+    /// Open the run detail on its Evidence tab from an inline evidence action, reusing the
+    /// preview's already loaded detail/log instead of showing an empty shell while a refresh runs.
     pub fn open_pipeline_run_evidence(&mut self, run: &PipelineRun) {
         let key = run.key();
         let preview = self
@@ -25031,7 +24999,7 @@ impl State {
     }
 
     /// Leave the run detail. Background polling stops with it; the last loaded detail and log
-    /// seed the overview inspector so returning keeps the selection, scroll and failure hint.
+    /// seed the inline overview details so returning keeps the selection, scroll and failure hint.
     pub fn close_run(&mut self) {
         if let Some(view) = self.run_view.take() {
             self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
@@ -36358,7 +36326,7 @@ stages:
         assert!(!state.is_favorite("repo", &org().url, "Platform", "101"));
     }
     #[test]
-    fn pipeline_folder_and_project_filters_keep_tree_context() {
+    fn pipeline_folder_and_project_filters_scope_the_grouped_list() {
         let mut state = State::init();
         crate::fixtures::pipelines_overview(&mut state);
         let platform_key = state
@@ -36383,14 +36351,6 @@ stages:
             pipeline.project == "Platform"
                 && crate::model::normalize_pipeline_folder(&pipeline.folder).starts_with("Services")
         }));
-        assert!(
-            state
-                .all_pipelines()
-                .iter()
-                .any(|pipeline| pipeline.project == "Mobile"
-                    && state.pipeline_matches_tree_filters(pipeline)),
-            "the tree keeps other projects for context"
-        );
 
         state.select_pipeline_group(Some(platform_key), Some(String::new()));
         let root: Vec<&Pipeline> = state
@@ -44903,7 +44863,7 @@ stages:
     }
 
     #[test]
-    fn inspector_evidence_hint_opens_the_run_on_evidence_without_a_fetch() {
+    fn inline_evidence_hint_opens_the_run_on_evidence_without_a_fetch() {
         let mut state = State::init();
         crate::fixtures::pipelines_inspector_evidence(&mut state);
         let run = state

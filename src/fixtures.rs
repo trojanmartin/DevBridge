@@ -1378,14 +1378,22 @@ pub fn pipelines_approval_confirm(s: &mut State) {
     }
 }
 
-/// Overview inspector previewing the failed run with approvals and test evidence.
+/// Grouped overview with the failed run expanded inline showing approvals and test evidence.
 pub fn pipelines_inspector_evidence(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
-    s.pipeline_inspector_open = true;
-    let detail = evidence_run_detail();
+    let mut detail = evidence_run_detail();
+    let mut run = runs()
+        .into_iter()
+        .find(|run| run.id == 8842)
+        .expect("fixture run");
+    run.parameters = detail.run.parameters.clone();
+    detail.run = run;
     let key = detail.run.key();
-    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|102".into());
+    s.selected_pipeline = Some(format!(
+        "{}|{}|{}",
+        detail.run.org_url, detail.run.project, detail.run.pipeline_id
+    ));
     s.selected_pipeline_run = Some(key.clone());
     s.pipeline_preview = Some(crate::state::RunPreview {
         key,
@@ -1394,6 +1402,30 @@ pub fn pipelines_inspector_evidence(s: &mut State) {
         loading: false,
         error: None,
         request: 1,
+        ..crate::state::RunPreview::default()
+    });
+}
+
+/// Grouped overview with an inline run preview whose detail read is still loading.
+pub fn pipelines_inline_loading(s: &mut State) {
+    install(s);
+    s.screen = Screen::Pipelines;
+    let run = runs()
+        .into_iter()
+        .find(|run| run.id == 8842)
+        .expect("fixture run");
+    let key = run.key();
+    s.selected_pipeline = Some(format!(
+        "{}|{}|{}",
+        run.org_url, run.project, run.pipeline_id
+    ));
+    s.selected_pipeline_run = Some(key.clone());
+    s.pipeline_preview = Some(crate::state::RunPreview {
+        key,
+        loading: true,
+        request: 1,
+        need_detail: true,
+        detail_requested: true,
         ..crate::state::RunPreview::default()
     });
 }
@@ -3076,13 +3108,23 @@ pub fn pipelines(s: &mut State) {
     });
 }
 
-/// Wide three-pane overview with a previewed failed run so the inspector exercise failure hints.
+/// Grouped overview with a failed run near the top expanded inline so rows and inline details
+/// exercise failure hints without hiding the expanded run below the fold.
 pub fn pipelines_overview(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
-    let detail = failed_run_detail();
+    let mut detail = failed_run_detail();
+    let mut run = runs()
+        .into_iter()
+        .find(|run| run.id == 8840)
+        .expect("fixture run");
+    run.parameters = detail.run.parameters.clone();
+    detail.run = run;
     let key = detail.run.key();
-    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|102".into());
+    s.selected_pipeline = Some(format!(
+        "{}|{}|{}",
+        detail.run.org_url, detail.run.project, detail.run.pipeline_id
+    ));
     s.selected_pipeline_run = Some(key.clone());
     s.pipeline_preview = Some(crate::state::RunPreview {
         key,
@@ -3100,7 +3142,7 @@ pub fn pipelines_overview_light(s: &mut State) {
     s.theme = crate::state::ThemeChoice::Light;
 }
 
-/// The pipeline definition surface opened from the tree leaf, inspector or favourite.
+/// The pipeline definition surface opened from a pinned pipeline, inline action or favourite.
 pub fn pipelines_detail(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
@@ -3116,7 +3158,7 @@ pub fn pipelines_detail(s: &mut State) {
     s.pipeline_detail_open = true;
 }
 
-/// Folder grouping across projects, with a wider tree for checking shared folder rows.
+/// Grouped runs across projects and folder hierarchies for checking shared folder rows.
 pub fn pipelines_folders(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
