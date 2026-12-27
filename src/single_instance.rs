@@ -16,6 +16,7 @@
 //! window. The bundle also prohibits multiple Launch Services instances and declares its URL
 //! schemes in `Info.plist`. Headless/dev launches never claim or contact the socket.
 
+#[cfg(any(target_os = "macos", test))]
 use std::ffi::OsString;
 
 /// Default instance id, also used on Windows and Linux.
@@ -36,6 +37,7 @@ pub fn resolve_instance_id(env_override: Option<&str>, bundle_id: Option<&str>) 
 }
 
 /// The `.app` bundle containing `<bundle>.app/Contents/MacOS/<exe>`, if any.
+#[cfg(any(target_os = "macos", test))]
 pub fn bundle_of_executable(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let macos = exe
         .parent()
@@ -53,6 +55,7 @@ pub fn bundle_of_executable(exe: &std::path::Path) -> Option<std::path::PathBuf>
 
 /// A `<key>KEY</key><string>VALUE</string>` entry from an XML property list. The packaged
 /// `Info.plist` files are generated XML, so a small scan avoids spawning `plutil` in `main`.
+#[cfg(any(target_os = "macos", test))]
 pub fn plist_string_value(plist: &str, key: &str) -> Option<String> {
     let key_tag = format!("<key>{key}</key>");
     let start = plist.find(&key_tag)? + key_tag.len();
@@ -65,6 +68,7 @@ pub fn plist_string_value(plist: &str, key: &str) -> Option<String> {
 }
 
 /// The bundle id from the `Info.plist` of the `.app` containing `exe`, when readable.
+#[cfg(target_os = "macos")]
 pub fn bundle_id_of_executable(exe: &std::path::Path) -> Option<String> {
     let bundle = bundle_of_executable(exe)?;
     let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
@@ -72,6 +76,7 @@ pub fn bundle_id_of_executable(exe: &std::path::Path) -> Option<String> {
 }
 
 /// Whether `arg` is a link on one of [`LINK_SCHEMES`], case-insensitively.
+#[cfg(any(target_os = "macos", test))]
 pub fn is_link_arg(arg: &str) -> bool {
     let Some((scheme, _)) = arg.split_once("://") else {
         return false;
@@ -82,6 +87,7 @@ pub fn is_link_arg(arg: &str) -> bool {
 }
 
 /// The links among launch arguments, in order.
+#[cfg(any(target_os = "macos", test))]
 pub fn links_in_args<I, S>(args: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -94,6 +100,7 @@ where
 }
 
 /// The links among non-UTF-8-safe OS arguments, in order.
+#[cfg(any(target_os = "macos", test))]
 pub fn links_in_os_args<I>(args: I) -> Vec<String>
 where
     I: IntoIterator<Item = OsString>,
@@ -103,6 +110,7 @@ where
 
 /// A launch forwarded from a second process.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub struct Received {
     /// Links to open, in launch order.
     pub links: Vec<String>,
@@ -110,6 +118,7 @@ pub struct Received {
     pub reopen: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Received {
     pub fn from_args<I>(args: I) -> Self
     where
@@ -123,13 +132,16 @@ impl Received {
     }
 }
 
+#[cfg(target_os = "macos")]
 type Receiver = fn(Received);
 
+#[cfg(target_os = "macos")]
 struct ReceiverSlot {
     callback: Option<Receiver>,
     pending: Vec<Received>,
 }
 
+#[cfg(target_os = "macos")]
 static RECEIVER: std::sync::Mutex<ReceiverSlot> = std::sync::Mutex::new(ReceiverSlot {
     callback: None,
     pending: Vec::new(),
@@ -137,6 +149,7 @@ static RECEIVER: std::sync::Mutex<ReceiverSlot> = std::sync::Mutex::new(Receiver
 
 /// Installs the main-thread delivery callback. Any secondary launch received before this point
 /// is delivered immediately, in order.
+#[cfg(target_os = "macos")]
 pub fn set_receiver(callback: Receiver) {
     let pending = {
         let mut slot = RECEIVER.lock().unwrap_or_else(|error| error.into_inner());
@@ -148,6 +161,7 @@ pub fn set_receiver(callback: Receiver) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn deliver_received(launch: Received) {
     let mut slot = RECEIVER.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(callback) = slot.callback {
@@ -178,6 +192,7 @@ impl Drop for InstanceGuard {
 }
 
 /// Result of the normal-launch single-instance step.
+#[cfg(target_os = "macos")]
 pub enum Claim {
     /// This process is the app's one instance; keep the guard until exit.
     First(InstanceGuard),
@@ -187,6 +202,7 @@ pub enum Claim {
 
 /// What Launch Services registration work a bundle path is allowed to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub enum BundleRegistrationAction {
     /// Installed `/Applications` or `~/Applications` bundle: re-register it so it is the active
     /// `devbridge://` handler.
@@ -201,6 +217,7 @@ pub enum BundleRegistrationAction {
 /// Classifies a macOS app bundle path for startup registration self-heal. Only `/Applications`
 /// and `$HOME/Applications` are installed locations; `dist/` and `target/` trees are dev
 /// artifacts; everything else is left untouched.
+#[cfg(any(target_os = "macos", test))]
 pub fn bundle_registration_action(
     bundle: &std::path::Path,
     home: Option<&std::path::Path>,
@@ -224,6 +241,7 @@ pub fn bundle_registration_action(
 }
 
 /// Sanitizes an instance id into a socket filename component.
+#[cfg(any(target_os = "macos", test))]
 pub fn socket_filename(id: &str) -> String {
     let mut filename = String::from("devbridge-instance-");
     for character in id.chars() {
