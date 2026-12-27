@@ -26378,6 +26378,16 @@ mod tests {
                 assert!(runtime.find("jira-followup-time-spent").is_some());
                 assert!(runtime.find("jira-followup-comment").is_some());
                 assert!(runtime.find("jira-followup-pr-comment").is_some());
+                assert_eq!(
+                    element_text(&runtime, "jira-followup-summary").as_deref(),
+                    Some("2 transitions, 1 worklog"),
+                    "{theme:?} {size:?}"
+                );
+                assert_eq!(
+                    element_text(&runtime, "jira-followup-comment-effect").as_deref(),
+                    Some("on 2 linked issues"),
+                    "{theme:?} {size:?}"
+                );
                 assert!(
                     runtime
                         .find("jira-followup-target-PROJ-41851-done")
@@ -26783,6 +26793,16 @@ mod tests {
                         .is_some()
                 );
                 assert!(runtime.find("jira-followup-pr-comment").is_some());
+                assert_eq!(
+                    element_text(&runtime, "jira-followup-summary").as_deref(),
+                    Some("4 transitions, comment on 4 issues"),
+                    "{size:?} {theme:?}"
+                );
+                assert_eq!(
+                    element_text(&runtime, "jira-followup-comment-effect").as_deref(),
+                    Some("on 4 linked issues"),
+                    "{size:?} {theme:?}"
+                );
                 assert!(has_text(&runtime, "Move to Done"), "{size:?} {theme:?}");
                 assert!(has_text(&runtime, "Move to Fixed"), "{size:?} {theme:?}");
                 assert!(
@@ -26815,7 +26835,58 @@ mod tests {
         settle(&mut runtime);
         let action = runtime.state.pr_action.as_ref().expect("modal");
         assert!(!action.jira_followup.pr_comment);
+        assert_eq!(
+            element_text(&runtime, "jira-followup-summary").as_deref(),
+            Some("4 transitions")
+        );
+        assert_eq!(
+            element_text(&runtime, "jira-followup-comment-effect").as_deref(),
+            Some("on 4 linked issues")
+        );
         assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn jira_followup_summary_breaks_down_transitions_worklogs_and_comment_expansion() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_jira_followup, size);
+            assert_eq!(
+                element_text(&runtime, "jira-followup-summary").as_deref(),
+                Some("2 transitions, 1 worklog"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "jira-followup-comment-effect").as_deref(),
+                Some("on 2 linked issues"),
+                "{size:?}"
+            );
+
+            click(&mut runtime, "jira-followup-pr-comment");
+            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "jira-followup-summary").as_deref(),
+                Some("2 transitions, 1 worklog, comment on 2 issues"),
+                "{size:?}"
+            );
+            let action = runtime.state.pr_action.as_ref().expect("modal");
+            assert!(action.jira_followup.pr_comment);
+            assert_eq!(action.jira_followup.transition.len(), 2);
+            assert_eq!(action.jira_followup.log_work.len(), 1);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+
+            click(&mut runtime, "jira-followup-transition-PROJ-41053");
+            click(&mut runtime, "jira-followup-log-PROJ-41851");
+            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "jira-followup-summary").as_deref(),
+                Some("1 transition, comment on 2 issues"),
+                "{size:?}"
+            );
+            let action = runtime.state.pr_action.as_ref().expect("modal");
+            assert_eq!(action.jira_followup.transition.len(), 1);
+            assert!(action.jira_followup.log_work.is_empty());
+            assert!(action.jira_followup.pr_comment);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
     }
     #[test]
     fn jira_followup_comment_opt_in_never_writes_before_azure_devops_succeeds() {
@@ -27105,12 +27176,15 @@ mod tests {
                 "new-PR target picker orders protected rows first at {size:?}"
             );
 
-            // Change target branch combobox.
+            // Change target branch combobox excludes the current target and source branch.
             let mut change = render_sized(fixtures::pr_change_target, size);
             scramble_catalog_branches(&mut change);
             click(&mut change, "pr-change-target-value-trigger");
-            assert!(has_text(&change, "default branch, protected"));
-            let main = keyed_rect(&change, "pr-change-target-option-main")[1];
+            assert!(
+                change.find("pr-change-target-option-main").is_none(),
+                "current target is not offered as a new target at {size:?}"
+            );
+            assert!(has_text(&change, "protected"));
             let release = keyed_rect(&change, "pr-change-target-option-release/7.2")[1];
             let login = keyed_rect(&change, "pr-change-target-option-feature/login-redirect")[1];
             let proj = keyed_rect(
@@ -27118,7 +27192,7 @@ mod tests {
                 "pr-change-target-option-feature/proj-41851-catalog",
             )[1];
             assert!(
-                main < release && release < login && login < proj,
+                release < login && login < proj,
                 "change-target picker orders protected rows first at {size:?}"
             );
             type_text(&mut change, "release");
@@ -28072,24 +28146,54 @@ mod tests {
                     "{label} {size:?}: cached branches render as a searchable picker"
                 );
                 assert!(
+                    has_text(&runtime, "Select a branch"),
+                    "{label} {size:?}: no new target is preselected"
+                );
+                assert!(
+                    disabled(&runtime, "pr-action-confirm"),
+                    "{label} {size:?}: confirm stays disabled until a new target is chosen"
+                );
+                assert!(
                     runtime.find("pr-change-target-manual").is_none(),
                     "{label} {size:?}: no free-text fallback while cached branches exist"
                 );
                 let action = runtime.state.pr_action.as_ref().expect("change target");
                 assert!(matches!(
                     &action.kind,
-                    state::PrActionKind::ChangeTarget { branch, .. } if branch.text == "main"
+                    state::PrActionKind::ChangeTarget { branch, .. } if branch.text.is_empty()
                 ));
                 assert!(runtime.state.shared.drain().is_empty());
 
+                // Even when the source branch is cached, it is excluded from the options.
+                let pr = runtime
+                    .state
+                    .selected_pr_ref()
+                    .expect("selected PR")
+                    .clone();
+                let branch_key = state::branch_key(&pr.org_url, &pr.project, &pr.repo);
+                runtime.update(|s, _| {
+                    if let Some(branch) = s.repo_branches.get_mut(&branch_key) {
+                        branch.branches.push(pr.source.clone());
+                    }
+                });
+                runtime.frame(0.0);
                 click(&mut runtime, "pr-change-target-value-trigger");
-                assert!(has_text(&runtime, "default branch, protected"));
+                assert!(
+                    runtime.find("pr-change-target-option-main").is_none(),
+                    "{label} {size:?}: current target is not offered as a new target"
+                );
+                assert!(
+                    runtime
+                        .find("pr-change-target-option-feat/PROJ-41851-catalog-pagination")
+                        .is_none(),
+                    "{label} {size:?}: source branch is not offered as a new target"
+                );
                 assert!(
                     runtime
                         .elements()
                         .iter()
                         .any(|element| element.text.as_deref() == Some("protected")),
-                    "{label} {size:?}: branch details keep default/protected badges"
+                    "{label} {size:?}: branch details keep protected badges"
                 );
                 type_text(&mut runtime, "release");
                 assert!(
@@ -28112,6 +28216,10 @@ mod tests {
                             if branch.text == "release/7.2"
                     ),
                     "{label} {size:?}: choosing an option updates the branch"
+                );
+                assert!(
+                    !disabled(&runtime, "pr-action-confirm"),
+                    "{label} {size:?}: a valid new target enables confirm"
                 );
 
                 // Missing provider keeps the dialog open with a clear inline error.
@@ -32238,14 +32346,19 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.confirm_remove_org.is_some());
         assert!(runtime.find("remove-org-modal").is_some());
+        assert!(
+            runtime.find("org-modal").is_none(),
+            "confirmation replaces the Add organization modal instead of nesting"
+        );
 
-        // Cancelling keeps the organization.
+        // Cancelling keeps the organization and returns to the Add organization modal.
         runtime.key(rune::KeyEvent {
             key: rune::Key::Escape,
             mods: rune::Mods::default(),
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.confirm_remove_org.is_none());
+        assert!(runtime.find("org-modal").is_some());
         assert!(runtime.state.orgs.iter().any(|org| org.name == "contoso"));
 
         let (x, y) = runtime.find("remove-org").expect("remove organization");
@@ -32271,6 +32384,56 @@ mod tests {
                 .iter()
                 .any(|key| key.contains("contoso"))
         );
+    }
+    #[test]
+    fn remove_organization_confirmation_uses_one_surface_and_wraps_full_copy() {
+        let copy = "This removes its projects, favourites, recents and cached data from this app. Azure DevOps is not changed.";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::remove_org, size);
+            assert!(
+                runtime.find("remove-org-modal").is_some(),
+                "confirmation modal at {size:?}"
+            );
+            assert!(
+                runtime.find("remove-org-modal-scrim").is_some(),
+                "one scrim at {size:?}"
+            );
+            assert!(
+                runtime.find("org-modal").is_none(),
+                "no nested Add organization modal at {size:?}"
+            );
+            assert!(
+                runtime.find("org-modal-scrim").is_none(),
+                "no second scrim at {size:?}"
+            );
+            assert!(
+                runtime.find("org-modal-close").is_none(),
+                "no duplicate close button at {size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "remove-org-consequence").as_deref(),
+                Some(copy),
+                "full consequence copy at {size:?}"
+            );
+            let body = keyed_rect(&runtime, "remove-org-modal-body");
+            let consequence = keyed_rect(&runtime, "remove-org-consequence");
+            assert!(
+                body[2] <= 460.0,
+                "dialog keeps its 460pt width at {size:?}: {body:?}"
+            );
+            assert!(
+                consequence[0] >= body[0] - 0.5
+                    && consequence[0] + consequence[2] <= body[0] + body[2] + 0.5
+                    && consequence[1] >= body[1] - 0.5
+                    && consequence[1] + consequence[3] <= body[1] + body[3] + 0.5,
+                "consequence copy stays inside the dialog body at {size:?}: {consequence:?} vs {body:?}"
+            );
+            assert!(
+                consequence[3] > 20.0,
+                "consequence copy wraps instead of overflowing at {size:?}: {consequence:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
     }
     fn plain_key(key: rune::Key) -> rune::KeyEvent {
         rune::KeyEvent {

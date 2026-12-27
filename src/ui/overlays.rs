@@ -17,7 +17,7 @@ use crate::model::{
 };
 use crate::state::{
     JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoCommitMenu, RepoFileCommitMode,
-    RepoWriteKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase,
+    RepoWriteKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase, validate_pr_target_change,
 };
 pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
     if s.shortcuts_open {
@@ -43,11 +43,10 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.confirm_run_approval.is_some() {
         out.push(run_approval_modal(s, k));
     }
-    if s.org_form.open && s.screen != Screen::Setup {
-        out.push(org_modal(s, k));
-    }
     if s.confirm_remove_org.is_some() {
         out.push(remove_org_modal(s, k));
+    } else if s.org_form.open && s.screen != Screen::Setup {
+        out.push(org_modal(s, k));
     }
     if s.confirm_reject.is_some() {
         out.push(reject_pr_modal(s, k));
@@ -1034,6 +1033,7 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
     let content = col()
         .w_full()
         .gap(6.0)
+        .key("remove-org-modal-body")
         .child(modal_header(
             k,
             &title,
@@ -1044,7 +1044,9 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
         .child(
             text("This removes its projects, favourites, recents and cached data from this app. Azure DevOps is not changed.")
                 .font(k.ty.ui)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+                .key("remove-org-consequence"),
         )
         .child(
             row()
@@ -3101,6 +3103,16 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             let branches = branch_state
                 .map(|state| state.ordered_branches(default_branch.as_deref().unwrap_or("")))
                 .unwrap_or_default();
+            let current_target = pr.target.trim();
+            let source_branch = pr.source.trim();
+            let selectable: Vec<String> = branches
+                .iter()
+                .filter(|branch| {
+                    !branch.as_str().eq_ignore_ascii_case(current_target)
+                        && !branch.as_str().eq_ignore_ascii_case(source_branch)
+                })
+                .cloned()
+                .collect();
             let mut block = col()
                 .w_full()
                 .gap(6.0)
@@ -3188,7 +3200,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                         );
                 }
             } else {
-                let options: Vec<ComboboxOption> = branches
+                let options: Vec<ComboboxOption> = selectable
                     .iter()
                     .map(|branch| {
                         let mut option = ComboboxOption::new(branch.clone(), branch.clone());
@@ -3201,7 +3213,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                         option
                     })
                     .collect();
-                let current = branches
+                let current = selectable
                     .iter()
                     .any(|candidate| candidate == branch.text.trim())
                     .then_some(branch.text.trim());
@@ -3339,6 +3351,11 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
     }
     let wants_jira = matches!(action.kind, PrActionKind::AutoComplete { .. })
         && action.jira_followup.wants_jira();
+    let change_target_invalid = matches!(
+        &action.kind,
+        PrActionKind::ChangeTarget { branch, .. }
+            if validate_pr_target_change(pr, &branch.text).is_err()
+    );
     let actions = row()
         .w_full()
         .gap(8.0)
@@ -3350,7 +3367,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 } else {
                     ButtonVariant::Submit
                 })
-                .disabled(busy)
+                .disabled(busy || change_target_invalid)
                 .on_press(|s: &mut State| s.submit_pr_action())
                 .build(k)
                 .key("pr-action-confirm"),
@@ -4868,14 +4885,47 @@ fn jira_followup_section(
     busy: bool,
 ) -> El {
     let keys = s.linked_jira_keys(pr);
+    let mut seen = std::collections::HashSet::new();
+    let linked_keys: Vec<&String> = keys
+        .iter()
+        .filter(|key| seen.insert(key.as_str()))
+        .collect();
+    let linked_count = linked_keys.len();
+    let issue_word = if linked_count == 1 { "issue" } else { "issues" };
     let any_log = draft.has_log_work_for(&keys);
-    let selected_count = draft.transition.len()
-        + draft.log_work.len()
-        + if draft.pr_comment { keys.len() } else { 0 };
-    let header_note = if selected_count > 0 {
-        format!("{selected_count} selected, runs after the pull request succeeds")
-    } else {
+    let transition_count = linked_keys
+        .iter()
+        .filter(|key| draft.transition.contains(key.as_str()))
+        .count();
+    let log_count = linked_keys
+        .iter()
+        .filter(|key| draft.log_work.contains(key.as_str()))
+        .count();
+    let mut summary_parts = Vec::new();
+    if transition_count > 0 {
+        summary_parts.push(format!(
+            "{transition_count} transition{}",
+            if transition_count == 1 { "" } else { "s" }
+        ));
+    }
+    if log_count > 0 {
+        summary_parts.push(format!(
+            "{log_count} worklog{}",
+            if log_count == 1 { "" } else { "s" }
+        ));
+    }
+    if draft.pr_comment {
+        summary_parts.push(format!("comment on {linked_count} {issue_word}"));
+    }
+    let header_note = if summary_parts.is_empty() {
         "Runs after the pull request succeeds".to_string()
+    } else {
+        let mut note = summary_parts.join(", ");
+        if let Some(first) = note.chars().next() {
+            let upper = first.to_uppercase().collect::<String>();
+            note = format!("{upper}{}", &note[first.len_utf8()..]);
+        }
+        note
     };
     let mut block = col()
         .w_full()
@@ -4893,7 +4943,13 @@ fn jira_followup_section(
                         .color(k.c.text_base),
                 )
                 .child(el().grow(1.0))
-                .child(text(header_note).font(k.ty.small).color(k.c.text_faint)),
+                .child(
+                    text(header_note)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("jira-followup-summary")
+                        .help("Runs after the pull request succeeds"),
+                ),
         );
     if let Some(error) = &draft.error {
         block = block.child(compact_modal_note(
@@ -4904,11 +4960,7 @@ fn jira_followup_section(
         ));
     }
     let mut list = col().w_full().gap(8.0);
-    let mut seen = std::collections::HashSet::new();
-    for key in &keys {
-        if !seen.insert(key.as_str()) {
-            continue;
-        }
+    for key in linked_keys {
         let issue = s.jira_issues.get(key);
         let mut card = col()
             .w_full()
@@ -5131,21 +5183,29 @@ fn jira_followup_section(
     }
     block = block.child(list);
     block = block.child(
-        Checkbox::new(draft.pr_comment)
-            .label("Comment with pull request link")
-            .disabled(busy)
-            .on_toggle(move |s: &mut State| s.toggle_jira_followup_pr_comment(surface))
-            .build(k)
-            .key("jira-followup-pr-comment")
-            .help(
-                "Posts the pull request title and Azure DevOps link to every linked issue after the action succeeds",
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Checkbox::new(draft.pr_comment)
+                    .label("Comment with pull request link")
+                    .disabled(busy)
+                    .on_toggle(move |s: &mut State| s.toggle_jira_followup_pr_comment(surface))
+                    .build(k)
+                    .key("jira-followup-pr-comment")
+                    .help(
+                        "Posts the pull request title and Azure DevOps link to every linked issue after the action succeeds",
+                    ),
+            )
+            .child(
+                text(format!("on {linked_count} linked {issue_word}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key("jira-followup-comment-effect"),
             ),
     );
     if any_log {
-        let log_count = seen
-            .iter()
-            .filter(|key| draft.log_work.contains(**key))
-            .count();
         let time_label = if log_count > 1 {
             "Time spent (shared)"
         } else {
