@@ -31302,6 +31302,74 @@ mod tests {
         );
     }
     #[test]
+    fn repository_pr_detail_comments_toolbar_fits_with_a_narrow_pane() {
+        fn assert_toolbar_fits(runtime: &Runtime<State>, label: &str) {
+            let card = keyed_rect(runtime, "pr-detail");
+            for key in [
+                "pr-comments-new",
+                "pr-comments-toggle-system",
+                "pr-thread-filter-all",
+                "pr-thread-filter-unresolved",
+                "pr-thread-filter-mine",
+            ] {
+                let rect = keyed_rect(runtime, key);
+                assert!(
+                    rect[0] >= card[0] + 14.0 && rect[0] + rect[2] <= card[0] + card[2] - 14.0,
+                    "{label} {key} stays inside the detail card: {rect:?} in {card:?}"
+                );
+            }
+            let comment = keyed_rect(runtime, "pr-comments-new");
+            assert!(
+                comment[2] >= 60.0 && comment[3] >= 18.0,
+                "{label} keeps the Comment button at full size: {comment:?}"
+            );
+        }
+
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (name, fixture) in [
+                (
+                    "repository",
+                    fixtures::repository_prs_detail as fn(&mut State),
+                ),
+                ("global", fixtures::pull_requests),
+            ] {
+                let mut runtime = render_sized(fixture, size);
+                settle(&mut runtime);
+                assert_toolbar_fits(&runtime, &format!("{name} {size:?}"));
+                let narrow =
+                    keyed_rect(&runtime, "pr-detail")[2] < crate::ui::prs::PR_DETAIL_NARROW_WIDTH;
+                let comments = runtime.state.pr_comments.as_ref().expect("comments");
+                let counts = crate::comments::thread_filter_counts(
+                    comments.threads.threads(),
+                    comments.me_unique.as_deref(),
+                    runtime.state.pr_comments_show_system,
+                );
+                for (index, filter) in crate::comments::PrThreadFilter::ALL.into_iter().enumerate()
+                {
+                    let key = format!("pr-thread-filter-{}", filter.key());
+                    let counted = format!("{} {}", filter.label(), counts[index]);
+                    if narrow {
+                        assert!(
+                            text_in_keyed_row(&runtime, filter.label(), &key)
+                                && !text_in_keyed_row(&runtime, &counted, &key),
+                            "{name} {size:?} {key} drops counts in a narrow pane"
+                        );
+                    } else {
+                        assert!(
+                            text_in_keyed_row(&runtime, &counted, &key),
+                            "{name} {size:?} {key} keeps its count outside a narrow pane"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut resized = render_sized(fixtures::repository_prs_detail, (1360.0, 860.0));
+        resized.update(|state, _| state.set_repo_pr_list_width(state::REPO_PR_LIST_WIDTH_MAX));
+        settle(&mut resized);
+        assert_toolbar_fits(&resized, "repository with the queue at its widest");
+    }
+    #[test]
     fn repository_pr_queue_splitter_tracks_the_persisted_width() {
         let mut runtime = render(fixtures::repository_prs_detail);
         settle(&mut runtime);
@@ -39278,6 +39346,71 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.find("repo-code-local-notice").is_some());
             assert!(runtime.find("repo-code-error").is_some());
             assert!(runtime.find("repo-code-retry").is_some());
+        }
+    }
+    #[test]
+    fn repository_ref_create_sheets_show_the_selected_source_or_commit() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut branch = render_sized(fixtures::repo_create_branch, size);
+            assert!(
+                text_in_keyed_row(&branch, "main", "repo-create-source-picker-value-trigger"),
+                "the prefilled default branch label is visible at {size:?}"
+            );
+            click(&mut branch, "repo-create-source-picker-value-trigger");
+            assert!(
+                branch
+                    .find("repo-create-source-picker-option-tag|v2.4.0")
+                    .is_some(),
+                "the cached tag option renders at {size:?}"
+            );
+            click(&mut branch, "repo-create-source-picker-option-tag|v2.4.0");
+            assert_eq!(
+                branch
+                    .state
+                    .repo_create_form
+                    .as_ref()
+                    .expect("create form")
+                    .source,
+                "tag|v2.4.0"
+            );
+            assert!(
+                text_in_keyed_row(&branch, "v2.4.0", "repo-create-source-picker-value-trigger"),
+                "the chosen tag label is visible at {size:?}"
+            );
+
+            let commit = render_sized(fixtures::repo_create_tag_from_commit, size);
+            assert!(
+                commit.find("repo-create-source-picker-trigger").is_none(),
+                "a commit-sourced tag does not show an empty ref picker at {size:?}"
+            );
+            assert_eq!(
+                element_text(&commit, "repo-create-source-commit").as_deref(),
+                Some("Creating from commit 9f2c4e1a"),
+                "the commit is named as the explicit source at {size:?}"
+            );
+            let commit_text = &commit
+                .state
+                .repo_create_form
+                .as_ref()
+                .expect("create form")
+                .commit
+                .text;
+            assert!(
+                commit_text.len() == 40 && commit_text.starts_with("9f2c4e1a"),
+                "the full commit id stays prefilled: {commit_text}"
+            );
+            let problems = text_fit_problems(&commit);
+            assert!(
+                problems.is_empty(),
+                "the commit source summary fits at {size:?}: {problems:#?}"
+            );
+
+            let error = render_sized(fixtures::repo_create_error, size);
+            assert!(error.find("repo-create-error").is_some(), "{size:?}");
+            assert!(
+                text_in_keyed_row(&error, "main", "repo-create-source-picker-value-trigger"),
+                "the duplicate-name error keeps the selected source label at {size:?}"
+            );
         }
     }
     #[test]

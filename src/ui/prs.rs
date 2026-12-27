@@ -37,6 +37,30 @@ const PR_ROW_PRIMARY_SLOT_W: f32 = 92.0;
 const PR_ROW_ACTION_SLOT_W: f32 = 24.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
 
+/// Below this PR detail card width the Overview comments header switches to compact, count-free
+/// filter labels and splits its controls across rows so the Comment action stays inside the card.
+/// The repository-scoped PR workspace with its queue open sits below it; global PR detail and a
+/// full-width compact card stay above it.
+pub(crate) const PR_DETAIL_NARROW_WIDTH: f32 = 620.0;
+/// Width reserved beside the Overview card for the review rail and the gap between them.
+const PR_DETAIL_RAIL_WIDTH: f32 = 330.0;
+const PR_DETAIL_RAIL_GAP: f32 = 16.0;
+
+fn pr_detail_card_narrow(pane_width_hint: Option<f32>, wide: bool) -> bool {
+    let hinted_card = pane_width_hint.map(|pane| {
+        if wide {
+            (pane - PR_DETAIL_RAIL_WIDTH - PR_DETAIL_RAIL_GAP).max(0.0)
+        } else {
+            pane
+        }
+    });
+    rune::memo::layout("pr-detail")
+        .map(|rect| rect[2])
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .or(hinted_card)
+        .is_some_and(|width| width < PR_DETAIL_NARROW_WIDTH)
+}
+
 /// Above this text scale the wide action strip collapses to icons. Labels grow faster than the
 /// row can afford and would crush the title; the tooltip and label stay on every control, and
 /// Approve / Auto-complete keep their labels at the default scale.
@@ -2588,13 +2612,26 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
 }
 
 pub(crate) fn detail(s: &State, k: &Kit, pr: &PullRequest, layers: &mut Vec<El>) -> El {
-    detail_layout(s, k, pr, false, layers)
+    detail_layout(s, k, pr, false, None, layers)
 }
 
 /// Wide repository review layout: main PR content on the left, consolidated Jira evidence on
 /// the right. Falls back to the single-column layout when there is no Jira context.
 pub(crate) fn detail_wide(s: &State, k: &Kit, pr: &PullRequest, layers: &mut Vec<El>) -> El {
-    detail_layout(s, k, pr, true, layers)
+    detail_layout(s, k, pr, true, None, layers)
+}
+
+/// Repository-scoped detail with the measured or first-frame estimated width of the pane it
+/// occupies, so the Overview comments header can respond before layout settles.
+pub(crate) fn detail_in_pane(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    wide: bool,
+    pane_width_hint: Option<f32>,
+    layers: &mut Vec<El>,
+) -> El {
+    detail_layout(s, k, pr, wide, pane_width_hint, layers)
 }
 
 /// Full-content PR shell for the Diff tab. The shared header and tab strip stay above the
@@ -3543,11 +3580,19 @@ fn short_hash(value: &str) -> String {
     value[..value.len().min(8)].to_string()
 }
 
-fn detail_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool, layers: &mut Vec<El>) -> El {
+fn detail_layout(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    wide: bool,
+    pane_width_hint: Option<f32>,
+    layers: &mut Vec<El>,
+) -> El {
+    let narrow_comments = pr_detail_card_narrow(pane_width_hint, wide);
     let header = pr_shell_header(s, k, pr, !wide);
     let tabs = pr_tabs(s, k, pr);
     let content = match s.pr_tab.normalized() {
-        PrTab::Overview | PrTab::Comments => overview_layout(s, k, pr, wide),
+        PrTab::Overview | PrTab::Comments => overview_layout(s, k, pr, wide, narrow_comments),
         PrTab::Conflicts => super::conflicts::page(s, k, !wide),
         PrTab::Commits => pr_commits_view(s, k, pr),
         PrTab::Updates => pr_updates_view(s, k, pr),
@@ -3561,22 +3606,26 @@ fn detail_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool, layers: &mut 
         .child(content)
 }
 
-fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool) -> El {
+fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool, narrow_comments: bool) -> El {
     if wide {
-        let mut rail = col().w(330.0).min_w(300.0).gap(12.0);
+        let mut rail = col().w(PR_DETAIL_RAIL_WIDTH).min_w(300.0).gap(12.0);
         rail = rail.child(review_rail(s, k, pr));
         if s.jira.enabled {
             rail = rail.child(jira_detail_card(s, k, pr, true));
         }
         row()
             .w_full()
-            .gap(16.0)
+            .gap(PR_DETAIL_RAIL_GAP)
             .items_start()
-            .child(pr_detail_card(s, k, pr, false).grow(1.0).min_w(0.0))
+            .child(
+                pr_detail_card(s, k, pr, false, narrow_comments)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
             .child(rail)
     } else {
         let mut panel = col().w_full().gap(12.0);
-        panel = panel.child(pr_detail_card(s, k, pr, true));
+        panel = panel.child(pr_detail_card(s, k, pr, true, narrow_comments));
         if s.jira.enabled {
             panel = panel.child(jira_detail_card(s, k, pr, false));
         }
@@ -4346,6 +4395,7 @@ fn pr_comments_section(
     k: &Kit,
     pr: &PullRequest,
     links: &crate::prose::ProseLinks,
+    narrow: bool,
 ) -> El {
     let comments = s
         .pr_comments
@@ -4403,46 +4453,35 @@ fn pr_comments_section(
     let error = comments.and_then(|comments| comments.error.as_deref());
     let mut section = col().w_full().min_w(0.0).gap(8.0).key("pr-comments");
 
-    let mut header = row()
-        .w_full()
-        .center_y()
-        .gap(7.0)
-        .selection_group(true)
-        .child(selectable_section_label(k, "Comments"));
-    if loading {
-        header = header.child(Spinner::new().size(11.0).build(k));
-    }
-    if comments.is_some() {
-        header = header.child(pr_thread_filter_control(
+    let filter_control = comments.map(|_| {
+        pr_thread_filter_control(
             k,
             filter_counts,
             filter,
             "pr-thread-filter-",
-            false,
+            narrow,
             |s: &mut State, filter| s.set_pr_thread_filter(filter),
-        ));
-    }
-    header = header.child(el().grow(1.0));
-    if system_count > 0 {
+        )
+    });
+    let system_toggle = (system_count > 0).then(|| {
         let toggle_label = if show_system {
             "Hide system"
         } else {
             "Show system"
         };
-        header = header.child(
-            text_action(k, toggle_label, k.c.text_muted, |s: &mut State| {
-                s.toggle_pr_comments_system()
-            })
-            .key("pr-comments-toggle-system")
-            .help(if show_system {
-                "Hide automatic Azure DevOps activity comments"
-            } else {
-                "Show automatic Azure DevOps activity comments"
-            }),
-        );
-    }
-    if comments.is_some_and(|comments| comments.composer.is_none()) {
-        header = header.child(
+        text_action(k, toggle_label, k.c.text_muted, |s: &mut State| {
+            s.toggle_pr_comments_system()
+        })
+        .key("pr-comments-toggle-system")
+        .help(if show_system {
+            "Hide automatic Azure DevOps activity comments"
+        } else {
+            "Show automatic Azure DevOps activity comments"
+        })
+    });
+    let comment_button = comments
+        .is_some_and(|comments| comments.composer.is_none())
+        .then(|| {
             Button::new("Comment")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::COMMENT)
@@ -4451,10 +4490,57 @@ fn pr_comments_section(
                     s.start_pr_comment();
                 })
                 .build(k)
-                .key("pr-comments-new"),
-        );
+                .shrink_by(0.0)
+                .key("pr-comments-new")
+        });
+    if narrow {
+        let mut header = row()
+            .w_full()
+            .center_y()
+            .gap(7.0)
+            .selection_group(true)
+            .child(selectable_section_label(k, "Comments"));
+        if loading {
+            header = header.child(Spinner::new().size(11.0).build(k));
+        }
+        header = header.child(el().grow(1.0));
+        if let Some(comment_button) = comment_button {
+            header = header.child(comment_button);
+        }
+        section = section.child(header);
+        if filter_control.is_some() || system_toggle.is_some() {
+            let mut controls = row().w_full().center_y().flex_wrap().gaps(6.0, 7.0);
+            if let Some(filter_control) = filter_control {
+                controls = controls.child(filter_control);
+            }
+            if let Some(system_toggle) = system_toggle {
+                controls = controls.child(system_toggle);
+            }
+            section = section.child(controls);
+        }
+    } else {
+        let mut header = row()
+            .w_full()
+            .center_y()
+            .flex_wrap()
+            .gaps(6.0, 7.0)
+            .selection_group(true)
+            .child(selectable_section_label(k, "Comments"));
+        if loading {
+            header = header.child(Spinner::new().size(11.0).build(k));
+        }
+        if let Some(filter_control) = filter_control {
+            header = header.child(filter_control);
+        }
+        header = header.child(el().grow(1.0));
+        if let Some(system_toggle) = system_toggle {
+            header = header.child(system_toggle);
+        }
+        if let Some(comment_button) = comment_button {
+            header = header.child(comment_button);
+        }
+        section = section.child(header);
     }
-    section = section.child(header);
 
     let Some(comments) = comments else {
         return section.child(
@@ -5496,7 +5582,13 @@ fn pr_comment_composer(k: &Kit, composer: &CommentComposer) -> El {
     body.child(actions)
 }
 
-fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El {
+fn pr_detail_card(
+    s: &State,
+    k: &Kit,
+    pr: &PullRequest,
+    show_checks: bool,
+    narrow_comments: bool,
+) -> El {
     let prose_links = s.prose_links_for_pr(pr);
     let mut card = focus_list(
         padded_card(k).w_full().gap(12.0).key("pr-detail"),
@@ -5551,7 +5643,7 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
     card = card.child(description);
 
     card = card.child(divider(k));
-    card = card.child(pr_comments_section(s, k, pr, &prose_links));
+    card = card.child(pr_comments_section(s, k, pr, &prose_links, narrow_comments));
 
     if show_checks {
         card = card.child(divider(k));

@@ -3960,8 +3960,12 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             .build(k),
     );
 
-    let options: Vec<ComboboxOption> = s
-        .repo_create_sources(&form.repo)
+    let sources = s.repo_create_sources(&form.repo);
+    let current = sources
+        .iter()
+        .find(|option| option.value == form.source)
+        .map(|option| option.value.clone());
+    let options: Vec<ComboboxOption> = sources
         .into_iter()
         .map(|option| {
             let mut combo = ComboboxOption::new(option.value, option.label);
@@ -3969,13 +3973,23 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             combo
         })
         .collect();
-    let current = s
-        .repo_create_sources(&form.repo)
-        .into_iter()
-        .find(|option| option.value == form.source)
-        .map(|option| option.label);
+    let commit_source = form.source.trim().is_empty() && !form.commit.text.trim().is_empty();
     let mut source_field = col().w_full().gap(8.0).key("repo-create-source");
-    if !options.is_empty() {
+    if commit_source {
+        let full = form.commit.text.trim();
+        let summary = format!("Creating from commit {}", &full[..full.len().min(8)]);
+        source_field = source_field.child(
+            selectable_text(
+                k,
+                text(summary)
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .help(format!("Creating from commit {full}")),
+            )
+            .key("repo-create-source-commit"),
+        );
+    } else if !options.is_empty() {
         let combo = Combobox::new(
             "repo-create-source-picker",
             &form.source_picker,

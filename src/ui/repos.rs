@@ -4106,18 +4106,32 @@ fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
     )
 }
 
+/// First-frame estimate of the repository PR detail pane width. Once layout settles, the PR
+/// detail reads the card's measured width directly so the Comments header tracks queue resizes.
+fn repo_pr_detail_pane_width(s: &State, compact: bool) -> Option<f32> {
+    if compact {
+        return repo_pr_workspace_span("screen-repositories").map(|span| (span - 34.0).max(0.0));
+    }
+    let span = repo_pr_workspace_span("repo-pr-workspace").unwrap_or(REPO_PR_WORKSPACE_FALLBACK);
+    let width = if s.repo_pr_list_collapsed {
+        (span - 34.0).max(0.0)
+    } else {
+        let available = repo_pr_available(Some(span));
+        let list = s
+            .repo_pr_list_width
+            .clamp(REPO_PR_LIST_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX);
+        (available - list).max(0.0)
+    };
+    Some(width)
+}
+
 fn repo_pr_workspace(s: &State, k: &Kit, repo: &Repo, compact: bool, layers: &mut Vec<El>) -> El {
     let selected = s.selected_pr_ref().filter(|pr| {
         pr.org_url == repo.org_url && pr.project == repo.project && pr.repo == repo.name
     });
+    let pane_width = repo_pr_detail_pane_width(s, compact);
     let detail = match selected {
-        Some(pr) => {
-            if compact {
-                super::prs::detail(s, k, pr, layers)
-            } else {
-                super::prs::detail_wide(s, k, pr, layers)
-            }
-        }
+        Some(pr) => super::prs::detail_in_pane(s, k, pr, !compact, pane_width, layers),
         None => padded_card(k).w_full().child(empty_state(
             k,
             &icons::PULL_REQUEST,
