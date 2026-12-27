@@ -5978,6 +5978,8 @@ pub struct State {
     pub pr_create: Option<PrCreateForm>,
     /// Reviewer lookup and add/remove surface.
     pub pr_reviewers_form: Option<ReviewerForm>,
+    /// The read-only Review details sheet open for the selected PR, keyed by PR key.
+    pub pr_review_sheet: Option<String>,
     pr_action_seq: u64,
     pr_create_seq: u64,
     pr_create_reviewer_seq: u64,
@@ -6821,6 +6823,7 @@ impl State {
             pr_action: None,
             pr_create: None,
             pr_reviewers_form: None,
+            pr_review_sheet: None,
             pr_action_seq: 0,
             pr_create_seq: 0,
             pr_create_reviewer_seq: 0,
@@ -6916,6 +6919,12 @@ impl State {
     /// deterministic preview without a worker; the app itself always goes through `poll`.
     pub(crate) fn load_image_bytes(&self, bytes: Vec<u8>) -> Option<rune::Image> {
         self.image_cache.as_ref().map(|cache| cache.load(bytes))
+    }
+
+    /// Mark preloaded inline image fixtures as belonging to the open PR so a headless scene's
+    /// poll does not clear deterministic ready, loading and error states before its first frame.
+    pub(crate) fn mark_pr_inline_images_for(&mut self, key: &str) {
+        self.pr_inline_image_pr = Some(key.to_string());
     }
 
     /// Build the compact payload that represents the current workspace.
@@ -7014,6 +7023,7 @@ impl State {
             self.pr_detail = None;
         }
         self.selected_pr = session.selected_pr.clone();
+        self.pr_review_sheet = None;
         if let Some(expanded) = &session.expanded_orgs {
             self.expanded_orgs = expanded.iter().cloned().collect();
         }
@@ -7032,6 +7042,7 @@ impl State {
         self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
+        self.pr_review_sheet = None;
         self.selected_release = None;
         self.release_detail = None;
         self.diff_view = None;
@@ -7358,6 +7369,7 @@ impl State {
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.reset_jira_interaction();
         if previous_pr_key != selected_pr {
             self.pr_conflicts = None;
@@ -10191,6 +10203,7 @@ impl State {
     /// Open the global command palette with a clean query and selection. The caller focuses
     /// `palette-input`; the palette itself is transient and never persisted.
     pub fn open_palette(&mut self) {
+        self.pr_review_sheet = None;
         self.palette_open = true;
         self.palette = TextEdit::default();
         self.palette_index = 0;
@@ -10207,6 +10220,7 @@ impl State {
     /// Open the transient Azure DevOps link form with an empty URL. The caller focuses
     /// `ado-link-input`; the form is never persisted.
     pub fn open_link_form(&mut self) {
+        self.pr_review_sheet = None;
         self.link_form.reset_keeping_request();
         self.link_form.open = true;
         self.clear_pending_focus();
@@ -11847,6 +11861,7 @@ impl State {
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.reset_jira_interaction();
         if self.screen == screen {
             if self.diff_view.is_some() || self.pr_tab == PrTab::Conflicts {
@@ -11959,6 +11974,7 @@ impl State {
         self.selected_pr = None;
         self.pr_detail = None;
         self.pr_comments = None;
+        self.pr_review_sheet = None;
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
@@ -11988,6 +12004,7 @@ impl State {
         self.selected_pr = None;
         self.pr_detail = None;
         self.pr_comments = None;
+        self.pr_review_sheet = None;
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
@@ -12020,6 +12037,12 @@ impl State {
     /// it can stack over Settings after an explicit manual check and is checked earlier in the
     /// UI key path.
     pub(crate) fn modal_overlay_open(&self) -> bool {
+        self.pr_review_sheet.is_some() || self.other_modal_overlay_open()
+    }
+
+    /// Whether any modal or transient overlay except the read-only Review details sheet owns the
+    /// keyboard. The sheet never stacks with another modal.
+    pub(crate) fn other_modal_overlay_open(&self) -> bool {
         self.whats_new.open
             || self.setup_welcome.open
             || self.show_setup_tips
@@ -12324,6 +12347,7 @@ impl State {
     /// Settings is already open (the sidebar switches categories through this same method) the
     /// current search is preserved. Category-specific side effects still run on every switch.
     pub fn open_settings_category(&mut self, category: SettingsCategory) {
+        self.pr_review_sheet = None;
         let was_open = self.settings_open;
         self.settings_open = true;
         self.settings_category = category;
@@ -12610,6 +12634,7 @@ impl State {
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.clear_pending_focus();
         let cached = self.diff_prefetch_cache.get(&key).cloned();
         let loading_files = cached.is_none();
@@ -12706,6 +12731,7 @@ impl State {
     /// being replaced (another PR, project, screen or organization).
     fn clear_diff_context(&mut self) {
         self.diff_view = None;
+        self.pr_review_sheet = None;
     }
 
     pub fn toggle_diff_files(&mut self) {
@@ -12852,6 +12878,7 @@ impl State {
         }
         self.begin_navigation(false);
         self.diff_view = None;
+        self.pr_review_sheet = None;
         self.pr_tab = tab;
         self.request_focus(match tab {
             PrTab::Overview | PrTab::Diff => self.pr_detail_focus(),
@@ -13974,6 +14001,7 @@ impl State {
         self.jira_link.loading = false;
         self.jira_link_notice = None;
         self.jira_detail_open = true;
+        self.pr_review_sheet = None;
         let summary = self
             .repo_for_pr(&pr)
             .and_then(|repo| crate::jira::summary_prefix_for_repo(&repo.name))
@@ -18048,6 +18076,7 @@ impl State {
         }
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
+        self.pr_review_sheet = None;
         self.confirm_reject = Some(pr.clone());
         self.clear_pending_focus();
     }
@@ -18068,6 +18097,7 @@ impl State {
         if (!pr.is_active() && !pr.is_abandoned()) || self.pr_vote_busy.is_some() {
             return;
         }
+        self.pr_review_sheet = None;
         self.pr_action_menu = Some(pr.clone());
         self.pr_copy_link_menu = None;
         self.clear_pending_focus();
@@ -18399,6 +18429,7 @@ impl State {
         self.repo_search_scope_open = false;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.merge_form = None;
         self.pr_create = Some(PrCreateForm {
             source: TextEdit::default(),
@@ -18737,6 +18768,7 @@ impl State {
         }
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
+        self.pr_review_sheet = None;
         self.pr_action = Some(PrActionState {
             pr: pr.clone(),
             kind,
@@ -18942,6 +18974,54 @@ impl State {
         }
     }
 
+    /// Open the read-only Review details sheet for the selected pull request. Opening only
+    /// reveals cached reviewer groups, Jira follow-up context and bounded image previews; it never
+    /// starts a read or write.
+    pub fn open_pr_review_sheet(&mut self, pr: &PullRequest) {
+        if self.selected_pr.as_deref() != Some(pr.key().as_str()) || self.other_modal_overlay_open()
+        {
+            return;
+        }
+        self.pr_action_menu = None;
+        self.pr_copy_link_menu = None;
+        self.pr_row_menu = None;
+        self.jira_issue_menu = None;
+        self.pr_review_sheet = Some(pr.key());
+        self.clear_pending_focus();
+    }
+
+    pub fn close_pr_review_sheet(&mut self) {
+        self.pr_review_sheet = None;
+    }
+
+    pub fn pr_review_sheet_open(&self, pr: &PullRequest) -> bool {
+        self.pr_review_sheet.as_deref() == Some(pr.key().as_str())
+    }
+
+    /// Resolve the follow-up target shown in Review details. Per-issue choices in an active
+    /// follow-up draft override the issue-type default; reading this never writes Jira.
+    pub fn jira_followup_target_for_review(
+        &self,
+        pr: &PullRequest,
+        key: &str,
+        issue: &JiraIssue,
+    ) -> Option<(JiraFollowupTarget, bool)> {
+        let override_target = self
+            .pr_action
+            .as_ref()
+            .filter(|action| action.pr.key() == pr.key())
+            .and_then(|action| action.jira_followup.targets.get(key).copied())
+            .or_else(|| {
+                self.merge_form
+                    .as_ref()
+                    .filter(|form| form.pr.key() == pr.key())
+                    .and_then(|form| form.jira_followup.targets.get(key).copied())
+            });
+        override_target
+            .map(|target| (target, true))
+            .or_else(|| JiraFollowupTarget::for_issue(issue).map(|target| (target, false)))
+    }
+
     /// Open the reviewer management dialog for an active PR.
     pub fn open_pr_reviewers(&mut self, pr: &PullRequest) {
         if !pr.is_active() {
@@ -18951,6 +19031,7 @@ impl State {
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = None;
+        self.pr_review_sheet = None;
         self.pr_reviewers_form = Some(ReviewerForm {
             pr: pr.clone(),
             ..ReviewerForm::default()
@@ -19210,6 +19291,7 @@ impl State {
         }
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
+        self.pr_review_sheet = None;
         if let Some(reason) = pr.complete_block_reason() {
             self.toast(reason, true);
             return;
@@ -19505,6 +19587,7 @@ impl State {
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.reset_jira_interaction();
         self.releases = ReleaseListState::default();
         self.release_detail = None;
@@ -20383,6 +20466,7 @@ impl State {
     }
 
     pub fn open_org_form(&mut self) {
+        self.pr_review_sheet = None;
         self.close_sidebar_popovers();
         let input = self
             .org_prefill_value()
@@ -20955,6 +21039,7 @@ impl State {
         self.selected_pr = None;
         self.pr_detail = None;
         self.pr_comments = None;
+        self.pr_review_sheet = None;
         self.pr_tab = PrTab::Overview;
         self.pr_commits = None;
         self.pr_updates = None;
@@ -21321,6 +21406,7 @@ impl State {
             self.reset_open_pr_background();
             self.selected_pr = None;
             self.pr_detail = None;
+            self.pr_review_sheet = None;
         }
         if self
             .selected_pipeline
@@ -21488,6 +21574,7 @@ impl State {
         self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
+        self.pr_review_sheet = None;
         // Commit history and branch stats belong to the repository that was open. Dropping the
         // per-repository mode caches on a switch keeps the new workspace from showing stale rows.
         self.repo_commits.clear();
@@ -21712,6 +21799,7 @@ impl State {
         self.reset_open_pr_background();
         self.selected_pr = None;
         self.pr_detail = None;
+        self.pr_review_sheet = None;
         self.repo_mode = RepoMode::Files;
         self.reset_repo_pr_history();
         self.repo_actions_menu = false;
@@ -24310,6 +24398,7 @@ impl State {
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.pr_row_menu = None;
         if let Some(previous) = self.selected_pr.clone() {
             self.cancel_pr_background(&previous);
@@ -24656,6 +24745,7 @@ impl State {
         self.pr_copy_link_menu = None;
         self.pr_action = None;
         self.pr_reviewers_form = None;
+        self.pr_review_sheet = None;
         self.pr_row_menu = None;
         self.reset_jira_interaction();
         self.merge_form = None;
@@ -43104,6 +43194,38 @@ stages:
                 .is_err()
         );
     }
+    #[test]
+    fn review_sheet_jira_targets_resolve_defaults_and_override_drafts() {
+        let (mut state, pr) = jira_followup_state();
+        let story = state.jira_issues.get("PROJ-41851").cloned().unwrap();
+        let bug = state.jira_issues.get("PROJ-41053").cloned().unwrap();
+        assert_eq!(
+            state.jira_followup_target_for_review(&pr, "PROJ-41851", &story),
+            Some((JiraFollowupTarget::Done, false))
+        );
+        assert_eq!(
+            state.jira_followup_target_for_review(&pr, "PROJ-41053", &bug),
+            Some((JiraFollowupTarget::Fixed, false))
+        );
+        let mut blank = story.clone();
+        blank.issue_type.clear();
+        assert_eq!(
+            state.jira_followup_target_for_review(&pr, "PROJ-41851", &blank),
+            None
+        );
+        state.open_pr_auto_complete(&pr);
+        state.set_jira_followup_target(
+            JiraFollowupSurface::AutoComplete,
+            "PROJ-41851",
+            JiraFollowupTarget::Fixed,
+        );
+        assert_eq!(
+            state.jira_followup_target_for_review(&pr, "PROJ-41851", &story),
+            Some((JiraFollowupTarget::Fixed, true))
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
     #[test]
     fn jira_followup_target_and_comment_toggles_are_local_and_busy_guarded() {
         let (mut state, pr) = jira_followup_state();

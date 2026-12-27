@@ -1663,6 +1663,14 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
+    if s.pr_review_sheet.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.close_pr_review_sheet();
+            return true;
+        }
+        return false;
+    }
+
     if s.pr_reviewers_form.is_some() {
         if ev.key == rune::Key::Escape {
             s.close_pr_reviewers();
