@@ -181,6 +181,8 @@ fn run_matches_query(s: &State, row: &RunRow<'_>) -> bool {
                 crate::model::contains_ignore_ascii_case(&pipeline.folder, local)
             })
             || crate::model::contains_ignore_ascii_case(&run.pipeline_name, local)
+            || crate::model::contains_ignore_ascii_case(&run.project, local)
+            || crate::model::contains_ignore_ascii_case(&run.org_name, local)
             || crate::model::contains_ignore_ascii_case(&run.source_branch, local)
             || crate::model::contains_ignore_ascii_case(&run.build_number, local)
             || crate::model::contains_ignore_ascii_case(&run.requested_by, local);
@@ -483,9 +485,9 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
     }
     bar = bar.child(
         TextInput::new(&s.pipeline_filter)
-            .label("Filter runs or pipelines")
-            .placeholder("Filter runs or pipelines…")
-            .width(Some(220.0))
+            .label("Filter runs, pipelines, projects or folders")
+            .placeholder("Filter runs, projects or folders…")
+            .width(Some(240.0))
             .height(30.0)
             .leading_icon(&icons::SEARCH)
             .clear_button()

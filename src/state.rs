@@ -8984,10 +8984,12 @@ impl State {
         let local = self.pipeline_filter.text.trim();
         if !local.is_empty()
             && !crate::model::contains_ignore_ascii_case(&pipeline.name, local)
+            && !crate::model::contains_ignore_ascii_case(&pipeline.project, local)
             && !crate::model::contains_ignore_ascii_case(
                 &normalize_pipeline_folder(&pipeline.folder),
                 local,
             )
+            && !crate::model::contains_ignore_ascii_case(&pipeline.org_name, local)
         {
             return false;
         }
@@ -36695,6 +36697,34 @@ stages:
             .collect();
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "Catalog CI");
+    }
+    #[test]
+    fn pipeline_text_filter_matches_project_and_folder_names() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        let pipelines: Vec<Pipeline> = state.all_pipelines().into_iter().cloned().collect();
+        let folder_pipeline = pipelines
+            .iter()
+            .find(|pipeline| !pipeline.folder.trim().is_empty())
+            .cloned()
+            .expect("fixture pipeline in a folder");
+        let project = folder_pipeline.project.clone();
+        let folder = normalize_pipeline_folder(&folder_pipeline.folder);
+
+        state.pipeline_filter = TextEdit::new(project.clone());
+        assert!(
+            state.pipeline_matches_query(&folder_pipeline),
+            "typing the project name matches its pipelines"
+        );
+
+        state.pipeline_filter = TextEdit::new(folder.clone());
+        assert!(
+            state.pipeline_matches_query(&folder_pipeline),
+            "typing the folder name matches its pipelines"
+        );
+
+        state.pipeline_filter = TextEdit::default();
+        assert!(state.pipeline_matches_query(&folder_pipeline));
     }
     #[test]
     fn favourite_pipeline_is_revealed_before_its_row_takes_focus() {
