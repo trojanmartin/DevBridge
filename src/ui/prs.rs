@@ -597,12 +597,24 @@ fn pr_following_chip(s: &State, k: &Kit) -> El {
     )
     .key("pr-filter-chip-following")
     .label("Following")
+    .role("button")
     .help(if active {
         "Show every pull request again"
     } else {
         "Show only pull requests you follow"
     })
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
     .on_press(|s: &mut State| s.toggle_pr_followed_filter())
+    .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+        if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
+            s.toggle_pr_followed_filter();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// The **Views** trigger beside the filter chips. It stays in the chip row so saved views never
@@ -645,8 +657,21 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
     )
     .key("pr-preset-trigger")
     .label("Saved views")
+    .role("button")
+    .expanded(active)
     .help("Save the current filters, sort and grouping, or apply a saved view")
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
     .on_press(|s: &mut State| s.toggle_pr_presets())
+    .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+        if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
+            s.toggle_pr_presets();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// One saved-view chip. The star/check glyph marks the preset that exactly matches the current
@@ -2460,6 +2485,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         IconButton::new(&icons::MORE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .expanded(s.pr_row_menu.as_ref().is_some_and(|menu| menu.id == pr.id))
             .label("More pull request actions")
             .help("Reject, complete, reactivate, copy or follow this pull request")
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -2656,6 +2682,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
             IconButton::new(&icons::CHEVRON_DOWN)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
+                .expanded(s.pr_action_menu.is_some())
                 .label("More pull request actions")
                 .help(
                     "Vote suggestions, auto-complete, force complete, edit, reviewers, draft, reactivate or abandon",
@@ -3586,13 +3613,10 @@ pub(super) fn pr_review_sheet(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .grow(1.0),
         )
         .child(
-            IconButton::new(&icons::CLOSE)
-                .variant(IconButtonVariant::GhostMuted)
-                .label("Close review details")
-                .help("Close review details")
-                .on_press(|s: &mut State| s.close_pr_review_sheet())
-                .build(k)
-                .key("pr-review-sheet-close"),
+            close_button(k, "Close review details", |s: &mut State| {
+                s.close_pr_review_sheet()
+            })
+            .key("pr-review-sheet-close"),
         );
     let scroll = col()
         .w_full()
@@ -4689,7 +4713,7 @@ fn pr_thread_card(
         .key(format!("pr-comment-thread-{}", thread.id))
         .selection_group(true);
 
-    let mut header = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut header = row().min_w(0.0).gap(6.0).center_y();
     if let Some(marker) = thread_status_marker(k, thread) {
         header = header.child(marker);
     }
@@ -4711,8 +4735,17 @@ fn pr_thread_card(
     } else if !thread.is_system() {
         header = header.child(thread_menu_trigger(k, thread.id, menu_open));
     }
-    header = header.child(pr_thread_collapse_toggle(k, thread.id, collapsed));
-    card = card.child(header);
+    let thread_id = thread.id;
+    card = card.child(disclosure_header(
+        k,
+        format!("pr-thread-collapse-{thread_id}"),
+        "Comment thread",
+        !collapsed,
+        "Collapse this comment thread",
+        "Expand this comment thread",
+        header,
+        move |s: &mut State| s.toggle_pr_thread_collapsed(thread_id),
+    ));
     if menu_open {
         card = card.child(pr_thread_overflow_menu(k, pr, thread));
     }
@@ -5096,29 +5129,6 @@ fn thread_menu_trigger(k: &Kit, thread_id: i64, open: bool) -> El {
         .key(format!("pr-thread-menu-{thread_id}"))
 }
 
-/// The quiet collapse chevron. It keeps its key in the stable header row so collapsing a focused
-/// card leaves focus on the toggle.
-fn pr_thread_collapse_toggle(k: &Kit, thread_id: i64, collapsed: bool) -> El {
-    IconButton::new(if collapsed {
-        &icons::CHEVRON_RIGHT
-    } else {
-        &icons::CHEVRON_DOWN
-    })
-    .variant(IconButtonVariant::GhostMuted)
-    .control_size(ControlSize::Small)
-    .help(if collapsed {
-        "Expand this comment thread"
-    } else {
-        "Collapse this comment thread"
-    })
-    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-        s.toggle_pr_thread_collapsed(thread_id);
-        tx.instant();
-    })
-    .build(k)
-    .key(format!("pr-thread-collapse-{thread_id}"))
-}
-
 /// The whole visible card for a collapsed thread: first author, relative time, comment count and
 /// one plain-text excerpt. It never builds a Markdown body or any per-comment control.
 pub(super) fn thread_collapsed_summary(
@@ -5492,22 +5502,20 @@ fn pr_detail_card(s: &State, k: &Kit, pr: &PullRequest, show_checks: bool) -> El
         padded_card(k).w_full().gap(12.0).key("pr-detail"),
         "Pull request overview",
     );
-    let mut description = col().w_full().gap(6.0).child(
+    let mut description = col().w_full().gap(6.0).child(disclosure_header(
+        k,
+        "pr-description-toggle",
+        "Description",
+        s.pr_description_open,
+        "Collapse description",
+        "Expand description",
         row()
-            .w_full()
+            .gap(6.0)
             .center_y()
             .selection_group(true)
-            .child(selectable_section_label(k, "Description"))
-            .child(el().grow(1.0))
-            .child(collapse_toggle(
-                k,
-                s.pr_description_open,
-                "pr-description-toggle",
-                "Collapse description",
-                "Expand description",
-                |s: &mut State| s.pr_description_open = !s.pr_description_open,
-            )),
-    );
+            .child(selectable_section_label(k, "Description")),
+        |s: &mut State| s.pr_description_open = !s.pr_description_open,
+    ));
     if s.pr_description_open {
         let description_text = plain_description(&pr.description);
         if description_text.is_empty() {
@@ -6059,15 +6067,14 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .key("jira-detail")
         .selection_group(true);
     let mut header = row()
-        .w_full()
+        .min_w(0.0)
         .gap(7.0)
         .center_y()
         .child(icon_el(&icons::JIRA, 13.0, k.c.icon_muted))
-        .child(selectable_text(k, card_title(k, "Linked Jira issues")));
+        .child(selectable_text(k, card_title(k, "Linked Jira issues")).grow(1.0));
     if loading {
         header = header.child(Spinner::new().size(11.0).build(k));
     }
-    header = header.child(el().grow(1.0));
     header = header.child(if s.jira_link.open {
         k.interactive(
             el().size(20.0, 20.0)
@@ -6105,18 +6112,19 @@ fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
             .key("jira-create-open"),
         );
     }
-    header = header.child(collapse_toggle(
+    card = card.child(disclosure_header(
         k,
-        open,
         "jira-detail-toggle",
+        "Linked Jira issues",
+        open,
         "Collapse linked Jira issues",
         "Expand linked Jira issues",
+        header,
         |s: &mut State| {
             s.jira_detail_open = !s.jira_detail_open;
             s.close_jira_issue_menu();
         },
     ));
-    card = card.child(header);
 
     if let Some(report) = s
         .jira_followup_report
@@ -6471,6 +6479,7 @@ pub(super) fn jira_create_modal(s: &State, k: &Kit, layers: &mut Vec<El>) -> El 
                 k,
                 "New Jira issue",
                 "Creates the issue in Jira and links it to this pull request.",
+                "jira-create-close",
                 |s: &mut State| s.close_jira_create_form(),
             ));
     if let Some(error) = &form.error {
@@ -6943,35 +6952,6 @@ fn jira_create_metadata_select(
         );
     }
     section
-}
-
-fn collapse_toggle(
-    k: &Kit,
-    open: bool,
-    key: &'static str,
-    collapse_help: &'static str,
-    expand_help: &'static str,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    k.interactive(
-        el().size(INLINE_TARGET, INLINE_TARGET)
-            .center()
-            .radius(k.radius.sm)
-            .child(
-                icon(
-                    if open {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    14.0,
-                )
-                .color(k.c.icon_muted),
-            ),
-    )
-    .help(if open { collapse_help } else { expand_help })
-    .on_press(on_press)
-    .key(key)
 }
 
 fn jira_fix_version_url_for(base_url: &str, issue_key: &str, version: &str) -> String {

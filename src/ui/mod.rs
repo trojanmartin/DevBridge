@@ -267,14 +267,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if s.screen == Screen::Pipelines && ev.key == rune::Key::Escape {
             if s.pipeline_filters_open {
                 s.close_pipeline_filters();
+                tx.focus("pipeline-filters-toggle", false);
                 return true;
             }
             if s.pipeline_tree_menu {
                 s.close_pipeline_tree_menu();
+                tx.focus("pipeline-tree-menu", false);
                 return true;
             }
-            if s.pipeline_run_menu.is_some() {
+            if let Some(run) = s.pipeline_run_menu.as_ref().map(|run| run.id) {
                 s.close_pipeline_run_menu();
+                tx.focus(format!("pipeline-run-more-{run}"), false);
                 return true;
             }
         }
@@ -282,7 +285,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // name field owns focus; the list shortcuts stay available otherwise.
         if !pr_nav_blocked(s) && s.pr_presets_open && ev.key == rune::Key::Escape {
             s.close_pr_presets();
-            tx.blur();
+            tx.focus("pr-preset-trigger", false);
             return true;
         }
         // A thread header's `⋯` or a comment's own `⋯` is inline too. Escape dismisses it before
@@ -1201,6 +1204,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, _compact: bool) -> El {
                 IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
+                    .expanded(s.repo_actions_menu)
                     .help("Repository actions: favourite and Azure DevOps")
                     .on_press(|s: &mut State| s.toggle_repo_actions_menu())
                     .build(k)
@@ -1698,6 +1702,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.repo_actions_menu {
         if ev.key == rune::Key::Escape {
             s.close_repo_actions_menu();
+            tx.focus("repo-actions-menu-toggle", false);
         }
         return true;
     }
@@ -1707,6 +1712,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.repo_search_scope_open {
         if ev.key == rune::Key::Escape {
             s.close_repo_search_scope();
+            tx.focus("repo-search-scope", false);
         }
         return true;
     }
@@ -1714,6 +1720,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.repo_refs_menu {
         if ev.key == rune::Key::Escape {
             s.close_repo_refs_menu();
+            tx.focus("repo-refs-more", false);
         }
         return true;
     }
@@ -1765,6 +1772,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.pr_presets_open && ev.key == rune::Key::Escape {
         s.close_pr_presets();
+        tx.focus("pr-preset-trigger", false);
         return true;
     }
 
@@ -1776,6 +1784,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.pipeline_filters_open {
         if ev.key == rune::Key::Escape {
             s.close_pipeline_filters();
+            tx.focus("pipeline-filters-toggle", false);
         }
         return true;
     }
@@ -1783,13 +1792,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.pipeline_tree_menu {
         if ev.key == rune::Key::Escape {
             s.close_pipeline_tree_menu();
+            tx.focus("pipeline-tree-menu", false);
         }
         return true;
     }
 
-    if s.pipeline_run_menu.is_some() {
+    if let Some(run) = s.pipeline_run_menu.as_ref().map(|run| run.id) {
         if ev.key == rune::Key::Escape {
             s.close_pipeline_run_menu();
+            tx.focus(format!("pipeline-run-more-{run}"), false);
         }
         return true;
     }

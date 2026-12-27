@@ -255,6 +255,7 @@ pub(super) fn modal_header<S: 'static>(
     k: &Kit,
     title: &str,
     subtitle: &str,
+    close_key: &str,
     close: impl Fn(&mut S) + 'static,
 ) -> El {
     let mut heading = col()
@@ -264,13 +265,12 @@ pub(super) fn modal_header<S: 'static>(
     if !subtitle.is_empty() {
         heading = heading.child(text(subtitle).font(k.ty.small).color(k.c.text_muted));
     }
-    row().w_full().gap(10.0).items_start().child(heading).child(
-        IconButton::new(&icons::CLOSE)
-            .variant(IconButtonVariant::GhostMuted)
-            .help("Close")
-            .on_press(close)
-            .build(k),
-    )
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(heading)
+        .child(close_button(k, "Close", close).key(close_key))
 }
 
 fn org_modal(s: &State, k: &Kit) -> El {
@@ -289,6 +289,7 @@ fn org_modal(s: &State, k: &Kit) -> El {
         k,
         "Add organization",
         "Connect an Azure DevOps organization and choose projects to monitor.",
+        "org-modal-close",
         |s: &mut State| s.close_org_form(),
     ));
 
@@ -808,6 +809,7 @@ fn trigger_modal(s: &State, k: &Kit) -> El {
             "{} in {} ({})",
             form.pipeline_name, form.project, form.org_name
         ),
+        "trigger-modal-close",
         |s: &mut State| s.close_trigger(),
     ));
     content = content.child(
@@ -868,12 +870,15 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
         return el();
     };
     let content = col()
+        .w_full()
         .gap(6.0)
-        .child(
-            text("Cancel this run?")
-                .font(subpage(k))
-                .color(k.c.text_base),
-        )
+        .child(modal_header(
+            k,
+            "Cancel this run?",
+            "",
+            "cancel-modal-close",
+            |s: &mut State| s.confirm_cancel = None,
+        ))
         .child(
             text(format!(
                 "{} in {} (#{})",
@@ -920,11 +925,13 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
     let mut content = col()
         .w_full()
         .gap(8.0)
-        .child(
-            text(decision.modal_title())
-                .font(subpage(k))
-                .color(k.c.text_base),
-        )
+        .child(modal_header(
+            k,
+            decision.modal_title(),
+            "",
+            "run-approval-modal-close",
+            |s: &mut State| s.cancel_run_approval(),
+        ))
         .child(
             text(modal.run_label.clone())
                 .font(k.ty.ui)
@@ -1023,13 +1030,17 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
     let Some(org) = &s.confirm_remove_org else {
         return el();
     };
+    let title = format!("Remove {}?", org.name);
     let content = col()
+        .w_full()
         .gap(6.0)
-        .child(
-            text(format!("Remove {}?", org.name))
-                .font(subpage(k))
-                .color(k.c.text_base),
-        )
+        .child(modal_header(
+            k,
+            &title,
+            "",
+            "remove-org-modal-close",
+            |s: &mut State| s.confirm_remove_org = None,
+        ))
         .child(
             text("This removes its projects, favourites, recents and cached data from this app. Azure DevOps is not changed.")
                 .font(k.ty.ui)
@@ -1360,7 +1371,7 @@ fn pipeline_filters_popover(s: &State, k: &Kit) -> El {
         popover::raised(k, body, k.radius.md)
             .modal(true, |s: &mut State| s.close_pipeline_filters()),
         "pipeline-filters-toggle",
-        Placement::BottomEnd,
+        Placement::BottomStart,
         6.0,
     )
 }
@@ -2981,7 +2992,9 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             ("Change target branch", "", "Change target branch", false)
         }
     };
-    let header = modal_header(k, title, subtitle, |s: &mut State| s.cancel_pr_action());
+    let header = modal_header(k, title, subtitle, "pr-action-close", |s: &mut State| {
+        s.cancel_pr_action()
+    });
     let mut content = col().w_full().gap(10.0);
     let auto_protected = s.source_branch_must_keep(pr);
     if !matches!(action.kind, PrActionKind::AutoComplete { .. }) {
@@ -3732,6 +3745,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             "{} in {} ({})",
             form.repo.name, form.repo.project, form.repo.org_name
         ),
+        "pr-create-close",
         |s: &mut State| s.close_pr_create_form(),
     ));
     if let Some(error) = &form.error {
@@ -3887,6 +3901,7 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         k,
         kind.new_action(),
         &form.repo.name,
+        "repo-create-close",
         |s: &mut State| {
             s.close_repo_create_form();
         },
@@ -4048,6 +4063,7 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
         k,
         "Commit changes",
         &path_label,
+        "repo-commit-close",
         |s: &mut State| {
             s.close_repo_file_commit_form();
         },
@@ -4254,6 +4270,7 @@ fn repo_edit_discard_modal(s: &State, k: &Kit) -> El {
             k,
             "Discard changes?",
             &file_name,
+            "repo-edit-discard-close",
             |s: &mut State| {
                 s.keep_repo_editing();
             },
@@ -4366,6 +4383,7 @@ fn repo_delete_sheet(s: &State, k: &Kit) -> El {
             k,
             kind.delete_action(),
             &form.repo.name,
+            "repo-delete-close",
             |s: &mut State| {
                 s.close_repo_delete_form();
             },
@@ -4402,6 +4420,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
         k,
         "Manage reviewers",
         "Add or remove reviewers. Existing votes are kept.",
+        "pr-reviewers-modal-close",
         |s: &mut State| s.close_pr_reviewers(),
     ));
     content = content.child(
@@ -4761,12 +4780,15 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
     };
     let busy = s.vote_busy(pr);
     let content = col()
+        .w_full()
         .gap(6.0)
-        .child(
-            text("Reject this pull request?")
-                .font(subpage(k))
-                .color(k.c.text_base),
-        )
+        .child(modal_header(
+            k,
+            "Reject this pull request?",
+            "",
+            "reject-pr-modal-close",
+            |s: &mut State| s.cancel_reject(),
+        ))
         .child(
             text(format!("#{} {}", pr.id, pr.title))
                 .font(k.ty.ui)
@@ -5214,6 +5236,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
             "Complete pull request"
         },
         "",
+        "merge-pr-close",
         |s: &mut State| s.cancel_merge(),
     );
     let jira_visible = s.jira_followup_visible(pr);
@@ -5363,9 +5386,13 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
 }
 
 fn shortcuts_modal(k: &Kit) -> El {
-    let header = modal_header(k, "Keyboard shortcuts", "", |s: &mut State| {
-        s.shortcuts_open = false
-    });
+    let header = modal_header(
+        k,
+        "Keyboard shortcuts",
+        "",
+        "shortcuts-close",
+        |s: &mut State| s.shortcuts_open = false,
+    );
 
     let mut groups = col().w_full().gap(14.0);
     for group in super::SHORTCUT_GROUPS {
@@ -5484,13 +5511,13 @@ fn update_modal(s: &State, k: &Kit) -> El {
         _ => "Update available",
     };
     let subtitle = "";
-    let mut content =
-        col()
-            .w_full()
-            .gap(12.0)
-            .child(modal_header(k, title, subtitle, |s: &mut State| {
-                s.dismiss_update()
-            }));
+    let mut content = col().w_full().gap(12.0).child(modal_header(
+        k,
+        title,
+        subtitle,
+        "update-modal-close",
+        |s: &mut State| s.dismiss_update(),
+    ));
 
     let size = s
         .update
@@ -5703,6 +5730,7 @@ fn whats_new_modal(s: &State, k: &Kit) -> El {
             k,
             "What's new in DevBridge",
             &format!("Updated to v{version}."),
+            "whats-new-modal-close",
             |s: &mut State| s.dismiss_whats_new(),
         ))
         .child(

@@ -208,7 +208,7 @@ fn repo_files_toolbar(
         .key("repo-files-source-bar")
         .child(explorer_ref_trigger(s, k, repo, explorer, compact))
         .child(repo_source_divider(k));
-    let scope = repo_search_scope_button(k, code_mode, compact);
+    let scope = repo_search_scope_button(k, code_mode, compact, s.repo_search_scope_open);
     if let Some(code) = code_search.filter(|_| code_mode) {
         let edit_key = repo.key();
         let action_key = repo.key();
@@ -353,7 +353,7 @@ fn repo_source_divider(k: &Kit) -> El {
 
 /// The in-field `Names`/`Code` scope button. The active scope is always readable; at the 1040
 /// minimum it collapses to its glyph and keeps the menu and keys.
-fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool) -> El {
+fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool, open: bool) -> El {
     let glyph = if code_mode {
         &icons::CODE
     } else {
@@ -371,6 +371,7 @@ fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool) -> El {
         .gap(3.0)
         .center()
         .radius(k.radius.sm)
+        .fill(if open { k.c.hover } else { Color::TRANSPARENT })
         .child(icon(glyph, 11.0).color(k.c.icon_muted));
     if !compact {
         button = button.child(text(label).font(k.ty.small_medium).color(k.c.text_muted));
@@ -379,11 +380,22 @@ fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool) -> El {
     k.interactive(button)
         .key("repo-search-scope")
         .label(format!("Search scope: {label}"))
+        .role("button")
+        .expanded(open)
         .help(format!("Search scope: {label}. {detail}."))
         .focusable(true)
         .focus_fill(k.c.hover)
         .no_focus_ring()
         .on_press(|s: &mut State| s.toggle_repo_search_scope())
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                s.toggle_repo_search_scope();
+                true
+            } else {
+                false
+            }
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,12 +435,23 @@ fn repo_ref_trigger(
         .gap(6.0)
         .center();
     if grouped {
-        trigger = trigger.shrink().min_w(0.0);
+        trigger = trigger.shrink().min_w(0.0).fill(if picker_open {
+            k.c.hover
+        } else {
+            Color::TRANSPARENT
+        });
     } else {
         trigger = trigger
             .radius(k.radius.md)
-            .border(1.0, k.c.border_base)
-            .fill(k.c.layer_01);
+            .border(
+                1.0,
+                if picker_open {
+                    k.c.border_active
+                } else {
+                    k.c.border_base
+                },
+            )
+            .fill(if picker_open { k.c.hover } else { k.c.layer_01 });
     }
     trigger = match reference {
         Some(reference) => trigger
@@ -494,7 +517,16 @@ fn repo_ref_trigger(
             )
         },
     );
-    k.interactive(trigger).key(key).help(help).on_press(toggle)
+    k.interactive(trigger)
+        .key(key)
+        .label(help.clone())
+        .role("button")
+        .expanded(picker_open)
+        .help(help)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+        .on_press(toggle)
 }
 
 fn explorer_ref_trigger(
@@ -2562,7 +2594,7 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
         ));
     }
     let height = repo_history_height(viewport_height);
-    let list = repo_commits_list(k, repo, state);
+    let list = repo_commits_list(s, k, repo, state);
     let detail = repo_commit_detail(s, k, repo, state);
     if compact {
         // Stacked master-detail, bounded to the card like Browse: the list keeps a readable
@@ -2669,7 +2701,7 @@ fn repo_commits_toolbar(
     bar
 }
 
-fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
+fn repo_commits_list(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
     let rows = state.visible_commits();
     let mut pane = col()
         .w_full()
@@ -2745,7 +2777,7 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
         let mut list =
             focus_list(col().w_full().gap(0.0), "Commit history").key("repo-commits-list");
         for commit in &rows {
-            list = list.child(commit_row(k, repo, commit, state.selected.as_deref()));
+            list = list.child(commit_row(s, k, repo, commit, state.selected.as_deref()));
         }
         let mut footer = col().w_full().gap(6.0).padding(8.0);
         if let Some(error) = state.error.as_deref() {
@@ -2803,7 +2835,7 @@ fn repo_commits_list(k: &Kit, repo: &Repo, state: &RepoCommitsState) -> El {
     pane
 }
 
-fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>) -> El {
+fn commit_row(s: &State, k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>) -> El {
     let is_selected = selected == Some(commit.id.as_str());
     let summary = {
         let summary = commit.summary();
@@ -2882,9 +2914,14 @@ fn commit_row(k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Option<&str>)
             )
             .child({
                 let menu_id = commit.id.clone();
+                let menu_open = s
+                    .repo_commit_menu
+                    .as_ref()
+                    .is_some_and(|menu| matches!(menu, RepoCommitMenu::Row(id) if id.as_str() == menu_id.as_str()));
                 IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
+                    .expanded(menu_open)
                     .help("Commit actions")
                     .on_press(move |s: &mut State| {
                         s.toggle_repo_commit_menu(RepoCommitMenu::Row(menu_id.clone()));
@@ -2975,6 +3012,7 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
         IconButton::new(&icons::MORE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .expanded(s.repo_commit_menu == Some(RepoCommitMenu::Detail))
             .help("Commit actions")
             .on_press(|s: &mut State| s.toggle_repo_commit_menu(RepoCommitMenu::Detail))
             .build(k)
@@ -3340,7 +3378,7 @@ fn repo_refs(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f3
     let Some(state) = s.repo_branch_list(repo) else {
         return body.child(loading_state(k, "Loading branches and tags…"));
     };
-    body = body.child(repo_branches_toolbar(k, repo, state, compact));
+    body = body.child(repo_branches_toolbar(s, k, repo, state, compact));
     let height = repo_history_height(viewport_height);
     body.child(
         col()
@@ -3355,7 +3393,13 @@ fn repo_refs(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f3
     )
 }
 
-fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compact: bool) -> El {
+fn repo_branches_toolbar(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    state: &RepoBranchesState,
+    compact: bool,
+) -> El {
     let mut toggle = segmented_compact(k).key("repo-branches-tabs");
     for tab in RepoBranchesTab::ALL {
         let count = match tab {
@@ -3441,6 +3485,7 @@ fn repo_branches_toolbar(k: &Kit, repo: &Repo, state: &RepoBranchesState, compac
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::MORE)
                 .control_size(ControlSize::Small)
+                .expanded(s.repo_refs_menu)
                 .help("Create a branch or tag, or refresh refs")
                 .on_press(|s: &mut State| s.toggle_repo_refs_menu())
                 .build(k)
@@ -3821,9 +3866,14 @@ fn row_actions(s: &State, k: &Kit, repo: &Repo, name: &str, kind: RepoRefKind) -
             } else {
                 RepoWriteKind::Branch
             };
+            let menu_open = s
+                .repo_ref_menu
+                .as_ref()
+                .is_some_and(|menu| menu.kind == write_kind && menu.name == *name);
             IconButton::new(&icons::MORE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
+                .expanded(menu_open)
                 .help(format!("Actions for this {help_prefix}"))
                 .on_press(move |s: &mut State| {
                     s.toggle_repo_ref_menu(write_kind, &menu_name);
@@ -4008,36 +4058,52 @@ fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
         .selected_repo_ref()
         .map(|repo| s.repo_pr_filter_count(repo, s.repo_pr_filter).count)
         .unwrap_or(0);
-    k.interactive(
-        col()
-            .w(30.0)
-            .h_full()
-            .py(12.0)
-            .gap(4.0)
-            .items_center()
-            .fill(k.c.layer_01)
-            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
-            .child(icon(&icons::SIDEBAR, 13.0).color(k.c.icon_faint))
-            .child(
-                text(count.to_string())
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-    )
-    .key("repo-pr-queue-rail")
-    .help(format!(
-        "Show the repository pull-request queue ({count} shown)"
-    ))
-    .on_press(move |s: &mut State| {
+    let press = move |s: &mut State| {
         if compact {
             s.close_pr();
         } else {
             s.toggle_repo_pr_list();
         }
-    })
+    };
+    k.interactive(
+        col()
+            .w(34.0)
+            .h_full()
+            .py(12.0)
+            .gap(5.0)
+            .items_center()
+            .fill(k.c.layer_01)
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+            .child(icon(&icons::SIDEBAR, 15.0).color(k.c.icon_muted))
+            .child(
+                text(count.to_string())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            ),
+    )
+    .key("repo-pr-queue-rail")
+    .label(format!("Show pull request queue ({count} shown)"))
+    .help(format!("Show pull request queue ({count} shown)"))
+    .role("button")
+    .on_press(press)
     .focusable(true)
     .focus_fill(k.c.hover)
     .no_focus_ring()
+    .on_key(
+        move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                if compact {
+                    s.close_pr();
+                } else {
+                    s.toggle_repo_pr_list();
+                }
+                true
+            } else {
+                false
+            }
+        },
+    )
 }
 
 fn repo_pr_workspace(s: &State, k: &Kit, repo: &Repo, compact: bool, layers: &mut Vec<El>) -> El {
@@ -4163,13 +4229,14 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         // The topbar toggle stays the persistent control; this header button makes the queue
         // directly dismissible from its own pane in PR detail and the wide diff.
         header = header.child(
-            IconButton::new(&icons::CLOSE)
+            IconButton::new(&icons::SIDEBAR)
                 .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Close the pull-request queue")
+                .control_size(ControlSize::Large)
+                .help("Hide pull request queue")
+                .label("Hide pull request queue")
                 .on_press(|s: &mut State| s.toggle_repo_pr_list())
                 .build(k)
-                .key("repo-pr-list-close"),
+                .key("repo-pr-list-hide"),
         );
     }
     card = card.child(header);

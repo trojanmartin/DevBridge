@@ -3357,6 +3357,14 @@ pub fn pipelines_overview_light(s: &mut State) {
     s.theme = crate::state::ThemeChoice::Light;
 }
 
+/// Overview with the secondary Filters popover open and one facet selected, for visual and
+/// anchoring checks that never start work.
+pub fn pipelines_filters_open(s: &mut State) {
+    pipelines_overview(s);
+    s.pipeline_mine_only = true;
+    s.pipeline_filters_open = true;
+}
+
 /// The pipeline definition surface opened from the tree leaf, inspector or favourite.
 pub fn pipelines_detail(s: &mut State) {
     install(s);

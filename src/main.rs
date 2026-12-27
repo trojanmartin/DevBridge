@@ -193,6 +193,7 @@ fn main() {
                 "pipelines-overview-light",
                 fixtures::pipelines_overview_light,
             ),
+            ("pipelines-filters-open", fixtures::pipelines_filters_open),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
             ("pipelines-evidence", fixtures::pipelines_evidence),
@@ -2575,6 +2576,7 @@ mod tests {
                 "pipelines-overview-light",
                 fixtures::pipelines_overview_light,
             ),
+            ("pipelines-filters-open", fixtures::pipelines_filters_open),
             ("pipelines-detail", fixtures::pipelines_detail),
             ("pipelines-folders", fixtures::pipelines_folders),
             ("pipelines-evidence", fixtures::pipelines_evidence),
@@ -31029,7 +31031,7 @@ mod tests {
             "the topbar carries no queue controls"
         );
 
-        click(&mut runtime, "repo-pr-list-close");
+        click(&mut runtime, "repo-pr-list-hide");
         assert!(runtime.state.repo_pr_list_collapsed);
         assert!(runtime.find("repo-pr-list").is_none());
         assert!(
@@ -31050,7 +31052,7 @@ mod tests {
         assert!(runtime.find("repo-pr-list").is_some());
         assert!(runtime.find("repo-pr-queue-rail").is_none());
 
-        click(&mut runtime, "repo-pr-list-close");
+        click(&mut runtime, "repo-pr-list-hide");
         click(&mut runtime, "pr-tab-diff");
         assert!(runtime.find("diff-view").is_some());
         assert!(
@@ -31071,7 +31073,7 @@ mod tests {
         );
         assert!(runtime.find("repo-pr-splitter").is_some());
 
-        click(&mut runtime, "repo-pr-list-close");
+        click(&mut runtime, "repo-pr-list-hide");
         assert!(
             runtime.find("repo-pr-list").is_none(),
             "closing from the diff updates the shared queue state immediately"
@@ -31097,9 +31099,9 @@ mod tests {
         runtime.update(|s, _| s.repo_pr_list_collapsed = false);
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("repo-pr-list").is_some());
-        assert!(runtime.find("repo-pr-list-close").is_some());
+        assert!(runtime.find("repo-pr-list-hide").is_some());
 
-        click(&mut runtime, "repo-pr-list-close");
+        click(&mut runtime, "repo-pr-list-hide");
         assert!(runtime.state.repo_pr_list_collapsed);
         assert!(runtime.find("repo-pr-list").is_none());
         assert!(
@@ -31111,18 +31113,18 @@ mod tests {
         click(&mut runtime, "repo-pr-queue-rail");
         assert!(!runtime.state.repo_pr_list_collapsed);
         assert!(runtime.find("repo-pr-list").is_some());
-        assert!(runtime.find("repo-pr-list-close").is_some());
+        assert!(runtime.find("repo-pr-list-hide").is_some());
 
         // A list-only workspace has nothing to fall back to, so it has no close action.
         let mut list_only = render_sized(fixtures::repository_prs, (1360.0, 860.0));
         list_only.update(|s, _| s.close_pr());
         list_only.frame(1.0 / 60.0);
         assert!(list_only.find("repo-pr-list").is_some());
-        assert!(list_only.find("repo-pr-list-close").is_none());
+        assert!(list_only.find("repo-pr-list-hide").is_none());
 
         let compact = render_sized(fixtures::repository_prs_detail, (1040.0, 680.0));
         assert!(
-            compact.find("repo-pr-list-close").is_none(),
+            compact.find("repo-pr-list-hide").is_none(),
             "compact master-detail has no side-by-side queue to close"
         );
     }
@@ -31175,7 +31177,7 @@ mod tests {
             Some(runtime.state.repo_pr_list_width)
         );
 
-        click(&mut runtime, "repo-pr-list-close");
+        click(&mut runtime, "repo-pr-list-hide");
         assert!(runtime.state.repo_pr_list_collapsed);
         assert!(runtime.find("repo-pr-list").is_none());
         assert!(runtime.find("pr-detail").is_some());
@@ -39907,5 +39909,759 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{name} carries the one topbar refresh"
             );
         }
+    }
+
+    fn focus_key(runtime: &mut Runtime<State>, key: &str) {
+        runtime.update(|_, tx| tx.focus(key, true));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+    }
+
+    fn assert_close_button(runtime: &Runtime<State>, key: &str, help: &str) {
+        let info = element_info(runtime, key);
+        assert_eq!(info.role, "button", "{key} should be a button");
+        assert_eq!(info.help.as_deref(), Some(help), "{key} tooltip");
+        assert!(info.focusable, "{key} should be keyboard focusable");
+        assert!(
+            (info.rect[2] - 28.0).abs() <= 0.5 && (info.rect[3] - 28.0).abs() <= 0.5,
+            "{key} should have a 28pt hit target: {:?}",
+            info.rect
+        );
+    }
+
+    #[test]
+    fn repository_pr_queue_hide_and_rail_use_panel_controls_and_keep_queue_state() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            let mut runtime =
+                render_sized_theme(fixtures::repository_prs_detail, (1360.0, 860.0), theme);
+            runtime.update(|s, _| {
+                s.repo_pr_list_collapsed = false;
+                s.repo_pr_filter = state::RepoPrFilter::All;
+                s.repo_pr_search = rune::TextEdit::new("catalog");
+            });
+            settle(&mut runtime);
+            let selected = runtime.state.selected_pr.clone();
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let count = runtime
+                .state
+                .repo_pr_filter_count(&repo, runtime.state.repo_pr_filter)
+                .count;
+            let width = runtime.state.repo_pr_list_width;
+
+            assert!(runtime.find("repo-pr-list-close").is_none());
+            let hide = element_info(&runtime, "repo-pr-list-hide");
+            assert_eq!(hide.role, "button");
+            assert!(hide.focusable);
+            assert_eq!(hide.help.as_deref(), Some("Hide pull request queue"));
+            assert!(
+                (hide.rect[2] - 28.0).abs() <= 0.5 && (hide.rect[3] - 28.0).abs() <= 0.5,
+                "the queue hide control has a 28pt hit target: {:?}",
+                hide.rect
+            );
+
+            click(&mut runtime, "repo-pr-list-hide");
+            assert!(runtime.state.repo_pr_list_collapsed);
+            assert!(runtime.find("repo-pr-list").is_none());
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("repo_pr_list_collapsed")
+                    .expect("pref"),
+                Some("1".into())
+            );
+            let rail = element_info(&runtime, "repo-pr-queue-rail");
+            assert_eq!(rail.role, "button");
+            assert!(rail.focusable);
+            let expected_help = format!("Show pull request queue ({count} shown)");
+            assert_eq!(rail.help.as_deref(), Some(expected_help.as_str()));
+            assert_eq!(rail.label.as_deref(), Some(expected_help.as_str()));
+            assert!(
+                (rail.rect[2] - 34.0).abs() <= 1.0,
+                "the reopened rail keeps its compact width: {:?}",
+                rail.rect
+            );
+
+            click_rail(&mut runtime, "repo-pr-queue-rail");
+            assert!(!runtime.state.repo_pr_list_collapsed);
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("repo_pr_list_collapsed")
+                    .expect("pref"),
+                Some("0".into())
+            );
+            assert!(runtime.find("repo-pr-list").is_some());
+            assert_eq!(runtime.state.selected_pr, selected);
+            assert_eq!(runtime.state.repo_pr_search.text, "catalog");
+            assert_eq!(runtime.state.repo_pr_filter, state::RepoPrFilter::All);
+            assert_eq!(runtime.state.repo_pr_list_width, width);
+            assert!(runtime.find("pr-detail").is_some());
+        }
+
+        let mut compact = render_sized(fixtures::repository_prs_detail, (1040.0, 680.0));
+        assert!(compact.find("repo-pr-list-hide").is_none());
+        let rail = element_info(&compact, "repo-pr-queue-rail");
+        assert_eq!(rail.role, "button");
+        assert!(
+            rail.help
+                .as_deref()
+                .is_some_and(|help| help.starts_with("Show pull request queue (")),
+            "compact rail keeps the count tooltip: {:?}",
+            rail.help
+        );
+        click_rail(&mut compact, "repo-pr-queue-rail");
+        assert!(compact.state.selected_pr.is_none());
+        assert!(compact.find("repo-pr-list").is_some());
+        assert!(compact.find("pr-detail").is_none());
+    }
+
+    #[test]
+    fn pr_description_disclosure_is_a_full_row_keyboard_control() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::pr_detail, size, theme);
+                let body_key = "pr-description-31915";
+                assert!(runtime.find(body_key).is_some());
+                let row = element_info(&runtime, "pr-description-toggle");
+                assert_eq!(row.role, "button", "{theme:?} {size:?}");
+                assert_eq!(row.expanded, Some(true), "{theme:?} {size:?}");
+                assert_eq!(
+                    row.help.as_deref(),
+                    Some("Collapse description"),
+                    "{theme:?} {size:?}"
+                );
+                assert!(row.focusable, "{theme:?} {size:?}");
+                let detail = keyed_rect(&runtime, "pr-detail");
+                assert!(
+                    row.rect[2] > detail[2] * 0.55,
+                    "the disclosure row spans the card, not only its chevron: {:?} in {detail:?}",
+                    row.rect
+                );
+
+                // Clicking the row away from the chevron toggles the body.
+                let point = (row.rect[0] + 18.0, row.rect[1] + row.rect[3] / 2.0);
+                click_at(&mut runtime, point);
+                assert!(!runtime.state.pr_description_open, "{theme:?} {size:?}");
+                assert!(runtime.find(body_key).is_none());
+                let row = element_info(&runtime, "pr-description-toggle");
+                assert_eq!(row.expanded, Some(false));
+                assert_eq!(row.help.as_deref(), Some("Expand description"));
+
+                focus_key(&mut runtime, "pr-description-toggle");
+                press(&mut runtime, plain_key(rune::Key::Enter));
+                assert!(runtime.state.pr_description_open, "{theme:?} {size:?}");
+                assert!(runtime.find(body_key).is_some());
+                assert_eq!(
+                    element_info(&runtime, "pr-description-toggle").expanded,
+                    Some(true)
+                );
+
+                focus_key(&mut runtime, "pr-description-toggle");
+                press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+                assert!(!runtime.state.pr_description_open, "{theme:?} {size:?}");
+                focus_key(&mut runtime, "pr-description-toggle");
+                press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+                assert!(runtime.state.pr_description_open, "{theme:?} {size:?}");
+                assert!(runtime.find(body_key).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn pr_comment_thread_disclosure_and_menu_stay_independent() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_detail, size);
+            scroll_key_into_view(&mut runtime, "pr-thread-collapse-9106", size);
+            let row = element_info(&runtime, "pr-thread-collapse-9106");
+            assert_eq!(row.role, "button", "{size:?}");
+            assert_eq!(row.expanded, Some(true), "{size:?}");
+            assert_eq!(
+                row.help.as_deref(),
+                Some("Collapse this comment thread"),
+                "{size:?}"
+            );
+            assert!(row.focusable, "{size:?}");
+            assert!(
+                row.rect[2] > 240.0,
+                "{size:?} header row width: {:?}",
+                row.rect
+            );
+            assert!(runtime.find("pr-comment-body-9106-91061").is_some());
+
+            let point = (
+                row.rect[0] + row.rect[2] * 0.45,
+                row.rect[1] + row.rect[3] / 2.0,
+            );
+            click_at(&mut runtime, point);
+            assert!(
+                runtime
+                    .state
+                    .pr_comments
+                    .as_ref()
+                    .expect("comments")
+                    .collapsed_threads
+                    .contains(&9_106),
+                "{size:?} clicking the full header collapses the thread"
+            );
+            assert!(runtime.find("pr-comment-thread-collapsed-9106").is_some());
+            assert!(runtime.find("pr-comment-body-9106-91061").is_none());
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-thread-collapse-9106"),
+                "{size:?} collapsing keeps focus on the header row"
+            );
+            let row = element_info(&runtime, "pr-thread-collapse-9106");
+            assert_eq!(row.expanded, Some(false), "{size:?}");
+            assert_eq!(
+                row.help.as_deref(),
+                Some("Expand this comment thread"),
+                "{size:?}"
+            );
+
+            focus_key(&mut runtime, "pr-thread-collapse-9106");
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(runtime.find("pr-comment-body-9106-91061").is_some());
+            assert_eq!(
+                element_info(&runtime, "pr-thread-collapse-9106").expanded,
+                Some(true)
+            );
+
+            // The thread overflow trigger sits inside the row but never toggles collapse.
+            scroll_key_into_view(&mut runtime, "pr-thread-menu-9103", size);
+            let menu_point = runtime
+                .presented("pr-thread-menu-9103")
+                .map(|(rect, _)| (rect[0] + rect[2] / 2.0, rect[1] + 6.0))
+                .expect("thread menu is visible");
+            click_at(&mut runtime, menu_point);
+            assert!(
+                runtime.find("pr-thread-menu-panel-9103").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                !runtime
+                    .state
+                    .pr_comments
+                    .as_ref()
+                    .expect("comments")
+                    .collapsed_threads
+                    .contains(&9_103),
+                "{size:?} opening thread actions keeps the thread expanded"
+            );
+            assert!(runtime.find("pr-comment-body-9103-91031").is_some());
+            click_at(&mut runtime, menu_point);
+            assert!(runtime.find("pr-thread-menu-panel-9103").is_none());
+            assert_eq!(
+                element_info(&runtime, "pr-thread-collapse-9103").expanded,
+                Some(true)
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn jira_detail_disclosure_keeps_search_and_create_controls_independent() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::jira_prs, size);
+            for _ in 0..3 {
+                runtime.pointer_move(size.0 - 60.0, size.1 - 100.0);
+                runtime.wheel(size.0 - 60.0, size.1 - 100.0, -620.0);
+                for _ in 0..20 {
+                    runtime.frame(1.0 / 60.0);
+                }
+            }
+            let row = element_info(&runtime, "jira-detail-toggle");
+            assert_eq!(row.role, "button", "{size:?}");
+            assert_eq!(row.expanded, Some(true), "{size:?}");
+            assert_eq!(
+                row.help.as_deref(),
+                Some("Collapse linked Jira issues"),
+                "{size:?}"
+            );
+            assert!(row.focusable, "{size:?}");
+            assert!(
+                row.rect[2] > 200.0,
+                "{size:?} full header row: {:?}",
+                row.rect
+            );
+
+            click(&mut runtime, "jira-link-close");
+            assert!(!runtime.state.jira_link.open, "{size:?}");
+            assert!(runtime.find("jira-link-search").is_none(), "{size:?}");
+            assert!(runtime.state.jira_detail_open, "{size:?}");
+            assert_eq!(
+                element_info(&runtime, "jira-detail-toggle").expanded,
+                Some(true),
+                "{size:?} hiding search does not collapse the card"
+            );
+            assert!(runtime.find("jira-issue-PROJ-41851").is_some());
+
+            click(&mut runtime, "jira-link-open");
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.find("jira-link-search").is_some(), "{size:?}");
+            assert!(runtime.state.jira_detail_open, "{size:?}");
+
+            click(&mut runtime, "jira-create-open");
+            assert!(runtime.state.jira_create.is_some(), "{size:?}");
+            assert!(
+                runtime.state.jira_detail_open,
+                "{size:?} opening the create form does not collapse the card"
+            );
+            assert!(runtime.find("jira-create-modal").is_some(), "{size:?}");
+            click(&mut runtime, "jira-create-close");
+            assert!(runtime.state.jira_create.is_none(), "{size:?}");
+            assert!(runtime.state.jira_detail_open, "{size:?}");
+
+            focus_key(&mut runtime, "jira-detail-toggle");
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(!runtime.state.jira_detail_open, "{size:?}");
+            assert!(runtime.find("jira-detail-summary").is_some(), "{size:?}");
+            assert!(runtime.find("jira-issue-PROJ-41851").is_none(), "{size:?}");
+            let row = element_info(&runtime, "jira-detail-toggle");
+            assert_eq!(row.expanded, Some(false), "{size:?}");
+            assert_eq!(
+                row.help.as_deref(),
+                Some("Expand linked Jira issues"),
+                "{size:?}"
+            );
+
+            focus_key(&mut runtime, "jira-detail-toggle");
+            press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+            assert!(runtime.state.jira_detail_open, "{size:?}");
+            assert!(runtime.find("jira-issue-PROJ-41851").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pipeline_inspector_disclosures_are_full_width_keyboard_rows() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime =
+                    render_sized_theme(fixtures::pipelines_inspector_expanded, size, theme);
+                assert!(runtime.find("pipeline-inspector").is_some(), "{size:?}");
+                let disclosures = keyed_rect(&runtime, "pipeline-inspector-disclosures");
+                for (key, body_key, collapse_help, expand_help) in [
+                    (
+                        "pipeline-inspector-run-details-toggle",
+                        "pipeline-inspector-facts",
+                        "Hide Run details",
+                        "Show Run details",
+                    ),
+                    (
+                        "pipeline-inspector-parameters-toggle",
+                        "pipeline-inspector-parameters",
+                        "Hide Parameters",
+                        "Show Parameters",
+                    ),
+                ] {
+                    let row = element_info(&runtime, key);
+                    assert_eq!(row.role, "button", "{key} {theme:?} {size:?}");
+                    assert_eq!(row.expanded, Some(true), "{key} {theme:?} {size:?}");
+                    assert_eq!(row.help.as_deref(), Some(collapse_help));
+                    assert!(row.focusable, "{key} {theme:?} {size:?}");
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        (rect[0] - disclosures[0]).abs() <= 1.0
+                            && (rect[2] - disclosures[2]).abs() <= 1.0,
+                        "{key} spans the full disclosure row: {rect:?} vs {disclosures:?}"
+                    );
+                    assert!(runtime.find(body_key).is_some(), "{key} starts expanded");
+
+                    click(&mut runtime, key);
+                    assert!(runtime.find(body_key).is_none(), "{key} collapses by click");
+                    let row = element_info(&runtime, key);
+                    assert_eq!(row.expanded, Some(false), "{key}");
+                    assert_eq!(row.help.as_deref(), Some(expand_help));
+
+                    focus_key(&mut runtime, key);
+                    assert!(element_info(&runtime, key).focused);
+                    assert!(
+                        element_info(&runtime, key).focus_visible,
+                        "{key} shows a visible keyboard focus state"
+                    );
+                    press(&mut runtime, plain_key(rune::Key::Enter));
+                    assert!(runtime.find(body_key).is_some(), "{key} expands by Enter");
+                    assert_eq!(element_info(&runtime, key).expanded, Some(true));
+
+                    focus_key(&mut runtime, key);
+                    press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+                    assert!(runtime.find(body_key).is_none(), "{key} collapses by Space");
+                    focus_key(&mut runtime, key);
+                    press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+                    assert!(runtime.find(body_key).is_some(), "{key} expands by Space");
+                }
+                assert!(
+                    runtime
+                        .find("pipeline-inspector-parameters-system-toggle")
+                        .is_some(),
+                    "Show system stays inside Parameters at {theme:?} {size:?}"
+                );
+                assert!(runtime.find("pipeline-inspector-parameters").is_some());
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn sheets_and_modals_share_a_28pt_close_control_and_busy_forms_ignore_close() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut sheet = render_sized(fixtures::pr_detail, size);
+            click(&mut sheet, "pr-review-details");
+            settle(&mut sheet);
+            assert_close_button(&sheet, "pr-review-sheet-close", "Close review details");
+            sheet.update(|_, tx| tx.focus("pr-review-sheet-close", true));
+            for _ in 0..3 {
+                sheet.frame(1.0 / 60.0);
+            }
+            let info = element_info(&sheet, "pr-review-sheet-close");
+            assert!(
+                info.focused && info.focus_visible,
+                "{size:?} close focus ring"
+            );
+            press(&mut sheet, plain_key(rune::Key::Text(" ".into())));
+            settle(&mut sheet);
+            assert!(sheet.state.pr_review_sheet.is_none(), "{size:?}");
+            assert!(sheet.find("pr-review-sheet").is_none(), "{size:?}");
+            assert!(
+                element_info(&sheet, "pr-review-details").focused,
+                "{size:?} close returns focus to its trigger"
+            );
+            let images = render_sized(fixtures::pr_images, size);
+            assert_close_button(&images, "pr-review-sheet-close", "Close review details");
+        }
+
+        let mut settings = render_sized(fixtures::settings, (1360.0, 860.0));
+        assert_close_button(&settings, "settings-close", "Close");
+        click(&mut settings, "settings-close");
+        assert!(!settings.state.settings_open);
+        assert!(settings.find("settings-modal").is_none());
+
+        let mut create = render_sized(fixtures::pr_create, (1360.0, 860.0));
+        assert_close_button(&create, "pr-create-close", "Close");
+        create.update(|s, _| s.pr_create.as_mut().expect("form").busy = true);
+        create.frame(0.0);
+        click(&mut create, "pr-create-close");
+        assert!(
+            create.state.pr_create.is_some(),
+            "busy New PR ignores close"
+        );
+        create.update(|s, _| s.pr_create.as_mut().expect("form").busy = false);
+        create.frame(0.0);
+        click(&mut create, "pr-create-close");
+        assert!(create.state.pr_create.is_none());
+        assert!(create.find("pr-create-modal").is_none());
+
+        let mut commit = render_sized(fixtures::repo_file_commit, (1360.0, 860.0));
+        assert_close_button(&commit, "repo-commit-close", "Close");
+        commit.update(|s, _| {
+            s.repo_file_commit.as_mut().expect("form").busy = true;
+        });
+        commit.frame(0.0);
+        click(&mut commit, "repo-commit-close");
+        press(&mut commit, plain_key(rune::Key::Escape));
+        assert!(
+            commit.state.repo_file_commit.is_some(),
+            "busy Commit changes ignores close and Escape"
+        );
+        commit.update(|s, _| {
+            s.repo_file_commit.as_mut().expect("form").busy = false;
+        });
+        commit.frame(0.0);
+        click(&mut commit, "repo-commit-close");
+        assert!(commit.state.repo_file_commit.is_none());
+        assert!(commit.find("repo-commit-modal").is_none());
+        assert!(commit.state.repo_file_edit.is_some(), "editor stays open");
+
+        let mut branch = render_sized(fixtures::repo_create_branch, (1360.0, 860.0));
+        assert_close_button(&branch, "repo-create-close", "Close");
+        click(&mut branch, "repo-create-close");
+        assert!(branch.state.repo_create_form.is_none());
+        assert!(branch.find("repo-create-modal").is_none());
+
+        let mut trigger = render_sized(fixtures::trigger, (1360.0, 860.0));
+        assert_close_button(&trigger, "trigger-modal-close", "Close");
+        click(&mut trigger, "trigger-modal-close");
+        assert!(trigger.state.trigger.is_none());
+
+        let mut org = render_sized(fixtures::org_form, (1360.0, 860.0));
+        assert_close_button(&org, "org-modal-close", "Close");
+        click(&mut org, "org-modal-close");
+        assert!(!org.state.org_form.open);
+
+        let mut update = render_sized(fixtures::update_prompt, (1360.0, 860.0));
+        assert_close_button(&update, "update-modal-close", "Close");
+        click(&mut update, "update-modal-close");
+        assert!(!update.state.update.modal_open);
+
+        let mut whats_new = render_sized(fixtures::whats_new, (1360.0, 860.0));
+        assert_close_button(&whats_new, "whats-new-modal-close", "Close");
+        click(&mut whats_new, "whats-new-modal-close");
+        assert!(!whats_new.state.whats_new.open);
+    }
+
+    #[test]
+    fn discard_guard_close_escape_and_backdrop_keep_editing_and_only_danger_discards() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut by_close = render_sized(fixtures::repo_file_edit_discard, size);
+            assert_close_button(&by_close, "repo-edit-discard-close", "Close");
+            click(&mut by_close, "repo-edit-discard-close");
+            assert!(
+                by_close.find("repo-edit-discard-modal").is_none(),
+                "{size:?}"
+            );
+            assert!(by_close.state.repo_edit_discard.is_none(), "{size:?}");
+            assert!(by_close.state.repo_file_edit.is_some(), "{size:?}");
+            assert!(
+                by_close.find("repo-file-editor-input").is_some(),
+                "{size:?}"
+            );
+
+            let mut by_escape = render_sized(fixtures::repo_file_edit_discard, size);
+            press(&mut by_escape, plain_key(rune::Key::Escape));
+            assert!(
+                by_escape.find("repo-edit-discard-modal").is_none(),
+                "{size:?}"
+            );
+            assert!(by_escape.state.repo_edit_discard.is_none(), "{size:?}");
+            assert!(by_escape.state.repo_file_edit.is_some(), "{size:?}");
+
+            let mut by_backdrop = render_sized(fixtures::repo_file_edit_discard, size);
+            let modal = keyed_rect(&by_backdrop, "repo-edit-discard-modal");
+            click_at(&mut by_backdrop, (modal[0] + 4.0, modal[1] + 4.0));
+            assert!(
+                by_backdrop.find("repo-edit-discard-modal").is_none(),
+                "{size:?}"
+            );
+            assert!(by_backdrop.state.repo_edit_discard.is_none(), "{size:?}");
+            assert!(by_backdrop.state.repo_file_edit.is_some(), "{size:?}");
+
+            let mut discarded = render_sized(fixtures::repo_file_edit_discard, size);
+            click(&mut discarded, "repo-edit-discard-confirm");
+            assert!(
+                discarded.find("repo-edit-discard-modal").is_none(),
+                "{size:?}"
+            );
+            assert!(discarded.state.repo_edit_discard.is_none(), "{size:?}");
+            assert!(discarded.state.repo_file_edit.is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pipelines_filters_popover_is_active_anchored_toggleable_and_scoped() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::pipelines_overview, size, theme);
+                let closed = element_info(&runtime, "pipeline-filters-toggle");
+                assert_eq!(closed.expanded, Some(false), "{theme:?} {size:?}");
+                assert_eq!(closed.border_color, None, "{theme:?} {size:?}");
+
+                click(&mut runtime, "pipeline-filters-toggle");
+                settle(&mut runtime);
+                assert!(runtime.find("pipeline-filters-card").is_some());
+                let trigger = keyed_rect(&runtime, "pipeline-filters-toggle");
+                let card = keyed_rect(&runtime, "pipeline-filters-card");
+                let open = element_info(&runtime, "pipeline-filters-toggle");
+                assert_eq!(open.expanded, Some(true), "{theme:?} {size:?}");
+                assert!(
+                    (open.rect[2] - closed.rect[2]).abs() <= 1.0
+                        && open.rect[1] == closed.rect[1]
+                        && open.rect[3] == closed.rect[3],
+                    "active state never shifts the trigger: {:?} vs {:?}",
+                    open.rect,
+                    closed.rect
+                );
+                assert!(
+                    card[1] >= trigger[1] + trigger[3] - 1.0,
+                    "the popover sits below its trigger: {card:?} vs {trigger:?}"
+                );
+                assert!(
+                    (card[0] - trigger[0]).abs() <= 1.5
+                        || (card[0] + card[2] - (trigger[0] + trigger[2])).abs() <= 1.5,
+                    "the popover shares the trigger's edge: {card:?} vs {trigger:?}"
+                );
+                assert!(
+                    card[0] >= -0.5 && card[0] + card[2] <= size.0 + 0.5,
+                    "the popover stays inside the window: {card:?}"
+                );
+                assert_eq!(
+                    runtime.presented_focus_key(),
+                    Some("pipeline-only-problems"),
+                    "opening still focuses the saved Only problems row"
+                );
+
+                click(&mut runtime, "pipeline-filter-mine");
+                assert!(runtime.state.pipeline_mine_only);
+                assert!(runtime.find("pipeline-filters-card").is_some());
+                click(&mut runtime, "pipeline-filters-toggle");
+                assert!(runtime.find("pipeline-filters-card").is_none());
+                assert!(!runtime.state.pipeline_filters_open);
+                assert!(
+                    runtime.state.pipeline_mine_only,
+                    "filter selection survives"
+                );
+                assert_eq!(
+                    element_info(&runtime, "pipeline-filters-toggle").expanded,
+                    Some(false)
+                );
+
+                click(&mut runtime, "pipeline-filters-toggle");
+                settle(&mut runtime);
+                assert!(runtime.find("pipeline-filters-card").is_some());
+                press(&mut runtime, plain_key(rune::Key::Escape));
+                assert!(runtime.find("pipeline-filters-card").is_none());
+                assert!(!runtime.state.pipeline_filters_open);
+                assert_eq!(
+                    runtime.presented_focus_key(),
+                    Some("pipeline-filters-toggle"),
+                    "Escape returns focus to the Filters trigger"
+                );
+
+                click(&mut runtime, "pipeline-filters-toggle");
+                settle(&mut runtime);
+                assert!(runtime.find("pipeline-filters-card").is_some());
+                click_at(&mut runtime, (size.0 / 2.0, size.1 - 40.0));
+                assert!(
+                    runtime.find("pipeline-filters-card").is_none(),
+                    "outside click closes the popover"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+
+        // Only one Pipelines popover stays open at a time.
+        let mut runtime = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
+        click(&mut runtime, "pipeline-tree-menu");
+        assert!(runtime.find("pipeline-tree-menu-panel").is_some());
+        assert_eq!(
+            element_info(&runtime, "pipeline-tree-menu").expanded,
+            Some(true)
+        );
+        click(&mut runtime, "pipeline-filters-toggle");
+        assert!(runtime.find("pipeline-filters-card").is_some());
+        assert!(runtime.find("pipeline-tree-menu-panel").is_none());
+        assert!(!runtime.state.pipeline_tree_menu);
+        assert!(runtime.state.pipeline_run_menu.is_none());
+        assert_eq!(
+            element_info(&runtime, "pipeline-tree-menu").expanded,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn saved_views_submission_controls_and_overflow_triggers_show_active_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let trigger = element_info(&runtime, "pr-preset-trigger");
+            assert_eq!(trigger.expanded, Some(false), "{size:?}");
+            assert_eq!(trigger.role, "button", "{size:?}");
+            assert!(trigger.focusable, "{size:?}");
+            assert!(trigger.fill.a <= 0.0, "{size:?} trigger starts unselected");
+
+            click(&mut runtime, "pr-preset-trigger");
+            settle(&mut runtime);
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            let open = element_info(&runtime, "pr-preset-trigger");
+            assert_eq!(open.expanded, Some(true), "{size:?}");
+            assert!(
+                open.fill.a > 0.0,
+                "{size:?} open trigger stays visibly selected"
+            );
+
+            click(&mut runtime, "pr-preset-trigger");
+            settle(&mut runtime);
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert_eq!(
+                element_info(&runtime, "pr-preset-trigger").expanded,
+                Some(false)
+            );
+
+            click(&mut runtime, "pr-preset-trigger");
+            settle(&mut runtime);
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-preset-trigger"),
+                "{size:?} Escape returns focus to Views"
+            );
+
+            click(&mut runtime, "pr-preset-trigger");
+            settle(&mut runtime);
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            click_at(&mut runtime, (8.0, size.1 - 60.0));
+            assert!(
+                runtime.find("pr-presets-panel").is_none(),
+                "{size:?} outside click closes Views"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        let mut admin = render_sized(fixtures::repositories, (1360.0, 860.0));
+        assert_eq!(
+            element_info(&admin, "repo-actions-menu-toggle").expanded,
+            Some(false)
+        );
+        click(&mut admin, "repo-actions-menu-toggle");
+        settle(&mut admin);
+        assert!(admin.find("repo-actions-menu-card").is_some());
+        assert_eq!(
+            element_info(&admin, "repo-actions-menu-toggle").expanded,
+            Some(true)
+        );
+        press(&mut admin, plain_key(rune::Key::Escape));
+        assert!(admin.find("repo-actions-menu-card").is_none());
+        assert_eq!(
+            element_info(&admin, "repo-actions-menu-toggle").expanded,
+            Some(false)
+        );
+        assert_eq!(
+            admin.presented_focus_key(),
+            Some("repo-actions-menu-toggle")
+        );
+
+        let mut scope = render_sized(fixtures::repository_code_search, (1360.0, 860.0));
+        click(&mut scope, "repo-search-scope");
+        assert!(scope.find("repo-search-scope-menu").is_some());
+        assert_eq!(
+            element_info(&scope, "repo-search-scope").expanded,
+            Some(true)
+        );
+        press(&mut scope, plain_key(rune::Key::Escape));
+        assert!(scope.find("repo-search-scope-menu").is_none());
+        assert_eq!(
+            element_info(&scope, "repo-search-scope").expanded,
+            Some(false)
+        );
+        assert_eq!(scope.presented_focus_key(), Some("repo-search-scope"));
+
+        let mut refs = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        click(&mut refs, "repo-refs-more");
+        assert!(refs.find("repo-refs-menu-card").is_some());
+        assert_eq!(element_info(&refs, "repo-refs-more").expanded, Some(true));
+        press(&mut refs, plain_key(rune::Key::Escape));
+        assert!(refs.find("repo-refs-menu-card").is_none());
+        assert_eq!(element_info(&refs, "repo-refs-more").expanded, Some(false));
+        assert_eq!(refs.presented_focus_key(), Some("repo-refs-more"));
+
+        let mut runs = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
+        click(&mut runs, "pipeline-run-more-3120");
+        settle(&mut runs);
+        assert!(runs.find("pipeline-run-menu-card").is_some());
+        assert_eq!(
+            element_info(&runs, "pipeline-run-more-3120").expanded,
+            Some(true)
+        );
+        press(&mut runs, plain_key(rune::Key::Escape));
+        assert!(runs.find("pipeline-run-menu-card").is_none());
+        assert_eq!(
+            element_info(&runs, "pipeline-run-more-3120").expanded,
+            Some(false)
+        );
     }
 }

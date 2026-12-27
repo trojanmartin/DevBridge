@@ -2,8 +2,8 @@
 
 use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, CopyButton, Field, IconButton, IconButtonVariant, Kit,
-    ScrollBar, Spinner, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, CopyButton, Field, Kit, ScrollBar, Spinner, Switch,
+    TextInput,
 };
 
 use super::components::*;
@@ -47,11 +47,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
                 .key("settings-search"),
         )
         .child(
-            IconButton::new(&icons::CLOSE)
-                .variant(IconButtonVariant::GhostMuted)
-                .help("Close")
-                .on_press(|s: &mut State| s.settings_open = false)
-                .build(k),
+            close_button(k, "Close", |s: &mut State| s.settings_open = false).key("settings-close"),
         );
 
     let body_content = if search_miss {

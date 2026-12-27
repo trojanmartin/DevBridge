@@ -2,7 +2,6 @@
 //! pipeline definition. Run detail (timeline/logs) stays in `pipelines.rs`.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
@@ -506,11 +505,13 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
                 ButtonVariant::GhostMuted
             })
             .control_size(ControlSize::Small)
+            .expanded(filters_open)
             .icon(&icons::DIFF)
             .help("Disabled, Only problems, My pipelines and Has recent run")
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if s.pipeline_filters_open {
                     s.close_pipeline_filters();
+                    tx.focus("pipeline-filters-toggle", false);
                 } else {
                     s.open_pipeline_filters();
                     tx.focus_when_shown("pipeline-only-problems", true);
@@ -1076,6 +1077,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                 IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
+                    .expanded(s.pipeline_tree_menu)
                     .help("Collapse or expand every project and folder")
                     .on_press(|s: &mut State| s.toggle_pipeline_tree_menu())
                     .build(k)
@@ -1772,10 +1774,15 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
     }
     let run_for_menu = run.clone();
     let first_menu_key = format!("pipeline-run-menu-open-{}", run.id);
+    let run_menu_open = s
+        .pipeline_run_menu
+        .as_ref()
+        .is_some_and(|menu| menu.id == run.id);
     content = content.child(
         IconButton::new(&icons::MORE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .expanded(run_menu_open)
             .help("Run actions: open, run again, Azure DevOps, pipeline details or cancel")
             .label("Run actions")
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -1870,68 +1877,6 @@ fn inspector_default(k: &Kit) -> El {
                 .color(k.c.text_muted)
                 .wrap(),
         )
-}
-
-fn inspector_disclosure_row(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    expanded: bool,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    let press = Rc::new(on_press);
-    let pointer = Rc::clone(&press);
-    let key_press = Rc::clone(&press);
-    let help = if expanded {
-        format!("Hide {label}")
-    } else {
-        format!("Show {label}")
-    };
-    k.interactive(
-        row()
-            .w_full()
-            .h(34.0)
-            .gap(6.0)
-            .center_y()
-            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-            .child(
-                text(label.to_string())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted)
-                    .grow(1.0),
-            )
-            .child(
-                icon(
-                    if expanded {
-                        &icons::CHEVRON_DOWN
-                    } else {
-                        &icons::CHEVRON_RIGHT
-                    },
-                    10.0,
-                )
-                .color(k.c.icon_faint),
-            ),
-    )
-    .on_press(move |s: &mut State| pointer(s))
-    .key(key)
-    .label(label)
-    .focusable(true)
-    .focus_fill(k.c.hover)
-    .no_focus_ring()
-    .role("button")
-    .expanded(expanded)
-    .help(help)
-    .on_key(
-        move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                key_press(s);
-                true
-            } else {
-                false
-            }
-        },
-    )
 }
 
 fn skeleton_bar(k: &Kit, width: f32, height: f32) -> El {
@@ -2464,13 +2409,24 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
             .w_full()
             .gap(0.0)
             .key("pipeline-inspector-disclosures");
-        disclosures = disclosures.child(inspector_disclosure_row(
-            k,
-            "pipeline-inspector-run-details-toggle",
-            "Run details",
-            details_open,
-            |s: &mut State| s.toggle_pipeline_inspector_details(),
-        ));
+        disclosures = disclosures.child(
+            disclosure_header(
+                k,
+                "pipeline-inspector-run-details-toggle",
+                "Run details",
+                details_open,
+                "Hide Run details",
+                "Show Run details",
+                row().gap(6.0).center_y().child(
+                    text("Run details")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                ),
+                |s: &mut State| s.toggle_pipeline_inspector_details(),
+            )
+            .h(34.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted),
+        );
         if details_open {
             disclosures = disclosures.child(
                 col()
@@ -2500,13 +2456,24 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
             );
         }
         if !parameters.is_empty() {
-            disclosures = disclosures.child(inspector_disclosure_row(
-                k,
-                "pipeline-inspector-parameters-toggle",
-                "Parameters",
-                parameters_open,
-                |s: &mut State| s.toggle_pipeline_inspector_parameters(),
-            ));
+            disclosures = disclosures.child(
+                disclosure_header(
+                    k,
+                    "pipeline-inspector-parameters-toggle",
+                    "Parameters",
+                    parameters_open,
+                    "Hide Parameters",
+                    "Show Parameters",
+                    row().gap(6.0).center_y().child(
+                        text("Parameters")
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    ),
+                    |s: &mut State| s.toggle_pipeline_inspector_parameters(),
+                )
+                .h(34.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted),
+            );
             if parameters_open {
                 disclosures =
                     disclosures.child(col().w_full().pt(2.0).pb(10.0).child(run_parameters_block(
