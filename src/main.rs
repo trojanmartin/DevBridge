@@ -7259,6 +7259,23 @@ mod tests {
                         preview.source = crate::state::DiffImageSide::default();
                     }
                 }
+                {
+                    let preview = state
+                        .diff_view
+                        .as_ref()
+                        .and_then(|view| view.image.as_ref())
+                        .expect("image preview");
+                    let present = if change_type == "add" {
+                        preview.source.ready()
+                    } else {
+                        preview.base.ready()
+                    };
+                    assert_eq!(
+                        present.expect("present image").wait(),
+                        Ok([64, 40]),
+                        "{change_type} {size:?}"
+                    );
+                }
                 state.sync_diff_image_viewer();
                 let mut runtime = render_state(state, size);
                 runtime.frame(1.0 / 60.0);
