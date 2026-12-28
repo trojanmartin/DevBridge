@@ -1184,32 +1184,41 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, _compact: bool) -> El {
         .child(topbar_breadcrumb(s, k, copyable_pr_context));
 
     let mut repository_actions = row().gap(6.0).center_y();
+    let create_pr_target = s.pr_create_target();
+    if create_pr_target.is_some() {
+        // While a pull request is open its own Complete/Set auto-complete/Publish action is the
+        // view's single filled primary, so New pull request stays a quiet outline action.
+        let variant = if s.selected_pr.is_some() {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Submit
+        };
+        repository_actions = repository_actions.child(
+            Button::new("New pull request")
+                .variant(variant)
+                .icon(&icons::PLUS)
+                .control_size(ControlSize::Small)
+                .help("Create a pull request in this repository")
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    if s.open_pr_create_form() {
+                        tx.focus("pr-create-title", false);
+                    }
+                })
+                .build(k)
+                .key("repo-new-pr"),
+        );
+    }
     if repo.is_some() {
-        repository_actions = repository_actions
-            .child(
-                Button::new("New pull request")
-                    .variant(ButtonVariant::Submit)
-                    .icon(&icons::PLUS)
-                    .control_size(ControlSize::Small)
-                    .help("Create a pull request in this repository")
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        if s.open_pr_create_form() {
-                            tx.focus("pr-create-title", false);
-                        }
-                    })
-                    .build(k)
-                    .key("repo-new-pr"),
-            )
-            .child(
-                IconButton::new(&icons::MORE)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .expanded(s.repo_actions_menu)
-                    .help("Repository actions: favourite and Azure DevOps")
-                    .on_press(|s: &mut State| s.toggle_repo_actions_menu())
-                    .build(k)
-                    .key("repo-actions-menu-toggle"),
-            );
+        repository_actions = repository_actions.child(
+            IconButton::new(&icons::MORE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .expanded(s.repo_actions_menu)
+                .help("Repository actions: favourite and Azure DevOps")
+                .on_press(|s: &mut State| s.toggle_repo_actions_menu())
+                .build(k)
+                .key("repo-actions-menu-toggle"),
+        );
     }
 
     row()
@@ -1266,7 +1275,7 @@ pub(crate) fn page_search_field(
     placeholder: &str,
     help: String,
 ) -> El {
-    let field = rune::text_input(&s.search, k.ty.ui)
+    let field = rune::text_input(s.page_search(), k.ty.ui)
         .key("search")
         .label("Filter this page")
         .single_line()
@@ -1282,7 +1291,7 @@ pub(crate) fn page_search_field(
         })
         .on_edit(|s: &mut State| {
             s.disarm_pr_inbox_auto_load();
-            &mut s.search
+            s.page_search_mut()
         });
     row()
         .w(width)
@@ -2441,8 +2450,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == rune::Key::Escape {
-        if !s.search.text.is_empty() {
-            s.search = rune::TextEdit::default();
+        if page_search_available(s) && !s.page_search().text.is_empty() {
+            s.clear_page_search();
+            s.sync_current_history_search();
             return true;
         }
         if s.selected_pr.is_some() {

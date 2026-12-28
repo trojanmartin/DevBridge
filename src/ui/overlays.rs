@@ -897,15 +897,15 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .pt(8.0)
                 .child(
-                    Button::new("Keep running")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.confirm_cancel = None)
-                        .build(k),
-                )
-                .child(
                     Button::new("Cancel run")
                         .variant(ButtonVariant::Danger)
                         .on_press(|s: &mut State| s.confirm_cancel_run())
+                        .build(k),
+                )
+                .child(
+                    Button::new("Keep running")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.confirm_cancel = None)
                         .build(k),
                 ),
         );
@@ -996,14 +996,6 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
             .gap(8.0)
             .pt(4.0)
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::GhostMuted)
-                    .disabled(busy)
-                    .on_press(|s: &mut State| s.cancel_run_approval())
-                    .build(k)
-                    .key("run-approval-cancel"),
-            )
-            .child(
                 Button::new(if busy {
                     decision.busy_label()
                 } else {
@@ -1018,6 +1010,14 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
                 .on_press(|s: &mut State| s.submit_run_approval())
                 .build(k)
                 .key("run-approval-confirm"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.cancel_run_approval())
+                    .build(k)
+                    .key("run-approval-cancel"),
             ),
     );
     modal_frame(k, "run-approval-modal", 480.0, content, |s: &mut State| {
@@ -1054,17 +1054,17 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .pt(8.0)
                 .child(
-                    Button::new("Keep organization")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.confirm_remove_org = None)
-                        .build(k),
-                )
-                .child(
                     Button::new("Remove organization")
                         .variant(ButtonVariant::Danger)
                         .on_press(|s: &mut State| s.confirm_remove_organization())
                         .build(k)
                         .key("confirm-remove-org"),
+                )
+                .child(
+                    Button::new("Keep organization")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.confirm_remove_org = None)
+                        .build(k),
                 ),
         );
     modal_frame(k, "remove-org-modal", 460.0, content, |s: &mut State| {
@@ -1138,7 +1138,7 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
             k,
             &icons::CLOSE,
             "Reject",
-            "−10",
+            "",
             false,
             busy,
             true,
@@ -1622,7 +1622,7 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 k,
                 &icons::CHECK,
                 "Reapprove",
-                "+10",
+                "",
                 false,
                 busy,
                 false,
@@ -1639,12 +1639,12 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 k,
                 &icons::COMMENT,
                 "Approve with suggestions",
-                "+5",
+                "",
                 my_vote == Some(5),
                 busy || my_vote == Some(5),
                 false,
                 "pr-vote-approve-suggestions",
-                "Approve with suggestions (+5)",
+                "Approve with suggestions",
                 {
                     let pr = pr_for.clone();
                     move |s: &mut State| s.vote_from_action_menu(&pr, 5)
@@ -1654,12 +1654,12 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 k,
                 &icons::CLOCK,
                 "Wait for author",
-                "−5",
+                "",
                 my_vote == Some(-5),
                 busy || my_vote == Some(-5),
                 false,
                 "pr-vote-wait",
-                "Wait for the author (−5)",
+                "Wait for the author",
                 {
                     let pr = pr_for.clone();
                     move |s: &mut State| s.vote_from_action_menu(&pr, -5)
@@ -1669,12 +1669,12 @@ fn pr_action_menu(s: &State, k: &Kit) -> El {
                 k,
                 &icons::REFRESH,
                 "Reset vote",
-                "0",
+                "",
                 my_vote == Some(0),
                 busy || no_vote,
                 false,
                 "pr-vote-reset",
-                "Reset your vote to No vote (0)",
+                "Reset your vote to No vote",
                 {
                     let pr = pr_for.clone();
                     move |s: &mut State| s.vote_from_action_menu(&pr, 0)
@@ -3929,7 +3929,9 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .on_press(|s: &mut State| s.close_pr_create_form())
                     .build(k)
                     .key("pr-create-cancel"),
-            ),
+            )
+            .child(el().grow(1.0))
+            .child(pr_action_writes(k, false)),
     );
     modal_frame(k, "pr-create-modal", 620.0, content, |s: &mut State| {
         s.close_pr_create_form()
@@ -4096,7 +4098,9 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 })
                 .build(k)
                 .key("repo-create-cancel"),
-        );
+        )
+        .child(el().grow(1.0))
+        .child(pr_action_writes(k, false));
     content = content.child(actions);
     sheet_frame(
         k,
@@ -4283,17 +4287,6 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(el().grow(1.0))
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::GhostMuted)
-                .disabled(busy)
-                .on_press(|s: &mut State| {
-                    s.close_repo_file_commit_form();
-                })
-                .build(k)
-                .key("repo-commit-cancel"),
-        )
         .child(
             Button::new(if busy {
                 "Committing…".to_string()
@@ -4305,7 +4298,19 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
             .on_press(|s: &mut State| s.submit_repo_file_commit_form())
             .build(k)
             .key("repo-commit-submit"),
-        );
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| {
+                    s.close_repo_file_commit_form();
+                })
+                .build(k)
+                .key("repo-commit-cancel"),
+        )
+        .child(el().grow(1.0))
+        .child(pr_action_writes(k, false));
     content = content.child(actions);
     sheet_frame(
         k,
@@ -4353,20 +4358,19 @@ fn repo_edit_discard_modal(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(el().grow(1.0))
-                .child(
-                    Button::new("Keep editing")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.keep_repo_editing())
-                        .build(k)
-                        .key("repo-edit-discard-cancel"),
-                )
                 .child(
                     Button::new("Discard changes")
                         .variant(ButtonVariant::Danger)
                         .on_press(|s: &mut State| s.discard_repo_edit_changes())
                         .build(k)
                         .key("repo-edit-discard-confirm"),
+                )
+                .child(
+                    Button::new("Keep editing")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.keep_repo_editing())
+                        .build(k)
+                        .key("repo-edit-discard-cancel"),
                 ),
         );
     modal_frame(
@@ -4441,7 +4445,9 @@ fn repo_delete_sheet(s: &State, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("repo-delete-cancel"),
-        );
+        )
+        .child(el().grow(1.0))
+        .child(pr_action_writes(k, false));
     let content = col()
         .w_full()
         .h_full()
@@ -4873,13 +4879,6 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .pt(8.0)
                 .child(
-                    Button::new("Keep current vote")
-                        .variant(ButtonVariant::GhostMuted)
-                        .disabled(busy)
-                        .on_press(|s: &mut State| s.cancel_reject())
-                        .build(k),
-                )
-                .child(
                     Button::new(if busy {
                         "Rejecting…"
                     } else {
@@ -4890,6 +4889,13 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
                     .on_press(|s: &mut State| s.confirm_reject_vote())
                     .build(k)
                     .key("confirm-reject-pr"),
+                )
+                .child(
+                    Button::new("Keep current vote")
+                        .variant(ButtonVariant::GhostMuted)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.cancel_reject())
+                        .build(k),
                 ),
         );
     modal_frame(k, "reject-pr-modal", 500.0, content, |s: &mut State| {

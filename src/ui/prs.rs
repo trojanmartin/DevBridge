@@ -755,9 +755,9 @@ fn pr_saved_view_chip(
     .on_press(move |s: &mut State| s.apply_pr_preset(index))
 }
 
-/// The saved-view strip below the inbox filters. The **Views** trigger stays pinned at the leading
-/// edge; the preset chips scroll beside it in one row so 20 saved views never push the list down.
-/// It only exists while at least one view is saved.
+/// The saved-view strip below the inbox filters. The toolbar's **Views** trigger owns opening
+/// the popover; the preset chips start at the leading edge and scroll in one row so 20 saved
+/// views never push the list down. It only exists while at least one view is saved.
 fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
     let mut chips = row().gap(6.0).center_y();
     for (index, preset) in s.pr_presets.iter().enumerate() {
@@ -768,8 +768,6 @@ fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(pr_views_trigger(s, k))
-        .child(el().w(1.0).h(16.0).fill(k.c.border_muted))
         .child(
             el().key("pr-saved-view-strip")
                 .min_w(0.0)

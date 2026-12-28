@@ -6540,10 +6540,28 @@ mod tests {
                 "repo-merged-pr-31893",
                 "repo-merged-pr-31812",
                 "repo-abandoned-pr-31842",
-                "repo-pr-history-end",
+                "repo-pr-open-footer",
+                "repo-pr-open-load",
             ] {
                 assert!(runtime.find(key).is_some(), "missing {key} at {size:?}");
             }
+            assert!(
+                runtime.find("repo-pr-history-end").is_none(),
+                "end of repository history stays suppressed while open pages remain at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-pr-history-footer").is_none(),
+                "exhausted closed tracks add no contradictory end footer at {size:?}"
+            );
+            let open_row = keyed_rect(&runtime, "repo-open-pr-31915");
+            let open_footer = keyed_rect(&runtime, "repo-pr-open-footer");
+            let merged_row = keyed_rect(&runtime, "repo-merged-pr-31893");
+            assert!(
+                open_footer[1] >= open_row[1] + open_row[3] - 0.5
+                    && open_footer[1] + open_footer[3] <= merged_row[1] + 0.5,
+                "the open load footer sits under the open rows, before closed history at {size:?}: \
+                 open={open_row:?} footer={open_footer:?} merged={merged_row:?}"
+            );
             let repo = runtime
                 .state
                 .selected_repo_ref()
@@ -6576,11 +6594,7 @@ mod tests {
                 runtime.find("repo-pr-approve-31842").is_none(),
                 "abandoned rows are read-only in the queue at {size:?}"
             );
-            for key in [
-                "repo-pr-filter-abandoned",
-                "repo-abandoned-pr-31842",
-                "repo-pr-history-footer",
-            ] {
+            for key in ["repo-pr-filter-abandoned", "repo-abandoned-pr-31842"] {
                 let rect = keyed_rect(&runtime, key);
                 assert!(
                     rect[0] >= -0.5
@@ -33145,7 +33159,7 @@ mod tests {
         runtime.update(|state, _| {
             state.release_pr_state_filter = state::ReleasePrStateFilter::All;
             state.release_pr_jira_filter = state::ReleasePrJiraFilter::All;
-            state.search = rune::TextEdit::new("catalog pagination");
+            state.release_detail_search = rune::TextEdit::new("catalog pagination");
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("release-service-0").is_some());
@@ -33164,7 +33178,7 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.state.search.text.is_empty());
+        assert!(runtime.state.release_detail_search.text.is_empty());
         assert_eq!(
             runtime.state.release_pr_state_filter,
             state::ReleasePrStateFilter::All
@@ -33174,8 +33188,10 @@ mod tests {
             state::ReleasePrJiraFilter::All
         );
 
-        // The single topbar page filter also narrows the release detail.
-        runtime.update(|state, _| state.search = rune::TextEdit::new("gateway timeout"));
+        // The release detail's own filter narrows its evidence.
+        runtime.update(|state, _| {
+            state.release_detail_search = rune::TextEdit::new("gateway timeout")
+        });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("release-service-jira-0-PROJ-41053").is_some());
         assert!(
@@ -33191,7 +33207,7 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.state.search.text.is_empty());
+        assert!(runtime.state.release_detail_search.text.is_empty());
     }
     #[test]
     fn release_jira_filters_narrow_fix_version_status_and_search() {
@@ -33222,7 +33238,7 @@ mod tests {
 
         runtime.update(|state, _| {
             state.release_jira_status_filter = None;
-            state.search = rune::TextEdit::new("catalog pagination");
+            state.release_detail_search = rune::TextEdit::new("catalog pagination");
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("release-jira-PROJ-41851").is_some());
@@ -33236,7 +33252,7 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.state.search.text.is_empty());
+        assert!(runtime.state.release_detail_search.text.is_empty());
         assert_eq!(runtime.state.release_jira_fix_filter, None);
         assert_eq!(runtime.state.release_jira_status_filter, None);
         assert!(!runtime.state.release_show_maintenance_prs);
@@ -33612,7 +33628,7 @@ mod tests {
     fn release_filter_clear_restores_defaults_and_clears_search() {
         let mut runtime = render(fixtures::releases_detail);
         runtime.update(|state, _| {
-            state.search = rune::TextEdit::new("catalog");
+            state.release_detail_search = rune::TextEdit::new("catalog");
             state.release_service_filter = state::ReleaseServiceFilter::Changed;
             state.release_pr_state_filter = state::ReleasePrStateFilter::Open;
             state.release_pr_jira_filter = state::ReleasePrJiraFilter::WithoutJira;
@@ -33622,7 +33638,7 @@ mod tests {
         assert!(runtime.find("release-service-clear-filter").is_some());
 
         click(&mut runtime, "release-service-clear-filter");
-        assert!(runtime.state.search.text.is_empty());
+        assert!(runtime.state.release_detail_search.text.is_empty());
         assert_eq!(
             runtime.state.release_service_filter,
             state::ReleaseServiceFilter::All
@@ -33757,7 +33773,7 @@ mod tests {
         let mut runtime = render(fixtures::releases_detail);
         runtime.update(|state, _| {
             state.release_detail_tab = state::ReleaseDetailTab::Jira;
-            state.search = rune::TextEdit::new("no-such-jira-item");
+            state.release_detail_search = rune::TextEdit::new("no-such-jira-item");
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.find("release-jira-no-match").is_some());
@@ -33794,7 +33810,8 @@ mod tests {
         );
 
         state.release_detail_tab = state::ReleaseDetailTab::Jira;
-        state.search = rune::TextEdit::new("catalog");
+        state.search = rune::TextEdit::new("list query");
+        state.release_detail_search = rune::TextEdit::new("catalog");
         state.release_pr_state_filter = state::ReleasePrStateFilter::Open;
         state.release_pr_jira_filter = state::ReleasePrJiraFilter::WithoutJira;
         state.release_show_maintenance_prs = true;
@@ -33808,7 +33825,14 @@ mod tests {
             state.release_service_filter,
             state::ReleaseServiceFilter::All
         );
-        assert!(state.search.text.is_empty());
+        assert_eq!(
+            state.search.text, "list query",
+            "the release list query survives drilling into a release"
+        );
+        assert!(
+            state.release_detail_search.text.is_empty(),
+            "the detail evidence filter starts clean on each release"
+        );
         assert_eq!(
             state.release_pr_state_filter,
             state::ReleasePrStateFilter::All
@@ -36141,8 +36165,13 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} the strip stays inside the page: {row_rect:?} {shell:?}"
             );
             assert!(
-                trigger[0] >= row_rect[0] && trigger[0] + trigger[2] <= strip[0],
-                "{size:?} the Views trigger leads the strip: {trigger:?} {strip:?}"
+                trigger[1] + trigger[3] <= row_rect[1],
+                "{size:?} the one Views trigger stays in the toolbar above the strip: {trigger:?} {row_rect:?}"
+            );
+            let first_chip = keyed_rect(&runtime, "pr-saved-view-0");
+            assert!(
+                (first_chip[0] - strip[0]).abs() <= 1.0,
+                "{size:?} saved-view chips start at the strip leading edge: {first_chip:?} {strip:?}"
             );
 
             let rects: Vec<[f32; 4]> = (0..state::PR_FILTER_PRESET_LIMIT)
@@ -36178,7 +36207,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert_eq!(
                 keyed_rect(&runtime, "pr-preset-trigger"),
                 trigger,
-                "{size:?} the Views trigger stays pinned at the leading edge"
+                "{size:?} scrolling the strip leaves the toolbar Views trigger in place"
             );
             assert!(
                 keyed_rect(&runtime, "pr-saved-views")[1] == row_rect[1],
@@ -41295,6 +41324,641 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(
             cta[0] >= 0.0 && cta[0] + cta[2] <= state::SIDEBAR_WIDTH_MIN + 0.5,
             "the empty CTA fits the minimum sidebar width: {cta:?}"
+        );
+    }
+
+    #[test]
+    fn page_search_persists_across_detail_back_escape_title_and_reset() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.update(|state, _| state.search = rune::TextEdit::new("31931"));
+            runtime.frame(1.0 / 60.0);
+            let pr = ui::prs::visible_prs(&runtime.state)
+                .first()
+                .cloned()
+                .expect("fixture PR matches its number");
+            assert_eq!(pr.id, 31931, "{size:?}");
+            let pr_key = pr.key();
+            let row_key = pr_row_key(&runtime.state, &pr.project, pr.id);
+
+            click(&mut runtime, &row_key);
+            assert_eq!(
+                runtime.state.selected_pr.as_deref(),
+                Some(pr_key.as_str()),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.state.search.text, "31931",
+                "{size:?} opening detail leaves the list query intact"
+            );
+            assert!(runtime.find("search").is_none(), "{size:?}");
+
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.state.selected_pr.is_none(),
+                "{size:?} Escape closes the PR instead of clearing hidden search"
+            );
+            assert_eq!(runtime.state.search.text, "31931", "{size:?}");
+            assert_eq!(
+                ui::prs::visible_prs(&runtime.state)
+                    .iter()
+                    .filter(|row| row.id == 31931)
+                    .count(),
+                1,
+                "{size:?} the filtered list remains"
+            );
+
+            click(&mut runtime, &row_key);
+            assert!(runtime.state.selected_pr.is_some(), "{size:?}");
+            click(&mut runtime, "nav-back");
+            assert!(
+                runtime.state.selected_pr.is_none(),
+                "{size:?} Back returns to the list"
+            );
+            assert_eq!(runtime.state.search.text, "31931", "{size:?}");
+            assert!(
+                runtime.find("search").is_some() && ui::prs::visible_prs(&runtime.state).len() == 1,
+                "{size:?} Back restores the same filtered list"
+            );
+
+            click(&mut runtime, &row_key);
+            assert!(runtime.state.selected_pr.is_some(), "{size:?}");
+            click(&mut runtime, "topbar-title");
+            assert!(
+                runtime.state.selected_pr.is_none(),
+                "{size:?} title close returns to the inbox"
+            );
+            assert_eq!(
+                runtime.state.search.text, "31931",
+                "{size:?} title close preserves the list query"
+            );
+
+            runtime.update(|state, _| state.set_screen(Screen::Pipelines));
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.search.text.is_empty(),
+                "{size:?} leaving the screen clears the page search"
+            );
+        }
+
+        let mut pipeline = render(fixtures::pipelines_overview);
+        pipeline.update(|state, _| state.search = rune::TextEdit::new("catalog"));
+        pipeline.frame(1.0 / 60.0);
+        assert!(pipeline.find("pipeline-filters-clear").is_some());
+        click(&mut pipeline, "pipeline-filters-clear");
+        assert!(
+            pipeline.state.search.text.is_empty(),
+            "explicit Reset clears the page search"
+        );
+    }
+
+    #[test]
+    fn release_drilldown_keeps_list_search_and_uses_separate_detail_search() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Drill-down from the filtered list keeps the list query across Back and title close.
+            let mut runtime = render_sized(fixtures::releases, size);
+            runtime.update(|state, _| {
+                state.search = rune::TextEdit::new("2.9");
+                state.release_detail_search = rune::TextEdit::new("stale detail query");
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("release-2.9.0").is_some(), "{size:?}");
+            assert!(runtime.find("release-2.10.0").is_none(), "{size:?}");
+
+            click(&mut runtime, "release-2.9.0");
+            assert_eq!(
+                runtime.state.selected_release.as_deref(),
+                Some("2.9.0"),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.state.search.text, "2.9",
+                "{size:?} drilling into a release preserves the list query"
+            );
+            assert!(
+                runtime.state.release_detail_search.text.is_empty(),
+                "{size:?} the detail starts with its own clean query"
+            );
+            assert!(runtime.find("release-detail-tabs").is_some(), "{size:?}");
+
+            click(&mut runtime, "nav-back");
+            assert!(
+                runtime.state.selected_release.is_none(),
+                "{size:?} Back returns to the release list"
+            );
+            assert_eq!(
+                runtime.state.search.text, "2.9",
+                "{size:?} Back restores the list query"
+            );
+            assert!(runtime.find("release-2.9.0").is_some(), "{size:?}");
+            assert!(
+                runtime.find("release-2.10.0").is_none(),
+                "{size:?} the restored list stays filtered"
+            );
+
+            click(&mut runtime, "release-2.9.0");
+            assert!(runtime.state.selected_release.is_some(), "{size:?}");
+            click(&mut runtime, "topbar-title");
+            assert!(
+                runtime.state.selected_release.is_none(),
+                "{size:?} title close returns to the release list"
+            );
+            assert_eq!(
+                runtime.state.search.text, "2.9",
+                "{size:?} title close preserves the list query"
+            );
+            assert!(runtime.find("release-2.9.0").is_some(), "{size:?}");
+            assert!(runtime.find("release-2.10.0").is_none(), "{size:?}");
+        }
+
+        // With loaded detail, the mounted detail search is separate from the list query.
+        let mut detail = render(fixtures::releases_detail);
+        detail.update(|state, _| state.search = rune::TextEdit::new("2.9"));
+        detail.frame(1.0 / 60.0);
+        assert!(detail.find("release-service-matrix").is_some());
+        detail.update(|state, _| {
+            state.release_detail_search = rune::TextEdit::new("catalog pagination")
+        });
+        detail.frame(1.0 / 60.0);
+        assert!(detail.find("release-service-jira-0-PROJ-41851").is_some());
+        assert!(detail.find("release-service-jira-0-PROJ-43010").is_none());
+        assert_eq!(detail.state.search.text, "2.9");
+
+        press(&mut detail, plain_key(rune::Key::Escape));
+        assert!(detail.state.release_detail_search.text.is_empty());
+        assert_eq!(
+            detail.state.selected_release.as_deref(),
+            Some("2.9.0"),
+            "Escape clears the mounted detail search first"
+        );
+        assert_eq!(detail.state.search.text, "2.9");
+
+        detail.update(|state, _| {
+            state.release_detail_search = rune::TextEdit::new("catalog pagination")
+        });
+        detail.frame(1.0 / 60.0);
+        click(&mut detail, "release-service-clear-filter");
+        assert!(detail.state.release_detail_search.text.is_empty());
+        assert_eq!(
+            detail.state.search.text, "2.9",
+            "Clear filters only clears the detail query"
+        );
+
+        click(&mut detail, "topbar-title");
+        assert!(detail.state.selected_release.is_none());
+        assert_eq!(
+            detail.state.search.text, "2.9",
+            "closing the release keeps the filtered list"
+        );
+        assert!(detail.find("release-2.9.0").is_some());
+        assert!(detail.find("release-2.10.0").is_none());
+    }
+
+    #[test]
+    fn saved_views_render_one_views_trigger_and_one_popover() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
+            let triggers: Vec<_> = runtime
+                .elements()
+                .into_iter()
+                .filter(|element| {
+                    !element.exiting && element.key.as_deref() == Some("pr-preset-trigger")
+                })
+                .collect();
+            assert_eq!(triggers.len(), 1, "{size:?} exactly one Views trigger");
+            let toolbar = keyed_rect(&runtime, "pr-inbox-toolbar");
+            let strip = keyed_rect(&runtime, "pr-saved-view-strip");
+            let trigger = keyed_rect(&runtime, "pr-preset-trigger");
+            assert!(
+                trigger[1] >= toolbar[1] - 0.5
+                    && trigger[1] + trigger[3] <= toolbar[1] + toolbar[3] + 0.5,
+                "{size:?} the one Views trigger sits in the inbox toolbar"
+            );
+            assert!(
+                trigger[1] + trigger[3] <= strip[1] + 0.5,
+                "{size:?} the saved-view strip adds no second trigger: {trigger:?} {strip:?}"
+            );
+            let chip = keyed_rect(&runtime, "pr-saved-view-0");
+            assert!(
+                (chip[0] - strip[0]).abs() <= 1.0,
+                "{size:?} chips start at the leading edge of the strip: {chip:?} {strip:?}"
+            );
+
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            assert_eq!(
+                runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| {
+                        !element.exiting && element.key.as_deref() == Some("pr-presets-panel")
+                    })
+                    .count(),
+                1,
+                "{size:?} one popover opens"
+            );
+            assert!(runtime.find("pr-preset-0").is_some(), "{size:?}");
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_pr_detail_keeps_one_filled_primary_and_global_offers_new_pr() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_prs_detail, size);
+            assert!(runtime.find("pr-detail").is_some(), "{size:?}");
+            assert!(runtime.find("pr-auto-complete").is_some(), "{size:?}");
+            assert!(
+                element_info(&runtime, "pr-auto-complete").fill.a > 0.0,
+                "{size:?} the PR action is the filled primary"
+            );
+            assert_eq!(
+                element_info(&runtime, "repo-new-pr").fill.a,
+                0.0,
+                "{size:?} New pull request is demoted while a repository PR owns the view"
+            );
+
+            let queue = render_sized(fixtures::repository_prs_history, size);
+            assert!(queue.state.selected_pr.is_none(), "{size:?}");
+            assert!(
+                element_info(&queue, "repo-new-pr").fill.a > 0.0,
+                "{size:?} New pull request stays the filled action on the repository queue"
+            );
+
+            let mut global = render_sized(fixtures::pull_requests, size);
+            assert!(global.find("pr-detail").is_some(), "{size:?}");
+            assert!(
+                global.find("repo-new-pr").is_some(),
+                "{size:?} global PR detail offers New pull request"
+            );
+            assert_eq!(
+                element_info(&global, "repo-new-pr").fill.a,
+                0.0,
+                "{size:?} global New pull request is quiet beside the PR primary"
+            );
+            assert!(element_info(&global, "pr-auto-complete").fill.a > 0.0);
+            click(&mut global, "repo-new-pr");
+            assert!(global.find("pr-create-modal").is_some(), "{size:?}");
+            assert_eq!(
+                global
+                    .state
+                    .pr_create
+                    .as_ref()
+                    .map(|form| form.repo.name.as_str()),
+                Some("Catalog"),
+                "{size:?} global New pull request targets the open PR's repository"
+            );
+            click(&mut global, "pr-create-cancel");
+
+            let mut inbox = render_sized(fixtures::pull_requests_inbox, size);
+            assert!(inbox.find("repo-new-pr").is_none(), "{size:?}");
+            inbox.update(|state, _| state.pr_repos = vec!["Catalog".into()]);
+            inbox.frame(1.0 / 60.0);
+            assert!(
+                inbox.find("repo-new-pr").is_some(),
+                "{size:?} a single repository filter gives the global inbox a create target"
+            );
+            click(&mut inbox, "repo-new-pr");
+            assert!(inbox.find("pr-create-modal").is_some(), "{size:?}");
+            assert_eq!(
+                inbox
+                    .state
+                    .pr_create
+                    .as_ref()
+                    .map(|form| form.repo.name.as_str()),
+                Some("Catalog"),
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_pr_filter_chips_wrap_inside_the_pane() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_prs_history, size);
+            let card = keyed_rect(&runtime, "repo-pr-list");
+            for (key, label) in [
+                ("repo-pr-filter-open", "Open 1+"),
+                ("repo-pr-filter-merged", "Merged 2"),
+                ("repo-pr-filter-abandoned", "Abandoned 1"),
+                ("repo-pr-filter-all", "All 4+"),
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= card[0] - 0.5 && rect[0] + rect[2] <= card[0] + card[2] + 0.5,
+                    "{key} clips the pane at {size:?}: {rect:?} in {card:?}"
+                );
+                assert!(
+                    rect[1] >= card[1] - 0.5 && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
+                    "{key} falls outside the queue at {size:?}: {rect:?}"
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, label, key),
+                    "{key} keeps its count label {label:?} at {size:?}"
+                );
+            }
+            let sort = keyed_rect(&runtime, "repo-pr-sort");
+            assert!(
+                sort[0] + sort[2] <= card[0] + card[2] + 0.5,
+                "the sort control stays inside the pane at {size:?}: {sort:?} in {card:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_pr_queue_uses_one_footer_policy() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_prs_history, size);
+            assert!(runtime.find("repo-pr-open-load").is_some(), "{size:?}");
+            assert!(
+                runtime.find("repo-pr-history-end").is_none(),
+                "{size:?} history end is suppressed while open pages can still load"
+            );
+            assert!(runtime.find("repo-pr-history-footer").is_none(), "{size:?}");
+            let open_row = keyed_rect(&runtime, "repo-open-pr-31915");
+            let open_footer = keyed_rect(&runtime, "repo-pr-open-footer");
+            let merged_row = keyed_rect(&runtime, "repo-merged-pr-31893");
+            assert!(
+                open_footer[1] >= open_row[1] + open_row[3] - 0.5
+                    && open_footer[1] + open_footer[3] <= merged_row[1] + 0.5,
+                "{size:?} open load action sits under open rows and before closed history"
+            );
+
+            runtime.update(|state, _| state.repo_pr_history.open.exhausted = true);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "repo-pr-open-end").as_deref(),
+                Some("End of open pull requests"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "repo-pr-history-end").as_deref(),
+                Some("End of repository history"),
+                "{size:?} fully exhausted queue shows the history end once"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "All 4", "repo-pr-filter-all"),
+                "{size:?} exhausted counts drop the trailing plus"
+            );
+            let history_footer = keyed_rect(&runtime, "repo-pr-history-footer");
+            let last_row = keyed_rect(&runtime, "repo-abandoned-pr-31842");
+            assert!(
+                history_footer[1] >= last_row[1] + last_row[3] - 0.5,
+                "{size:?} the history footer stays under closed history"
+            );
+
+            runtime.update(|state, _| {
+                state.repo_pr_history.open.exhausted = false;
+                state.set_repo_pr_filter(state::RepoPrFilter::Abandoned);
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "repo-pr-history-end").as_deref(),
+                Some("End of repository history"),
+                "{size:?} closed-only filters keep their own history end"
+            );
+            assert!(runtime.find("repo-pr-open-footer").is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pr_vote_menu_hides_raw_azure_vote_numbers() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (name, scene, reapprove) in [
+                (
+                    "actions",
+                    fixtures::pr_actions_menu as fn(&mut State),
+                    false,
+                ),
+                ("reapprove", fixtures::pr_reapprove, true),
+            ] {
+                let mut runtime = render_sized(scene, size);
+                if reapprove {
+                    click(&mut runtime, "pr-action-menu");
+                }
+                assert!(
+                    runtime.find("pr-action-menu-card").is_some(),
+                    "{name} menu at {size:?}"
+                );
+                let menu = keyed_rect(&runtime, "pr-action-menu-card");
+                let raw: Vec<String> = runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| {
+                        let cx = element.rect[0] + element.rect[2] / 2.0;
+                        let cy = element.rect[1] + element.rect[3] / 2.0;
+                        cx >= menu[0]
+                            && cx <= menu[0] + menu[2]
+                            && cy >= menu[1]
+                            && cy <= menu[1] + menu[3]
+                    })
+                    .filter_map(|element| element.text)
+                    .filter(|text| ["+10", "+5", "−5", "0"].contains(&text.as_str()))
+                    .collect();
+                assert!(
+                    raw.is_empty(),
+                    "{name} menu shows raw vote numbers at {size:?}: {raw:?}"
+                );
+                for key in [
+                    "pr-vote-approve-suggestions",
+                    "pr-vote-wait",
+                    "pr-vote-reset",
+                ] {
+                    assert!(runtime.find(key).is_some(), "{name} {key} at {size:?}");
+                    let help = element_info(&runtime, key).help.unwrap_or_default();
+                    assert!(
+                        !help.contains("+5") && !help.contains("−5") && !help.contains("(0)"),
+                        "{name} {key} tooltip leaks a raw vote number: {help:?}"
+                    );
+                }
+                if reapprove {
+                    assert!(runtime.find("pr-vote-reapprove").is_some(), "{size:?}");
+                }
+            }
+        }
+    }
+
+    fn modal_note_inside(runtime: &Runtime<State>, needle: &str) -> Option<[f32; 4]> {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                !element.exiting
+                    && element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains(needle))
+            })
+            .map(|element| element.rect)
+    }
+
+    #[test]
+    fn write_sheets_and_modals_put_primary_left_of_cancel_with_right_note() {
+        type Scene = fn(&mut State);
+        let cases: &[(&str, Scene, &str, &str, bool)] = &[
+            (
+                "commit",
+                fixtures::repo_file_commit,
+                "repo-commit-submit",
+                "repo-commit-cancel",
+                true,
+            ),
+            (
+                "commit-unprotected",
+                fixtures::repo_file_commit_unprotected,
+                "repo-commit-submit",
+                "repo-commit-cancel",
+                true,
+            ),
+            (
+                "commit-error",
+                fixtures::repo_file_commit_error,
+                "repo-commit-submit",
+                "repo-commit-cancel",
+                true,
+            ),
+            (
+                "create-branch",
+                fixtures::repo_create_branch,
+                "repo-create-submit",
+                "repo-create-cancel",
+                true,
+            ),
+            (
+                "create-tag",
+                fixtures::repo_create_tag_from_commit,
+                "repo-create-submit",
+                "repo-create-cancel",
+                true,
+            ),
+            (
+                "create-error",
+                fixtures::repo_create_error,
+                "repo-create-submit",
+                "repo-create-cancel",
+                true,
+            ),
+            (
+                "delete-branch",
+                fixtures::repo_delete_branch,
+                "repo-delete-confirm",
+                "repo-delete-cancel",
+                true,
+            ),
+            (
+                "delete-tag",
+                fixtures::repo_delete_tag,
+                "repo-delete-confirm",
+                "repo-delete-cancel",
+                true,
+            ),
+            (
+                "discard",
+                fixtures::repo_file_edit_discard,
+                "repo-edit-discard-confirm",
+                "repo-edit-discard-cancel",
+                false,
+            ),
+            (
+                "pr-create",
+                fixtures::pr_create,
+                "pr-create-submit",
+                "pr-create-cancel",
+                true,
+            ),
+            (
+                "pr-action",
+                fixtures::pr_change_target,
+                "pr-action-confirm",
+                "pr-action-cancel",
+                true,
+            ),
+            (
+                "merge",
+                fixtures::pr_merge,
+                "merge-confirm",
+                "merge-cancel",
+                true,
+            ),
+            (
+                "jira-create",
+                fixtures::jira_create,
+                "jira-create-submit",
+                "jira-create-cancel",
+                false,
+            ),
+            (
+                "run-approval",
+                fixtures::pipelines_approval_confirm,
+                "run-approval-confirm",
+                "run-approval-cancel",
+                false,
+            ),
+        ];
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (name, scene, primary_key, cancel_key, has_note) in cases {
+                let runtime = render_sized(*scene, size);
+                let primary = keyed_rect(&runtime, primary_key);
+                let cancel = keyed_rect(&runtime, cancel_key);
+                assert!(
+                    primary[0] + primary[2] <= cancel[0] + 0.5,
+                    "{name} at {size:?}: primary {primary_key} {primary:?} should sit left of {cancel_key} {cancel:?}"
+                );
+                let py = primary[1] + primary[3] / 2.0;
+                let cy = cancel[1] + cancel[3] / 2.0;
+                assert!(
+                    (py - cy).abs() <= 1.0,
+                    "{name} at {size:?}: primary and cancel share one footer row"
+                );
+                if *has_note {
+                    let note = modal_note_inside(&runtime, "Updates Azure DevOps")
+                        .unwrap_or_else(|| panic!("{name} at {size:?} keeps the write note"));
+                    assert!(
+                        note[0] >= cancel[0] + cancel[2] - 0.5,
+                        "{name} at {size:?}: write note {note:?} is right-aligned past Cancel {cancel:?}"
+                    );
+                }
+            }
+        }
+
+        let remove_org = render_sized(fixtures::remove_org, (1360.0, 860.0));
+        let remove = keyed_rect(&remove_org, "confirm-remove-org");
+        let keep = modal_note_inside(&remove_org, "Keep organization").expect("keep control");
+        assert!(
+            remove[0] + remove[2] <= keep[0] + 0.5,
+            "remove organization sits left of Keep organization"
+        );
+
+        let mut reject_state = State::init();
+        fixtures::pull_requests(&mut reject_state);
+        let pr = reject_state.selected_pr_ref().expect("fixture PR").clone();
+        reject_state.request_reject(&pr);
+        let reject = render_state(reject_state, (1360.0, 860.0));
+        let confirm = keyed_rect(&reject, "confirm-reject-pr");
+        let keep = modal_note_inside(&reject, "Keep current vote").expect("keep vote control");
+        assert!(
+            confirm[0] + confirm[2] <= keep[0] + 0.5,
+            "reject confirmation sits left of Keep current vote"
+        );
+
+        let mut cancel_state = State::init();
+        fixtures::pipelines(&mut cancel_state);
+        let run = cancel_state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .expect("fixture run")
+            .run
+            .clone();
+        cancel_state.request_cancel(&run);
+        let cancel = render_state(cancel_state, (1360.0, 860.0));
+        let cancel_run = keyed_rect(&cancel, "cancel-modal");
+        let confirm = modal_note_inside(&cancel, "Cancel run").expect("cancel run control");
+        let keep = modal_note_inside(&cancel, "Keep running").expect("keep running control");
+        assert!(
+            confirm[0] + confirm[2] <= keep[0] + 0.5,
+            "Cancel run sits left of Keep running in modal {cancel_run:?}"
         );
     }
 }

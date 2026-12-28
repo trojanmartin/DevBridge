@@ -3901,7 +3901,9 @@ pub(super) fn compact_notice(k: &Kit, title: &str, body: &str) -> El {
 }
 
 fn repo_pr_filter_chips(s: &State, k: &Kit, repo: &Repo) -> El {
-    let mut filters = row().gap(5.0).flex_wrap().center_y();
+    // The chips share the row with the sort controls, so constrain them to the remaining
+    // width; otherwise their max-content row clips at the pane edge instead of wrapping.
+    let mut filters = row().gap(5.0).flex_wrap().center_y().min_w(0.0).grow(1.0);
     for filter in RepoPrFilter::ALL {
         let info = s.repo_pr_filter_count(repo, filter);
         // Closed history counts stay hidden until the first page lands, and carry a trailing `+`
@@ -4274,7 +4276,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         .flex_wrap()
         .center_y()
         .child(repo_pr_filter_chips(s, k, repo));
-    filters = filters.child(el().grow(1.0)).child(
+    filters = filters.child(
         chip(k, s.repo_pr_sort.label(), false, |s: &mut State| {
             s.set_repo_pr_sort(s.repo_pr_sort.toggle());
         })
@@ -4341,24 +4343,29 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         );
         let mut first = true;
         for (status, rows) in &sections {
-            if rows.is_empty() {
+            let open_footer = (*status == RepoPrStatus::Open)
+                .then(|| repo_pr_open_footer(s, k, repo))
+                .flatten();
+            if rows.is_empty() && open_footer.is_none() {
                 continue;
             }
             if !first {
                 list = list.child(divider(k));
             }
             first = false;
-            list = list.child(pr_section(s, k, *status, rows));
+            if !rows.is_empty() {
+                list = list.child(pr_section(s, k, *status, rows));
+            }
+            if let Some(footer) = open_footer {
+                list = list.child(footer);
+            }
         }
         if first_page_loading {
             list = list
                 .child(divider(k))
                 .child(repo_pr_history_loading_row(s, k));
         }
-        if let Some(footer) = repo_pr_open_footer(s, k, repo) {
-            list = list.child(footer);
-        }
-        if let Some(footer) = repo_pr_history_footer(s, k) {
+        if let Some(footer) = repo_pr_history_footer(s, k, repo) {
             list = list.child(footer);
         }
         col()
@@ -4577,9 +4584,10 @@ fn repo_pr_open_load_action(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
     )
 }
 
-/// Footer under the loaded queue. It reports a first page that has not started, progress, an end
-/// state or a retry, and only loads from an explicit press.
-fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
+/// Footer under the loaded closed-state history. It reports a first page that has not started,
+/// progress, an end state or a retry, and only loads from an explicit press. The end message is
+/// withheld while any visible track, including the open queue above, still has pages to load.
+fn repo_pr_history_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
     let statuses = s.repo_pr_filter.history_statuses();
     if statuses.is_empty() {
         return None;
@@ -4629,6 +4637,9 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
                     .key("repo-pr-history-retry"),
             );
     } else if exhausted {
+        if s.repo_pr_filter.includes(RepoPrStatus::Open) && !repo_pr_open_exhausted(s, repo) {
+            return None;
+        }
         footer = footer.child(
             text("End of repository history")
                 .font(k.ty.small)
