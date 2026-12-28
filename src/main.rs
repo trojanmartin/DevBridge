@@ -25905,10 +25905,12 @@ mod tests {
                     "missing update control {key} at {size:?}"
                 );
             }
-            assert!(has_text(
-                &runtime,
-                "## DevBridge 9.0.0\n\n- Faster updates\n- Verified downloads"
-            ));
+            assert!(has_text_containing(&runtime, "DevBridge"));
+            assert!(has_text(&runtime, "Faster updates"));
+            assert!(has_text(&runtime, "Verified downloads"));
+            assert!(!has_text_containing(&runtime, "## DevBridge"));
+            assert!(!has_text_containing(&runtime, "- Faster updates"));
+            assert!(runtime.find("update-notes").is_some());
             assert!(has_text(&runtime, "v9.0.0"));
             assert!(has_text(&runtime, "Update & restart"));
             let [x, y, w, h] = keyed_rect(&runtime, "update-modal");
@@ -26250,7 +26252,15 @@ mod tests {
 
         let runtime = render(fixtures::settings_links_enabled);
         assert!(runtime.find("deep-links-default-warning").is_none());
-        assert!(runtime.find("deep-links-disable").is_some());
+        assert!(runtime.find("deep-links-switch").is_some());
+        assert!(
+            runtime.find("deep-links-disable").is_none(),
+            "the enable switch is the single disable control"
+        );
+        assert!(has_text(
+            &runtime,
+            "Everything else opens in Microsoft Edge."
+        ));
     }
     #[test]
     fn deep_link_setup_messages_persist_the_user_choice() {
@@ -32455,7 +32465,7 @@ mod tests {
     }
     #[test]
     fn remove_organization_confirmation_uses_one_surface_and_wraps_full_copy() {
-        let copy = "This removes its projects, favourites, recents and cached data from this app. Azure DevOps is not changed.";
+        let copy = "This removes its projects, pins, recents and cached data from this app. Azure DevOps is not changed.";
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::remove_org, size);
             assert!(
@@ -38951,8 +38961,18 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.frame(1.0 / 60.0);
             }
             assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
-            assert!(has_text(&runtime, "Approve this check?"), "{size:?}");
-            assert!(has_text(&runtime, "Approve check"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Approve production deployment?"),
+                "{size:?}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Approve", "run-approval-confirm"),
+                "{size:?}"
+            );
+            assert!(
+                !has_text(&runtime, "Approve this check?") && !has_text(&runtime, "Approve check"),
+                "{size:?} the modal uses approval terminology"
+            );
             assert!(runtime.find("run-approval-comment").is_some(), "{size:?}");
             let problems = text_fit_problems(&runtime);
             assert!(
@@ -38972,8 +38992,14 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             for _ in 0..3 {
                 runtime.frame(1.0 / 60.0);
             }
-            assert!(has_text(&runtime, "Reject this check?"), "{size:?}");
-            assert!(has_text(&runtime, "Reject check"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Reject production deployment?"),
+                "{size:?}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Reject", "run-approval-confirm"),
+                "{size:?}"
+            );
             click(&mut runtime, "run-approval-cancel");
             for _ in 0..3 {
                 runtime.frame(1.0 / 60.0);
@@ -39081,7 +39107,14 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.frame(1.0 / 60.0);
             }
             assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
-            assert!(has_text(&runtime, "Approve this check?"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Approve production deployment?"),
+                "{size:?}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Approve", "run-approval-confirm"),
+                "{size:?}"
+            );
             assert_eq!(
                 runtime
                     .state
@@ -39112,7 +39145,14 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             for _ in 0..3 {
                 runtime.frame(1.0 / 60.0);
             }
-            assert!(has_text(&runtime, "Reject this check?"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Reject production deployment?"),
+                "{size:?}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Reject", "run-approval-confirm"),
+                "{size:?}"
+            );
             click(&mut runtime, "run-approval-cancel");
             for _ in 0..3 {
                 runtime.frame(1.0 / 60.0);
@@ -39141,7 +39181,14 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.frame(1.0 / 60.0);
             }
             assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
-            assert!(has_text(&runtime, "Reject this check?"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Reject production deployment?"),
+                "{size:?}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Reject", "run-approval-confirm"),
+                "{size:?}"
+            );
             runtime.state.confirm_run_approval = None;
             runtime.frame(0.0);
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
@@ -41296,5 +41343,444 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             cta[0] >= 0.0 && cta[0] + cta[2] <= state::SIDEBAR_WIDTH_MIN + 0.5,
             "the empty CTA fits the minimum sidebar width: {cta:?}"
         );
+    }
+
+    #[test]
+    fn pin_naming_and_pinned_pipelines_are_consistent_across_shell() {
+        let mut runtime = render_sized(fixtures::dashboard, (1360.0, 860.0));
+        let pipeline = runtime
+            .state
+            .favorites
+            .iter()
+            .find(|favorite| favorite.kind == "pipeline")
+            .cloned()
+            .expect("pipeline pin fixture");
+        let pipeline_key = format!("sidebar-favourite-{}", pipeline.key());
+        assert!(!runtime.state.sidebar_pinned_only);
+        assert!(
+            runtime.find("sidebar-pinned-pipelines").is_some(),
+            "the dedicated pinned pipelines section renders in the default sidebar"
+        );
+        assert!(
+            runtime.find(&pipeline_key).is_some(),
+            "pinned pipelines are visible without the repository Pinned facet"
+        );
+        assert!(text_in_keyed_row(
+            &runtime,
+            "Pinned",
+            "dashboard-favourites-heading"
+        ));
+        assert!(!has_text_containing(&runtime, "favourite"));
+        assert!(runtime.find("dashboard-favourites").is_some());
+
+        // The repository Pinned facet filters repositories only; pinned pipelines stay put.
+        click(&mut runtime, "sidebar-filter-pinned");
+        assert!(runtime.state.sidebar_pinned_only);
+        assert!(runtime.find(&pipeline_key).is_some());
+        click(&mut runtime, "sidebar-filter-all");
+        assert!(!runtime.state.sidebar_pinned_only);
+
+        // Repository star and menu copy use one Pin verb.
+        hover(&mut runtime, "repo-nav-repo-gateway");
+        assert_eq!(
+            element_info(&runtime, "sidebar-repo-favourite-repo-gateway")
+                .help
+                .as_deref(),
+            Some("Pin this repository")
+        );
+        hover(&mut runtime, "repo-nav-repo-catalog");
+        assert_eq!(
+            element_info(&runtime, "sidebar-repo-favourite-repo-catalog")
+                .help
+                .as_deref(),
+            Some("Unpin this repository")
+        );
+        hover(&mut runtime, "repo-nav-repo-gateway");
+        click(&mut runtime, "sidebar-repo-more-repo-gateway");
+        assert!(
+            text_in_keyed_row(&runtime, "Pin this repository", "sidebar-menu-favourite"),
+            "the sidebar repository menu uses Pin"
+        );
+        click(&mut runtime, "sidebar-menu-favourite");
+        assert!(runtime.state.is_favorite(
+            "repo",
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "repo-gateway"
+        ));
+
+        // The topbar repository menu matches.
+        let mut repo_runtime = render_sized(fixtures::repositories, (1360.0, 860.0));
+        click(&mut repo_runtime, "repo-actions-menu-toggle");
+        assert!(text_in_keyed_row(
+            &repo_runtime,
+            "Unpin this repository",
+            "repo-menu-favorite"
+        ));
+        assert_eq!(
+            element_info(&repo_runtime, "repo-menu-favorite")
+                .help
+                .as_deref(),
+            Some("Pin or unpin this repository in the sidebar")
+        );
+
+        // The pipeline tree section and sidebar section share the Pinned pipelines heading.
+        let pipelines = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
+        assert!(pipelines.find("pipeline-tree-pinned-section").is_some());
+        assert!(
+            pipelines
+                .elements()
+                .iter()
+                .filter(|element| element.text.as_deref() == Some("Pinned pipelines"))
+                .count()
+                >= 2,
+            "both the pipeline tree and sidebar use the same heading"
+        );
+
+        // The collapsed rail mirrors pinned pipelines in its jump popover.
+        let mut collapsed = render_sized(fixtures::sidebar_collapsed, (1360.0, 860.0));
+        click(&mut collapsed, "rail-nav-repositories");
+        settle(&mut collapsed);
+        assert!(collapsed.find("rail-repos-card").is_some());
+        let rail_key = format!("rail-favourite-{}", pipeline.key());
+        assert!(collapsed.find("rail-pinned-pipelines").is_some());
+        assert!(
+            collapsed.find(&rail_key).is_some(),
+            "pinned pipelines mirror in the collapsed rail jump popover"
+        );
+        click(&mut collapsed, &rail_key);
+        settle(&mut collapsed);
+        assert_eq!(collapsed.state.screen, Screen::Pipelines);
+        assert_eq!(
+            collapsed.state.selected_pipeline.as_deref(),
+            Some(
+                format!(
+                    "{}|{}|{}",
+                    pipeline.org_url, pipeline.project, pipeline.item_id
+                )
+                .as_str()
+            )
+        );
+        assert!(collapsed.find("rail-repos-card").is_none());
+    }
+
+    #[test]
+    fn cross_project_screens_label_all_projects_regardless_of_sidebar_scope() {
+        let org = "https://dev.azure.com/contoso";
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut dashboard = render_sized(fixtures::dashboard, size);
+            dashboard.update(|state, _| {
+                state.scope_org = Some(org.into());
+                state.scope_project = Some("Platform".into());
+            });
+            dashboard.frame(0.0);
+            assert_topbar(
+                &dashboard,
+                "Dashboard",
+                &[("crumb-dashboard", "All projects")],
+            );
+            assert!(dashboard.find("crumb-project").is_none());
+
+            let mut inbox = render_sized(fixtures::pull_requests_inbox, size);
+            inbox.update(|state, _| {
+                state.scope_org = Some(org.into());
+                state.scope_project = Some("Platform".into());
+            });
+            inbox.frame(0.0);
+            assert_topbar(
+                &inbox,
+                "Pull requests",
+                &[
+                    ("crumb-scope", "All projects"),
+                    ("crumb-pr-inbox", "All pull requests"),
+                ],
+            );
+            assert!(inbox.find("crumb-project").is_none(), "{size:?}");
+            assert!(
+                inbox
+                    .state
+                    .all_open_prs()
+                    .iter()
+                    .any(|pr| pr.project != "Platform"),
+                "Pull requests stays cross-project at {size:?}"
+            );
+
+            let mut pipelines = render_sized(fixtures::pipelines_overview, size);
+            pipelines.update(|state, _| {
+                state.scope_org = Some(org.into());
+                state.scope_project = Some("Platform".into());
+            });
+            pipelines.frame(0.0);
+            assert_topbar(&pipelines, "Pipelines", &[("crumb-scope", "All projects")]);
+            assert!(pipelines.find("crumb-project").is_none(), "{size:?}");
+            assert!(
+                pipelines
+                    .state
+                    .all_pipelines()
+                    .iter()
+                    .any(|pipeline| pipeline.project != "Platform"),
+                "Pipelines stays cross-project at {size:?}"
+            );
+        }
+
+        let mut repos = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        repos.update(|state, _| {
+            state.open_repositories_scoped(Some(org.into()), Some("Platform".into()));
+        });
+        repos.frame(0.0);
+        assert_topbar(
+            &repos,
+            "Repositories",
+            &[
+                ("crumb-repositories-index", "All repositories"),
+                ("crumb-org", "contoso"),
+                ("crumb-project", "Platform"),
+            ],
+        );
+    }
+
+    #[test]
+    fn settings_search_miss_copy_and_nav_highlighting() {
+        let mut runtime = render_sized(fixtures::settings, (1040.0, 680.0));
+        runtime.update(|state, _| {
+            state.open_settings_category(state::SettingsCategory::General);
+            state.settings_search = rune::TextEdit::new("release tracker");
+        });
+        runtime.frame(0.0);
+        assert!(has_text(&runtime, "1 other category matches."));
+        assert!(!has_text_containing(&runtime, "other categor "));
+        assert!(runtime.find("settings-search-hit-releases").is_some());
+
+        runtime.update(|state, _| {
+            state.settings_search = rune::TextEdit::new("release");
+        });
+        runtime.frame(0.0);
+        assert!(has_text(&runtime, "2 other categories match."));
+
+        runtime.update(|state, _| {
+            state.settings_search = rune::TextEdit::new("no such setting");
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("settings-search-none-nav").is_some());
+        assert!(
+            runtime.find("filter-hit-settings").is_none(),
+            "the No matches placeholder is not highlighted as a search hit"
+        );
+        assert!(!has_text_containing(&runtime, "Try a setting name"));
+        assert!(!has_text_containing(
+            &runtime,
+            "No other category matches either"
+        ));
+        assert!(keys_with_prefix(&runtime, "settings-search-hit-").is_empty());
+
+        click(&mut runtime, "settings-search-clear");
+        runtime.frame(0.0);
+        assert!(runtime.state.settings_search.text.is_empty());
+        assert!(runtime.find("settings-search-miss").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn links_settings_use_one_control_pretty_paths_and_labelled_statuses() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let disabled = render_sized(fixtures::settings_links, size);
+            assert!(disabled.find("deep-links-switch").is_some(), "{size:?}");
+            assert!(
+                disabled.find("deep-links-disable").is_none(),
+                "the switch is the single disable control at {size:?}"
+            );
+            assert!(text_in_keyed_row(
+                &disabled,
+                "~/.finicky.js",
+                "deep-links-status-config"
+            ));
+            assert!(
+                !has_text_containing(&disabled, "/Users/alex"),
+                "the raw absolute path is never shown at {size:?}"
+            );
+            assert!(text_in_keyed_row(
+                &disabled,
+                "Not configured",
+                "deep-links-status-config"
+            ));
+            assert!(text_in_keyed_row(
+                &disabled,
+                "Installed",
+                "deep-links-status-finicky"
+            ));
+            assert!(text_in_keyed_row(
+                &disabled,
+                "Default",
+                "deep-links-status-default"
+            ));
+
+            let enabled = render_sized(fixtures::settings_links_enabled, size);
+            assert!(enabled.find("deep-links-switch").is_some(), "{size:?}");
+            assert!(enabled.find("deep-links-disable").is_none(), "{size:?}");
+            assert!(text_in_keyed_row(
+                &enabled,
+                "Managed by DevBridge",
+                "deep-links-status-config"
+            ));
+            assert!(has_text(
+                &enabled,
+                "Everything else opens in Microsoft Edge."
+            ));
+        }
+
+        let mut warning = render_sized(fixtures::settings_links_enabled, (1360.0, 860.0));
+        warning.update(|state, _| {
+            if let Some(status) = &mut state.deep_links.status {
+                status.default_browser = Some("com.microsoft.edgemac".into());
+                status.default_browser_name = "Microsoft Edge".into();
+                status.finicky_default = false;
+            }
+        });
+        warning.frame(0.0);
+        assert!(text_in_keyed_row(
+            &warning,
+            "Needs setup",
+            "deep-links-status-default"
+        ));
+        assert!(warning.find("deep-links-default-warning").is_some());
+        assert!(warning.find("deep-links-open-finicky").is_some());
+        assert!(warning.find("deep-links-recheck").is_some());
+    }
+
+    #[test]
+    fn release_notes_use_one_markdown_presentation_in_both_modals() {
+        let body = "## Highlights\n\n- Faster updates\n* **Verified** downloads\n\nRead the [release notes](https://example.test/notes).";
+        let mut update_state = State::init();
+        fixtures::update_prompt(&mut update_state);
+        update_state
+            .update
+            .release
+            .as_mut()
+            .expect("update release")
+            .body = Some(body.into());
+
+        let mut whats_state = State::init();
+        fixtures::whats_new(&mut whats_state);
+        whats_state
+            .whats_new
+            .release
+            .as_mut()
+            .expect("what's new release")
+            .body = Some(body.into());
+
+        let update = render_state(update_state, (1360.0, 860.0));
+        let whats = render_state(whats_state, (1360.0, 860.0));
+        for (name, runtime, notes_key) in [
+            ("update", &update, "update-notes"),
+            ("whats-new", &whats, "whats-new-notes"),
+        ] {
+            assert!(
+                runtime.find(notes_key).is_some(),
+                "{name} shared notes panel"
+            );
+            assert!(has_text_containing(runtime, "Highlights"), "{name}");
+            assert!(has_text(runtime, "Faster updates"), "{name} bullet");
+            assert!(has_text_containing(runtime, "Verified"), "{name} emphasis");
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.role == "heading"
+                        && element
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains("Highlights"))
+                }),
+                "{name} heading is rendered as a heading"
+            );
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.role == "link"
+                        && element
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains("release notes"))
+                }),
+                "{name} markdown link is rendered"
+            );
+            for raw in [
+                "## Highlights",
+                "- Faster updates",
+                "\"**Verified**\"",
+                "**Verified**",
+                "[release notes](",
+            ] {
+                assert!(
+                    !has_text_containing(runtime, raw),
+                    "{name} must not show raw markdown {raw:?}"
+                );
+            }
+        }
+        let update_notes = keyed_rect(&update, "update-notes");
+        let whats_notes = keyed_rect(&whats, "whats-new-notes");
+        assert!(
+            (update_notes[2] - whats_notes[2]).abs() < 1.0
+                && (update_notes[3] - whats_notes[3]).abs() < 1.0,
+            "both modals give the shared notes panel the same size: {update_notes:?} vs {whats_notes:?}"
+        );
+    }
+
+    #[test]
+    fn approval_confirmation_uses_action_specific_titles_and_confirm_labels() {
+        for (name, scene) in [
+            (
+                "evidence",
+                fixtures::pipelines_approval_confirm as fn(&mut State),
+            ),
+            ("inspector", fixtures::pipelines_inspector_approval_confirm),
+        ] {
+            let runtime = render_sized(scene, (1360.0, 860.0));
+            assert!(runtime.find("run-approval-modal").is_some(), "{name}");
+            assert!(
+                has_text(&runtime, "Approve production deployment?"),
+                "{name} modal title is action-specific"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Approve", "run-approval-confirm"),
+                "{name} confirm button matches the row action"
+            );
+            assert!(!has_text_containing(&runtime, "this check"), "{name}");
+            assert!(!has_text_containing(&runtime, "Approve check"), "{name}");
+            assert!(
+                has_text(
+                    &runtime,
+                    "Approve the production deployment after verifying the smoke tests."
+                ),
+                "{name} keeps the instruction once"
+            );
+            let label_count = runtime
+                .elements()
+                .into_iter()
+                .filter(|element| element.text.as_deref() == Some("Approve production deployment"))
+                .count();
+            assert_eq!(
+                label_count, 1,
+                "{name} shows the deployment label only in the background evidence row, not as a duplicate body line"
+            );
+        }
+
+        let mut state = State::init();
+        fixtures::pipelines_evidence(&mut state);
+        let approval = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .and_then(|detail| detail.approvals.first())
+            .cloned()
+            .expect("fixture approval");
+        let run = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .map(|detail| detail.run.clone())
+            .expect("fixture run");
+        state.request_run_approval(&approval, crate::model::ApprovalDecision::Reject, &run);
+        let reject = render_state(state, (1360.0, 860.0));
+        assert!(has_text(&reject, "Reject production deployment?"));
+        assert!(text_in_keyed_row(&reject, "Reject", "run-approval-confirm"));
+        assert!(!has_text_containing(&reject, "Reject check"));
     }
 }

@@ -40,7 +40,7 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     let mut page = col().key("screen-dashboard").gap(18.0);
 
     let search_help = format!(
-        "Filter dashboard pull requests, releases and favourites. Press {} to focus this field. Press {} to open the command palette.",
+        "Filter dashboard pull requests, releases and pinned items. Press {} to focus this field. Press {} to open the command palette.",
         super::shortcut_label("mod+f"),
         super::shortcut_label("mod+k")
     );
@@ -66,7 +66,7 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
         page.child(
             focus_list(
                 col().w_full().gap(24.0).key("dashboard-focus"),
-                "Needs attention, your work and favourites",
+                "Needs attention, your work and pinned items",
             )
             .child(needs_attention)
             .child(your_work)
@@ -496,17 +496,13 @@ fn favourites_section(s: &State, k: &Kit, query: &str) -> El {
         .w_full()
         .gap(8.0)
         .key("dashboard-favourites")
-        .child(section_heading(
-            k,
-            "Favourites",
-            "dashboard-favourites-heading",
-        ));
+        .child(section_heading(k, "Pinned", "dashboard-favourites-heading"));
     let mut body = col().w_full().gap(2.0);
 
     if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
         return section.child(body.child(section_loading(
             k,
-            "Loading favourites…",
+            "Loading pinned items…",
             "dashboard-favourites-loading",
         )));
     }
@@ -515,8 +511,8 @@ fn favourites_section(s: &State, k: &Kit, query: &str) -> El {
         return section.child(body.child(section_empty(
             k,
             &icons::STAR,
-            "No favourites yet",
-            "Star a repository or pipeline to pin it here.",
+            "No pinned items yet",
+            "Pin a repository or pipeline to see it here.",
             "dashboard-favourites-empty",
         )));
     }
@@ -525,8 +521,8 @@ fn favourites_section(s: &State, k: &Kit, query: &str) -> El {
         return section.child(body.child(section_empty(
             k,
             &icons::STAR,
-            "No favourites match this filter",
-            "Clear the page filter to see every favourite.",
+            "No pinned items match this filter",
+            "Clear the page filter to see every pinned item.",
             "dashboard-favourites-no-match",
         )));
     }

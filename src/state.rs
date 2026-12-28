@@ -1386,7 +1386,7 @@ impl SettingsCategory {
                 "links macos windows finicky browser picker browserpicker portable deep link devbridge default handler routing"
             }
             SettingsCategory::Storage => {
-                "storage cache local sqlite clear responses size bytes data database favourites favorites"
+                "storage cache local sqlite clear responses size bytes data database pins pinned favourites favorites"
             }
             SettingsCategory::About => {
                 "about version build data paths diagnostics keychain shortcuts help keyboard privacy \
@@ -8787,12 +8787,9 @@ impl State {
         rows
     }
 
-    /// Pinned pipelines shown under the sidebar's Pinned facet. They keep pipeline favourites one
-    /// click away without giving the sidebar a second permanently visible tree.
+    /// Pinned pipelines shown in the sidebar's dedicated Pinned pipelines section and the rail
+    /// jump popover, independent of the repository-only All | Pinned facet.
     pub fn sidebar_pinned_pipelines(&self) -> Vec<&Favorite> {
-        if !self.sidebar_pinned_only {
-            return Vec::new();
-        }
         self.dashboard_favourites()
             .into_iter()
             .filter(|favorite| favorite.kind == "pipeline")
@@ -8800,9 +8797,12 @@ impl State {
     }
 
     /// The visible sidebar rows in keyboard order: project headers followed by their
-    /// repositories, then pinned pipelines when the Pinned facet is active.
+    /// repositories, then the dedicated pinned pipelines section.
     pub fn sidebar_nav_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
+        for favourite in self.sidebar_pinned_pipelines() {
+            keys.push(format!("sidebar-favourite-{}", favourite.key()));
+        }
         for view in self.sidebar_view() {
             keys.push(format!("sidebar-project-toggle-{}", view.project.id));
             if !view.collapsed {
@@ -8810,9 +8810,6 @@ impl State {
                     keys.push(format!("repo-nav-{}", repo.id));
                 }
             }
-        }
-        for favourite in self.sidebar_pinned_pipelines() {
-            keys.push(format!("sidebar-favourite-{}", favourite.key()));
         }
         keys
     }
@@ -11689,7 +11686,7 @@ impl State {
                 name: name.into(),
             };
             let _ = self.db.set_favorite(&fav, false);
-            self.toast(format!("Removed {name} from favourites"), false);
+            self.toast(format!("Unpinned {name}"), false);
         } else {
             let fav = Favorite {
                 kind: kind.into(),
@@ -11700,7 +11697,7 @@ impl State {
             };
             let _ = self.db.set_favorite(&fav, true);
             self.favorites.insert(0, fav);
-            self.toast(format!("Added {name} to favourites"), false);
+            self.toast(format!("Pinned {name}"), false);
         }
     }
 

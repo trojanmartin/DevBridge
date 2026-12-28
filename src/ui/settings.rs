@@ -148,8 +148,13 @@ fn category_nav(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) 
                 .help(format!("Show {}", category.label())),
         );
     }
+    // Category search matches each term independently across labels, descriptions and keywords,
+    // so paint every term rather than only the full phrase. The no-match placeholder is not a
+    // search result, so it sits outside the highlight pass.
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let nav = highlight_filter_matches(nav, k, &terms, "filter-hit-settings");
     if !query.is_empty() && matching.is_empty() {
-        nav = nav.child(
+        nav.child(
             col()
                 .key("settings-search-none-nav")
                 .w_full()
@@ -159,12 +164,10 @@ fn category_nav(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) 
                         .font(k.ty.small_medium)
                         .color(k.c.text_muted),
                 ),
-        );
+        )
+    } else {
+        nav
     }
-    // Category search matches each term independently across labels, descriptions and keywords,
-    // so paint every term rather than only the full phrase.
-    let terms: Vec<&str> = query.split_whitespace().collect();
-    highlight_filter_matches(nav, k, &terms, "filter-hit-settings")
 }
 
 fn category_body(s: &State, k: &Kit) -> El {
@@ -1119,82 +1122,67 @@ fn info_row(k: &Kit, label: &str, value: &str) -> El {
 }
 
 fn search_miss_body(s: &State, k: &Kit, matching: &[SettingsCategory], query: &str) -> El {
-    col().w_full().gap(14.0).child(
-        section_card(k).w_full()
-            .key("settings-search-miss")
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(9.0)
-                    .child(
-                        icon(&icons::SEARCH, 18.0)
-                            .color(k.c.icon_muted),
-                    )
-                    .child(
-                        text(format!(
-                            "No settings in {} match “{}”",
-                            s.settings_category.label(),
-                            query
-                        ))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .key("settings-search-miss-title"),
-                    ),
-            )
-            .child(
-                text(if matching.is_empty() {
-                    "No other category matches either. Try a setting name such as theme, token, keychain, cache or ReleaseTracker."
-                        .to_string()
-                } else {
-                    format!(
-                        "{} other categor{} match. Choose one below, or clear the search to keep editing {}.",
-                        matching.len(),
-                        if matching.len() == 1 { "y" } else { "ies" },
-                        s.settings_category.label()
-                    )
-                })
+    let mut card = section_card(k)
+        .w_full()
+        .key("settings-search-miss")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(9.0)
+                .child(icon(&icons::SEARCH, 18.0).color(k.c.icon_muted))
+                .child(
+                    text(format!(
+                        "No settings in {} match “{}”",
+                        s.settings_category.label(),
+                        query
+                    ))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .key("settings-search-miss-title"),
+                )
+                .child(
+                    text_action(k, "Clear search", k.c.text_accent, |s: &mut State| {
+                        s.settings_search = TextEdit::default();
+                    })
+                    .key("settings-search-clear"),
+                ),
+        );
+    if matching.is_empty() {
+        return col().w_full().gap(14.0).child(card);
+    }
+    let summary = if matching.len() == 1 {
+        "1 other category matches.".to_string()
+    } else {
+        format!("{} other categories match.", matching.len())
+    };
+    card = card
+        .child(
+            text(summary)
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .w_full()
                 .wrap_anywhere(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .children(matching.iter().map(|category| {
-                        let category = *category;
-                        Button::new(category.label())
-                            .variant(ButtonVariant::Outline)
-                            .on_press(move |s: &mut State| s.open_settings_category(category))
-                            .build(k)
-                            .key(format!("settings-search-hit-{}", category.slug()))
-                    })),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Button::new("Clear search")
-                            .variant(ButtonVariant::GhostMuted)
-                            .icon(&icons::CLOSE)
-                            .on_press(|s: &mut State| {
-                                s.settings_search = TextEdit::default();
-                            })
-                            .build(k)
-                            .key("settings-search-clear"),
-                    )
-                    .child(el().grow(1.0)),
-            ),
-    )
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .children(matching.iter().map(|category| {
+                    let category = *category;
+                    Button::new(category.label())
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut State| s.open_settings_category(category))
+                        .build(k)
+                        .key(format!("settings-search-hit-{}", category.slug()))
+                })),
+        );
+    col().w_full().gap(14.0).child(card)
 }
 
 fn links_settings(s: &State, k: &Kit) -> El {
@@ -1324,6 +1312,7 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
 
     if let Some(status) = &s.deep_links.status {
         card = card.child(divider(k));
+        let finicky_installed = status.finicky_app.is_some();
         let finicky_value = status
             .finicky_app
             .as_deref()
@@ -1333,29 +1322,57 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
             k,
             "Finicky",
             &finicky_value,
-            status.finicky_app.is_some(),
+            if finicky_installed {
+                "Installed"
+            } else {
+                "Needs setup"
+            },
+            finicky_installed,
+            if finicky_installed {
+                ""
+            } else {
+                "Enable link routing to install Finicky."
+            },
             "deep-links-status-finicky",
         ));
+        let default_ok =
+            status.finicky_default || (!s.deep_links.enabled && status.default_browser.is_some());
         card = card.child(link_status_row(
             k,
             "Default browser",
             &status.default_browser_name,
-            status.finicky_default || (!s.deep_links.enabled && status.default_browser.is_some()),
+            if default_ok { "Default" } else { "Needs setup" },
+            default_ok,
+            if default_ok {
+                ""
+            } else {
+                "Open Finicky and make it the default browser, then press Recheck."
+            },
             "deep-links-status-default",
         ));
+        let config_ok = matches!(
+            status.config_state,
+            ConfigState::Managed | ConfigState::UserConfigured
+        );
+        let config_value = status
+            .config_path
+            .as_deref()
+            .map(pretty_path)
+            .unwrap_or_else(|| "No file yet".into());
+        let config_help = match status.config_state {
+            ConfigState::Missing => "Enable link routing to create the DevBridge Finicky config.",
+            ConfigState::UserOther => {
+                "Merge the DevBridge rules into your existing Finicky config, or move it aside and enable routing again."
+            }
+            ConfigState::Managed | ConfigState::UserConfigured => "",
+        };
         card = card.child(link_status_row(
             k,
             "Finicky config",
-            &status
-                .config_path
-                .as_deref()
-                .map(pretty_path)
-                .map(|path| format!("{}, {}", status.config_state.label(), path))
-                .unwrap_or_else(|| status.config_state.label().into()),
-            matches!(
-                status.config_state,
-                ConfigState::Managed | ConfigState::UserConfigured
-            ),
+            &config_value,
+            status.config_state.label(),
+            config_ok,
+            config_help,
             "deep-links-status-config",
         ));
 
@@ -1489,24 +1506,11 @@ fn deep_links_card(s: &State, k: &Kit) -> El {
                 .map(crate::deep_links::browser_name)
                 .unwrap_or_else(|| "your browser".into());
             card = card.child(
-                row()
+                text(format!("Everything else opens in {fallback}."))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
                     .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(format!("Everything else opens in {fallback}."))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .grow(1.0),
-                    )
-                    .child(
-                        Button::new("Disable")
-                            .variant(ButtonVariant::GhostMuted)
-                            .disabled(s.deep_links.busy)
-                            .on_press(|s: &mut State| s.disable_deep_links())
-                            .build(k)
-                            .key("deep-links-disable"),
-                    ),
+                    .wrap(),
             );
         }
     } else if s.deep_links.checking {
@@ -1673,11 +1677,21 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             k,
             "devbridge://",
             if status.scheme_registered {
-                "Registered"
+                "DevBridge link handler"
             } else {
                 "Not registered"
             },
+            if status.scheme_registered {
+                "Registered"
+            } else {
+                "Needs setup"
+            },
             status.scheme_registered,
+            if status.scheme_registered {
+                ""
+            } else {
+                "Run the setup again or press Recheck to register the devbridge:// scheme."
+            },
             "deep-links-status-scheme",
         ));
         let picker_value = status
@@ -1689,7 +1703,17 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             k,
             "Browser Picker",
             &picker_value,
+            if status.browser_picker.is_some() {
+                "Installed"
+            } else {
+                "Needs setup"
+            },
             status.browser_picker.is_some(),
+            if status.browser_picker.is_some() {
+                ""
+            } else {
+                "Install Browser Picker to route dev.azure.com links to DevBridge."
+            },
             "deep-links-status-browser-picker",
         ));
         if status.browser_picker_managed {
@@ -1697,11 +1721,21 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 k,
                 "DevBridge setup",
                 if status.browser_picker_configured {
+                    "Browser and Azure DevOps rule configured"
+                } else {
+                    "Browser Picker rules not configured"
+                },
+                if status.browser_picker_configured {
                     "Configured"
                 } else {
                     "Needs setup"
                 },
                 status.browser_picker_configured,
+                if status.browser_picker_configured {
+                    ""
+                } else {
+                    "Configure Browser Picker with the DevBridge browser and rule."
+                },
                 "deep-links-status-configured",
             ));
         }
@@ -1710,7 +1744,9 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
                 k,
                 "Fallback browser",
                 fallback,
+                "Fallback",
                 true,
+                "",
                 "deep-links-status-fallback",
             ));
         }
@@ -1718,7 +1754,17 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
             k,
             "Default browser",
             &status.default_browser_name,
+            if status.browser_picker_default {
+                "Default"
+            } else {
+                "Needs setup"
+            },
             status.browser_picker_default,
+            if status.browser_picker_default {
+                ""
+            } else {
+                "Make Browser Picker the default browser, then press Recheck."
+            },
             "deep-links-status-default",
         ));
 
@@ -1965,24 +2011,11 @@ fn windows_deep_links_card(s: &State, k: &Kit) -> El {
 
         if s.deep_links.enabled {
             card = card.child(
-                row()
+                text("Everything else keeps opening in your normal browser.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
                     .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text("Everything else keeps opening in your normal browser.")
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .grow(1.0),
-                    )
-                    .child(
-                        Button::new("Disable")
-                            .variant(ButtonVariant::GhostMuted)
-                            .disabled(s.deep_links.busy || s.deep_links.installing)
-                            .on_press(|s: &mut State| s.disable_deep_links())
-                            .build(k)
-                            .key("deep-links-disable"),
-                    ),
+                    .wrap(),
             );
         }
     } else if s.deep_links.checking {
@@ -2026,7 +2059,17 @@ fn pretty_path(path: &std::path::Path) -> String {
             return format!("{label}\\{}", rest.display());
         }
     }
-    path.display().to_string()
+    // Fixtures and moved profiles can point at another user's home directory; keep the
+    // machine-specific account out of the status row.
+    let raw = path.display().to_string();
+    for prefix in ["/Users/", "/home/", "C:\\Users\\"] {
+        if let Some(rest) = raw.strip_prefix(prefix)
+            && let Some((_, tail)) = rest.split_once(['/', '\\'])
+        {
+            return format!("~/{}", tail.replace('\\', "/"));
+        }
+    }
+    raw
 }
 
 fn divider_vertical(k: &Kit) -> El {
@@ -2177,7 +2220,7 @@ fn local_cache(s: &State, k: &Kit) -> El {
                     .icon(&icons::DELETE)
                     .disabled(stats.entries == 0 && s.snapshots.is_empty())
                     .on_press(|s: &mut State| s.clear_cached_data())
-                    .help("Reloads the selected projects and keeps organizations, projects, repository selections, settings, favourites and the stored token.")
+                    .help("Reloads the selected projects and keeps organizations, projects, repository selections, settings, pins and the stored token.")
                     .build(k),
             )
             .child(el().grow(1.0)),

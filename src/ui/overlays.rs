@@ -921,12 +921,13 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
     let decision = modal.decision;
     let busy = modal.busy;
     let danger = decision == crate::model::ApprovalDecision::Reject;
+    let title = decision.modal_title(&modal.approval_label);
     let mut content = col()
         .w_full()
         .gap(8.0)
         .child(modal_header(
             k,
-            decision.modal_title(),
+            &title,
             "",
             "run-approval-modal-close",
             |s: &mut State| s.cancel_run_approval(),
@@ -935,12 +936,6 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
             text(modal.run_label.clone())
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
-                .wrap_anywhere(),
-        )
-        .child(
-            text(modal.approval_label.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
                 .wrap_anywhere(),
         );
     if !modal.approvers.is_empty() {
@@ -1007,7 +1002,7 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
                 Button::new(if busy {
                     decision.busy_label()
                 } else {
-                    decision.confirm_label()
+                    decision.row_label()
                 })
                 .variant(if danger {
                     ButtonVariant::Danger
@@ -1042,7 +1037,7 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
             |s: &mut State| s.confirm_remove_org = None,
         ))
         .child(
-            text("This removes its projects, favourites, recents and cached data from this app. Azure DevOps is not changed.")
+            text("This removes its projects, pins, recents and cached data from this app. Azure DevOps is not changed.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .wrap_anywhere()
@@ -2360,16 +2355,16 @@ fn repo_actions_menu(s: &State, k: &Kit) -> El {
             k,
             &icons::STAR,
             if favourite {
-                "Remove favourite"
+                "Unpin this repository"
             } else {
-                "Add favourite"
+                "Pin this repository"
             },
             "",
             favourite,
             false,
             false,
             "repo-menu-favorite",
-            "Include or exclude this repository under Favourites",
+            "Pin or unpin this repository in the sidebar",
             {
                 let repo = repo.clone();
                 move |s: &mut State| {
@@ -2724,9 +2719,9 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                     k,
                     &icons::STAR,
                     if favourite {
-                        "Remove favourite"
+                        "Unpin this repository"
                     } else {
-                        "Add favourite"
+                        "Pin this repository"
                     },
                     "",
                     favourite,
@@ -5657,26 +5652,11 @@ fn update_modal(s: &State, k: &Kit) -> El {
     if phase != UpdatePhase::Error
         && let Some(release) = &s.update.release
     {
-        let notes = release.notes();
-        let notes = if notes.trim().is_empty() {
-            "No release notes were provided.".to_string()
-        } else {
-            notes
-        };
-        content = content.child(divider(k)).child(
-            el().w_full()
-                .max_h(190.0)
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(10.0)
-                .child(selectable_text(
-                    k,
-                    text(notes)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap_anywhere(),
-                )),
-        );
+        content = content.child(divider(k)).child(release_notes_panel(
+            k,
+            &release.notes(),
+            "update-notes",
+        ));
     }
 
     if phase == UpdatePhase::Error {
@@ -5807,6 +5787,42 @@ fn update_modal(s: &State, k: &Kit) -> El {
     })
 }
 
+/// Shared release-notes panel for the update prompt and What's new modal. Both dialogs render
+/// the same Markdown hierarchy, body contrast, padding and bounded scroll height.
+fn release_notes_panel(k: &Kit, notes: &str, key: &str) -> El {
+    let notes = if notes.trim().is_empty() {
+        "No release notes were provided."
+    } else {
+        notes.trim()
+    };
+    let body_key = format!("{key}-body");
+    let body = prose_selection(
+        crate::prose::styled(
+            k,
+            crate::prose::normalize_release_notes(notes),
+            &crate::prose::ProseLinks::default(),
+            &body_key,
+        )
+        .selectable(true)
+        .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| open_external(tx, url))
+        .build(k)
+        .w_full()
+        .key(body_key),
+    );
+    el().key(key)
+        .w_full()
+        .max_h(240.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(10.0)
+        .child(
+            el().w_full()
+                .padding(12.0)
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .child(body),
+        )
+}
+
 fn whats_new_modal(s: &State, k: &Kit) -> El {
     let Some(release) = s.whats_new.release.as_ref() else {
         return el();
@@ -5820,12 +5836,6 @@ fn whats_new_modal(s: &State, k: &Kit) -> El {
             (!tag.is_empty()).then(|| tag.to_string())
         })
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let notes = release.notes();
-    let notes = if notes.trim().is_empty() {
-        "No release notes were provided for this version.".to_string()
-    } else {
-        notes
-    };
     let html_url = release.html_url.trim();
     let url = if html_url.is_empty() {
         crate::updater::RELEASES_PAGE_URL.to_string()
@@ -5843,21 +5853,7 @@ fn whats_new_modal(s: &State, k: &Kit) -> El {
             "whats-new-modal-close",
             |s: &mut State| s.dismiss_whats_new(),
         ))
-        .child(
-            el().key("whats-new-notes")
-                .w_full()
-                .max_h(320.0)
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(10.0)
-                .child(selectable_text(
-                    k,
-                    text(notes)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap_anywhere(),
-                )),
-        )
+        .child(release_notes_panel(k, &release.notes(), "whats-new-notes"))
         .child(
             row()
                 .w_full()
