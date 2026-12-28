@@ -16074,6 +16074,133 @@ mod tests {
             );
         }
     }
+    // TEMPORARY measurement harness (removed after the performance report): drives the real
+    // State machine against the live org and records one HTTPMETRIC line per request.
+    #[test]
+    #[ignore]
+    fn live_http_scenarios() {
+        if std::env::var("DEBRIDGE_LIVE_TEST").is_err() {
+            return;
+        }
+        let org_url = "https://dev.azure.com/skdatapac";
+        let project_name = "Posybe2-Platform";
+        let org = crate::az::normalize_org("skdatapac").expect("org");
+
+        let mut state = State::init();
+        let backend = crate::backend::Backend::detect().expect("azure cli signed in");
+        state.backend = Some(backend.clone());
+
+        let projects = backend.projects(&org.url).expect("projects");
+        let project = projects
+            .iter()
+            .find(|p| p.name == project_name)
+            .cloned()
+            .expect("project");
+        state.projects = vec![project.clone()];
+        state.orgs = vec![org.clone()];
+        state.selected = std::collections::HashSet::from([project.key()]);
+
+        // State::init is headless under cfg(test), so the app's refresh worker is absent; run
+        // the same worker loop inline so refresh_all takes the real scheduling path.
+        let (tx, rx) = std::sync::mpsc::channel::<state::RefreshJob>();
+        let shared = std::sync::Arc::clone(&state.shared);
+        let worker_backend = backend.clone();
+        std::thread::Builder::new()
+            .name("live-refresh".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let snapshot = worker_backend.snapshot(&job.org, &job.project);
+                    shared.post(state::Msg::Snapshot(Box::new(snapshot)));
+                }
+            })
+            .expect("refresh worker");
+        state.refresh_tx = Some(tx);
+
+        state.env.installed = true;
+        state.env.logged_in = true;
+        state.screen = state::Screen::Dashboard;
+        state.select_org(Some(org_url.to_string()));
+        state.select_project(org_url.to_string(), project_name.to_string());
+        // Suppress background timers so each scenario measures exactly its own reads.
+        state.next_auto_refresh = Some(1.0e9);
+        state.next_running_checks_refresh = Some(1.0e9);
+        state.next_running_runs_refresh = Some(1.0e9);
+
+        let mut tx = rune::Tx::default();
+        // Pump the state machine's poll loop while workers run real HTTP. `sim_dt` stays small
+        // so scenario timers (30s/120s auto refresh) never fire mid-scenario.
+        fn pump(state: &mut State, tx: &mut rune::Tx, settle_ms: u64, quiet_secs: f64) {
+            let mut now = state.last_poll.max(0.0);
+            let quiet_deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms);
+            let mut last_busy = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                now += quiet_secs / 100.0;
+                state.poll(now, tx);
+                let busy = state.sync.in_flight > 0;
+                if busy {
+                    last_busy = std::time::Instant::now();
+                }
+                if std::time::Instant::now() >= quiet_deadline
+                    && !busy
+                    && last_busy.elapsed() >= std::time::Duration::from_millis(2000)
+                {
+                    return;
+                }
+                if std::time::Instant::now() > quiet_deadline + std::time::Duration::from_secs(60) {
+                    return;
+                }
+            }
+        }
+
+        eprintln!("SCENARIO\tS1\tsync");
+        state.refresh_all();
+        pump(&mut state, &mut tx, 1500, 10.0);
+        assert!(
+            state.snapshot(org_url, project_name).is_some(),
+            "S1 snapshot must arrive"
+        );
+        pump(&mut state, &mut tx, 1000, 10.0);
+
+        let snapshot = state.snapshot(org_url, project_name).cloned().expect("snapshot");
+        if let Some(pr) = snapshot.prs_open.first().cloned() {
+            eprintln!("SCENARIO\tS2\tpr-open {}", pr.key());
+            state.screen = state::Screen::PullRequests;
+            state.select_pr(&pr);
+            pump(&mut state, &mut tx, 1500, 10.0);
+            pump(&mut state, &mut tx, 0, 10.0);
+        }
+        state.screen = state::Screen::Dashboard;
+        pump(&mut state, &mut tx, 0, 10.0);
+
+        if let Some(run) = snapshot.runs.iter().find(|r| !r.running()).cloned() {
+            eprintln!("SCENARIO\tS4\trun-open {}", run.id);
+            state.select_run(&run);
+            pump(&mut state, &mut tx, 1500, 10.0);
+            pump(&mut state, &mut tx, 0, 10.0);
+        }
+
+        if let Some(run) = snapshot.runs.iter().find(|r| r.running()).cloned() {
+            eprintln!("SCENARIO\tS6\trunning-poll-collision {}", run.id);
+            state.select_run(&run);
+            pump(&mut state, &mut tx, 1500, 10.0);
+            // One poll tick where both the 15s running-runs poll and the 30s auto refresh are
+            // due: the baseline issues two identical runs(120) requests (F5).
+            let now = state.last_poll;
+            state.next_auto_refresh = Some(now);
+            state.next_running_runs_refresh = Some(now);
+            state.poll(now, &mut tx);
+            pump(&mut state, &mut tx, 0, 10.0);
+        }
+
+        eprintln!("SCENARIO\tS5\tidle-refresh");
+        let now = state.last_poll;
+        state.next_auto_refresh = Some(now);
+        state.poll(now, &mut tx);
+        pump(&mut state, &mut tx, 0, 10.0);
+        eprintln!("SCENARIO\tDONE");
+    }
+
     #[test]
     fn pr_detail_page_tabs_fit_one_row_at_both_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {

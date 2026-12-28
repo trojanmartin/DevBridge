@@ -2430,6 +2430,7 @@ impl AzRest {
             if let Some(body) = body {
                 request = request.json(body);
             }
+            let metric_start = std::time::Instant::now();
             let response = request.send().map_err(|err| network_error(err, url))?;
             let status = response.status();
 
@@ -2457,6 +2458,7 @@ impl AzRest {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let text = response.text().map_err(|err| network_error(err, url))?;
+            http_metric(url, status.as_u16(), text.len(), metric_start.elapsed());
 
             if status == StatusCode::UNAUTHORIZED {
                 let detail = short_error_body(&text);
@@ -2529,6 +2531,7 @@ impl AzRest {
         loop {
             let auth = AuthConfig::shared().authorization(force_refresh)?;
             let client = self.client()?;
+            let metric_start = std::time::Instant::now();
             let response = client
                 .get(url)
                 .header(AUTHORIZATION, auth.header_value())
@@ -2573,6 +2576,7 @@ impl AzRest {
                 body.truncate(limit);
             }
             let text = String::from_utf8_lossy(&body);
+            http_metric(url, status.as_u16(), body.len(), metric_start.elapsed());
 
             if status == StatusCode::UNAUTHORIZED {
                 let detail = short_error_body(&text);
@@ -2778,6 +2782,20 @@ fn network_error(err: reqwest::Error, url: &str) -> AzRestError {
         ))
     } else {
         AzRestError::Network(format!("the request to {url} failed: {err}"))
+    }
+}
+
+/// Temporary measurement probe: one stderr line per HTTP request when DEBRIDGE_HTTP_METRICS is
+/// set. Used only for before/after performance reporting; removed after measurement.
+fn http_metric(url: &str, status: u16, bytes: usize, elapsed: std::time::Duration) {
+    if std::env::var("DEBRIDGE_HTTP_METRICS").is_ok() {
+        eprintln!(
+            "HTTPMETRIC\t{}\tstatus={}\tbytes={}\tms={}",
+            url,
+            status,
+            bytes,
+            elapsed.as_millis()
+        );
     }
 }
 
