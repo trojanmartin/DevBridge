@@ -117,6 +117,15 @@ impl Backend {
         self.rest.snapshot(org, project)
     }
 
+    pub fn snapshot_sections(
+        &self,
+        org: &Org,
+        project: &Project,
+        want: crate::model::SnapshotSections,
+    ) -> Snapshot {
+        self.rest.snapshot_sections(org, project, want)
+    }
+
     /// Refresh only a project's run list for the running-pipeline poll.
     pub fn runs(
         &self,
@@ -125,6 +134,16 @@ impl Backend {
         top: u32,
     ) -> Result<Vec<crate::model::PipelineRun>, crate::az_rest::AzRestError> {
         self.rest.runs(org_url, project, top)
+    }
+
+    /// Refresh only queued/running runs for the fast running-pipeline poll.
+    pub fn runs_active(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+    ) -> Result<Vec<crate::model::PipelineRun>, crate::az_rest::AzRestError> {
+        self.rest.runs_active(org_url, project, top)
     }
 
     /// One bounded page of the repository-scoped pull-request history. The path-scoped endpoint

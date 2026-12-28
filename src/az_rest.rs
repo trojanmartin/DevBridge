@@ -38,9 +38,9 @@ use crate::model::{
     ApprovalDecision, ApprovalIdentity, ApprovalStep, BranchPolicyScope, BuildArtifact,
     GroupMember, IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineApproval,
     PipelineRun, Policy, PrAutoComplete, Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer,
-    RunDetail, RunParameter, Snapshot, TestSummary, TimelineRecord, approvals_for_run,
-    encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url, repo_web_url,
-    run_web_url, sort_tags_newest_first, strip_ref,
+    RunDetail, RunParameter, Snapshot, SnapshotSections, TestSummary, TimelineRecord,
+    approvals_for_run, encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url,
+    repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
 };
 
 /// Azure DevOps' well-known resource id, used when asking the CLI for a token.
@@ -615,33 +615,63 @@ impl AzRest {
     ///
     /// Partial failures are collected in [`Snapshot::errors`].
     pub fn snapshot(&self, org: &Org, project: &Project) -> Snapshot {
+        self.snapshot_sections(org, project, SnapshotSections::ALL)
+    }
+
+    /// Fetch only the requested sections of one project snapshot concurrently. Sections that were
+    /// not requested stay empty and add no errors; `snapshot.sections` records the request.
+    pub fn snapshot_sections(
+        &self,
+        org: &Org,
+        project: &Project,
+        want: SnapshotSections,
+    ) -> Snapshot {
         let mut snapshot = Snapshot {
             org_url: org.url.clone(),
             project: project.name.clone(),
             fetched_at: now_iso(),
+            sections: want,
             ..Snapshot::default()
         };
         let (repos, open, merged, pipelines, runs) = std::thread::scope(|scope| {
-            let repos = scope.spawn(|| self.repos(&org.url, &project.name));
-            let open = scope.spawn(|| self.pull_requests(&org.url, &project.name, "active", 200));
-            let merged =
-                scope.spawn(|| self.pull_requests(&org.url, &project.name, "completed", 100));
-            let pipelines = scope.spawn(|| self.pipelines(&org.url, &project.name));
-            let runs = scope.spawn(|| self.runs(&org.url, &project.name, 120));
-            (
-                join(repos, "repositories"),
-                join(open, "open pull requests"),
-                join(merged, "merged pull requests"),
-                join(pipelines, "pipelines"),
-                join(runs, "pipeline runs"),
-            )
+            let repos = want
+                .repos
+                .then(|| scope.spawn(|| self.repos(&org.url, &project.name)));
+            let open = want.prs_open.then(|| {
+                scope.spawn(|| self.pull_requests(&org.url, &project.name, "active", 200))
+            });
+            let merged = want.prs_merged.then(|| {
+                scope.spawn(|| self.pull_requests(&org.url, &project.name, "completed", 100))
+            });
+            let pipelines = want
+                .pipelines
+                .then(|| scope.spawn(|| self.pipelines(&org.url, &project.name)));
+            let runs = want
+                .runs
+                .then(|| scope.spawn(|| self.runs(&org.url, &project.name, 120)));
+            let repos = repos.map(|handle| join(handle, "repositories"));
+            let open = open.map(|handle| join(handle, "open pull requests"));
+            let merged = merged.map(|handle| join(handle, "merged pull requests"));
+            let pipelines = pipelines.map(|handle| join(handle, "pipelines"));
+            let runs = runs.map(|handle| join(handle, "pipeline runs"));
+            (repos, open, merged, pipelines, runs)
         });
 
-        snapshot.repos = collect(repos, &mut snapshot.errors);
-        snapshot.prs_open = collect(open, &mut snapshot.errors);
-        snapshot.prs_merged = collect(merged, &mut snapshot.errors);
-        snapshot.pipelines = collect(pipelines, &mut snapshot.errors);
-        snapshot.runs = collect(runs, &mut snapshot.errors);
+        if let Some(repos) = repos {
+            snapshot.repos = collect(repos, &mut snapshot.errors);
+        }
+        if let Some(open) = open {
+            snapshot.prs_open = collect(open, &mut snapshot.errors);
+        }
+        if let Some(merged) = merged {
+            snapshot.prs_merged = collect(merged, &mut snapshot.errors);
+        }
+        if let Some(pipelines) = pipelines {
+            snapshot.pipelines = collect(pipelines, &mut snapshot.errors);
+        }
+        if let Some(runs) = runs {
+            snapshot.runs = collect(runs, &mut snapshot.errors);
+        }
 
         snapshot.prs_open.sort_by(|a, b| b.created.cmp(&a.created));
         snapshot
@@ -1230,6 +1260,19 @@ impl AzRest {
             project,
             &format!("build/builds?$top={top}&queryOrder=queueTimeDescending&api-version=7.1"),
         );
+        let value = self.request(Method::GET, &url, None)?;
+        Ok(parse_runs(&value, org_url, project))
+    }
+
+    /// Fetch only queued/running pipeline runs. Used by the fast running-runs poll so it does not
+    /// download every recent terminal build.
+    pub fn runs_active(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+    ) -> Result<Vec<PipelineRun>, AzRestError> {
+        let url = runs_active_url(org_url, project, top);
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_runs(&value, org_url, project))
     }
@@ -3273,6 +3316,16 @@ fn build_log_url(org_url: &str, project: &str, build_id: i64, log_id: i64) -> St
 
 /// The completed-PR history page URL. GET-only and explicit: the caller passes the page size and
 /// offset that the state layer already bounded.
+fn runs_active_url(org_url: &str, project: &str, top: u32) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "build/builds?$top={top}&queryOrder=queueTimeDescending&statusFilter=inProgress,notStarted,postponed,cancelling&api-version=7.1"
+        ),
+    )
+}
+
 fn pull_requests_url(org_url: &str, project: &str, status: &str, top: u32, skip: u32) -> String {
     project_api(
         org_url,
@@ -8411,6 +8464,76 @@ mod tests {
             }),
             "a blank reason is omitted while bypassPolicy stays explicit"
         );
+    }
+    #[test]
+    fn snapshot_sections_only_requests_wanted_sections() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            Ok(MockReply::json(json!({ "value": [] })))
+        });
+        let org = Org::new("contoso", "https://dev.azure.com/contoso");
+        let project = Project {
+            org_url: org.url.clone(),
+            org_name: org.name.clone(),
+            name: "Platform".into(),
+            id: "project-1".into(),
+            description: String::new(),
+            visibility: "private".into(),
+            last_update: None,
+            selected: true,
+        };
+
+        let full = rest.snapshot(&org, &project);
+        assert_eq!(full.sections, SnapshotSections::ALL);
+        assert!(full.errors.is_empty());
+        assert_eq!(urls.lock().expect("url log").len(), 5);
+
+        urls.lock().expect("url log").clear();
+        let only = rest.snapshot_sections(&org, &project, SnapshotSections::RUNS_ONLY);
+        assert_eq!(only.sections, SnapshotSections::RUNS_ONLY);
+        assert!(only.repos.is_empty());
+        assert!(only.prs_open.is_empty());
+        assert!(only.prs_merged.is_empty());
+        assert!(only.pipelines.is_empty());
+        assert!(only.errors.is_empty(), "unrequested sections add no errors");
+        let requested = urls.lock().expect("url log").clone();
+        assert_eq!(requested.len(), 1, "only the runs request is issued");
+        assert!(requested[0].contains("build/builds?"), "{}", requested[0]);
+        assert!(!requested[0].contains("git/"));
+        assert!(!requested[0].contains("build/definitions"));
+    }
+    #[test]
+    fn runs_active_url_filters_to_active_statuses() {
+        assert_eq!(
+            runs_active_url("https://dev.azure.com/contoso/", "Platform", 120),
+            "https://dev.azure.com/contoso/Platform/_apis/build/builds?$top=120&queryOrder=queueTimeDescending&statusFilter=inProgress,notStarted,postponed,cancelling&api-version=7.1"
+        );
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            Ok(MockReply::json(json!({
+                "value": [
+                    {
+                        "id": 8842,
+                        "status": "inProgress",
+                        "queueTime": "2026-11-29T08:00:00Z",
+                        "definition": { "id": 101, "name": "Catalog CI" }
+                    }
+                ]
+            })))
+        });
+        let runs = rest
+            .runs_active("https://dev.azure.com/contoso", "Platform", 120)
+            .expect("active runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, 8842);
+        assert!(runs[0].running());
+        let requested = urls.lock().expect("url log").clone();
+        assert_eq!(requested.len(), 1);
+        assert!(requested[0].contains("statusFilter=inProgress,notStarted,postponed,cancelling"));
     }
     #[test]
     fn snapshot_and_methods_are_available_for_org_inputs() {

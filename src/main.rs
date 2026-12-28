@@ -16109,7 +16109,8 @@ mod tests {
             .name("live-refresh".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let snapshot = worker_backend.snapshot(&job.org, &job.project);
+                    let snapshot =
+                        worker_backend.snapshot_sections(&job.org, &job.project, job.sections);
                     shared.post(state::Msg::Snapshot(Box::new(snapshot)));
                 }
             })
@@ -16219,9 +16220,47 @@ mod tests {
         }
 
         eprintln!("SCENARIO\tS5\tidle-refresh");
+        // Simulate the running-state cadence: one active run and the 30s refresh interval
+        // (no live running run existed at measurement time).
+        let snap_key = crate::model::Snapshot::key(org_url, project_name);
+        if let Some(run) = state
+            .snapshots
+            .get_mut(&snap_key)
+            .and_then(|snapshot| snapshot.runs.first_mut())
+        {
+            run.status = "inProgress".into();
+        }
+        state.refresh_interval = 30.0;
+        // Simulate 130s of idle time since the last full refresh so the tick is due.
+        for (full, fast) in state.snapshot_sections_age.values_mut() {
+            *full = full.map(|at| at - 130.0);
+            *fast = fast.map(|at| at - 130.0);
+        }
         let now = state.last_poll;
         state.next_auto_refresh = Some(now);
         state.poll(now, &mut tx);
+        eprintln!(
+            "DEBUG s5 in_flight={} error={:?} sections_age={:?} any_running={}",
+            state.sync.in_flight,
+            state.sync.error,
+            state.snapshot_sections_age,
+            state
+                .scoped_snapshots()
+                .iter()
+                .any(|s| s.running_runs().next().is_some())
+        );
+        pump(&mut state, &mut tx, 0, 10.0);
+        eprintln!("SCENARIO\tS7\tidle-refresh-30s-later");
+        // The fresh S5 snapshot replaced the runs with the server's real statuses; re-force the
+        // synthetic active run so this tick still measures the running-state cadence.
+        if let Some(run) = state
+            .snapshots
+            .get_mut(&snap_key)
+            .and_then(|snapshot| snapshot.runs.first_mut())
+        {
+            run.status = "inProgress".into();
+        }
+        state.poll(state.last_poll + 30.0, &mut tx);
         pump(&mut state, &mut tx, 0, 10.0);
         eprintln!("SCENARIO\tDONE");
     }

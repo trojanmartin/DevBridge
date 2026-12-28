@@ -812,6 +812,7 @@ fn snapshots() -> Vec<Snapshot> {
             fetched_at: ago(2),
             errors: Vec::new(),
             from_cache: false,
+            sections: crate::model::SnapshotSections::ALL,
         });
     }
     snapshots

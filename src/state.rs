@@ -51,7 +51,7 @@ use crate::model::{
     ApprovalDecision, Environment, Favorite, GroupMember, IdentityRef, Me, MergeStrategy,
     NewPullRequest, Org, Pipeline, PipelineApproval, PipelineRun, Policy, PrAutoComplete, PrSeen,
     Project, PullRequest, Recent, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot,
-    TimelineRecord, age_secs, branch_matches_search, favorite_key, log_text,
+    SnapshotSections, TimelineRecord, age_secs, branch_matches_search, favorite_key, log_text,
     normalize_pipeline_folder, now_iso, protected_branches, relative_time, sort_tags_newest_first,
     strip_ref, suggested_log_file_name,
 };
@@ -178,6 +178,11 @@ const RUNNING_RUNS_REFRESH_SECS: f64 = 15.0;
 /// Project snapshot refreshes run on a small worker pool so several selected projects load in
 /// parallel without bursting Azure DevOps with throttled requests.
 const REFRESH_WORKERS: usize = 2;
+/// Automatic refreshes re-fetch the slow sections (repositories, pipelines, pull-request lists)
+/// at least this often; active runs get the cheaper runs-only refresh in between.
+const SNAPSHOT_FULL_REFRESH_SECS: f64 = 120.0;
+/// Pipeline runs kept in one snapshot and requested by the run-list polls.
+const SNAPSHOT_RUN_LIMIT: usize = 120;
 /// The Settings cache card re-reads its aggregate stats at most this often. The values are
 /// display-only, so a frame never runs a full cache-table aggregate.
 const CACHE_STATS_REFRESH_SECS: f64 = 1.0;
@@ -5198,6 +5203,7 @@ pub struct TriggerForm {
 pub struct RefreshJob {
     pub org: Org,
     pub project: Project,
+    pub sections: SnapshotSections,
 }
 
 pub enum Msg {
@@ -5224,6 +5230,10 @@ pub enum Msg {
     RunsRefreshed {
         key: String,
         result: Result<Vec<PipelineRun>, String>,
+    },
+    ActiveRunsRefreshed {
+        key: String,
+        result: Result<Vec<PipelineRun>, crate::az_rest::AzRestError>,
     },
     RunQueued {
         result: Result<PipelineRun, String>,
@@ -6281,6 +6291,12 @@ pub struct State {
     running_checks_in_flight: HashSet<String>,
     /// Background run-list reads keyed by `Snapshot::key`.
     running_runs_in_flight: HashSet<String>,
+    /// Organizations whose `statusFilter` active-runs request returned HTTP 400. Those fall back
+    /// to the full run list for the rest of the process.
+    pub runs_active_unsupported: HashSet<String>,
+    /// Per `Snapshot::key` poll timestamps of `(last_full, last_fast)`. Drives the snapshot
+    /// section cadence (full refreshes vs runs-only refreshes). In-memory only.
+    pub snapshot_sections_age: HashMap<String, (Option<f64>, Option<f64>)>,
     /// Test-only count of `refresh_running_runs` invocations, including the gated headless path.
     #[cfg(test)]
     running_runs_refreshes: usize,
@@ -7129,6 +7145,8 @@ impl State {
             next_running_runs_refresh: None,
             running_checks_in_flight: HashSet::new(),
             running_runs_in_flight: HashSet::new(),
+            runs_active_unsupported: HashSet::new(),
+            snapshot_sections_age: HashMap::new(),
             #[cfg(test)]
             running_runs_refreshes: 0,
             refresh_interval: 120.0,
@@ -22121,10 +22139,57 @@ impl State {
         if scoped.is_empty() {
             return;
         }
+        let now = self.last_poll;
+        let sections = if reset_history {
+            SnapshotSections::ALL
+        } else {
+            let keys: Vec<String> = scoped
+                .iter()
+                .map(|(org, project)| Snapshot::key(&org.url, &project.name))
+                .collect();
+            let any_running = keys.iter().any(|key| {
+                self.snapshots
+                    .get(key)
+                    .is_some_and(|snapshot| snapshot.running_runs().next().is_some())
+            });
+            if any_running {
+                let all_recent = keys.iter().all(|key| {
+                    self.snapshot_sections_age
+                        .get(key)
+                        .is_some_and(|(full, fast)| {
+                            full.is_some_and(|at| now - at < SNAPSHOT_FULL_REFRESH_SECS)
+                                && fast.is_some_and(|at| now - at < SNAPSHOT_FULL_REFRESH_SECS)
+                        })
+                });
+                if all_recent {
+                    SnapshotSections::RUNS_ONLY
+                } else {
+                    SnapshotSections::ALL
+                }
+            } else {
+                let full_due = keys.iter().any(|key| {
+                    self.snapshot_sections_age.get(key).is_none_or(|(full, _)| {
+                        full.is_none_or(|at| now - at >= SNAPSHOT_FULL_REFRESH_SECS)
+                    })
+                });
+                if full_due {
+                    SnapshotSections::ALL
+                } else {
+                    return;
+                }
+            }
+        };
         let Some(tx) = &self.refresh_tx else { return };
         let mut queued = 0;
         for (org, project) in scoped {
-            if tx.send(RefreshJob { org, project }).is_ok() {
+            if tx
+                .send(RefreshJob {
+                    org,
+                    project,
+                    sections,
+                })
+                .is_ok()
+            {
                 queued += 1;
             }
         }
@@ -22153,7 +22218,13 @@ impl State {
             return;
         };
         if let Some(tx) = &self.refresh_tx
-            && tx.send(RefreshJob { org, project }).is_ok()
+            && tx
+                .send(RefreshJob {
+                    org,
+                    project,
+                    sections: SnapshotSections::ALL,
+                })
+                .is_ok()
         {
             self.sync.in_flight += 1;
         }
@@ -28318,6 +28389,8 @@ impl State {
             Msg::Snapshot(snapshot) => {
                 let snapshot = *snapshot;
                 let key = Snapshot::key(&snapshot.org_url, &snapshot.project);
+                let incoming_sections = snapshot.sections;
+                let is_all_reply = incoming_sections.is_all();
                 let mut snapshot = snapshot;
                 if snapshot.errors.iter().any(|error| {
                     error.contains("not signed in")
@@ -28328,48 +28401,93 @@ impl State {
                     self.env.logged_in = false;
                     self.env.error = snapshot.errors.first().cloned();
                 }
-                if let Some(old) = self.snapshots.get(&key) {
-                    if snapshot.repos.is_empty()
-                        && !old.repos.is_empty()
-                        && !snapshot.errors.is_empty()
-                    {
-                        snapshot.repos = old.repos.clone();
+                let snapshot = if is_all_reply {
+                    if let Some(old) = self.snapshots.get(&key) {
+                        if snapshot.repos.is_empty()
+                            && !old.repos.is_empty()
+                            && !snapshot.errors.is_empty()
+                        {
+                            snapshot.repos = old.repos.clone();
+                        }
+                        if snapshot.prs_open.is_empty()
+                            && !old.prs_open.is_empty()
+                            && !snapshot.errors.is_empty()
+                        {
+                            snapshot.prs_open = old.prs_open.clone();
+                        }
+                        if snapshot.prs_merged.is_empty()
+                            && !old.prs_merged.is_empty()
+                            && !snapshot.errors.is_empty()
+                        {
+                            snapshot.prs_merged = old.prs_merged.clone();
+                        }
+                        if snapshot.pipelines.is_empty()
+                            && !old.pipelines.is_empty()
+                            && !snapshot.errors.is_empty()
+                        {
+                            snapshot.pipelines = old.pipelines.clone();
+                        }
+                        if snapshot.runs.is_empty()
+                            && !old.runs.is_empty()
+                            && !snapshot.errors.is_empty()
+                        {
+                            snapshot.runs = old.runs.clone();
+                        }
                     }
-                    if snapshot.prs_open.is_empty()
-                        && !old.prs_open.is_empty()
-                        && !snapshot.errors.is_empty()
-                    {
-                        snapshot.prs_open = old.prs_open.clone();
+                    let now = self.last_poll;
+                    self.snapshot_sections_age
+                        .insert(key.clone(), (Some(now), Some(now)));
+                    snapshot
+                } else {
+                    if let Some(old) = self.snapshots.get(&key).cloned() {
+                        if !snapshot.sections.repos {
+                            snapshot.repos = old.repos;
+                        }
+                        if !snapshot.sections.prs_open {
+                            snapshot.prs_open = old.prs_open;
+                        }
+                        if !snapshot.sections.prs_merged {
+                            snapshot.prs_merged = old.prs_merged;
+                        }
+                        if !snapshot.sections.pipelines {
+                            snapshot.pipelines = old.pipelines;
+                        }
+                        if !snapshot.sections.runs {
+                            snapshot.runs = old.runs;
+                        }
+                        let mut errors = old.errors;
+                        for error in snapshot.errors.drain(..) {
+                            if !errors.contains(&error) {
+                                errors.push(error);
+                            }
+                        }
+                        snapshot.errors = errors;
                     }
-                    if snapshot.prs_merged.is_empty()
-                        && !old.prs_merged.is_empty()
-                        && !snapshot.errors.is_empty()
-                    {
-                        snapshot.prs_merged = old.prs_merged.clone();
+                    snapshot.sections = SnapshotSections::ALL;
+                    let now = self.last_poll;
+                    if incoming_sections.runs {
+                        let entry = self
+                            .snapshot_sections_age
+                            .entry(key.clone())
+                            .or_insert((None, None));
+                        entry.1 = Some(now);
                     }
-                    if snapshot.pipelines.is_empty()
-                        && !old.pipelines.is_empty()
-                        && !snapshot.errors.is_empty()
-                    {
-                        snapshot.pipelines = old.pipelines.clone();
-                    }
-                    if snapshot.runs.is_empty()
-                        && !old.runs.is_empty()
-                        && !snapshot.errors.is_empty()
-                    {
-                        snapshot.runs = old.runs.clone();
-                    }
-                }
+                    snapshot
+                };
                 let _ = self.db.save_snapshot(&snapshot);
                 if let Some(first) = snapshot.errors.first() {
                     self.sync.error = Some(first.clone());
                 }
-                self.observe_snapshot_review_requests(&snapshot);
-                self.observe_run_failure_notifications(
-                    &snapshot.org_url,
-                    &snapshot.project,
-                    &snapshot.runs,
-                );
+                if is_all_reply || incoming_sections.prs_open || incoming_sections.prs_merged {
+                    self.observe_snapshot_review_requests(&snapshot);
+                }
+                if is_all_reply || incoming_sections.runs {
+                    self.observe_run_failure_notifications(
+                        &snapshot.org_url,
+                        &snapshot.project,
+                        &snapshot.runs,
+                    );
+                }
                 self.snapshots.insert(key, snapshot);
                 self.sync.in_flight = self.sync.in_flight.saturating_sub(1);
                 if self.sync.in_flight == 0 {
@@ -28399,6 +28517,44 @@ impl State {
                         snapshot.runs = runs;
                         let _ = self.db.save_snapshot(snapshot);
                     }
+                }
+                true
+            }
+            Msg::ActiveRunsRefreshed { key, result } => {
+                self.running_runs_in_flight.remove(&key);
+                match result {
+                    Ok(active) => {
+                        let old_runs = self
+                            .snapshots
+                            .get(&key)
+                            .map(|snapshot| snapshot.runs.clone())
+                            .unwrap_or_default();
+                        let mut merged: Vec<PipelineRun> =
+                            old_runs.into_iter().filter(|run| !run.running()).collect();
+                        for run in active {
+                            merged.retain(|row| row.key() != run.key());
+                            merged.push(run);
+                        }
+                        merged.sort_by(|a, b| b.queue_time.cmp(&a.queue_time));
+                        merged.truncate(SNAPSHOT_RUN_LIMIT);
+                        if let Some((org_url, project)) = key.split_once('|') {
+                            self.observe_run_failure_notifications(org_url, project, &merged);
+                        }
+                        if let Some(snapshot) = self.snapshots.get_mut(&key) {
+                            snapshot.runs = merged;
+                            let _ = self.db.save_snapshot(snapshot);
+                        }
+                        let now = self.last_poll;
+                        if let Some(entry) = self.snapshot_sections_age.get_mut(&key) {
+                            entry.1 = Some(now);
+                        }
+                    }
+                    Err(crate::az_rest::AzRestError::Http { status: 400, .. }) => {
+                        if let Some((org_url, _)) = key.split_once('|') {
+                            self.runs_active_unsupported.insert(org_url.to_string());
+                        }
+                    }
+                    Err(_) => {}
                 }
                 true
             }
@@ -31655,6 +31811,12 @@ impl State {
         }
     }
 
+    /// Whether the org's fast poll may use the active-only runs filter. Once an organization
+    /// rejects the filter with HTTP 400 we use the full run list for the rest of the process.
+    fn active_runs_supported(&self, org_url: &str) -> bool {
+        !self.runs_active_unsupported.contains(org_url)
+    }
+
     /// Poll only the run lists of scoped projects that still have queued/running pipelines. PRs,
     /// repositories and pipeline definitions keep their normal refresh cadence.
     fn refresh_running_runs(&mut self) {
@@ -31668,7 +31830,7 @@ impl State {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let targets: Vec<(String, String, String)> = self
+        let targets: Vec<(String, String, String, bool)> = self
             .scoped_snapshots()
             .iter()
             .filter(|snapshot| snapshot.running_runs().next().is_some())
@@ -31677,10 +31839,11 @@ impl State {
                     Snapshot::key(&snapshot.org_url, &snapshot.project),
                     snapshot.org_url.clone(),
                     snapshot.project.clone(),
+                    self.active_runs_supported(&snapshot.org_url),
                 )
             })
             .collect();
-        for (key, org_url, project) in targets {
+        for (key, org_url, project, use_active) in targets {
             if !self.running_runs_in_flight.insert(key.clone()) {
                 continue;
             }
@@ -31690,13 +31853,11 @@ impl State {
             let spawned = thread::Builder::new()
                 .name("devbridge-running-runs".into())
                 .spawn(move || {
-                    let result = backend
-                        .runs(&org_url, &project, 120)
-                        .map_err(|err| err.message());
-                    shared.post(Msg::RunsRefreshed {
-                        key: worker_key,
-                        result,
-                    });
+                    for msg in
+                        running_runs_cycle(&backend, worker_key, org_url, project, use_active)
+                    {
+                        shared.post(msg);
+                    }
                 });
             if spawned.is_err() {
                 self.running_runs_in_flight.remove(&key);
@@ -32281,6 +32442,47 @@ pub(crate) fn branch_key(org_url: &str, project: &str, repository: &str) -> Stri
     format!("{org_url}|{project}|{repository}")
 }
 
+/// Fetch the running-runs poll for one project. Active-only requests fall back once to the full
+/// run list on HTTP 400 and report the rejected filter so later polls skip it.
+fn running_runs_cycle(
+    backend: &Backend,
+    key: String,
+    org_url: String,
+    project: String,
+    use_active: bool,
+) -> Vec<Msg> {
+    if use_active {
+        match backend.runs_active(&org_url, &project, SNAPSHOT_RUN_LIMIT as u32) {
+            Ok(runs) => {
+                return vec![Msg::ActiveRunsRefreshed {
+                    key,
+                    result: Ok(runs),
+                }];
+            }
+            Err(err) if matches!(&err, crate::az_rest::AzRestError::Http { status: 400, .. }) => {
+                let active_error = Msg::ActiveRunsRefreshed {
+                    key: key.clone(),
+                    result: Err(err),
+                };
+                let result = backend
+                    .runs(&org_url, &project, SNAPSHOT_RUN_LIMIT as u32)
+                    .map_err(|err| err.message());
+                return vec![active_error, Msg::RunsRefreshed { key, result }];
+            }
+            Err(err) => {
+                return vec![Msg::ActiveRunsRefreshed {
+                    key,
+                    result: Err(err),
+                }];
+            }
+        }
+    }
+    let result = backend
+        .runs(&org_url, &project, SNAPSHOT_RUN_LIMIT as u32)
+        .map_err(|err| err.message());
+    vec![Msg::RunsRefreshed { key, result }]
+}
+
 fn refresh_worker(
     rx: Arc<Mutex<mpsc::Receiver<RefreshJob>>>,
     shared: Arc<Shared>,
@@ -32303,12 +32505,13 @@ fn refresh_worker(
             backend = Backend::detect();
         }
         let snapshot = match &backend {
-            Some(backend) => backend.snapshot(&job.org, &job.project),
+            Some(backend) => backend.snapshot_sections(&job.org, &job.project, job.sections),
             None => {
                 let mut snapshot = Snapshot {
                     org_url: job.org.url.clone(),
                     project: job.project.name.clone(),
                     fetched_at: now_iso(),
+                    sections: job.sections,
                     ..Snapshot::default()
                 };
                 snapshot
@@ -34732,24 +34935,275 @@ mod tests {
             .find(|snapshot| !snapshot.runs.is_empty())
             .map(|snapshot| Snapshot::key(&snapshot.org_url, &snapshot.project))
             .expect("fixture snapshot");
-        let open_prs = state.snapshots[&key].prs_open.len();
-        let repos = state.snapshots[&key].repos.len();
+        let old = state.snapshots[&key].clone();
+        let open_prs = old.prs_open.len();
+        let repos = old.repos.len();
+        let terminal = old.runs.iter().filter(|run| !run.running()).count();
         state.running_runs_in_flight.insert(key.clone());
+        state.last_poll = 42.0;
 
-        assert!(state.apply(Msg::RunsRefreshed {
+        assert!(state.apply(Msg::ActiveRunsRefreshed {
             key: key.clone(),
             result: Ok(vec![PipelineRun {
                 id: 999,
+                org_url: old.org_url.clone(),
+                project: old.project.clone(),
                 status: "completed".into(),
+                queue_time: "2026-12-28T00:00:00Z".into(),
                 ..PipelineRun::default()
             }]),
         }));
 
         let snapshot = &state.snapshots[&key];
-        assert_eq!(snapshot.runs.len(), 1);
+        assert_eq!(snapshot.runs.len(), terminal + 1);
+        assert!(snapshot.runs.iter().any(|run| run.id == 999));
         assert_eq!(snapshot.prs_open.len(), open_prs);
         assert_eq!(snapshot.repos.len(), repos);
         assert!(!state.running_runs_in_flight.contains(&key));
+    }
+    #[test]
+    fn partial_snapshot_merge_keeps_other_sections_and_errors() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        let key = Snapshot::key("https://dev.azure.com/contoso", "Platform");
+        state.last_poll = 70.0;
+        state.sync.in_flight = 1;
+        state
+            .snapshots
+            .get_mut(&key)
+            .expect("fixture snapshot")
+            .errors
+            .push("repositories failed".into());
+        let old = state.snapshots[&key].clone();
+        let mut partial = Snapshot {
+            org_url: old.org_url.clone(),
+            project: old.project.clone(),
+            fetched_at: "later".into(),
+            sections: SnapshotSections::RUNS_ONLY,
+            errors: vec!["runs failed".into()],
+            ..Snapshot::default()
+        };
+        partial.runs = vec![PipelineRun {
+            id: 4242,
+            org_url: old.org_url.clone(),
+            project: old.project.clone(),
+            status: "completed".into(),
+            result: "succeeded".into(),
+            queue_time: "2026-12-28T00:00:00Z".into(),
+            ..PipelineRun::default()
+        }];
+
+        assert!(state.apply(Msg::Snapshot(Box::new(partial))));
+
+        let merged = &state.snapshots[&key];
+        assert_eq!(merged.repos.len(), old.repos.len());
+        assert_eq!(merged.prs_open.len(), old.prs_open.len());
+        assert_eq!(merged.prs_merged.len(), old.prs_merged.len());
+        assert_eq!(merged.pipelines.len(), old.pipelines.len());
+        assert_eq!(merged.runs.len(), 1);
+        assert_eq!(merged.runs[0].id, 4242);
+        assert!(
+            merged
+                .errors
+                .iter()
+                .any(|error| error == "repositories failed")
+        );
+        assert!(merged.errors.iter().any(|error| error == "runs failed"));
+        assert!(merged.sections.is_all());
+        assert_eq!(state.sync.in_flight, 0);
+    }
+    #[test]
+    fn auto_refresh_while_running_within_120s_issues_runs_only_jobs() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        let key = Snapshot::key("https://dev.azure.com/contoso", "Platform");
+        let platform = state
+            .projects
+            .iter()
+            .find(|project| project.name == "Platform")
+            .cloned()
+            .expect("Platform project");
+        state.selected = [platform.key()].into_iter().collect();
+        let full = state.snapshots[&key].clone();
+        assert!(full.running_runs().next().is_some());
+        state.last_poll = 0.0;
+        state.sync.in_flight = 1;
+        assert!(state.apply(Msg::Snapshot(Box::new(full))));
+        let (tx, rx) = mpsc::channel::<RefreshJob>();
+        state.refresh_tx = Some(tx);
+
+        state.last_poll = 30.0;
+        state.sync.in_flight = 0;
+        state.refresh_all_inner(false);
+        let job = rx.try_recv().expect("queued runs-only job");
+        assert_eq!(job.sections, SnapshotSections::RUNS_ONLY);
+        assert_eq!(job.project.name, "Platform");
+
+        state.last_poll = 150.0;
+        state.sync.in_flight = 0;
+        state.refresh_all_inner(false);
+        let job = rx
+            .try_recv()
+            .expect("queued full job after the 120s window");
+        assert_eq!(job.sections, SnapshotSections::ALL);
+    }
+    #[test]
+    fn active_runs_refresh_merges_sorts_and_notifies_failure_transitions() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        let key = Snapshot::key("https://dev.azure.com/contoso", "Platform");
+        let org_url = "https://dev.azure.com/contoso".to_string();
+        let project = "Platform".to_string();
+        let terminal = PipelineRun {
+            id: 3120,
+            org_url: org_url.clone(),
+            project: project.clone(),
+            pipeline_name: "Gateway API".into(),
+            build_number: "20261201.1".into(),
+            status: "completed".into(),
+            result: "failed".into(),
+            queue_time: "2026-12-01T00:00:00Z".into(),
+            ..PipelineRun::default()
+        };
+        let running = PipelineRun {
+            id: 8842,
+            org_url: org_url.clone(),
+            project: project.clone(),
+            pipeline_name: "Catalog CI".into(),
+            build_number: "20261202.4".into(),
+            status: "inProgress".into(),
+            result: "none".into(),
+            queue_time: "2026-12-02T00:00:00Z".into(),
+            ..PipelineRun::default()
+        };
+        state.snapshots.get_mut(&key).expect("snapshot").runs =
+            vec![running.clone(), terminal.clone()];
+        state.last_poll = 0.0;
+        state.sync.in_flight = 1;
+        let mut primed = state.snapshots[&key].clone();
+        primed.sections = SnapshotSections::ALL;
+        assert!(state.apply(Msg::Snapshot(Box::new(primed))));
+        assert!(state.notification_log.is_empty());
+
+        let mut failed = running.clone();
+        failed.status = "completed".into();
+        failed.result = "failed".into();
+        let newer_active = PipelineRun {
+            id: 9001,
+            org_url: org_url.clone(),
+            project: project.clone(),
+            pipeline_name: "Catalog CI".into(),
+            build_number: "20261203.1".into(),
+            status: "inProgress".into(),
+            queue_time: "2026-12-03T00:00:00Z".into(),
+            ..PipelineRun::default()
+        };
+        state.running_runs_in_flight.insert(key.clone());
+        assert!(state.apply(Msg::ActiveRunsRefreshed {
+            key: key.clone(),
+            result: Ok(vec![failed, newer_active]),
+        }));
+        let runs = &state.snapshots[&key].runs;
+        assert_eq!(
+            runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+            vec![9001, 8842, 3120],
+            "terminal failed run is preserved, active rows merged and sorted newest first"
+        );
+        assert!(runs.iter().any(|run| run.id == 3120 && run.failed()));
+        assert!(
+            state
+                .notification_log
+                .iter()
+                .any(|notification| notification.title == "Pipeline run failed"),
+            "a run that fails between polls still notifies from the merged list"
+        );
+        assert!(!state.running_runs_in_flight.contains(&key));
+
+        let mut many: Vec<PipelineRun> = (0..130)
+            .map(|index| PipelineRun {
+                id: 20_000 + index,
+                org_url: org_url.clone(),
+                project: project.clone(),
+                status: "inProgress".into(),
+                queue_time: format!("2026-12-10T00:{:02}:00Z", index),
+                ..PipelineRun::default()
+            })
+            .collect();
+        many.reverse();
+        assert!(state.apply(Msg::ActiveRunsRefreshed {
+            key: key.clone(),
+            result: Ok(many),
+        }));
+        let runs = &state.snapshots[&key].runs;
+        assert_eq!(runs.len(), SNAPSHOT_RUN_LIMIT);
+        assert!(
+            runs.windows(2)
+                .all(|pair| pair[0].queue_time >= pair[1].queue_time)
+        );
+    }
+    #[test]
+    fn runs_active_400_falls_back_to_full_runs_and_remembers_the_org() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        let key = Snapshot::key("https://dev.azure.com/contoso", "Platform");
+        let org_url = "https://dev.azure.com/contoso".to_string();
+        let project = "Platform".to_string();
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+                seen.lock().expect("url log").push(url.to_string());
+                if url.contains("statusFilter=") {
+                    Ok(crate::az_rest::MockReply::status(400))
+                } else {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "value": [
+                            {
+                                "id": 777,
+                                "status": "completed",
+                                "result": "succeeded",
+                                "queueTime": "2026-12-28T00:00:00Z"
+                            }
+                        ]
+                    })))
+                }
+            });
+        let backend = Backend::test_with_rest(rest);
+
+        let messages = running_runs_cycle(
+            &backend,
+            key.clone(),
+            org_url.clone(),
+            project.clone(),
+            true,
+        );
+        assert_eq!(
+            messages.len(),
+            2,
+            "400 reports rejection then fetches full runs"
+        );
+        for message in messages {
+            assert!(state.apply(message));
+        }
+        assert!(state.runs_active_unsupported.contains(&org_url));
+        assert!(!state.active_runs_supported(&org_url));
+        let runs = &state.snapshots[&key].runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, 777);
+
+        let before = urls.lock().expect("url log").len();
+        let messages = running_runs_cycle(
+            &backend,
+            key.clone(),
+            org_url.clone(),
+            project,
+            state.active_runs_supported(&org_url),
+        );
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], Msg::RunsRefreshed { .. }));
+        let requested = urls.lock().expect("url log").clone();
+        assert_eq!(requested.len(), before + 1);
+        assert!(!requested[requested.len() - 1].contains("statusFilter="));
     }
     #[test]
     fn quiet_running_check_failures_keep_the_last_good_policies() {
@@ -36430,6 +36884,7 @@ mod tests {
             tx.send(RefreshJob {
                 org: org(),
                 project,
+                sections: SnapshotSections::ALL,
             })
             .expect("queue refresh job");
         }

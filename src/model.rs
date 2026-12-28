@@ -1466,6 +1466,9 @@ pub struct Snapshot {
     pub errors: Vec<String>,
     #[serde(skip)]
     pub from_cache: bool,
+    /// Sections carried by this payload. Partial replies merge into the cached snapshot.
+    #[serde(skip)]
+    pub sections: SnapshotSections,
 }
 
 impl Snapshot {
@@ -1494,6 +1497,43 @@ impl Snapshot {
 
     pub fn running_runs(&self) -> impl Iterator<Item = &PipelineRun> {
         self.runs.iter().filter(|r| r.running())
+    }
+}
+
+/// Which sections of a project snapshot a fetch asked for, and which sections a reply carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSections {
+    pub repos: bool,
+    pub prs_open: bool,
+    pub prs_merged: bool,
+    pub pipelines: bool,
+    pub runs: bool,
+}
+
+impl Default for SnapshotSections {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl SnapshotSections {
+    pub const ALL: Self = Self {
+        repos: true,
+        prs_open: true,
+        prs_merged: true,
+        pipelines: true,
+        runs: true,
+    };
+    pub const RUNS_ONLY: Self = Self {
+        repos: false,
+        prs_open: false,
+        prs_merged: false,
+        pipelines: false,
+        runs: true,
+    };
+
+    pub fn is_all(self) -> bool {
+        self == Self::ALL
     }
 }
 
@@ -2475,6 +2515,19 @@ mod tests {
         let name = suggested_log_file_name(&long, &long, 1);
         assert!(name.len() < 160, "{name}");
         assert!(name.ends_with("-log-1.txt"));
+    }
+
+    #[test]
+    fn snapshot_default_sections_are_all_and_sections_are_not_serialized() {
+        assert_eq!(SnapshotSections::default(), SnapshotSections::ALL);
+        assert!(Snapshot::default().sections.is_all());
+        let json = serde_json::to_value(Snapshot::default()).expect("snapshot JSON");
+        assert!(
+            json.get("sections").is_none(),
+            "sections are request metadata, never cached"
+        );
+        let loaded: Snapshot = serde_json::from_value(json).expect("cached snapshot");
+        assert_eq!(loaded.sections, SnapshotSections::ALL);
     }
 
     #[test]
