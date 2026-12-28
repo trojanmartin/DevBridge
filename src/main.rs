@@ -16131,7 +16131,8 @@ mod tests {
         // so scenario timers (30s/120s auto refresh) never fire mid-scenario.
         fn pump(state: &mut State, tx: &mut rune::Tx, settle_ms: u64, quiet_secs: f64) {
             let mut now = state.last_poll.max(0.0);
-            let quiet_deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms);
+            let quiet_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(settle_ms);
             let mut last_busy = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -16162,7 +16163,10 @@ mod tests {
         );
         pump(&mut state, &mut tx, 1000, 10.0);
 
-        let snapshot = state.snapshot(org_url, project_name).cloned().expect("snapshot");
+        let snapshot = state
+            .snapshot(org_url, project_name)
+            .cloned()
+            .expect("snapshot");
         if let Some(pr) = snapshot.prs_open.first().cloned() {
             eprintln!("SCENARIO\tS2\tpr-open {}", pr.key());
             state.screen = state::Screen::PullRequests;

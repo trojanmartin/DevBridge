@@ -6136,6 +6136,9 @@ pub struct State {
     running_checks_in_flight: HashSet<String>,
     /// Background run-list reads keyed by `Snapshot::key`.
     running_runs_in_flight: HashSet<String>,
+    /// Test-only count of `refresh_running_runs` invocations, including the gated headless path.
+    #[cfg(test)]
+    running_runs_refreshes: usize,
     pub refresh_interval: f64,
     pub last_poll: f64,
     /// In-memory browser-style navigation history and the cursor into it.
@@ -6964,6 +6967,8 @@ impl State {
             next_running_runs_refresh: None,
             running_checks_in_flight: HashSet::new(),
             running_runs_in_flight: HashSet::new(),
+            #[cfg(test)]
+            running_runs_refreshes: 0,
             refresh_interval: 120.0,
             last_poll: 0.0,
             history: Vec::new(),
@@ -10876,6 +10881,9 @@ impl State {
                     .ok()
                     .flatten()
                     .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
+            let needs_load = cached
+                .as_ref()
+                .is_none_or(|detail| !s.run_detail_usable(detail));
             if let Some(detail) = &cached {
                 s.selected_pipeline = Some(format!(
                     "{}|{}|{}",
@@ -10892,7 +10900,7 @@ impl State {
             s.run_view = Some(RunView {
                 key: key.clone(),
                 detail: cached,
-                loading: true,
+                loading: needs_load,
                 error: None,
                 log: None,
                 stage_overrides: HashMap::new(),
@@ -10906,7 +10914,9 @@ impl State {
             s.confirm_cancel = None;
             s.confirm_run_approval = None;
             s.auto_select_log();
-            s.load_run(&key, org_url, project, id);
+            if needs_load {
+                s.load_run(&key, org_url, project, id);
+            }
             s.request_focus(FocusTarget::RunDetail);
         });
     }
@@ -11368,8 +11378,20 @@ impl State {
         }
         let scope = Self::pr_inbox_history_scope(&targets);
         if self.pr_inbox_history.scope != scope {
+            // The snapshot already fetched each selected project's first completed page (100
+            // rows, skip 0), so start past it when every target returned a full, error-free
+            // snapshot page. Any short or errored target keeps the page-0 fallback.
+            let snapshot_full = targets.iter().all(|target| {
+                self.snapshots
+                    .get(&Snapshot::key(&target.org_url, &target.project))
+                    .is_some_and(|snapshot| {
+                        snapshot.errors.is_empty()
+                            && snapshot.prs_merged.len() == PR_HISTORY_PAGE_SIZE as usize
+                    })
+            });
             self.pr_inbox_history = PrInboxHistory {
                 scope: scope.clone(),
+                page: usize::from(snapshot_full),
                 ..PrInboxHistory::default()
             };
         }
@@ -13724,6 +13746,37 @@ impl State {
             state.loading = false;
             state.error = Some("Could not start the update worker.".into());
         }
+    }
+
+    /// Hydrate the Updates tab from a diff prefetch so the same iterations request
+    /// is never issued twice. Never overwrites an in-flight or newer request.
+    fn hydrate_pr_updates_from_iterations(&mut self, pr: &PullRequest, iterations: &[PrIteration]) {
+        let key = pr.key();
+        if let Some(existing) = self.pr_updates.as_ref() {
+            if existing.key != key || existing.loading {
+                return;
+            }
+            if existing.loaded {
+                return;
+            }
+        }
+        // Same truncation as Msg::PrIterations: keep the LAST 200 iterations.
+        let mut iterations = iterations.to_vec();
+        if iterations.len() > 200 {
+            let drop = iterations.len() - 200;
+            iterations.drain(0..drop);
+        }
+        self.pr_updates_seq = self.pr_updates_seq.wrapping_add(1).max(1);
+        let request = self.pr_updates_seq;
+        self.pr_updates = Some(PrUpdatesState {
+            key,
+            pr: pr.clone(),
+            iterations,
+            loading: false,
+            loaded: true,
+            error: None,
+            request,
+        });
     }
 
     pub fn reload_pr_updates(&mut self) {
@@ -26223,7 +26276,14 @@ impl State {
         let updates_settled = self.pr_updates.as_ref().is_some_and(|state| {
             state.key == key && (state.loading || state.loaded || state.error.is_some())
         });
-        if !updates_settled {
+        // The diff prefetch already reads `pr_iterations` and hydrates the Updates tab from
+        // its reply, so an in-flight or fresh prefetch makes a separate read redundant.
+        let prefetch_covers_updates = self.diff_prefetch_in_flight.contains_key(&key)
+            || self
+                .diff_prefetch_cache
+                .get(&key)
+                .is_some_and(CachedDiffPrefetch::fresh);
+        if !updates_settled && !prefetch_covers_updates {
             self.load_pr_updates(pr, false);
         }
         let conflicts_relevant =
@@ -26254,6 +26314,7 @@ impl State {
         }
         self.prefetch_diff(pr);
         self.load_pr_commits(pr, true);
+        // An explicit reload forces the updates read even when a prefetch is in flight or fresh.
         self.load_pr_updates(pr, true);
         let conflicts_relevant = pr.is_active()
             && (pr.has_conflicts()
@@ -26692,6 +26753,14 @@ impl State {
             .min_by(f64::total_cmp)
     }
 
+    /// A cached run detail can be painted without refetching when the run is already terminal,
+    /// has no pending approvals and was fetched recently enough.
+    fn run_detail_usable(&self, detail: &RunDetail) -> bool {
+        !detail.run.running()
+            && !detail.has_pending_approvals()
+            && age_secs(&detail.fetched_at).is_some_and(|age| age < 300)
+    }
+
     pub fn select_run(&mut self, run: &PipelineRun) {
         self.navigation_batch(|s| {
             s.begin_navigation();
@@ -26703,6 +26772,15 @@ impl State {
     /// Open the run detail view without recording a navigation entry. History restores and the
     /// public `select_run` action both land here.
     fn open_run_detail_untracked(&mut self, run: &PipelineRun, tab: Option<RunDetailTab>) {
+        self.open_run_detail_untracked_seeded(run, tab, None);
+    }
+
+    fn open_run_detail_untracked_seeded(
+        &mut self,
+        run: &PipelineRun,
+        tab: Option<RunDetailTab>,
+        preview: Option<RunPreview>,
+    ) {
         let key = run.key();
         if self.selected_pipeline_run.as_deref() != Some(key.as_str()) {
             self.reset_pipeline_inspector_disclosures();
@@ -26729,12 +26807,23 @@ impl State {
             .ok()
             .flatten()
             .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
+        let preview_seeded_detail = preview
+            .as_ref()
+            .is_some_and(|preview| preview.detail.is_some());
+        let detail = preview
+            .as_ref()
+            .and_then(|preview| preview.detail.clone())
+            .or(cached);
+        let log = preview.and_then(|preview| preview.log);
+        let needs_load = detail
+            .as_ref()
+            .is_none_or(|detail| !self.run_detail_usable(detail));
         self.run_view = Some(RunView {
             key: key.clone(),
-            detail: cached,
-            loading: true,
+            detail,
+            loading: needs_load,
             error: None,
-            log: None,
+            log,
             stage_overrides: HashMap::new(),
             artifacts_expanded: false,
         });
@@ -26750,7 +26839,15 @@ impl State {
             self.run_detail_tab = tab;
             self.run_detail_tab_user = true;
         }
-        self.load_run(&key, run.org_url.clone(), run.project.clone(), run.id);
+        if needs_load {
+            self.load_run(&key, run.org_url.clone(), run.project.clone(), run.id);
+            // A preview already painted its detail/log; keep that surface visible while the
+            // background refresh runs instead of replacing it with an empty loading/error shell.
+            if preview_seeded_detail && let Some(view) = &mut self.run_view {
+                view.loading = false;
+                view.error = None;
+            }
+        }
     }
 
     /// Open the run detail on its Evidence tab from an inspector hint, reusing the preview's
@@ -26773,20 +26870,9 @@ impl State {
                 .as_ref()
                 .filter(|preview| preview.key == key)
                 .cloned();
-            s.select_run(run);
-            if let Some(preview) = preview
-                && let Some(view) = &mut s.run_view
-            {
-                if view.detail.is_none() {
-                    view.detail = preview.detail;
-                    view.loading = false;
-                    view.error = None;
-                }
-                if view.log.is_none() {
-                    view.log = preview.log;
-                }
-            }
-            s.set_run_detail_tab(tab);
+            s.begin_navigation();
+            s.open_run_detail_untracked_seeded(run, Some(tab), preview);
+            s.request_focus(FocusTarget::RunDetail);
         });
     }
 
@@ -28568,7 +28654,10 @@ impl State {
                                 }
                             }
                         }
+                        let iterations = cached.files.iterations.clone();
+                        let updates_pr = cached.pr.clone();
                         self.store_prefetch(key.clone(), cached);
+                        self.hydrate_pr_updates_from_iterations(&updates_pr, &iterations);
                         self.remember_prefetch_progress(&key);
                         self.apply_pending_diff_jump();
                         self.load_auto_selected_diff_content();
@@ -31126,6 +31215,10 @@ impl State {
     /// Poll only the run lists of scoped projects that still have queued/running pipelines. PRs,
     /// repositories and pipeline definitions keep their normal refresh cadence.
     fn refresh_running_runs(&mut self) {
+        #[cfg(test)]
+        {
+            self.running_runs_refreshes += 1;
+        }
         if cfg!(test) || rune::is_headless() {
             return;
         }
@@ -31277,6 +31370,12 @@ impl State {
             self.next_running_checks_refresh = None;
         }
 
+        // The automatic snapshot refresh due this tick already fetches every selected project's
+        // runs, so skip the separate fast run-list poll when both deadlines collide.
+        let auto_refresh_due = self.ready()
+            && !self.selected.is_empty()
+            && self.sync.in_flight == 0
+            && self.next_auto_refresh.is_none_or(|at| now >= at);
         if self
             .scoped_snapshots()
             .iter()
@@ -31287,7 +31386,9 @@ impl State {
                 .get_or_insert(now + RUNNING_RUNS_REFRESH_SECS);
             if now >= next {
                 self.next_running_runs_refresh = Some(now + RUNNING_RUNS_REFRESH_SECS);
-                self.refresh_running_runs();
+                if !auto_refresh_due {
+                    self.refresh_running_runs();
+                }
                 changed = true;
             }
             if let Some(next) = self.next_running_runs_refresh {
@@ -32319,6 +32420,15 @@ mod tests {
         state
             .db
             .cache_put(&key, &serde_json::to_string(&cache).unwrap())
+            .unwrap();
+    }
+    fn cache_run_detail(state: &mut State, detail: &RunDetail) {
+        state
+            .db
+            .cache_put(
+                &format!("run|{}", detail.run.key()),
+                &serde_json::to_string(detail).unwrap(),
+            )
             .unwrap();
     }
     fn explorer_repo() -> Repo {
@@ -34102,6 +34212,61 @@ mod tests {
         assert_eq!(
             state.next_running_runs_refresh, None,
             "settled pipelines stop the fast run poll"
+        );
+    }
+    #[test]
+    fn colliding_auto_and_running_runs_refreshes_skip_the_duplicate_runs_poll() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        assert!(
+            state
+                .scoped_snapshots()
+                .iter()
+                .any(|snapshot| snapshot.running_runs().next().is_some()),
+            "the pipeline fixture has a running run"
+        );
+        state.next_running_runs_refresh = Some(15.0);
+        state.next_auto_refresh = Some(15.0);
+        state.sync.in_flight = 0;
+        let mut tx = Tx::default();
+        state.poll(15.0, &mut tx);
+        assert_eq!(
+            state.next_running_runs_refresh,
+            Some(30.0),
+            "the colliding running-runs deadline is consumed"
+        );
+        assert_eq!(
+            state.running_runs_refreshes, 0,
+            "the automatic snapshot refresh already covers the run lists"
+        );
+        assert!(
+            state.running_runs_in_flight.is_empty(),
+            "no duplicate run-list poll starts"
+        );
+        assert_eq!(
+            state.next_auto_refresh,
+            Some(45.0),
+            "the automatic refresh fired and armed its next 30s tick"
+        );
+    }
+    #[test]
+    fn running_runs_poll_fires_when_auto_refresh_is_not_due() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_overview(&mut state);
+        state.next_running_runs_refresh = Some(15.0);
+        state.next_auto_refresh = Some(45.0);
+        state.sync.in_flight = 0;
+        let mut tx = Tx::default();
+        state.poll(15.0, &mut tx);
+        assert_eq!(state.next_running_runs_refresh, Some(30.0));
+        assert_eq!(
+            state.running_runs_refreshes, 1,
+            "the running-runs poll runs exactly once"
+        );
+        assert_eq!(
+            state.next_auto_refresh,
+            Some(45.0),
+            "an automatic refresh that is not due stays pending"
         );
     }
     #[test]
@@ -36756,6 +36921,79 @@ mod tests {
         assert!(state.pr_inbox_history.exhausted);
     }
     #[test]
+    fn inbox_merged_history_skips_a_full_snapshot_page() {
+        let mut state = State::init();
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        state.pr_view = PrView::Merged;
+        state.backend = None;
+        {
+            let snapshot = state
+                .snapshots
+                .get_mut(&Snapshot::key(&org().url, "Platform"))
+                .expect("seeded snapshot");
+            snapshot.prs_merged = (0..PR_HISTORY_PAGE_SIZE)
+                .map(|index| {
+                    history_pr(
+                        7_000 + i64::from(index),
+                        "completed",
+                        &format!("merged row {index}"),
+                        60,
+                    )
+                })
+                .collect();
+        }
+        state.load_older_inbox_prs();
+        assert!(!state.pr_inbox_history.scope.is_empty());
+        assert_eq!(
+            state.pr_inbox_history.page, 1,
+            "a full error-free snapshot page starts the merged history at skip=100"
+        );
+        assert!(
+            !state.pr_inbox_history.loading,
+            "the headless provider-less path leaves no in-flight page"
+        );
+    }
+    #[test]
+    fn inbox_merged_history_falls_back_to_page_zero_when_the_snapshot_is_incomplete() {
+        let mut state = State::init();
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        state.pr_view = PrView::Merged;
+        state.backend = None;
+        // The default seeded snapshot has a short merged page.
+        state.load_older_inbox_prs();
+        assert_eq!(
+            state.pr_inbox_history.page, 0,
+            "a short snapshot page keeps the page-0 fallback"
+        );
+
+        // A different scope with a full merged page but a snapshot error still stays at page 0.
+        state.pr_inbox_history = PrInboxHistory::default();
+        {
+            let snapshot = state
+                .snapshots
+                .get_mut(&Snapshot::key(&org().url, "Platform"))
+                .expect("seeded snapshot");
+            snapshot.prs_merged = (0..PR_HISTORY_PAGE_SIZE)
+                .map(|index| {
+                    history_pr(
+                        8_000 + i64::from(index),
+                        "completed",
+                        &format!("errored row {index}"),
+                        60,
+                    )
+                })
+                .collect();
+            snapshot.errors = vec!["runs failed".into()];
+        }
+        state.load_older_inbox_prs();
+        assert_eq!(
+            state.pr_inbox_history.page, 0,
+            "an errored snapshot keeps the page-0 fallback"
+        );
+    }
+    #[test]
     fn repository_open_pages_show_rows_missed_by_the_project_snapshot() {
         let (mut state, repo) = history_state();
         state.repo_pr_filter = RepoPrFilter::Open;
@@ -38920,6 +39158,191 @@ stages:
         );
     }
     #[test]
+    fn diff_prefetch_hydrates_updates_with_the_same_truncation() {
+        let mut state = State::init();
+        state.backend = None;
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+        let iterations: Vec<PrIteration> = (0..205)
+            .map(|index| PrIteration {
+                id: index + 1,
+                source_commit: format!("source-{index}"),
+                target_commit: format!("target-{index}"),
+                ..PrIteration::default()
+            })
+            .collect();
+        state.pr_updates_seq = 5;
+        state.diff_prefetch_seq = 1;
+        state
+            .diff_prefetch_in_flight
+            .insert(key.clone(), (1, pr.clone()));
+        assert!(state.apply(Msg::DiffPrefetch {
+            key: key.clone(),
+            request: 1,
+            result: Ok(PrDiffFiles {
+                iteration: diff_iteration(),
+                files: diff_files(),
+                iterations,
+            }),
+        }));
+        let updates = state.pr_updates.as_ref().expect("hydrated updates");
+        assert_eq!(updates.key, key);
+        assert_eq!(updates.pr.key(), key);
+        assert!(updates.loaded);
+        assert!(!updates.loading);
+        assert!(updates.error.is_none());
+        assert_eq!(
+            updates.iterations.len(),
+            200,
+            "the prefetch hydration applies the same 200-row cap"
+        );
+        assert_eq!(
+            updates.iterations.first().map(|iteration| iteration.id),
+            Some(6),
+            "the last 200 iterations are kept, oldest first"
+        );
+        assert_eq!(
+            updates.iterations.last().map(|iteration| iteration.id),
+            Some(205)
+        );
+        assert_eq!(
+            updates.request, 6,
+            "the hydration advances the same updates request sequence"
+        );
+        assert!(
+            state.shared.drain().is_empty(),
+            "hydration never starts another iterations request"
+        );
+    }
+    #[test]
+    fn diff_prefetch_hydration_never_overwrites_in_flight_or_newer_updates() {
+        let mut state = State::init();
+        state.backend = None;
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+        let prefetch = |state: &mut State, request: u64| {
+            state
+                .diff_prefetch_in_flight
+                .insert(key.clone(), (request, pr.clone()));
+            assert!(state.apply(Msg::DiffPrefetch {
+                key: key.clone(),
+                request,
+                result: Ok(PrDiffFiles {
+                    iteration: diff_iteration(),
+                    files: diff_files(),
+                    iterations: vec![diff_iteration()],
+                }),
+            }));
+        };
+        state.pr_updates = Some(PrUpdatesState {
+            key: key.clone(),
+            pr: pr.clone(),
+            loading: true,
+            request: 42,
+            ..PrUpdatesState::default()
+        });
+        prefetch(&mut state, 1);
+        let existing = state.pr_updates.as_ref().expect("in-flight updates");
+        assert_eq!(existing.request, 42);
+        assert!(existing.loading && !existing.loaded);
+
+        state.pr_updates = Some(PrUpdatesState {
+            key: key.clone(),
+            pr: pr.clone(),
+            loaded: true,
+            iterations: vec![PrIteration {
+                id: 99,
+                ..PrIteration::default()
+            }],
+            request: 43,
+            ..PrUpdatesState::default()
+        });
+        prefetch(&mut state, 2);
+        let existing = state.pr_updates.as_ref().expect("loaded updates");
+        assert_eq!(existing.request, 43);
+        assert_eq!(
+            existing.iterations.first().map(|iteration| iteration.id),
+            Some(99)
+        );
+
+        state.pr_updates = Some(PrUpdatesState {
+            key: "other-pr".into(),
+            pr: pr.clone(),
+            loading: false,
+            request: 44,
+            ..PrUpdatesState::default()
+        });
+        prefetch(&mut state, 3);
+        let existing = state.pr_updates.as_ref().expect("other PR updates");
+        assert_eq!(existing.key, "other-pr");
+        assert_eq!(existing.request, 44);
+    }
+    #[test]
+    fn a_fresh_diff_prefetch_skips_the_open_updates_read_but_not_force_reload() {
+        let mut state = State::init();
+        state.backend = None;
+        seed(&mut state);
+        state.screen = Screen::PullRequests;
+        let org_url = org().url;
+        let pr_key = Snapshot::key(&org_url, "Platform");
+        let mut pr = state.snapshots[&pr_key].prs_open[0].clone();
+        pr.status = "active".into();
+        pr.merge_status = "succeeded".into();
+        state.snapshots.get_mut(&pr_key).unwrap().prs_open[0] = pr.clone();
+        let key = pr.key();
+        state.diff_prefetch_cache.insert(
+            key.clone(),
+            CachedDiffPrefetch {
+                pr: pr.clone(),
+                fetched_at: Instant::now(),
+                files: PrDiffFiles {
+                    iteration: diff_iteration(),
+                    files: diff_files(),
+                    iterations: vec![diff_iteration()],
+                },
+                prefetch_plan: Vec::new(),
+                diffs: HashMap::new(),
+            },
+        );
+
+        state.select_pr(&pr);
+        let mut tx = Tx::default();
+        state.poll(0.1, &mut tx);
+        assert!(
+            state.pr_updates.is_none(),
+            "a fresh cached prefetch avoids the duplicate iterations read on open"
+        );
+        assert!(
+            state.shared.drain().is_empty(),
+            "opening starts no iterations worker while the fresh prefetch covers it"
+        );
+
+        // The Updates tab remains lazy-loadable when nothing has hydrated it yet.
+        state.show_pr_updates_tab();
+        let updates = state.pr_updates.as_ref().expect("lazy updates read");
+        assert_eq!(updates.key, key);
+        assert!(
+            updates
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+        let lazy_request = updates.request;
+
+        // An explicit force reload still fetches iterations even with a fresh prefetch cached.
+        state.reload_pr(&pr);
+        let reloaded = state.pr_updates.as_ref().expect("forced updates read");
+        assert_ne!(reloaded.request, lazy_request);
+        assert!(
+            reloaded
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+    }
+    #[test]
     fn opening_a_pr_shows_cached_detail_and_poll_starts_missing_background_loads() {
         let mut state = State::init();
         state.backend = None;
@@ -39232,11 +39655,14 @@ stages:
         let mut tx = Tx::default();
         state.poll(0.1, &mut tx);
         let first_commits = state.pr_commits.as_ref().unwrap().request;
-        let first_updates = state.pr_updates.as_ref().unwrap().request;
+        assert!(
+            state.pr_updates.is_none(),
+            "an in-flight diff prefetch supplies the Updates tab, so opening starts no iterations read"
+        );
         let first_conflicts = state.pr_conflicts.as_ref().unwrap().request;
         state.poll(0.2, &mut tx);
         assert_eq!(state.pr_commits.as_ref().unwrap().request, first_commits);
-        assert_eq!(state.pr_updates.as_ref().unwrap().request, first_updates);
+        assert!(state.pr_updates.is_none());
         assert_eq!(
             state.pr_conflicts.as_ref().unwrap().request,
             first_conflicts
@@ -39253,6 +39679,11 @@ stages:
         assert!(state.pr_conflicts.is_none());
         state.poll(0.3, &mut tx);
         let second_commits = state.pr_commits.as_ref().unwrap().request;
+        let second_updates = state
+            .pr_updates
+            .as_ref()
+            .expect("updates started without a prefetch")
+            .request;
         assert_eq!(state.pr_commits.as_ref().unwrap().key, second_key);
         assert!(state.pr_conflicts.is_none());
         let second_detail_policies = state
@@ -39270,7 +39701,7 @@ stages:
         }));
         assert!(state.apply(Msg::PrIterations {
             key: first_key.clone(),
-            request: first_updates,
+            request: second_updates,
             result: Ok(vec![PrIteration {
                 id: 4,
                 ..PrIteration::default()
@@ -47800,6 +48231,145 @@ stages:
                 .run_view
                 .as_ref()
                 .is_some_and(|view| view.loading || view.error.is_some())
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+    #[test]
+    fn a_fresh_terminal_run_detail_reopens_without_a_fetch() {
+        let mut state = State::init();
+        state.backend = None;
+        state.screen = Screen::Pipelines;
+        let detail = detail_run("completed", "failed", Vec::new());
+        let run = detail.run.clone();
+        let key = run.key();
+        cache_run_detail(&mut state, &detail);
+
+        state.select_run(&run);
+        let view = state.run_view.as_ref().expect("run view");
+        assert_eq!(view.key, key);
+        assert!(view.detail.is_some());
+        assert!(!view.loading);
+        assert!(
+            view.error.is_none(),
+            "a fresh terminal detail skips the fetch"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        state.close_run();
+        state.select_run(&run);
+        let view = state.run_view.as_ref().expect("reopened run view");
+        assert!(!view.loading);
+        assert!(
+            view.error.is_none(),
+            "reopening within the TTL starts no detail worker"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        state.close_run();
+        state.open_run_id(org().url, "Platform".into(), run.id);
+        let view = state.run_view.as_ref().expect("deep-linked run view");
+        assert!(view.detail.is_some());
+        assert!(!view.loading);
+        assert!(
+            view.error.is_none(),
+            "a deep link with a fresh cached detail skips the fetch too"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        state.reload_run();
+        let view = state.run_view.as_ref().expect("reloaded run view");
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "reload_run always starts the detail fetch"
+        );
+    }
+    #[test]
+    fn cached_run_details_that_are_active_pending_or_stale_still_fetch() {
+        let mut state = State::init();
+        state.backend = None;
+        let active = detail_run("inProgress", "none", Vec::new());
+        cache_run_detail(&mut state, &active);
+        state.select_run(&active.run);
+        let view = state.run_view.as_ref().expect("active view");
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "an active cached detail still fetches"
+        );
+
+        let mut state = State::init();
+        state.backend = None;
+        let mut pending = detail_run("completed", "failed", Vec::new());
+        pending.approvals = vec![PipelineApproval {
+            id: "approval-1".into(),
+            status: "pending".into(),
+            ..PipelineApproval::default()
+        }];
+        cache_run_detail(&mut state, &pending);
+        state.select_run(&pending.run);
+        let view = state.run_view.as_ref().expect("pending view");
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "pending approvals still fetch even when the run itself is terminal"
+        );
+
+        let mut state = State::init();
+        state.backend = None;
+        let mut stale = detail_run("completed", "failed", Vec::new());
+        stale.fetched_at = "2020-01-01T00:00:00Z".into();
+        cache_run_detail(&mut state, &stale);
+        state.select_run(&stale.run);
+        let view = state.run_view.as_ref().expect("stale view");
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider")),
+            "a cached detail older than five minutes still fetches"
+        );
+    }
+    #[test]
+    fn opening_a_fresh_terminal_preview_with_tab_reuses_it_without_a_fetch() {
+        let mut state = State::init();
+        state.backend = None;
+        let detail = detail_run("completed", "failed", Vec::new());
+        let run = detail.run.clone();
+        let key = run.key();
+        state.pipeline_preview = Some(RunPreview {
+            key,
+            detail: Some(detail),
+            log: Some(RunLog::new(
+                "6".into(),
+                vec!["done".into()],
+                false,
+                None,
+                true,
+            )),
+            loading: false,
+            error: None,
+            request: 1,
+            ..RunPreview::default()
+        });
+
+        state.open_pipeline_run_evidence(&run);
+
+        let view = state.run_view.as_ref().expect("run view");
+        assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
+        assert!(view.detail.is_some());
+        assert!(!view.loading);
+        assert!(view.error.is_none());
+        assert!(view.log.is_some());
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .is_some_and(|detail| state.run_detail_usable(detail)),
+            "the fresh terminal preview detail is reused"
         );
         assert!(state.shared.drain().is_empty());
     }
