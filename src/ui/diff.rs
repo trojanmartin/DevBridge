@@ -5588,6 +5588,7 @@ fn unified_row(
         wrap,
         width,
         content,
+        None,
     )
     .key(format!("diff-nav-row-{index}"));
     let composer = (!view.comments_hidden)
@@ -5756,6 +5757,7 @@ fn split_side_row(
     wrap: bool,
     pane: Option<f32>,
     weight: Option<f32>,
+    syntax: Option<&[rune::Span]>,
 ) -> El {
     let kind = line.map_or(DiffLineKind::Context, |line| line.kind);
     let anchor = line.and_then(|line| split_line_anchor(line, new_side));
@@ -5880,14 +5882,18 @@ fn split_side_row(
     }
     row.child(gutter)
         .child({
-            let mut code = text(
-                line.map(|line| selectable_line_text(&line.text))
-                    .unwrap_or_default(),
-            )
-            .font(k.ty.mono)
-            .color(fg)
-            .selectable(true)
-            .selection_color(k.selection());
+            let code_text = line
+                .map(|line| selectable_line_text(&line.text))
+                .unwrap_or_default();
+            let mut code = match syntax {
+                Some(spans) if !spans.is_empty() => rich(code_text, spans.to_vec()),
+                _ => text(code_text),
+            };
+            code = code
+                .font(k.ty.mono)
+                .color(fg)
+                .selectable(true)
+                .selection_color(k.selection());
             code = if wrap {
                 code.wrap_anywhere().grow(1.0)
             } else {
@@ -6315,6 +6321,7 @@ fn split_panes(
             false,
             pane_left,
             None,
+            None,
         ));
         let mut right_unit = col().min_w(0.0).child(split_side_row(
             k,
@@ -6329,6 +6336,7 @@ fn split_panes(
             draft_range,
             false,
             pane_right,
+            None,
             None,
         ));
         if !view.comments_hidden
@@ -6579,6 +6587,7 @@ fn split_row_el(
             wrap,
             None,
             Some(columns_ratio),
+            None,
         ))
         .child(
             el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
@@ -6599,6 +6608,7 @@ fn split_row_el(
             wrap,
             None,
             Some(1.0 - columns_ratio),
+            None,
         ));
     line_row = line_row.w_full();
     let composer = (!view.comments_hidden)
@@ -6646,6 +6656,394 @@ fn split_row_el(
     row
 }
 
+/// Syntax spans for each diff row on the old and new sides. Context rows belong to both sides;
+/// hunk rows carry no code. The row order matches `lines`, so callers index by row position.
+fn diff_row_syntax(
+    k: &Kit,
+    path: &str,
+    lines: &[DiffLine],
+) -> (Vec<Vec<rune::Span>>, Vec<Vec<rune::Span>>) {
+    let old_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| matches!(line.kind, DiffLineKind::Context | DiffLineKind::Removed))
+        .map(|(index, _)| index)
+        .collect();
+    let new_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| matches!(line.kind, DiffLineKind::Context | DiffLineKind::Added))
+        .map(|(index, _)| index)
+        .collect();
+    let old_lines: Vec<&str> = old_indices
+        .iter()
+        .map(|index| lines[*index].text.as_str())
+        .collect();
+    let new_lines: Vec<&str> = new_indices
+        .iter()
+        .map(|index| lines[*index].text.as_str())
+        .collect();
+    let old_spans = syntax_highlight_lines(k, path, &old_lines);
+    let new_spans = syntax_highlight_lines(k, path, &new_lines);
+    let mut old = vec![Vec::new(); lines.len()];
+    let mut new = vec![Vec::new(); lines.len()];
+    for (index, spans) in old_indices.into_iter().zip(old_spans) {
+        old[index] = spans;
+    }
+    for (index, spans) in new_indices.into_iter().zip(new_spans) {
+        new[index] = spans;
+    }
+    (old, new)
+}
+
+/// Loading skeleton for a commit file diff. It draws the same unified or split header and code
+/// rows the loaded diff will occupy, so opening a file never flashes a different layout.
+pub(crate) fn commit_diff_loading(k: &Kit, split: bool) -> El {
+    let body = col().w_full().h_full().min_h(0.0).child(
+        if split {
+            split_columns(k, 0.5)
+        } else {
+            diff_columns(k)
+        }
+        .key("repo-commit-diff-columns"),
+    );
+    let mut rows = col()
+        .w_full()
+        .gap(0.0)
+        .py(6.0)
+        .key("repo-commit-file-loading");
+    let widths = [64.0, 42.0, 78.0, 54.0, 70.0, 36.0, 58.0, 46.0];
+    let skeleton_gutter = |k: &Kit, split: bool| -> El {
+        let mut gutter = row().items_start().gap(0.0);
+        let block = |width: f32| el().w(width).h(8.0).radius(k.radius.sm).fill(k.c.layer_02);
+        gutter = gutter.child(block(if split { 28.0 } else { 32.0 }));
+        if !split {
+            gutter = gutter.child(block(32.0));
+        }
+        gutter.child(block(14.0))
+    };
+    for (index, grow) in widths.into_iter().enumerate() {
+        let grow = grow + (index % 3) as f32 * 6.0;
+        if split {
+            let side = |k: &Kit, grow: f32| {
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_start()
+                    .px(4.0)
+                    .child(skeleton_gutter(k, true))
+                    .child(el().grow(1.0).min_w(0.0).child(loading_line(
+                        k,
+                        8.0,
+                        grow.clamp(20.0, 80.0),
+                    )))
+            };
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .min_h(22.0)
+                    .items_start()
+                    .child(side(k, grow))
+                    .child(
+                        el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                            .h(22.0)
+                            .fill(k.c.border_muted),
+                    )
+                    .child(side(k, grow * 0.8)),
+            );
+        } else {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .min_h(22.0)
+                    .items_start()
+                    .px(4.0)
+                    .child(skeleton_gutter(k, false))
+                    .child(el().grow(1.0).min_w(0.0).child(loading_line(
+                        k,
+                        8.0,
+                        grow.clamp(20.0, 80.0),
+                    ))),
+            );
+        }
+    }
+    body.child(el().w_full().grow(1.0).min_h(0.0).child(rows))
+}
+
+/// Unified or split before/after diff for one changed commit file. Reuses the PR diff rows,
+/// intraline highlights, syntax highlighting and wrap/unwrap viewport behavior without comments,
+/// viewed state or any PR-only action.
+pub(crate) fn commit_diff_body(
+    k: &Kit,
+    path: &str,
+    diff: &FileDiff,
+    layout: DiffLayout,
+    wrap: bool,
+) -> El {
+    let split = layout == DiffLayout::SideBySide;
+    let scroll_key = format!("repo-commit-diff-scroll-{path}");
+    let width = (!wrap).then(|| pane_width(&scroll_key)).flatten();
+    let content = content_width(&diff.lines, wrap);
+    let (old_syntax, new_syntax) = diff_row_syntax(k, path, &diff.lines);
+    let mut body = col().w_full().h_full().min_h(0.0);
+    if let Some(note) = &diff.note {
+        body = body.child(
+            banner(k, Tone::Info, "Partial preview", note, None)
+                .mx(12.0)
+                .my(8.0)
+                .key("repo-commit-diff-note"),
+        );
+    }
+    body = body.child(
+        if split {
+            split_columns(k, 0.5)
+        } else {
+            diff_columns(k)
+        }
+        .key("repo-commit-diff-columns"),
+    );
+    let mut lines_el = col()
+        .gap(0.0)
+        .py(6.0)
+        .selection_group(true)
+        .selection_copy(|selection| copy_with_blank_lines(selection.text()))
+        .key("repo-commit-diff-lines");
+    if split {
+        let rows = split_rows(&diff.lines);
+        if wrap {
+            lines_el = lines_el.w_full();
+            for (row_index, split_row) in rows.iter().enumerate() {
+                if let Some(hunk) = split_row.hunk {
+                    lines_el = lines_el.child(
+                        diff_line(
+                            k,
+                            hunk,
+                            None,
+                            0,
+                            false,
+                            false,
+                            &[],
+                            None,
+                            false,
+                            true,
+                            width,
+                            0.0,
+                            None,
+                        )
+                        .key(format!("repo-commit-diff-row-{row_index}")),
+                    );
+                    continue;
+                }
+                let left_spans = split_row
+                    .left_index
+                    .and_then(|index| old_syntax.get(index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let right_spans = split_row
+                    .right_index
+                    .and_then(|index| new_syntax.get(index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                lines_el = lines_el.child(
+                    row()
+                        .w_full()
+                        .items_start()
+                        .key(format!("repo-commit-diff-split-row-{row_index}"))
+                        .child(split_side_row(
+                            k,
+                            path,
+                            split_row.left,
+                            None,
+                            0,
+                            false,
+                            false,
+                            &[],
+                            None,
+                            None,
+                            true,
+                            None,
+                            Some(0.5),
+                            Some(left_spans),
+                        ))
+                        .child(
+                            el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                                .h_full()
+                                .fill(k.c.border_muted),
+                        )
+                        .child(split_side_row(
+                            k,
+                            path,
+                            split_row.right,
+                            None,
+                            0,
+                            true,
+                            false,
+                            &[],
+                            None,
+                            None,
+                            true,
+                            None,
+                            Some(0.5),
+                            Some(right_spans),
+                        )),
+                );
+            }
+        } else {
+            let widest = |wanted: fn(DiffLineKind) -> bool| -> usize {
+                diff.lines
+                    .iter()
+                    .filter(|line| wanted(line.kind))
+                    .map(|line| line.text.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let left_chars =
+                widest(|kind| matches!(kind, DiffLineKind::Context | DiffLineKind::Removed));
+            let right_chars =
+                widest(|kind| matches!(kind, DiffLineKind::Context | DiffLineKind::Added));
+            let left_w = (left_chars as f32 * MONO_ADVANCE + 82.0).max(180.0);
+            let right_w = (right_chars as f32 * MONO_ADVANCE + 82.0).max(180.0);
+            let total_w = left_w + DIFF_COLUMNS_DIVIDER_WIDTH + right_w;
+            lines_el = lines_el.min_w(total_w);
+            for (row_index, split_row) in rows.iter().enumerate() {
+                if let Some(hunk) = split_row.hunk {
+                    lines_el = lines_el.child(
+                        diff_line(
+                            k,
+                            hunk,
+                            None,
+                            0,
+                            false,
+                            false,
+                            &[],
+                            None,
+                            false,
+                            false,
+                            Some(total_w),
+                            total_w,
+                            None,
+                        )
+                        .key(format!("repo-commit-diff-row-{row_index}")),
+                    );
+                    continue;
+                }
+                let left_spans = split_row
+                    .left_index
+                    .and_then(|index| old_syntax.get(index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let right_spans = split_row
+                    .right_index
+                    .and_then(|index| new_syntax.get(index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                lines_el = lines_el.child(
+                    row()
+                        .w(total_w)
+                        .items_start()
+                        .key(format!("repo-commit-diff-split-row-{row_index}"))
+                        .child(el().w(left_w).min_w(0.0).child(split_side_row(
+                            k,
+                            path,
+                            split_row.left,
+                            None,
+                            0,
+                            false,
+                            false,
+                            &[],
+                            None,
+                            None,
+                            false,
+                            Some(left_w),
+                            None,
+                            Some(left_spans),
+                        )))
+                        .child(
+                            el().w(DIFF_COLUMNS_DIVIDER_WIDTH)
+                                .h_full()
+                                .fill(k.c.border_muted),
+                        )
+                        .child(el().w(right_w).min_w(0.0).child(split_side_row(
+                            k,
+                            path,
+                            split_row.right,
+                            None,
+                            0,
+                            true,
+                            false,
+                            &[],
+                            None,
+                            None,
+                            false,
+                            Some(right_w),
+                            None,
+                            Some(right_spans),
+                        ))),
+                );
+            }
+        }
+    } else {
+        if wrap {
+            lines_el = lines_el.w_full();
+        } else {
+            lines_el = lines_el.min_w(content);
+        }
+        for (index, line) in diff.lines.iter().enumerate() {
+            let spans = match line.kind {
+                DiffLineKind::Removed => old_syntax.get(index),
+                DiffLineKind::Hunk => None,
+                DiffLineKind::Context | DiffLineKind::Added => new_syntax.get(index),
+            }
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+            lines_el = lines_el.child(
+                diff_line(
+                    k,
+                    line,
+                    None,
+                    0,
+                    false,
+                    false,
+                    &[],
+                    None,
+                    false,
+                    wrap,
+                    width,
+                    content,
+                    Some(spans),
+                )
+                .key(format!("repo-commit-diff-row-{index}")),
+            );
+        }
+    }
+    let style = rune_kit::ScrollBarStyle::from_kit(k)
+        .always_visible()
+        .width(5.0)
+        .hover_width(7.0)
+        .thumb(k.c.border_strong)
+        .thumb_hover(k.c.text_muted)
+        .track(k.c.layer_02);
+    let mut scroll = col()
+        .key(scroll_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll_edge_fade(16.0)
+        .scroll_margin(16.0)
+        .scroll_anchor()
+        .child(lines_el);
+    scroll = if wrap {
+        scroll
+            .scroll(ScrollSpec::default())
+            .scroll_bar_styled(style)
+    } else {
+        scroll
+            .scroll_xy()
+            .scroll_bars_xy_styled(style, style.horizontal())
+    };
+    body.child(scroll)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diff_line(
     k: &Kit,
@@ -6660,6 +7058,7 @@ fn diff_line(
     wrap: bool,
     width: Option<f32>,
     content: f32,
+    syntax: Option<&[rune::Span]>,
 ) -> El {
     if line.kind == DiffLineKind::Hunk {
         let mut hunk = row().px(12.0).py(3.0).fill(k.c.layer_02);
@@ -6800,7 +7199,12 @@ fn diff_line(
         line_row = line_row.hover_group();
     }
     line_row.child(gutter).child({
-        let mut code = text(selectable_line_text(&line.text))
+        let code_text = selectable_line_text(&line.text);
+        let mut code = match syntax {
+            Some(spans) if !spans.is_empty() => rich(code_text, spans.to_vec()),
+            _ => text(code_text),
+        };
+        code = code
             .font(k.ty.mono)
             .color(fg)
             .selectable(true)

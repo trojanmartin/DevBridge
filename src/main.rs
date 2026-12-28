@@ -167,6 +167,55 @@ fn main() {
             ("repo-delete-tag", fixtures::repo_delete_tag),
             ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
+            ("repository-commit-diff", fixtures::repository_commit_diff),
+            (
+                "repository-commit-diff-split",
+                fixtures::repository_commit_diff_split,
+            ),
+            (
+                "repository-commit-diff-light",
+                fixtures::repository_commit_diff_light,
+            ),
+            (
+                "repository-commit-diff-added",
+                fixtures::repository_commit_diff_added,
+            ),
+            (
+                "repository-commit-diff-deleted",
+                fixtures::repository_commit_diff_deleted,
+            ),
+            (
+                "repository-commit-diff-renamed",
+                fixtures::repository_commit_diff_renamed,
+            ),
+            (
+                "repository-commit-diff-root",
+                fixtures::repository_commit_diff_root,
+            ),
+            (
+                "repository-commit-diff-binary",
+                fixtures::repository_commit_diff_binary,
+            ),
+            (
+                "repository-commit-diff-too-large",
+                fixtures::repository_commit_diff_too_large,
+            ),
+            (
+                "repository-commit-diff-missing",
+                fixtures::repository_commit_diff_missing,
+            ),
+            (
+                "repository-commit-diff-truncated",
+                fixtures::repository_commit_diff_truncated,
+            ),
+            (
+                "repository-commit-diff-loading",
+                fixtures::repository_commit_diff_loading,
+            ),
+            (
+                "repository-commit-diff-error",
+                fixtures::repository_commit_diff_error,
+            ),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
@@ -2550,6 +2599,55 @@ mod tests {
             ("repo-delete-tag", fixtures::repo_delete_tag),
             ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
+            ("repository-commit-diff", fixtures::repository_commit_diff),
+            (
+                "repository-commit-diff-split",
+                fixtures::repository_commit_diff_split,
+            ),
+            (
+                "repository-commit-diff-light",
+                fixtures::repository_commit_diff_light,
+            ),
+            (
+                "repository-commit-diff-added",
+                fixtures::repository_commit_diff_added,
+            ),
+            (
+                "repository-commit-diff-deleted",
+                fixtures::repository_commit_diff_deleted,
+            ),
+            (
+                "repository-commit-diff-renamed",
+                fixtures::repository_commit_diff_renamed,
+            ),
+            (
+                "repository-commit-diff-root",
+                fixtures::repository_commit_diff_root,
+            ),
+            (
+                "repository-commit-diff-binary",
+                fixtures::repository_commit_diff_binary,
+            ),
+            (
+                "repository-commit-diff-too-large",
+                fixtures::repository_commit_diff_too_large,
+            ),
+            (
+                "repository-commit-diff-missing",
+                fixtures::repository_commit_diff_missing,
+            ),
+            (
+                "repository-commit-diff-truncated",
+                fixtures::repository_commit_diff_truncated,
+            ),
+            (
+                "repository-commit-diff-loading",
+                fixtures::repository_commit_diff_loading,
+            ),
+            (
+                "repository-commit-diff-error",
+                fixtures::repository_commit_diff_error,
+            ),
             ("repository-branches", fixtures::repository_branches),
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
@@ -29943,8 +30041,10 @@ mod tests {
         assert!(
             runtime.find("repo-commit-file-copy").is_some()
                 && runtime.find("repo-commit-file-open").is_some(),
-            "the preview exposes copy-path and Azure DevOps actions"
+            "the diff header exposes copy-path and Azure DevOps actions"
         );
+        assert!(runtime.find("repo-commit-diff-lines").is_some());
+        assert!(runtime.find("repo-commit-diff-context").is_some());
         click(&mut runtime, "repo-commit-file-close");
         assert!(
             runtime
@@ -29954,6 +30054,376 @@ mod tests {
                 .is_some_and(|detail| detail.selected_file.is_none())
         );
         assert!(runtime.find("repo-commit-file-header").is_none());
+    }
+    #[test]
+    fn repository_commit_diff_unified_and_split_render_at_both_sizes_and_themes() {
+        for (name, scene, split, theme) in [
+            (
+                "unified-dark",
+                fixtures::repository_commit_diff as fn(&mut State),
+                false,
+                state::ThemeChoice::Dark,
+            ),
+            (
+                "unified-light",
+                fixtures::repository_commit_diff_light,
+                false,
+                state::ThemeChoice::Light,
+            ),
+            (
+                "split-dark",
+                fixtures::repository_commit_diff_split,
+                true,
+                state::ThemeChoice::Dark,
+            ),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized_theme(scene, size, theme);
+                assert_eq!(runtime.state.theme, theme, "{name} {size:?}");
+                for key in [
+                    "repo-commit-detail",
+                    "repo-commit-file-header",
+                    "repo-commit-file-status",
+                    "repo-commit-file-stats",
+                    "repo-commit-file-copy",
+                    "repo-commit-file-open",
+                    "repo-commit-file-close",
+                    "repo-commit-diff-context",
+                    "repo-commit-diff-layout",
+                    "repo-commit-diff-unified",
+                    "repo-commit-diff-split",
+                    "repo-commit-diff-wrap",
+                    "repo-commit-diff-columns",
+                    "repo-commit-diff-lines",
+                ] {
+                    assert!(runtime.find(key).is_some(), "{name} {size:?} renders {key}");
+                }
+                assert!(has_text(&runtime, "Edited"), "{name} {size:?}");
+                assert!(
+                    has_text(&runtime, "Unified") && has_text(&runtime, "Split"),
+                    "{name} {size:?} shows both layout choices"
+                );
+                assert!(
+                    has_text_containing(&runtime, "Compared with parent 4c1d9a2e"),
+                    "{name} {size:?} shows parent comparison context"
+                );
+                if split {
+                    assert!(
+                        !keyed_prefix_elements(&runtime, "repo-commit-diff-split-row-").is_empty(),
+                        "{name} {size:?} renders paired split rows"
+                    );
+                } else {
+                    assert!(
+                        !keyed_prefix_elements(&runtime, "repo-commit-diff-row-").is_empty(),
+                        "{name} {size:?} renders unified rows"
+                    );
+                    assert!(
+                        keyed_prefix_elements(&runtime, "repo-commit-diff-split-row-").is_empty(),
+                        "{name} {size:?} hides split rows"
+                    );
+                }
+                let card = keyed_rect(&runtime, "repo-commits");
+                let detail = keyed_rect(&runtime, "repo-commit-detail");
+                let lines = keyed_rect(&runtime, "repo-commit-diff-lines");
+                for (key, rect) in [("detail", detail), ("diff lines", lines)] {
+                    assert!(
+                        rect[0] >= card[0] - 1.0 && rect[0] + rect[2] <= card[0] + card[2] + 1.0,
+                        "{name} {size:?} {key} stays inside the History card: {rect:?} in {card:?}"
+                    );
+                    assert!(
+                        rect[0] + rect[2] <= size.0 + 1.0,
+                        "{name} {size:?} {key} never overflows the window"
+                    );
+                }
+                for key in [
+                    "repo-commit-diff-unified",
+                    "repo-commit-diff-split",
+                    "repo-commit-diff-wrap",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= card[0] - 1.0 && rect[0] + rect[2] <= card[0] + card[2] + 1.0,
+                        "{name} {size:?} {key} stays inside the card: {rect:?}"
+                    );
+                }
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{name} {size:?} render starts no worker"
+                );
+            }
+        }
+    }
+    #[test]
+    fn repository_commit_diff_covers_added_deleted_renamed_root_and_fallbacks() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let added = render_sized(fixtures::repository_commit_diff_added, size);
+            assert!(has_text(&added, "Added"), "{size:?}");
+            assert!(has_text(&added, "+8") && has_text(&added, "−0"), "{size:?}");
+            assert!(added.find("repo-commit-diff-lines").is_some(), "{size:?}");
+            assert!(
+                !element_info(&added, "repo-commit-diff-split").focusable,
+                "added files keep split disabled at {size:?}"
+            );
+
+            let deleted = render_sized(fixtures::repository_commit_diff_deleted, size);
+            assert!(has_text(&deleted, "Deleted"), "{size:?}");
+            assert!(
+                has_text(&deleted, "+0") && has_text(&deleted, "−6"),
+                "{size:?}"
+            );
+            assert!(has_text_containing(&deleted, "LegacySearch"), "{size:?}");
+
+            let renamed = render_sized(fixtures::repository_commit_diff_renamed, size);
+            assert!(has_text(&renamed, "Renamed"), "{size:?}");
+            assert!(
+                text_in_keyed_row(
+                    &renamed,
+                    "from /src/Catalog.Core/Search/PagedSearch.cs",
+                    "repo-commit-diff-context"
+                ),
+                "renamed diff shows its original path at {size:?}"
+            );
+
+            let root = render_sized(fixtures::repository_commit_diff_root, size);
+            assert!(has_text(&root, "Root commit"), "{size:?}");
+            assert!(has_text(&root, "Added"), "{size:?}");
+            assert_eq!(
+                element_text(&root, "repo-commit-detail-id").as_deref(),
+                Some("55667788"),
+                "root commit keeps its detail identity at {size:?}"
+            );
+            assert!(root.find("repo-commit-diff-lines").is_some(), "{size:?}");
+
+            let binary = render_sized(fixtures::repository_commit_diff_binary, size);
+            assert!(
+                binary.find("repo-commit-file-fallback").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&binary, "Image file"), "{size:?}");
+            assert!(
+                binary.find("repo-commit-file-fallback-open").is_some(),
+                "{size:?}"
+            );
+            assert!(binary.find("repo-commit-diff-lines").is_none(), "{size:?}");
+
+            let large = render_sized(fixtures::repository_commit_diff_too_large, size);
+            assert!(
+                large.find("repo-commit-file-fallback").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&large, "File too large"), "{size:?}");
+            assert!(
+                has_text_containing(&large, "larger than 1.5 MB"),
+                "{size:?}"
+            );
+            assert!(
+                large.find("repo-commit-file-fallback-open").is_some(),
+                "{size:?}"
+            );
+
+            let missing = render_sized(fixtures::repository_commit_diff_missing, size);
+            assert!(
+                missing.find("repo-commit-file-fallback").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&missing, "Diff unavailable"), "{size:?}");
+            assert!(
+                has_text_containing(&missing, "File content is unavailable at this commit."),
+                "{size:?}"
+            );
+            assert!(
+                missing.find("repo-commit-file-fallback-open").is_some(),
+                "{size:?}"
+            );
+            assert!(missing.find("repo-commit-diff-lines").is_none(), "{size:?}");
+
+            let truncated = render_sized(fixtures::repository_commit_diff_truncated, size);
+            assert!(
+                truncated.find("repo-commit-diff-note").is_some(),
+                "{size:?}"
+            );
+            assert!(has_text(&truncated, "Partial preview"), "{size:?}");
+            assert!(
+                has_text_containing(&truncated, "Showing the first 1,800 diff lines"),
+                "{size:?}"
+            );
+            assert!(
+                truncated.find("repo-commit-diff-lines").is_some(),
+                "{size:?}"
+            );
+        }
+    }
+    #[test]
+    fn repository_commit_diff_loading_error_and_retry_states_are_bounded() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let loading = render_sized(fixtures::repository_commit_diff_loading, size);
+            assert!(
+                loading.find("repo-commit-file-loading").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                loading.find("repo-commit-diff-columns").is_some(),
+                "{size:?}"
+            );
+            assert!(loading.find("repo-commit-diff-lines").is_none(), "{size:?}");
+            assert!(
+                loading.find("repo-commit-file-header").is_some(),
+                "{size:?}"
+            );
+            assert!(loading.state.shared.drain().is_empty(), "{size:?}");
+
+            let mut error = render_sized(fixtures::repository_commit_diff_error, size);
+            assert!(error.find("repo-commit-file-error").is_some(), "{size:?}");
+            assert!(error.find("repo-commit-file-retry").is_some(), "{size:?}");
+            assert!(
+                has_text_containing(&error, "Azure DevOps returned HTTP 503"),
+                "{size:?}"
+            );
+            let repo = error.state.selected_repo_ref().expect("repo").clone();
+            click(&mut error, "repo-commit-file-retry");
+            let detail = error
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .expect("detail");
+            assert_eq!(detail.file_seq, 1, "Retry starts a fresh file request");
+            assert_eq!(
+                detail.selected_file.as_deref(),
+                Some("/src/Catalog.Api/Controllers/SearchController.cs")
+            );
+            assert!(
+                error.find("repo-commit-file-error").is_some(),
+                "without a provider the retry reports the failure inline at {size:?}"
+            );
+            assert!(error.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
+    fn repository_commit_diff_controls_toggle_modes_wrap_and_keyboard_focus() {
+        let mut runtime = render_sized(fixtures::repository_commit_diff, (1360.0, 860.0));
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        assert_eq!(
+            element_role(&runtime, "repo-commit-diff-unified"),
+            Some("tab"),
+            "layout controls use the shared accessible tab pattern"
+        );
+        assert_eq!(element_role(&runtime, "repo-commit-diff-wrap"), Some("tab"));
+
+        click(&mut runtime, "repo-commit-diff-split");
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .expect("commits")
+                .diff_layout,
+            state::DiffLayout::SideBySide
+        );
+        assert!(!keyed_prefix_elements(&runtime, "repo-commit-diff-split-row-").is_empty());
+        assert!(keyed_prefix_elements(&runtime, "repo-commit-diff-row-2").is_empty());
+
+        click(&mut runtime, "repo-commit-diff-wrap");
+        assert!(!runtime.state.repo_commits(&repo).expect("commits").wraps());
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .expect("commits")
+                .diff_wrap,
+            Some(false)
+        );
+        click(&mut runtime, "repo-commit-diff-wrap");
+        assert!(runtime.state.repo_commits(&repo).expect("commits").wraps());
+
+        // Keyboard activation matches click activation and leaves focus on the control.
+        runtime.update(|_, tx| tx.focus("repo-commit-diff-unified", true));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .expect("commits")
+                .diff_layout,
+            state::DiffLayout::Unified
+        );
+        runtime.update(|_, tx| tx.focus("repo-commit-diff-split", true));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .expect("commits")
+                .diff_layout,
+            state::DiffLayout::SideBySide
+        );
+        runtime.update(|_, tx| tx.focus("repo-commit-diff-wrap", true));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(!runtime.state.repo_commits(&repo).expect("commits").wraps());
+
+        // Escape closes the file diff first and keeps History open.
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(
+            runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .is_some_and(|detail| detail.selected_file.is_none())
+        );
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
+        assert!(runtime.find("repo-commit-detail-scroll").is_some());
+        assert!(runtime.find("repo-commit-file-header").is_none());
+
+        // Added files never switch into split even if the History layout was left on Split.
+        let mut added = render_sized(fixtures::repository_commit_diff_added, (1360.0, 860.0));
+        let repo = added.state.selected_repo_ref().expect("repo").clone();
+        click(&mut added, "repo-commit-diff-split");
+        assert_eq!(
+            added
+                .state
+                .repo_commits(&repo)
+                .expect("commits")
+                .diff_layout,
+            state::DiffLayout::Unified
+        );
+        assert!(added.find("repo-commit-diff-lines").is_some());
+    }
+    #[test]
+    fn pr_diff_scenes_still_render_after_commit_diff_changes() {
+        for (name, scene, split) in [
+            ("pr-diff", fixtures::diff_viewer as fn(&mut State), false),
+            ("pr-diff-split", fixtures::diff_viewer_split, true),
+            ("pr-diff-light", fixtures::diff_viewer_light, false),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized(scene, size);
+                for key in [
+                    "diff-file-header",
+                    "diff-file-path",
+                    "diff-view-controls",
+                    "diff-lines",
+                ] {
+                    assert!(
+                        runtime.find(key).is_some(),
+                        "{name} {size:?} still renders {key}"
+                    );
+                }
+                if split {
+                    assert!(
+                        !keyed_prefix_elements(&runtime, "diff-split-row-").is_empty(),
+                        "{name} {size:?} keeps paired split rows"
+                    );
+                }
+                assert!(runtime.state.shared.drain().is_empty(), "{name} {size:?}");
+            }
+        }
     }
     #[test]
     fn repository_file_history_action_hands_off_to_history_view() {

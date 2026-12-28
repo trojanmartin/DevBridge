@@ -5583,12 +5583,13 @@ pub enum Msg {
         request: u64,
         result: Result<(RepoCommit, Vec<RepoCommitChange>, bool), String>,
     },
-    RepoCommitFile {
+    RepoCommitFileDiff {
         repo_key: String,
         commit_id: String,
         request: u64,
+        file_request: u64,
         path: String,
-        result: Result<FileContent, String>,
+        result: Result<FileDiff, String>,
     },
     RepoBranchStats {
         repo_key: String,
@@ -25182,9 +25183,52 @@ impl State {
         true
     }
 
-    /// Escape inside Files → History: dismiss the ref picker or the commit filter first, then
-    /// return to Browse. Always consumed while History owns the surface.
+    /// Close the open commit file diff and return to the changed-files list.
+    pub fn close_repo_commit_file(&mut self, repo: &crate::model::Repo) -> bool {
+        let Some(detail) = self
+            .repo_commits
+            .get_mut(&repo.key())
+            .and_then(|state| state.detail.as_mut())
+        else {
+            return false;
+        };
+        detail.selected_file.take().is_some()
+    }
+
+    /// Switch the commit-file diff layout. Split is only available when the selected file has
+    /// both a base and a source side.
+    pub fn set_repo_commit_diff_layout(&mut self, repo: &crate::model::Repo, layout: DiffLayout) {
+        let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
+            return;
+        };
+        if layout == DiffLayout::SideBySide
+            && !state.detail.as_ref().is_some_and(|detail| {
+                detail
+                    .selected_file
+                    .as_deref()
+                    .is_some_and(|path| detail.split_available(path))
+            })
+        {
+            return;
+        }
+        state.diff_layout = layout;
+    }
+
+    /// Toggle wrapping in commit-file diffs without rewriting the remembered PR defaults.
+    pub fn toggle_repo_commit_diff_wrap(&mut self, repo: &crate::model::Repo) {
+        let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
+            return;
+        };
+        let next = !state.wraps();
+        state.diff_wrap = Some(next);
+    }
+
+    /// Escape inside Files → History: close a selected file diff, dismiss the ref picker or the
+    /// commit filter, then return to Browse. Always consumed while History owns the surface.
     pub fn escape_repo_history(&mut self, repo: &crate::model::Repo) {
+        if self.close_repo_commit_file(repo) {
+            return;
+        }
         if self.close_repo_commits_picker(repo) {
             return;
         }
@@ -25330,27 +25374,36 @@ impl State {
         }
     }
 
-    /// Open a changed file's read-only preview inside the commit detail. The file is read at the
-    /// commit id through the same bounded Git Items path as the explorer.
+    /// Open a changed file's before/after diff against its parent inside the commit detail. The
+    /// worker reads both sides through the same bounded Git Items path as the PR diff builder.
     pub fn select_repo_commit_file(&mut self, repo: &crate::model::Repo, path: &str) {
+        self.repo_commit_menu = None;
         let key = repo.key();
         let backend = self.backend.clone();
-        let Some(commit_id) = self
-            .repo_commits
-            .get(&key)
-            .and_then(|state| state.detail.as_ref().map(|detail| detail.id.clone()))
+        let path = normalize_item_path(path);
+        let Some((commit_id, parent, change)) = self.repo_commits.get(&key).and_then(|state| {
+            let detail = state.detail.as_ref()?;
+            let change = detail.change(&path)?.clone();
+            Some((
+                detail.id.clone(),
+                detail.first_parent().map(str::to_string),
+                change,
+            ))
+        }) else {
+            return;
+        };
+        let Some((request, file_request)) = self
+            .ensure_repo_commits(repo)
+            .begin_file_diff(&commit_id, &path)
         else {
             return;
         };
-        let Some(request) = self.ensure_repo_commits(repo).begin_file(&commit_id, path) else {
-            return;
-        };
-        let path = normalize_item_path(path);
         let Some(backend) = backend else {
             if let Some(state) = self.repo_commits.get_mut(&key) {
-                state.apply_file(
+                state.apply_file_diff(
                     &commit_id,
                     request,
+                    file_request,
                     &path,
                     Err("No Azure DevOps provider is available.".into()),
                 );
@@ -25367,24 +25420,24 @@ impl State {
         let msg_id = commit_id.clone();
         let msg_path = path.clone();
         let worker_id = commit_id.clone();
-        let worker_path = path.clone();
         let spawn = thread::Builder::new()
             .name("devbridge-repo-commit-file".into())
             .spawn(move || {
                 let result = backend
-                    .repo_file_content(
+                    .repo_commit_file_diff(
                         &org_url,
                         &project,
                         &repository,
-                        &worker_path,
                         &worker_id,
-                        RepoRefKind::Commit,
+                        parent.as_deref(),
+                        &change,
                     )
                     .map_err(|err| err.message());
-                shared.post(Msg::RepoCommitFile {
+                shared.post(Msg::RepoCommitFileDiff {
                     repo_key: msg_key,
                     commit_id: msg_id,
                     request,
+                    file_request,
                     path: msg_path,
                     result,
                 });
@@ -25392,9 +25445,10 @@ impl State {
         if spawn.is_err()
             && let Some(state) = self.repo_commits.get_mut(&key)
         {
-            state.apply_file(
+            state.apply_file_diff(
                 &commit_id,
                 request,
+                file_request,
                 &path,
                 Err("Could not start the commit file worker.".into()),
             );
@@ -30989,17 +31043,18 @@ impl State {
                 };
                 state.apply_detail(&commit_id, request, result)
             }
-            Msg::RepoCommitFile {
+            Msg::RepoCommitFileDiff {
                 repo_key,
                 commit_id,
                 request,
+                file_request,
                 path,
                 result,
             } => {
                 let Some(state) = self.repo_commits.get_mut(&repo_key) else {
                     return false;
                 };
-                state.apply_file(&commit_id, request, &path, result)
+                state.apply_file_diff(&commit_id, request, file_request, &path, result)
             }
             Msg::RepoBranchStats {
                 repo_key,
@@ -46604,6 +46659,106 @@ stages:
             state
                 .repo_commits(&repo)
                 .is_some_and(|commits| commits.commits.is_empty())
+        );
+    }
+    #[test]
+    fn commit_file_diff_worker_compares_with_the_first_parent_and_applies_on_poll() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+                seen.lock().expect("request log").push(url.to_string());
+                if url.contains("$format=OctetStream") {
+                    let body = if url.contains("version=parent-sha") {
+                        b"old line\n".to_vec()
+                    } else {
+                        b"new line\n".to_vec()
+                    };
+                    Ok(crate::az_rest::MockReply {
+                        status: 200,
+                        content_type: "application/octet-stream".into(),
+                        body,
+                        truncated: false,
+                    })
+                } else {
+                    panic!("unexpected commit diff URL {url}")
+                }
+            });
+        let mut state = State::init();
+        state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+        let repo = explorer_repo();
+        let mut commits = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        commits.detail_seq = 1;
+        commits.detail = Some(crate::explorer::RepoCommitDetailState {
+            id: "commit-sha".into(),
+            request: 1,
+            commit: Some(RepoCommit {
+                id: "commit-sha".into(),
+                parents: vec!["parent-sha".into(), "other-parent-sha".into()],
+                ..RepoCommit::default()
+            }),
+            changes: vec![RepoCommitChange {
+                path: "/src/main.rs".into(),
+                change_type: "edit".into(),
+                ..RepoCommitChange::default()
+            }],
+            loading: false,
+            loaded: true,
+            ..crate::explorer::RepoCommitDetailState::default()
+        });
+        state.repo_commits.insert(repo.key(), commits);
+
+        state.select_repo_commit_file(&repo, "/src/main.rs");
+        assert!(
+            state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .is_some_and(|detail| detail.is_loading_file("/src/main.rs")),
+            "selecting a file starts the bounded worker read"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .is_some_and(|detail| detail.diff("/src/main.rs").is_some())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "commit file diff worker timed out"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let detail = state
+            .repo_commits(&repo)
+            .and_then(|state| state.detail.as_ref())
+            .expect("detail");
+        let diff = detail.diff("/src/main.rs").expect("loaded diff");
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        assert!(!detail.is_loading_file("/src/main.rs"));
+        let urls = requests.lock().expect("request log");
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert!(
+            urls.iter()
+                .any(|url| url.contains("version=parent-sha")
+                    && url.contains("path=%2Fsrc%2Fmain.rs")),
+            "the base side reads the first parent: {urls:?}"
+        );
+        assert!(
+            urls.iter()
+                .any(|url| url.contains("version=commit-sha")
+                    && url.contains("path=%2Fsrc%2Fmain.rs")),
+            "the source side reads the commit: {urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|url| url.contains("other-parent-sha")),
+            "merge commits compare only with their first parent"
         );
     }
     #[test]

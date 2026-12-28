@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::TextEdit;
 
-use crate::diff::{self, FileContent};
+use crate::diff::{self, FileContent, FileDiff, PrChange};
 use crate::find::{FindHits, FindState};
 use crate::model::RepoTag;
+use crate::state::DiffLayout;
 
 /// One directory response is capped before it reaches the UI. Azure DevOps can return a very
 /// large folder; the cap keeps the response bounded and the tree footer explains the truncation.
@@ -171,6 +172,35 @@ impl RepoCommitChange {
             "Changed"
         }
     }
+
+    /// The label shown in the commit diff header. A root commit compares against an empty base,
+    /// so every file reads as added there.
+    pub fn diff_label(&self, has_parent: bool) -> &'static str {
+        if has_parent { self.label() } else { "Added" }
+    }
+
+    /// The pull-request diff shape used to build this commit file's before/after diff. Root
+    /// commits have no base, so their entries become additions with no original path.
+    pub fn diff_change(&self, has_parent: bool) -> PrChange {
+        PrChange {
+            path: self.path.clone(),
+            original_path: if has_parent {
+                self.original_path.clone()
+            } else {
+                None
+            },
+            change_type: if !has_parent {
+                "add".into()
+            } else if self.change_type.trim().is_empty() {
+                "edit".into()
+            } else {
+                self.change_type.clone()
+            },
+            object_id: None,
+            is_folder: self.is_folder,
+            is_binary: None,
+        }
+    }
 }
 
 /// The lazily loaded detail for one selected commit.
@@ -186,16 +216,49 @@ pub struct RepoCommitDetailState {
     pub loading: bool,
     pub loaded: bool,
     pub error: Option<String>,
-    /// The changed file whose read-only preview is open inside the detail.
+    /// The changed file whose before/after diff is open inside the detail.
     pub selected_file: Option<String>,
-    pub files: HashMap<String, Arc<FileContent>>,
-    pub loading_files: HashSet<String>,
+    /// Built before/after diffs, keyed by normalized changed-file path.
+    pub diffs: HashMap<String, Arc<FileDiff>>,
+    /// In-flight diff request id per normalized changed-file path.
+    pub loading_files: HashMap<String, u64>,
     pub file_errors: HashMap<String, String>,
+    /// Monotonic per-file request id, so retries and reselects drop stale replies.
+    pub file_seq: u64,
 }
 
 impl RepoCommitDetailState {
-    pub fn content(&self, path: &str) -> Option<&Arc<FileContent>> {
-        self.files.get(&normalize_item_path(path))
+    /// Whether this commit has a parent to compare against. Merge commits compare with the
+    /// first parent; a root commit compares with an empty base.
+    pub fn has_parent(&self) -> bool {
+        self.commit.as_ref().is_some_and(|commit| {
+            commit
+                .parents
+                .first()
+                .is_some_and(|parent| !parent.trim().is_empty())
+        })
+    }
+
+    pub fn first_parent(&self) -> Option<&str> {
+        self.commit
+            .as_ref()
+            .and_then(|commit| commit.parents.first())
+            .map(String::as_str)
+            .filter(|parent| !parent.trim().is_empty())
+    }
+
+    pub fn change(&self, path: &str) -> Option<&RepoCommitChange> {
+        let path = normalize_item_path(path);
+        self.changes.iter().find(|change| change.path == path)
+    }
+
+    pub fn split_available(&self, path: &str) -> bool {
+        self.change(path)
+            .is_some_and(|change| change.diff_change(self.has_parent()).split_available())
+    }
+
+    pub fn diff(&self, path: &str) -> Option<&Arc<FileDiff>> {
+        self.diffs.get(&normalize_item_path(path))
     }
 
     pub fn file_error(&self, path: &str) -> Option<&str> {
@@ -205,16 +268,16 @@ impl RepoCommitDetailState {
     }
 
     pub fn is_loading_file(&self, path: &str) -> bool {
-        self.loading_files.contains(&normalize_item_path(path))
+        self.loading_files.contains_key(&normalize_item_path(path))
     }
 
-    pub fn apply_file_result(&mut self, path: &str, result: Result<FileContent, String>) {
+    pub fn apply_diff_result(&mut self, path: &str, result: Result<FileDiff, String>) {
         let path = normalize_item_path(path);
         self.loading_files.remove(&path);
         match result {
-            Ok(content) => {
+            Ok(diff) => {
                 self.file_errors.remove(&path);
-                self.files.insert(path.clone(), Arc::new(content));
+                self.diffs.insert(path.clone(), Arc::new(diff));
                 self.trim_file_cache(&path);
             }
             Err(error) => {
@@ -224,16 +287,16 @@ impl RepoCommitDetailState {
     }
 
     fn trim_file_cache(&mut self, selected: &str) {
-        while self.files.len() > MAX_COMMIT_FILE_CACHE {
+        while self.diffs.len() > MAX_COMMIT_FILE_CACHE {
             let Some(evict) = self
-                .files
+                .diffs
                 .keys()
                 .find(|path| path.as_str() != selected)
                 .cloned()
             else {
                 break;
             };
-            self.files.remove(&evict);
+            self.diffs.remove(&evict);
         }
     }
 }
@@ -270,6 +333,11 @@ pub struct RepoCommitsState {
     /// Set by the Files → History handoff so the newest row takes the cursor once the first page
     /// arrives. It never loads a detail.
     pub select_first: bool,
+    /// Commit-file diff layout. Local to the History workspace, like the PR view's presentation
+    /// toggle but without rewriting the PR defaults.
+    pub diff_layout: DiffLayout,
+    /// Wrap long code lines in commit diffs. `None` means the default on state.
+    pub diff_wrap: Option<bool>,
 }
 
 impl RepoCommitsState {
@@ -278,6 +346,10 @@ impl RepoCommitsState {
             reference,
             ..RepoCommitsState::default()
         }
+    }
+
+    pub fn wraps(&self) -> bool {
+        self.diff_wrap.unwrap_or(true)
     }
 
     /// Switch the ref and drop every list/detail result that belonged to the old one. The file
@@ -434,25 +506,29 @@ impl RepoCommitsState {
         true
     }
 
-    /// Open a changed file's preview inside the current commit detail. Returns the detail
-    /// generation when a worker should read the file.
-    pub fn begin_file(&mut self, id: &str, path: &str) -> Option<u64> {
+    /// Open a changed file's before/after diff inside the current commit detail. Returns the
+    /// detail and per-file generations when a worker should read both sides.
+    pub fn begin_file_diff(&mut self, id: &str, path: &str) -> Option<(u64, u64)> {
         let path = normalize_item_path(path);
         let detail = self.detail.as_mut().filter(|detail| detail.id == id)?;
         detail.selected_file = Some(path.clone());
         detail.file_errors.remove(&path);
-        if detail.content(&path).is_some() || !detail.loading_files.insert(path.clone()) {
+        if detail.diff(&path).is_some() || detail.loading_files.contains_key(&path) {
             return None;
         }
-        Some(detail.request)
+        detail.file_seq = detail.file_seq.wrapping_add(1).max(1);
+        let file_request = detail.file_seq;
+        detail.loading_files.insert(path, file_request);
+        Some((detail.request, file_request))
     }
 
-    pub fn apply_file(
+    pub fn apply_file_diff(
         &mut self,
         id: &str,
         request: u64,
+        file_request: u64,
         path: &str,
-        result: Result<FileContent, String>,
+        result: Result<FileDiff, String>,
     ) -> bool {
         let Some(detail) = self.detail.as_mut() else {
             return false;
@@ -460,7 +536,17 @@ impl RepoCommitsState {
         if detail.id != id || detail.request != request {
             return false;
         }
-        detail.apply_file_result(path, result);
+        let path = normalize_item_path(path);
+        if detail.loading_files.get(&path).copied() != Some(file_request) {
+            return false;
+        }
+        if detail.selected_file.as_deref() != Some(path.as_str()) {
+            // Selecting another file or closing the preview retires this read without caching
+            // it; the next visit starts a fresh request instead of showing a stuck skeleton.
+            detail.loading_files.remove(&path);
+            return false;
+        }
+        detail.apply_diff_result(&path, result);
         true
     }
 
@@ -2673,28 +2759,188 @@ mod tests {
             "a loaded detail is reused"
         );
 
-        let file_request = state.begin_file("abc", "/src/main.rs").expect("file");
-        let stale_request = file_request.wrapping_add(1);
-        assert!(!state.apply_file(
+        let (detail_request, file_request) = state
+            .begin_file_diff("abc", "/src/main.rs")
+            .expect("file diff");
+        let stale_detail = detail_request.wrapping_add(1);
+        let stale_file = file_request.wrapping_add(1);
+        let diff = crate::diff::FileDiff {
+            path: "src/main.rs".into(),
+            change_type: "edit".into(),
+            ..Default::default()
+        };
+        assert!(!state.apply_file_diff(
             "abc",
-            stale_request,
-            "/src/main.rs",
-            Ok(FileContent::text("stale"))
-        ));
-        assert!(state.apply_file(
-            "abc",
+            stale_detail,
             file_request,
             "/src/main.rs",
-            Ok(FileContent::text("fn main() {}"))
+            Ok(diff.clone())
+        ));
+        assert!(!state.apply_file_diff(
+            "abc",
+            detail_request,
+            stale_file,
+            "/src/main.rs",
+            Ok(diff.clone())
+        ));
+        assert!(state.apply_file_diff(
+            "abc",
+            detail_request,
+            file_request,
+            "/src/main.rs",
+            Ok(diff)
         ));
         assert_eq!(
             state
                 .detail
                 .as_ref()
-                .and_then(|detail| detail.content("/src/main.rs"))
-                .and_then(|content| content.text.as_deref()),
-            Some("fn main() {}")
+                .and_then(|detail| detail.diff("/src/main.rs"))
+                .map(|diff| diff.path.as_str()),
+            Some("src/main.rs")
         );
+        assert!(
+            state.begin_file_diff("abc", "/src/main.rs").is_none(),
+            "a cached diff is reused"
+        );
+    }
+
+    #[test]
+    fn commit_file_diff_retries_ignore_stale_replies_and_selection_changes() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = state.begin_detail("abc").expect("detail");
+        state.apply_detail(
+            "abc",
+            request,
+            Ok((
+                commit("abc"),
+                vec![
+                    RepoCommitChange {
+                        path: "/src/a.rs".into(),
+                        change_type: "edit".into(),
+                        ..RepoCommitChange::default()
+                    },
+                    RepoCommitChange {
+                        path: "/src/b.rs".into(),
+                        change_type: "edit".into(),
+                        ..RepoCommitChange::default()
+                    },
+                ],
+                false,
+            )),
+        );
+
+        let (detail_request, first) = state.begin_file_diff("abc", "/src/a.rs").expect("a");
+        assert_eq!(
+            state.begin_file_diff("abc", "/src/a.rs"),
+            None,
+            "the same in-flight file is not requested twice"
+        );
+        // Select another file before the first reply arrives.
+        let (_, second) = state.begin_file_diff("abc", "/src/b.rs").expect("b");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        let diff = |path: &str| crate::diff::FileDiff {
+            path: path.into(),
+            change_type: "edit".into(),
+            ..Default::default()
+        };
+        assert!(
+            !state.apply_file_diff(
+                "abc",
+                detail_request,
+                first,
+                "/src/a.rs",
+                Ok(diff("src/a.rs"))
+            ),
+            "a reply for a file that is no longer selected is dropped"
+        );
+        assert!(state.detail.as_ref().is_some_and(
+            |detail| detail.diff("/src/a.rs").is_none() && !detail.is_loading_file("/src/a.rs")
+        ));
+        assert!(state.apply_file_diff(
+            "abc",
+            detail_request,
+            second,
+            "/src/b.rs",
+            Err("Azure DevOps returned 503".into())
+        ));
+        assert!(state.detail.as_ref().is_some_and(
+            |detail| detail.file_error("/src/b.rs") == Some("Azure DevOps returned 503")
+        ));
+        // A failed retry gets a fresh id; the failed attempt's late reply cannot overwrite it.
+        let (_, retried) = state.begin_file_diff("abc", "/src/b.rs").expect("retry");
+        assert!(retried > second);
+        assert!(!state.apply_file_diff(
+            "abc",
+            detail_request,
+            second,
+            "/src/b.rs",
+            Err("stale failure".into())
+        ));
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.file_error("/src/b.rs").is_none()
+                    && detail.is_loading_file("/src/b.rs"))
+        );
+        assert!(state.apply_file_diff(
+            "abc",
+            detail_request,
+            retried,
+            "/src/b.rs",
+            Ok(diff("src/b.rs"))
+        ));
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.file_error("/src/b.rs").is_none()
+                    && detail.diff("/src/b.rs").is_some())
+        );
+    }
+
+    #[test]
+    fn root_and_rename_commit_changes_use_the_expected_diff_shape() {
+        let rename = RepoCommitChange {
+            path: "/src/new.rs".into(),
+            original_path: Some("/src/old.rs".into()),
+            change_type: "rename".into(),
+            is_folder: false,
+        };
+        let diff = rename.diff_change(true);
+        assert_eq!(diff.old_path(), Some("src/old.rs"));
+        assert_eq!(diff.change_label(), "Renamed");
+        assert!(diff.split_available());
+
+        let root = RepoCommitChange {
+            path: "/src/new.rs".into(),
+            original_path: Some("/src/old.rs".into()),
+            change_type: "edit".into(),
+            is_folder: false,
+        };
+        let diff = root.diff_change(false);
+        assert_eq!(diff.change_label(), "Added");
+        assert_eq!(diff.old_path(), None);
+        assert!(!diff.split_available());
+        assert_eq!(root.diff_label(false), "Added");
+        assert_eq!(root.diff_label(true), "Edited");
+    }
+
+    #[test]
+    fn commit_file_diff_cache_keeps_the_selected_diff_and_bounds_others() {
+        let mut detail = RepoCommitDetailState::default();
+        let path = |index: usize| format!("/src/{index}.rs");
+        let diff = |index: usize| crate::diff::FileDiff {
+            path: format!("src/{index}.rs"),
+            change_type: "edit".into(),
+            ..Default::default()
+        };
+        for index in 0..MAX_COMMIT_FILE_CACHE + 2 {
+            detail.apply_diff_result(&path(index), Ok(diff(index)));
+        }
+        assert_eq!(detail.diffs.len(), MAX_COMMIT_FILE_CACHE);
+        assert!(detail.diff(&path(MAX_COMMIT_FILE_CACHE + 1)).is_some());
     }
 
     #[test]

@@ -2619,7 +2619,7 @@ pub fn repository_commits(s: &mut State) {
         ),
     ];
     let selected = commits[0].id.clone();
-    let detail = crate::explorer::RepoCommitDetailState {
+    let mut detail = crate::explorer::RepoCommitDetailState {
         id: selected.clone(),
         request: 1,
         commit: Some(commits[0].clone()),
@@ -2630,18 +2630,34 @@ pub fn repository_commits(s: &mut State) {
                 false,
             ),
             change("/src/Catalog.Core/Search/ISearchIndex.cs", "add", false),
-            change("/src/Catalog.Core/Search/SearchPage.cs", "add", false),
+            RepoCommitChange {
+                path: "/src/Catalog.Core/Search/SearchPage.cs".into(),
+                original_path: Some("/src/Catalog.Core/Search/PagedSearch.cs".into()),
+                change_type: "rename".into(),
+                is_folder: false,
+            },
             change(
                 "/src/Catalog.Core/Products/ProductService.cs",
                 "edit",
                 false,
             ),
+            change(
+                "/src/Catalog.Core/Products/ProductCatalog.cs",
+                "edit",
+                false,
+            ),
+            change("/src/Catalog.Core/Legacy/LegacySearch.cs", "delete", false),
+            change("/assets/catalog-logo.png", "edit", false),
             change("/docs/architecture.md", "edit", false),
         ],
         loading: false,
         loaded: true,
         ..crate::explorer::RepoCommitDetailState::default()
     };
+    detail.apply_diff_result(
+        "/src/Catalog.Core/Search/ISearchIndex.cs",
+        Ok(commit_added_diff()),
+    );
     let state = RepoCommitsState {
         reference: Some(RepoRef::new(
             RepoRefKind::Branch,
@@ -2659,6 +2675,386 @@ pub fn repository_commits(s: &mut State) {
         ..RepoCommitsState::default()
     };
     s.repo_commits.insert(repo.key(), state);
+}
+
+fn commit_diff(
+    path: &str,
+    change_type: &str,
+    original_path: Option<&str>,
+    old: &str,
+    new: &str,
+) -> FileDiff {
+    let change = PrChange {
+        path: path.into(),
+        original_path: original_path.map(str::to_string),
+        change_type: change_type.into(),
+        ..PrChange::default()
+    };
+    crate::diff::build_file_diff(
+        &change,
+        if old.is_empty() {
+            FileContent::empty()
+        } else {
+            FileContent::text(old)
+        },
+        if new.is_empty() {
+            FileContent::empty()
+        } else {
+            FileContent::text(new)
+        },
+    )
+}
+
+fn commit_edited_diff() -> FileDiff {
+    commit_diff(
+        "/src/Catalog.Api/Controllers/SearchController.cs",
+        "edit",
+        None,
+        "namespace Catalog.Api.Controllers;\n\
+         \n\
+         [ApiController]\n\
+         [Route(\"api/search\")]\n\
+         public sealed class SearchController : ControllerBase\n\
+         {\n\
+             private const int DefaultPageSize = 20;\n\
+         \n\
+             public async Task<SearchResponse> Search(string query, int page = 1)\n\
+             {\n\
+                 var size = DefaultPageSize;\n\
+                 var results = await _search.QueryAsync(query, page, size);\n\
+                 return new SearchResponse(results, page, size);\n\
+             }\n\
+         }\n",
+        "namespace Catalog.Api.Controllers;\n\
+         \n\
+         [ApiController]\n\
+         [Route(\"api/search\")]\n\
+         public sealed class SearchController : ControllerBase\n\
+         {\n\
+             private const int DefaultPageSize = 20;\n\
+             private const int MaxPageSize = 100;\n\
+         \n\
+             public async Task<SearchResponse> Search(string query, int page = 1, int? pageSize = null)\n\
+             {\n\
+                 var size = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);\n\
+                 var results = await _search.QueryAsync(query, page, size);\n\
+                 return new SearchResponse(results, page, size);\n\
+             }\n\
+         }\n",
+    )
+}
+
+fn commit_added_diff() -> FileDiff {
+    commit_diff(
+        "/src/Catalog.Core/Search/ISearchIndex.cs",
+        "add",
+        None,
+        "",
+        "namespace Catalog.Core.Search;\n\
+         \n\
+         public interface ISearchIndex\n\
+         {\n\
+             Task<SearchPage> QueryAsync(string query, int page, int size);\n\
+         }\n\
+         \n\
+         public sealed record SearchPage(IReadOnlyList<Product> Items, int Total);\n",
+    )
+}
+
+fn commit_deleted_diff() -> FileDiff {
+    commit_diff(
+        "/src/Catalog.Core/Legacy/LegacySearch.cs",
+        "delete",
+        Some("/src/Catalog.Core/Legacy/LegacySearch.cs"),
+        "namespace Catalog.Core.Legacy;\n\
+         \n\
+         public sealed class LegacySearch\n\
+         {\n\
+             public string BuildFilter(string query) => $\"name eq '{query}'\";\n\
+         }\n",
+        "",
+    )
+}
+
+fn commit_renamed_diff() -> FileDiff {
+    commit_diff(
+        "/src/Catalog.Core/Search/SearchPage.cs",
+        "rename",
+        Some("/src/Catalog.Core/Search/PagedSearch.cs"),
+        "namespace Catalog.Core.Search;\n\
+         \n\
+         public sealed class PagedSearch\n\
+         {\n\
+             public PagedSearch(IReadOnlyList<Product> items, int total)\n\
+             {\n\
+                 Items = items;\n\
+                 Total = total;\n\
+             }\n\
+         \n\
+             public IReadOnlyList<Product> Items { get; }\n\
+             public int Total { get; }\n\
+         }\n",
+        "namespace Catalog.Core.Search;\n\
+         \n\
+         public sealed record SearchPage(IReadOnlyList<Product> Items, int Total)\n\
+         {\n\
+             public int Count => Items.Count;\n\
+         }\n",
+    )
+}
+
+fn commit_product_diff() -> FileDiff {
+    commit_diff(
+        "/src/Catalog.Core/Products/ProductCatalog.cs",
+        "edit",
+        None,
+        "namespace Catalog.Core.Products;\n\
+         \n\
+         public sealed class ProductCatalog\n\
+         {\n\
+             private readonly List<Product> _products = new();\n\
+         \n\
+             public void Add(Product product)\n\
+             {\n\
+                 _products.Add(product);\n\
+             }\n\
+         }\n",
+        "namespace Catalog.Core.Products;\n\
+         \n\
+         public sealed class ProductCatalog\n\
+         {\n\
+             private readonly List<Product> _products = new();\n\
+         \n\
+             public void Add(Product product)\n\
+             {\n\
+                 ArgumentNullException.ThrowIfNull(product);\n\
+                 _products.Add(product);\n\
+             }\n\
+         \n\
+             public IReadOnlyList<Product> All => _products;\n\
+         }\n",
+    )
+}
+
+fn commit_binary_diff() -> FileDiff {
+    let change = PrChange {
+        path: "/assets/catalog-logo.png".into(),
+        change_type: "edit".into(),
+        ..PrChange::default()
+    };
+    crate::diff::build_file_diff(&change, FileContent::binary(), FileContent::binary())
+}
+
+fn commit_too_large_diff() -> FileDiff {
+    let change = PrChange {
+        path: "/src/Catalog.Core/Products/ProductCatalog.cs".into(),
+        change_type: "edit".into(),
+        ..PrChange::default()
+    };
+    crate::diff::build_file_diff(
+        &change,
+        FileContent::too_large("File is larger than 1.5 MB and was not loaded."),
+        FileContent::too_large("File is larger than 1.5 MB and was not loaded."),
+    )
+}
+
+fn commit_missing_diff() -> FileDiff {
+    let change = PrChange {
+        path: "/src/Catalog.Core/Products/ProductCatalog.cs".into(),
+        change_type: "edit".into(),
+        ..PrChange::default()
+    };
+    crate::diff::build_file_diff(
+        &change,
+        FileContent::missing(),
+        FileContent::text("namespace Catalog.Core.Products;\n"),
+    )
+}
+
+fn commit_truncated_diff() -> FileDiff {
+    let mut diff = commit_product_diff();
+    diff.truncated = true;
+    diff.note = Some(
+        "Showing the first 1,800 diff lines. Open the file in Azure DevOps for the rest.".into(),
+    );
+    diff
+}
+
+fn show_commit_diff(s: &mut State, path: &str, diff: FileDiff) {
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let Some(state) = s.repo_commits.get_mut(&repo.key()) else {
+        return;
+    };
+    let Some(detail) = state.detail.as_mut() else {
+        return;
+    };
+    detail.selected_file = Some(crate::explorer::normalize_item_path(path));
+    detail.apply_diff_result(path, Ok(diff));
+}
+
+/// Edited commit file in the unified layout, with syntax highlighting and intraline spans.
+pub fn repository_commit_diff(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Api/Controllers/SearchController.cs",
+        commit_edited_diff(),
+    );
+}
+
+/// The same edited commit file in the side-by-side layout.
+pub fn repository_commit_diff_split(s: &mut State) {
+    repository_commit_diff(s);
+    if let Some(state) = s.repo_commits.values_mut().next() {
+        state.diff_layout = DiffLayout::SideBySide;
+    }
+}
+
+/// Edited commit file in the light theme.
+pub fn repository_commit_diff_light(s: &mut State) {
+    repository_commit_diff(s);
+    s.theme = ThemeChoice::Light;
+}
+
+/// Added commit file: the base side is empty and split stays unavailable.
+pub fn repository_commit_diff_added(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Core/Search/ISearchIndex.cs",
+        commit_added_diff(),
+    );
+}
+
+/// Deleted commit file: the source side is empty and all lines are removals.
+pub fn repository_commit_diff_deleted(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Core/Legacy/LegacySearch.cs",
+        commit_deleted_diff(),
+    );
+}
+
+/// Renamed commit file comparing the original path at the parent with the new path at the commit.
+pub fn repository_commit_diff_renamed(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Core/Search/SearchPage.cs",
+        commit_renamed_diff(),
+    );
+}
+
+/// Root commit: the detail has no parent, so the added file compares against an empty base.
+pub fn repository_commit_diff_root(s: &mut State) {
+    repository_commits(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let Some(state) = s.repo_commits.get_mut(&repo.key()) else {
+        return;
+    };
+    let Some(mut root) = state.commits.last().cloned() else {
+        return;
+    };
+    root.parents.clear();
+    root.message = "Initial catalog import\n\nSeed the repository with the catalog service and search contracts.".into();
+    if let Some(slot) = state.commits.last_mut() {
+        *slot = root.clone();
+    }
+    let path = "/src/Catalog.Core/Search/ISearchIndex.cs";
+    let changes = vec![change(path, "edit", false)];
+    let mut detail = crate::explorer::RepoCommitDetailState {
+        id: root.id.clone(),
+        request: 1,
+        commit: Some(root),
+        changes,
+        loading: false,
+        loaded: true,
+        ..crate::explorer::RepoCommitDetailState::default()
+    };
+    detail.selected_file = Some(path.into());
+    detail.apply_diff_result(path, Ok(commit_added_diff()));
+    state.selected = Some(detail.id.clone());
+    state.detail = Some(detail);
+}
+
+/// Binary/image commit file with the clear fallback notice and Azure DevOps action.
+pub fn repository_commit_diff_binary(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(s, "/assets/catalog-logo.png", commit_binary_diff());
+}
+
+/// Oversized commit file with the fallback notice.
+pub fn repository_commit_diff_too_large(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Core/Products/ProductCatalog.cs",
+        commit_too_large_diff(),
+    );
+}
+
+/// Missing commit file content with the unavailable fallback notice.
+pub fn repository_commit_diff_missing(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Core/Products/ProductCatalog.cs",
+        commit_missing_diff(),
+    );
+}
+
+/// Truncated commit diff with its partial-preview banner.
+pub fn repository_commit_diff_truncated(s: &mut State) {
+    repository_commits(s);
+    show_commit_diff(
+        s,
+        "/src/Catalog.Core/Products/ProductCatalog.cs",
+        commit_truncated_diff(),
+    );
+}
+
+/// Loading skeleton for a commit file diff before any content arrives.
+pub fn repository_commit_diff_loading(s: &mut State) {
+    repository_commits(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let Some(state) = s.repo_commits.get_mut(&repo.key()) else {
+        return;
+    };
+    let Some(detail) = state.detail.as_mut() else {
+        return;
+    };
+    let path =
+        crate::explorer::normalize_item_path("/src/Catalog.Api/Controllers/SearchController.cs");
+    detail.selected_file = Some(path.clone());
+    detail.file_seq = 1;
+    detail.loading_files.insert(path, 1);
+}
+
+/// Failed commit file diff with the inline Retry action.
+pub fn repository_commit_diff_error(s: &mut State) {
+    repository_commits(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let Some(state) = s.repo_commits.get_mut(&repo.key()) else {
+        return;
+    };
+    let Some(detail) = state.detail.as_mut() else {
+        return;
+    };
+    let path =
+        crate::explorer::normalize_item_path("/src/Catalog.Api/Controllers/SearchController.cs");
+    detail.selected_file = Some(path.clone());
+    detail
+        .file_errors
+        .insert(path, "Azure DevOps returned HTTP 503 for this file.".into());
 }
 
 fn commit(

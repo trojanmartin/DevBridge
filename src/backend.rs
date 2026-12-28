@@ -362,6 +362,20 @@ impl Backend {
             .repo_commit_changes(org_url, project, repository, commit_id)
     }
 
+    /// Before/after diff for one changed commit file against its parent (or empty base at root).
+    pub fn repo_commit_file_diff(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        commit_id: &str,
+        parent_id: Option<&str>,
+        change: &RepoCommitChange,
+    ) -> Result<FileDiff, AzRestError> {
+        self.rest
+            .repo_commit_file_diff(org_url, project, repository, commit_id, parent_id, change)
+    }
+
     /// Ahead/behind for one branch, compared with the default branch.
     pub fn branch_stats(
         &self,

@@ -906,6 +906,51 @@ impl AzRest {
         Ok(parse_commit_changes(&value))
     }
 
+    /// Build one commit file's before/after diff against its parent (first parent for merges).
+    /// Added files and root commits compare against an empty base; deleted files compare against
+    /// an empty source; renames read the original path at the parent and the new path at the
+    /// commit. Both sides use the same bounded, concurrent read as the PR diff builder.
+    pub fn repo_commit_file_diff(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        commit_id: &str,
+        parent_id: Option<&str>,
+        change: &RepoCommitChange,
+    ) -> Result<FileDiff, AzRestError> {
+        let parent_id = parent_id.map(str::trim).filter(|parent| !parent.is_empty());
+        let pr_change = change.diff_change(parent_id.is_some());
+        let old_path = parent_id
+            .and_then(|_| pr_change.side_path(FileSide::Base))
+            .map(str::to_string);
+        let new_path = pr_change.side_path(FileSide::Source).map(str::to_string);
+        let (old, new) = std::thread::scope(|scope| {
+            let new_handle = new_path.as_deref().map(|path| {
+                scope.spawn(|| {
+                    self.file_content_at(org_url, project, repository, path, commit_id, "commit")
+                })
+            });
+            let old_handle = old_path.as_deref().map(|path| {
+                let parent = parent_id.unwrap_or_default();
+                scope.spawn(|| {
+                    self.file_content_at(org_url, project, repository, path, parent, "commit")
+                })
+            });
+            // Keep the PR path's error precedence: the new side wins when both reads fail.
+            let new = match new_handle {
+                Some(handle) => join(handle, "new commit file side")?,
+                None => FileContent::empty(),
+            };
+            let old = match old_handle {
+                Some(handle) => join(handle, "old commit file side")?,
+                None => FileContent::empty(),
+            };
+            Ok::<_, AzRestError>((old, new))
+        })?;
+        Ok(diff::build_file_diff(&pr_change, old, new))
+    }
+
     /// Ahead/behind for one branch. `base` is the comparison branch (the default branch in the
     /// branch list). The endpoint is per branch, so callers request a small bounded set.
     pub fn branch_stats(
@@ -6866,6 +6911,162 @@ mod tests {
         assert_eq!(diff.deletions, 1);
         assert!(diff.note.is_none());
     }
+    #[test]
+    fn commit_file_diff_reads_the_parent_and_commit_sides_for_edits_renames_and_root() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("request log").push(url.to_string());
+            if url.contains("version=parent-sha") {
+                Ok(MockReply {
+                    status: 200,
+                    content_type: "application/octet-stream".into(),
+                    body: b"old line\n".to_vec(),
+                    truncated: false,
+                })
+            } else if url.contains("version=commit-sha") {
+                Ok(MockReply {
+                    status: 200,
+                    content_type: "application/octet-stream".into(),
+                    body: b"new line\n".to_vec(),
+                    truncated: false,
+                })
+            } else {
+                panic!("unexpected commit file URL {url}")
+            }
+        });
+        let rename = RepoCommitChange {
+            path: "/src/new.rs".into(),
+            original_path: Some("/src/old.rs".into()),
+            change_type: "rename".into(),
+            is_folder: false,
+        };
+        let diff = rest
+            .repo_commit_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "commit-sha",
+                Some("parent-sha"),
+                &rename,
+            )
+            .expect("rename diff");
+        assert_eq!(diff.path, "src/new.rs");
+        assert_eq!(diff.old_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        {
+            let urls = requests.lock().expect("request log");
+            assert_eq!(urls.len(), 2, "{urls:?}");
+            assert!(urls.iter().any(|url| {
+                url.contains("path=%2Fsrc%2Fold.rs") && url.contains("version=parent-sha")
+            }));
+            assert!(urls.iter().any(|url| {
+                url.contains("path=%2Fsrc%2Fnew.rs") && url.contains("version=commit-sha")
+            }));
+        }
+
+        // Added files never read a base side.
+        requests.lock().expect("request log").clear();
+        let added = RepoCommitChange {
+            path: "/src/new.rs".into(),
+            change_type: "add".into(),
+            ..RepoCommitChange::default()
+        };
+        let diff = rest
+            .repo_commit_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "commit-sha",
+                Some("parent-sha"),
+                &added,
+            )
+            .expect("added diff");
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 0);
+        let urls = requests.lock().expect("request log");
+        assert_eq!(urls.len(), 1, "{urls:?}");
+        assert!(urls[0].contains("version=commit-sha"));
+        drop(urls);
+
+        // Deleted files never read a source side.
+        requests.lock().expect("request log").clear();
+        let deleted = RepoCommitChange {
+            path: "/src/old.rs".into(),
+            change_type: "delete".into(),
+            ..RepoCommitChange::default()
+        };
+        let diff = rest
+            .repo_commit_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "commit-sha",
+                Some("parent-sha"),
+                &deleted,
+            )
+            .expect("deleted diff");
+        assert_eq!(diff.additions, 0);
+        assert_eq!(diff.deletions, 1);
+        let urls = requests.lock().expect("request log");
+        assert_eq!(urls.len(), 1, "{urls:?}");
+        assert!(urls[0].contains("version=parent-sha"));
+        drop(urls);
+
+        // A root commit has no parent to read even when the change type says edit.
+        requests.lock().expect("request log").clear();
+        let root = RepoCommitChange {
+            path: "/src/new.rs".into(),
+            change_type: "edit".into(),
+            ..RepoCommitChange::default()
+        };
+        let diff = rest
+            .repo_commit_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "commit-sha",
+                None,
+                &root,
+            )
+            .expect("root diff");
+        assert_eq!(diff.change_type, "add");
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 0);
+        let urls = requests.lock().expect("request log");
+        assert_eq!(urls.len(), 1, "{urls:?}");
+        assert!(urls[0].contains("version=commit-sha"));
+    }
+
+    #[test]
+    fn commit_file_diff_marks_binary_paths_without_reading_blobs() {
+        let requests = Arc::new(Mutex::new(0usize));
+        let seen = Arc::clone(&requests);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            *seen.lock().expect("request count") += 1;
+            panic!("binary commit diff must not request {url}")
+        });
+        let change = RepoCommitChange {
+            path: "/assets/logo.png".into(),
+            change_type: "edit".into(),
+            ..RepoCommitChange::default()
+        };
+        let diff = rest
+            .repo_commit_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "commit-sha",
+                Some("parent-sha"),
+                &change,
+            )
+            .expect("binary diff");
+        assert!(diff.binary);
+        assert!(diff.lines.is_empty());
+        assert_eq!(*requests.lock().expect("request count"), 0);
+    }
+
     const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFUlEQVR42mP4z2DznwGE//8HETb/AUjJCOnJEx7YAAAAAElFTkSuQmCC";
     fn tiny_png() -> Vec<u8> {
         STANDARD.decode(TINY_PNG_BASE64).expect("tiny PNG fixture")

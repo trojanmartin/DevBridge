@@ -1604,6 +1604,29 @@ impl SourcePreview {
     }
 }
 
+/// Syntax spans for a list of independent code lines, aligned by index. The lines are highlighted
+/// once as a joined source so keywords, strings and comments keep their context, then each
+/// line's spans are shifted onto its own text. Used by the commit diff rows; the whole-file
+/// preview keeps its line-addressed [`SourcePreview`].
+pub(crate) fn syntax_highlight_lines(k: &Kit, path: &str, lines: &[&str]) -> Vec<Vec<rune::Span>> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let joined = lines.join("\n");
+    let highlighted = Highlighter::builtin().highlight(lang_for_path(path), &joined);
+    let spans = SyntaxTheme::from_kit(k).spans(&highlighted, 0);
+    let mut cursor = 0usize;
+    let mut offset = 0usize;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let start = offset;
+        let end = start + line.len();
+        out.push(spans_for_line(&spans, &mut cursor, start, end));
+        offset = end + 1;
+    }
+    out
+}
+
 /// Shift the whole-preview syntax spans onto one rendered line and clamp them to the line's
 /// visible text. `cursor` moves forward only, so long files cost one pass over their spans.
 fn spans_for_line(
