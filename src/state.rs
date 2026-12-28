@@ -147,6 +147,10 @@ const RELEASE_JIRA_GAP_TTL_SECS: i64 = 600;
 pub const DASHBOARD_PR_LIMIT: usize = 10;
 /// Build policies change slowly; the existing PR-detail policy cache also uses this window.
 const POLICY_CACHE_TTL_SECS: i64 = 180;
+/// Pipeline YAML parameter definitions change rarely. The run dialog has no manual reload
+/// control for them, so this TTL is the only invalidation for the in-memory cache; failures are
+/// left uncached so reopening the dialog still retries like before.
+const PIPELINE_PARAMS_TTL_SECS: f64 = 600.0;
 /// Lazy PR lists read one page per selected project at a time and keep going until Azure DevOps
 /// returns a short page. There is no page cap: open and closed tracks have separate sizes because
 /// the first open page mirrors the snapshot while completed history is denser per screen.
@@ -172,6 +176,9 @@ const RUN_REFRESH_SECS: f64 = 10.0;
 const RUNNING_CHECKS_REFRESH_SECS: f64 = 15.0;
 /// While a scoped project has queued/running pipeline runs, poll just its run list.
 const RUNNING_RUNS_REFRESH_SECS: f64 = 15.0;
+/// Project snapshot refreshes run on a small worker pool so several selected projects load in
+/// parallel without bursting Azure DevOps with throttled requests.
+const REFRESH_WORKERS: usize = 2;
 /// The Settings cache card re-reads its aggregate stats at most this often. The values are
 /// display-only, so a frame never runs a full cache-table aggregate.
 const CACHE_STATS_REFRESH_SECS: f64 = 1.0;
@@ -2678,6 +2685,84 @@ pub struct BranchLoad {
     pub commits: HashMap<String, String>,
     pub protected: Vec<String>,
     pub protection_loaded: bool,
+}
+
+/// Run the independent branch-refs and policy-scope reads concurrently inside one worker and
+/// combine them. Both reads only need ids known before the first request, so doing them in
+/// parallel saves one round trip. A policy failure still yields usable branches/commits with
+/// protection unknown; an empty repository id skips the policy read entirely.
+fn load_branch_concurrently<R, P>(
+    repository_id: &str,
+    default_branch: &str,
+    branch_refs: R,
+    policy_scopes: P,
+) -> Result<BranchLoad, String>
+where
+    R: FnOnce() -> Result<Vec<(String, String)>, String> + Send,
+    P: FnOnce() -> Result<Vec<crate::model::BranchPolicyScope>, String> + Send,
+{
+    let combine = |refs: Vec<(String, String)>,
+                   scopes: Option<Vec<crate::model::BranchPolicyScope>>| {
+        let branches: Vec<String> = refs.iter().map(|(name, _)| name.clone()).collect();
+        let commits: HashMap<String, String> = refs.into_iter().collect();
+        match scopes {
+            Some(scopes) => BranchLoad {
+                protected: protected_branches(&scopes, repository_id, default_branch, &branches),
+                branches,
+                commits,
+                protection_loaded: true,
+            },
+            None => BranchLoad {
+                branches,
+                commits,
+                protected: Vec::new(),
+                protection_loaded: false,
+            },
+        }
+    };
+    if repository_id.trim().is_empty() {
+        return branch_refs().map(|refs| combine(refs, None));
+    }
+    let (refs, scopes) = std::thread::scope(|scope| {
+        let refs = scope.spawn(branch_refs);
+        let scopes = scope.spawn(policy_scopes);
+        (
+            refs.join()
+                .unwrap_or_else(|_| Err("The branch read worker stopped unexpectedly.".into())),
+            scopes.join().ok().and_then(Result::ok),
+        )
+    });
+    refs.map(|refs| combine(refs, scopes))
+}
+
+/// Fetch a commit and its changed files concurrently; both reads only need the commit id. The
+/// commit read keeps error precedence exactly as the former sequential path: when it fails its
+/// error is reported and the changes result is discarded.
+fn fetch_commit_detail_concurrently<C, D>(
+    commit: C,
+    changes: D,
+) -> Result<(RepoCommit, Vec<RepoCommitChange>, bool), String>
+where
+    C: FnOnce() -> Result<RepoCommit, String> + Send,
+    D: FnOnce() -> Result<(Vec<RepoCommitChange>, bool), String> + Send,
+{
+    let (commit, changes) = std::thread::scope(|scope| {
+        let commit = scope.spawn(commit);
+        let changes = scope.spawn(changes);
+        (
+            commit
+                .join()
+                .unwrap_or_else(|_| Err("The commit-detail worker stopped unexpectedly.".into())),
+            changes
+                .join()
+                .unwrap_or_else(|_| Err("The commit-detail worker stopped unexpectedly.".into())),
+        )
+    });
+    match (commit, changes) {
+        (Ok(commit), Ok((changes, truncated))) => Ok((commit, changes, truncated)),
+        (Ok(_), Err(err)) => Err(err),
+        (Err(err), _) => Err(err),
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -5921,6 +6006,10 @@ pub struct State {
     pub collapsed_pipeline_folders: HashSet<String>,
     pub run_view: Option<RunView>,
     pub trigger: Option<TriggerForm>,
+    /// Successful pipeline YAML parameter reads keyed by `org_url|project|pipeline_id` and reused
+    /// for [`PIPELINE_PARAMS_TTL_SECS`]. Memory only; never serialized. Failed reads are not
+    /// cached so reopening the dialog keeps retrying.
+    pub pipeline_params_cache: HashMap<String, (Instant, Result<String, String>)>,
     pub confirm_cancel: Option<PipelineRun>,
     pub confirm_run_approval: Option<RunApprovalModal>,
     run_approval_seq: u64,
@@ -6635,12 +6724,16 @@ impl State {
             None
         } else {
             let (tx, rx) = mpsc::channel::<RefreshJob>();
-            let shared = Arc::clone(&shared);
-            let worker_backend = backend.clone();
-            thread::Builder::new()
-                .name("devbridge-refresh".into())
-                .spawn(move || refresh_worker(rx, shared, worker_backend))
-                .ok();
+            let rx = Arc::new(Mutex::new(rx));
+            for index in 0..REFRESH_WORKERS {
+                let shared = Arc::clone(&shared);
+                let rx = Arc::clone(&rx);
+                let worker_backend = backend.clone();
+                thread::Builder::new()
+                    .name(format!("devbridge-refresh-{index}"))
+                    .spawn(move || refresh_worker(rx, shared, worker_backend))
+                    .ok();
+            }
             Some(tx)
         };
 
@@ -6823,6 +6916,7 @@ impl State {
             collapsed_pipeline_folders,
             run_view: None,
             trigger: None,
+            pipeline_params_cache: HashMap::new(),
             confirm_cancel: None,
             confirm_run_approval: None,
             run_approval_seq: 0,
@@ -23490,41 +23584,20 @@ impl State {
         thread::Builder::new()
             .name("devbridge-repo-branches".into())
             .spawn(move || {
-                let result = backend
-                    .branch_refs(&org_url, &project, &repository)
-                    .map_err(|err| err.message())
-                    .map(|refs| {
-                        let branches: Vec<String> =
-                            refs.iter().map(|(name, _)| name.clone()).collect();
-                        let commits: HashMap<String, String> = refs.into_iter().collect();
-                        if repository_id.trim().is_empty() {
-                            return BranchLoad {
-                                branches,
-                                commits,
-                                protected: Vec::new(),
-                                protection_loaded: false,
-                            };
-                        }
-                        match backend.branch_policy_scopes(&org_url, &project, &repository_id) {
-                            Ok(scopes) => BranchLoad {
-                                protected: protected_branches(
-                                    &scopes,
-                                    &repository_id,
-                                    &default_branch,
-                                    &branches,
-                                ),
-                                branches,
-                                commits,
-                                protection_loaded: true,
-                            },
-                            Err(_) => BranchLoad {
-                                branches,
-                                commits,
-                                protected: Vec::new(),
-                                protection_loaded: false,
-                            },
-                        }
-                    });
+                let result = load_branch_concurrently(
+                    &repository_id,
+                    &default_branch,
+                    || {
+                        backend
+                            .branch_refs(&org_url, &project, &repository)
+                            .map_err(|err| err.message())
+                    },
+                    || {
+                        backend
+                            .branch_policy_scopes(&org_url, &project, &repository_id)
+                            .map_err(|err| err.message())
+                    },
+                );
                 shared.post(Msg::RepoBranches { key, result });
             })
             .ok();
@@ -24862,14 +24935,18 @@ impl State {
         let spawn = thread::Builder::new()
             .name("devbridge-repo-commit".into())
             .spawn(move || {
-                let result = match backend.repo_commit(&org_url, &project, &repository, &worker_id)
-                {
-                    Ok(commit) => backend
-                        .repo_commit_changes(&org_url, &project, &repository, &worker_id)
-                        .map(|(changes, truncated)| (commit, changes, truncated))
-                        .map_err(|err| err.message()),
-                    Err(err) => Err(err.message()),
-                };
+                let result = fetch_commit_detail_concurrently(
+                    || {
+                        backend
+                            .repo_commit(&org_url, &project, &repository, &worker_id)
+                            .map_err(|err| err.message())
+                    },
+                    || {
+                        backend
+                            .repo_commit_changes(&org_url, &project, &repository, &worker_id)
+                            .map_err(|err| err.message())
+                    },
+                );
                 shared.post(Msg::RepoCommitDetail {
                     repo_key: msg_key,
                     commit_id: msg_id,
@@ -27212,9 +27289,56 @@ impl State {
         }
     }
 
+    /// Apply one parameter-YAML result to the open trigger form when it still targets the same
+    /// pipeline. Both the worker reply and an in-memory cache hit go through this path so the
+    /// resulting form state is identical.
+    fn apply_pipeline_parameters_result(
+        &mut self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+        result: Result<String, String>,
+    ) -> bool {
+        let Some(form) = &mut self.trigger else {
+            return false;
+        };
+        if form.org_url != org_url || form.project != project || form.pipeline_id != pipeline_id {
+            return false;
+        }
+        form.parameters_loading = false;
+        match result {
+            Ok(yaml) => {
+                form.parameter_fields = parse_pipeline_parameters(&yaml)
+                    .into_iter()
+                    .map(TriggerParameter::new)
+                    .collect();
+                form.parameters_error = None;
+            }
+            Err(error) => form.parameters_error = Some(error),
+        }
+        true
+    }
+
     /// Fetch the pipeline YAML so the run dialog can show declared runtime parameters. The
-    /// request is read-only and runs off the UI thread like every other REST read.
+    /// request is read-only and runs off the UI thread like every other REST read. A fresh
+    /// in-memory result is reused for [`PIPELINE_PARAMS_TTL_SECS`] without starting a worker;
+    /// there is no manual reload control in the dialog, so the TTL is the only invalidation.
     fn load_pipeline_parameters(&mut self, pipeline: &Pipeline) {
+        let cache_key = format!("{}|{}|{}", pipeline.org_url, pipeline.project, pipeline.id);
+        let cached = self
+            .pipeline_params_cache
+            .get(&cache_key)
+            .filter(|(fetched_at, _)| fetched_at.elapsed().as_secs_f64() < PIPELINE_PARAMS_TTL_SECS)
+            .map(|(_, result)| result.clone());
+        if let Some(result) = cached {
+            self.apply_pipeline_parameters_result(
+                &pipeline.org_url,
+                &pipeline.project,
+                pipeline.id,
+                result,
+            );
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             if let Some(form) = &mut self.trigger {
                 form.parameters_loading = false;
@@ -28025,27 +28149,12 @@ impl State {
                 pipeline_id,
                 result,
             } => {
-                let Some(form) = &mut self.trigger else {
-                    return false;
-                };
-                if form.org_url != org_url
-                    || form.project != project
-                    || form.pipeline_id != pipeline_id
-                {
-                    return false;
+                if result.is_ok() {
+                    let cache_key = format!("{org_url}|{project}|{pipeline_id}");
+                    self.pipeline_params_cache
+                        .insert(cache_key, (Instant::now(), result.clone()));
                 }
-                form.parameters_loading = false;
-                match result {
-                    Ok(yaml) => {
-                        form.parameter_fields = parse_pipeline_parameters(&yaml)
-                            .into_iter()
-                            .map(TriggerParameter::new)
-                            .collect();
-                        form.parameters_error = None;
-                    }
-                    Err(error) => form.parameters_error = Some(error),
-                }
-                true
+                self.apply_pipeline_parameters_result(&org_url, &project, pipeline_id, result)
             }
             Msg::Cancelled { key, result } => {
                 match result {
@@ -31839,11 +31948,21 @@ pub(crate) fn branch_key(org_url: &str, project: &str, repository: &str) -> Stri
 }
 
 fn refresh_worker(
-    rx: mpsc::Receiver<RefreshJob>,
+    rx: Arc<Mutex<mpsc::Receiver<RefreshJob>>>,
     shared: Arc<Shared>,
     mut backend: Option<Backend>,
 ) {
-    while let Ok(job) = rx.recv() {
+    loop {
+        let job = {
+            let guard = match rx.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match guard.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
         // Keep one REST client and token cache for the worker's lifetime. Rebuilding the
         // backend per project would re-run `az account get-access-token` for every refresh.
         if backend.is_none() {
@@ -35651,6 +35770,165 @@ mod tests {
         assert!(readme.readme_error.is_none());
     }
     #[test]
+    fn branch_refs_and_policy_scopes_load_concurrently_and_keep_partial_policy_failure() {
+        let (refs_started_tx, refs_started_rx) = mpsc::channel::<()>();
+        let (policy_started_tx, policy_started_rx) = mpsc::channel::<()>();
+        let result = load_branch_concurrently(
+            "repo-id",
+            "main",
+            move || {
+                refs_started_tx.send(()).expect("signal branch read");
+                policy_started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("policy read must start before branch refs returns");
+                Ok(vec![
+                    ("main".to_string(), "1111111".to_string()),
+                    ("feature/x".to_string(), "2222222".to_string()),
+                ])
+            },
+            move || {
+                policy_started_tx.send(()).expect("signal policy read");
+                refs_started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("branch refs must start before policy scopes returns");
+                Err("policies unavailable".into())
+            },
+        )
+        .expect("a policy failure keeps the branch list usable");
+        assert_eq!(result.branches, ["main", "feature/x"]);
+        assert_eq!(result.commits["main"], "1111111");
+        assert!(result.protected.is_empty());
+        assert!(!result.protection_loaded);
+
+        // Policy protection combines with the branches when both reads succeed.
+        let result = load_branch_concurrently(
+            "repo-id",
+            "main",
+            || {
+                Ok(vec![
+                    ("main".to_string(), "1111111".to_string()),
+                    ("feature/x".to_string(), "2222222".to_string()),
+                ])
+            },
+            || Ok(Vec::new()),
+        )
+        .expect("branches");
+        assert!(result.protection_loaded);
+        assert!(result.protected.is_empty());
+
+        // An empty repository id skips the policy read entirely.
+        let result = load_branch_concurrently(
+            "  ",
+            "main",
+            || Ok(vec![("main".to_string(), "abcdef".to_string())]),
+            || panic!("policy scopes must not be requested without a repository id"),
+        )
+        .expect("branches");
+        assert_eq!(result.branches, ["main"]);
+        assert_eq!(result.commits["main"], "abcdef");
+        assert!(!result.protection_loaded);
+    }
+    #[test]
+    fn commit_detail_fetches_commit_and_changes_concurrently_with_commit_error_precedence() {
+        let (commit_started_tx, commit_started_rx) = mpsc::channel::<()>();
+        let (changes_started_tx, changes_started_rx) = mpsc::channel::<()>();
+        let (commit, changes, truncated) = fetch_commit_detail_concurrently(
+            move || {
+                commit_started_tx.send(()).expect("signal commit read");
+                changes_started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("changes read must start before commit returns");
+                Ok(RepoCommit {
+                    id: "abc".into(),
+                    message: "msg".into(),
+                    ..RepoCommit::default()
+                })
+            },
+            move || {
+                changes_started_tx.send(()).expect("signal changes read");
+                commit_started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("commit read must start before changes returns");
+                Ok((
+                    vec![RepoCommitChange {
+                        path: "src/lib.rs".into(),
+                        ..RepoCommitChange::default()
+                    }],
+                    true,
+                ))
+            },
+        )
+        .expect("detail");
+        assert_eq!(commit.id, "abc");
+        assert_eq!(changes.len(), 1);
+        assert!(truncated);
+
+        let error = fetch_commit_detail_concurrently(
+            || Err("commit missing".into()),
+            || Ok((Vec::new(), false)),
+        )
+        .expect_err("commit error wins");
+        assert_eq!(error, "commit missing");
+
+        let error = fetch_commit_detail_concurrently(
+            || Ok(RepoCommit::default()),
+            || Err("changes failed".into()),
+        )
+        .expect_err("changes error surfaces when the commit succeeds");
+        assert_eq!(error, "changes failed");
+    }
+    #[test]
+    fn refresh_worker_pool_completes_two_queued_jobs() {
+        let (tx, rx) = mpsc::channel::<RefreshJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let shared = Arc::new(Shared::default());
+        let mut workers = Vec::new();
+        for index in 0..REFRESH_WORKERS {
+            let rx = Arc::clone(&rx);
+            let shared = Arc::clone(&shared);
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("test-refresh-{index}"))
+                    .spawn(move || refresh_worker(rx, shared, None))
+                    .expect("spawn refresh worker"),
+            );
+        }
+        let mut second = project();
+        second.name = "Billing".into();
+        for project in [project(), second] {
+            tx.send(RefreshJob {
+                org: org(),
+                project,
+            })
+            .expect("queue refresh job");
+        }
+        drop(tx);
+        for worker in workers {
+            worker.join().expect("refresh worker exits");
+        }
+        let mut projects: Vec<String> = shared
+            .drain()
+            .into_iter()
+            .filter_map(|msg| match msg {
+                Msg::Snapshot(snapshot) => Some(snapshot),
+                _ => None,
+            })
+            .map(|snapshot| {
+                assert!(
+                    snapshot
+                        .errors
+                        .iter()
+                        .any(|error| error.contains("Azure CLI")),
+                    "the worker reports the missing backend: {:?}",
+                    snapshot.errors
+                );
+                snapshot.project
+            })
+            .collect();
+        projects.sort();
+        assert_eq!(projects, ["Billing", "Platform"]);
+    }
+    #[test]
     fn fresh_branch_cache_renders_without_a_backend() {
         let mut state = State::init();
         state.backend = None;
@@ -38502,6 +38780,99 @@ stages:
             pipeline_id: 999,
             result: Ok("parameters:\n- name: stale\n".into()),
         }));
+    }
+    #[test]
+    fn pipeline_parameter_cache_avoids_reopening_worker_until_stale() {
+        let mut state = State::init();
+        state.backend = None;
+        let pipeline = Pipeline {
+            org_url: "http://127.0.0.1:1".into(),
+            project: "Platform".into(),
+            id: 101,
+            name: "Catalog CI".into(),
+            ..Pipeline::default()
+        };
+        let wrapped = serde_json::to_string(&serde_json::json!({
+            "yaml": "parameters:\r\n- name: environment\r\n  type: string\r\n  default: prod\r\n  values: [dev, prod]\r\n- name: dryRun\r\n  type: boolean\r\n  default: true\r\n"
+        }))
+        .expect("wrapper");
+        state.trigger = Some(TriggerForm {
+            org_url: pipeline.org_url.clone(),
+            org_name: "contoso".into(),
+            project: pipeline.project.clone(),
+            pipeline_id: pipeline.id,
+            pipeline_name: pipeline.name.clone(),
+            parameters_loading: true,
+            ..TriggerForm::default()
+        });
+        assert!(state.apply(Msg::PipelineParameters {
+            org_url: pipeline.org_url.clone(),
+            project: pipeline.project.clone(),
+            pipeline_id: pipeline.id,
+            result: Ok(wrapped),
+        }));
+        let cache_key = format!("{}|{}|{}", pipeline.org_url, pipeline.project, pipeline.id);
+        assert!(state.pipeline_params_cache.contains_key(&cache_key));
+
+        // A failure is not cached, so reopening still retries instead of pinning the error.
+        assert!(!state.apply(Msg::PipelineParameters {
+            org_url: pipeline.org_url.clone(),
+            project: pipeline.project.clone(),
+            pipeline_id: 202,
+            result: Err("offline".into()),
+        }));
+        assert!(
+            !state
+                .pipeline_params_cache
+                .contains_key(&format!("{}|{}|202", pipeline.org_url, pipeline.project))
+        );
+
+        state.trigger = None;
+        state.shared.drain();
+        state.begin_trigger(&pipeline);
+        let form = state.trigger.as_ref().expect("trigger form");
+        assert!(!form.parameters_loading);
+        assert!(form.parameters_error.is_none());
+        assert_eq!(form.parameter_fields.len(), 2);
+        assert_eq!(form.parameter_fields[0].value.text.as_str(), "prod");
+        assert_eq!(form.parameter_fields[1].value.text.as_str(), "true");
+        assert!(
+            state.shared.drain().is_empty(),
+            "a fresh cache hit must not start a parameter worker"
+        );
+
+        state.trigger = None;
+        state.begin_trigger(&pipeline);
+        let form = state.trigger.as_ref().expect("trigger form");
+        assert!(!form.parameters_loading);
+        assert_eq!(form.parameter_fields.len(), 2);
+        assert_eq!(form.parameter_fields[0].value.text.as_str(), "prod");
+        assert!(
+            state.shared.drain().is_empty(),
+            "the second open reuses the cache and starts no worker"
+        );
+
+        let (_, cached) = state
+            .pipeline_params_cache
+            .get(&cache_key)
+            .cloned()
+            .expect("cached parameters");
+        state.pipeline_params_cache.insert(
+            cache_key,
+            (Instant::now() - Duration::from_secs(601), cached),
+        );
+        state.backend = crate::backend::Backend::detect();
+        state.trigger = None;
+        state.begin_trigger(&pipeline);
+        let form = state.trigger.as_ref().expect("trigger form");
+        assert!(
+            form.parameters_loading,
+            "a stale cache entry goes back to the fetch path and starts the worker"
+        );
+        assert!(
+            form.parameter_fields.is_empty(),
+            "stale cached fields must not be reused"
+        );
     }
     #[test]
     fn trigger_parameters_include_resolved_fields_and_optional_manual_lines() {
