@@ -1,5 +1,7 @@
 //! Unified repository explorer with favourites and a detail pane.
 
+use std::sync::Arc;
+
 use rune::{Color, Cursor, Drag, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::syntax::lang_for_path;
 use rune_kit::{
@@ -20,8 +22,9 @@ use crate::explorer::{
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
-    PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoCommitMenu, RepoFilesView,
-    RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoTab, RepoWriteKind, State,
+    DiffLayout, PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoCommitMenu,
+    RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoTab,
+    RepoWriteKind, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -3027,13 +3030,7 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
                 .on_press({
                     let repo = repo.clone();
                     move |s: &mut State| {
-                        if let Some(detail) = s
-                            .repo_commits
-                            .get_mut(&repo.key())
-                            .and_then(|state| state.detail.as_mut())
-                        {
-                            detail.selected_file = None;
-                        }
+                        s.close_repo_commit_file(&repo);
                     }
                 })
                 .build(k)
@@ -3085,7 +3082,7 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
     };
 
     if let Some(path) = detail.selected_file.clone() {
-        pane = pane.child(commit_file_preview(s, k, repo, detail, &path));
+        pane = pane.child(commit_file_preview(s, k, repo, state, detail, &path));
         return pane;
     }
 
@@ -3291,6 +3288,7 @@ fn commit_file_preview(
     s: &State,
     k: &Kit,
     repo: &Repo,
+    state: &RepoCommitsState,
     detail: &crate::explorer::RepoCommitDetailState,
     path: &str,
 ) -> El {
@@ -3302,6 +3300,20 @@ fn commit_file_preview(
         "GC",
         &detail.id,
     );
+    let has_parent = detail.has_parent();
+    let change = detail.change(path);
+    let label = change.map_or("Changed", |change| change.diff_label(has_parent));
+    let original = change
+        .and_then(|change| change.original_path.as_deref())
+        .filter(|original| has_parent && *original != path && !original.trim().is_empty());
+    let diff = detail.diff(path).map(Arc::as_ref);
+    let split_available = detail.split_available(path);
+    let layout = if state.diff_layout == DiffLayout::SideBySide && split_available {
+        DiffLayout::SideBySide
+    } else {
+        DiffLayout::Unified
+    };
+    let wraps = state.wraps();
     let copy_path = path.to_string();
     let file_url = url.clone();
     let mut header = row()
@@ -3321,6 +3333,35 @@ fn commit_file_preview(
                 .truncate()
                 .help(path.to_string()),
         ))
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(tone_fg(k, change_tone(label)))
+                .key("repo-commit-file-status"),
+        );
+    if let Some(diff) = diff
+        && !diff.binary
+        && !diff.too_large
+        && diff.has_changes()
+    {
+        header = header.child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .key("repo-commit-file-stats")
+                .child(
+                    text(format!("+{}", diff.additions))
+                        .font(k.ty.small_medium)
+                        .color(k.c.success.fg),
+                )
+                .child(
+                    text(format!("−{}", diff.deletions))
+                        .font(k.ty.small_medium)
+                        .color(k.c.danger.fg),
+                ),
+        );
+    }
+    header = header
         .child(
             CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
                 s.copy_text(Some("repo-commit-file-copy"), &copy_path, None, tx);
@@ -3343,23 +3384,213 @@ fn commit_file_preview(
                 })
                 .build(k)
                 .key("repo-commit-file-open"),
-        );
-    header = header.key("repo-commit-file-header");
-    let body = if detail.is_loading_file(path) {
-        loading_state(k, "Loading file…").key("repo-commit-file-loading")
-    } else if let Some(error) = detail.file_error(path) {
-        banner(k, Tone::Danger, "Could not load this file", error, None)
-            .padding(12.0)
-            .key("repo-commit-file-error")
-    } else if let Some(content) = detail.content(path) {
-        let hits = crate::find::FindHits::default();
-        let find = crate::find::FindState::default();
-        explorer_file_body(k, path, content, &hits, &find)
-    } else {
-        compact_notice(
+        )
+        .key("repo-commit-file-header");
+    let (context_label, context_help) = match detail.first_parent() {
+        None => (
+            "Root commit".to_string(),
+            "Compared with an empty base".to_string(),
+        ),
+        Some(parent)
+            if detail
+                .commit
+                .as_ref()
+                .is_some_and(|commit| commit.parents.len() > 1) =>
+        {
+            let short: String = parent.chars().take(8).collect();
+            (
+                format!("Compared with first parent {short}"),
+                format!("Merge commit compared with its first parent {parent}"),
+            )
+        }
+        Some(parent) => {
+            let short: String = parent.chars().take(8).collect();
+            (
+                format!("Compared with parent {short}"),
+                format!("Compared with parent {parent}"),
+            )
+        }
+    };
+    let mut toggle = segmented_compact(k).key("repo-commit-diff-layout");
+    toggle = toggle.child(
+        segment_button(
             k,
-            "File not loaded",
-            "Select this file again to load its read-only preview.",
+            "Unified",
+            layout == DiffLayout::Unified,
+            "repo-commit-diff-unified",
+            {
+                let repo = repo.clone();
+                move |s: &mut State| s.set_repo_commit_diff_layout(&repo, DiffLayout::Unified)
+            },
+        )
+        .help("Show old and new code in one column"),
+    );
+    if split_available {
+        toggle = toggle.child(
+            segment_button(
+                k,
+                "Split",
+                layout == DiffLayout::SideBySide,
+                "repo-commit-diff-split",
+                {
+                    let repo = repo.clone();
+                    move |s: &mut State| {
+                        s.set_repo_commit_diff_layout(&repo, DiffLayout::SideBySide)
+                    }
+                },
+            )
+            .help("Show old and new code side by side"),
+        );
+    } else {
+        toggle = toggle.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(k.radius.sm + 2.0)
+                .child(
+                    text("Split")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint.alpha(0.55)),
+                )
+                .key("repo-commit-diff-split")
+                .help("Split view is not available for added or deleted files"),
+        );
+    }
+    let mut wrap_toggle = segmented_compact(k).key("repo-commit-diff-wrap-toggle");
+    wrap_toggle = wrap_toggle.child(
+        segment_button(k, "Wrap", wraps, "repo-commit-diff-wrap", {
+            let repo = repo.clone();
+            move |s: &mut State| s.toggle_repo_commit_diff_wrap(&repo)
+        })
+        .help(if wraps {
+            "Wrap long code lines inside the pane"
+        } else {
+            "Unwrap long code lines and scroll horizontally"
+        }),
+    );
+    let mut context_info = row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
+        text(context_label)
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .truncate()
+            .help(context_help),
+    );
+    if let Some(original) = original {
+        context_info = context_info.child(
+            text(format!("from {original}"))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(format!("Renamed from {original}")),
+        );
+    }
+    let context = row()
+        .w_full()
+        .px(12.0)
+        .py(5.0)
+        .gap(8.0)
+        .center_y()
+        .key("repo-commit-diff-context")
+        .child(context_info)
+        .child(toggle)
+        .child(wrap_toggle);
+    let body = if detail.is_loading_file(path) {
+        super::diff::commit_diff_loading(k, layout == DiffLayout::SideBySide)
+    } else if let Some(error) = detail.file_error(path) {
+        let retry_repo = repo.clone();
+        let retry_path = path.to_string();
+        el().w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .key("repo-commit-file-error")
+                    .child(banner(
+                        k,
+                        Tone::Danger,
+                        "Could not load this diff",
+                        error,
+                        None,
+                    ))
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.select_repo_commit_file(&retry_repo, &retry_path)
+                            })
+                            .build(k)
+                            .key("repo-commit-file-retry"),
+                    ),
+            )
+    } else if let Some(diff) = diff {
+        if diff.binary {
+            let (title, body) = if diff::is_image_path(path) {
+                (
+                    "Image file",
+                    "Image changes are not previewed here. Open this file in Azure DevOps to compare it."
+                        .to_string(),
+                )
+            } else {
+                (
+                    "Binary file",
+                    diff.note
+                        .clone()
+                        .unwrap_or_else(|| "Binary files are not previewed here.".into()),
+                )
+            };
+            commit_diff_fallback(k, &url, title, &body)
+        } else if diff.too_large {
+            commit_diff_fallback(
+                k,
+                &url,
+                "File too large",
+                diff.note
+                    .as_deref()
+                    .unwrap_or("This file is too large to preview."),
+            )
+        } else if diff.lines.is_empty() {
+            if diff.note.as_deref() == Some("No textual differences.") {
+                el().w_full().grow(1.0).min_h(0.0).child(
+                    compact_notice(
+                        k,
+                        "No textual changes",
+                        if label == "Renamed" {
+                            "This file was renamed without content changes."
+                        } else {
+                            "This file is identical before and after this commit."
+                        },
+                    )
+                    .key("repo-commit-file-no-changes"),
+                )
+            } else {
+                commit_diff_fallback(
+                    k,
+                    &url,
+                    "Diff unavailable",
+                    diff.note
+                        .as_deref()
+                        .unwrap_or("The diff could not be loaded for this file."),
+                )
+            }
+        } else {
+            super::diff::commit_diff_body(k, path, diff, layout, wraps)
+        }
+    } else {
+        el().w_full().grow(1.0).min_h(0.0).child(
+            compact_notice(
+                k,
+                "Diff not loaded",
+                "Select this file again to load its diff.",
+            )
+            .key("repo-commit-file-empty"),
         )
     };
     col()
@@ -3367,7 +3598,51 @@ fn commit_file_preview(
         .grow(1.0)
         .min_h(0.0)
         .child(header)
+        .child(context)
         .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+}
+
+fn commit_diff_fallback(k: &Kit, url: &str, title: &str, body: &str) -> El {
+    let open_url = url.to_string();
+    let action = Button::new("Open in Azure DevOps")
+        .variant(ButtonVariant::Outline)
+        .icon(&icons::EXTERNAL)
+        .control_size(ControlSize::Small)
+        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+            open_external(tx, &open_url);
+        })
+        .build(k)
+        .key("repo-commit-file-fallback-open");
+    el().w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(6.0)
+                .center()
+                .key("repo-commit-file-fallback")
+                .child(icon_tile(
+                    36.0,
+                    &icons::WARNING,
+                    18.0,
+                    k.c.icon_muted,
+                    k.c.layer_02,
+                ))
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(body)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .max_w(420.0)
+                        .center()
+                        .wrap(),
+                )
+                .child(action.pt(4.0)),
+        )
 }
 
 /// The Refs sub-view: the existing branches/tags table, full width, with the tabs, filter and
