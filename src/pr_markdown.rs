@@ -121,10 +121,9 @@ fn state_line(pr: &PullRequest) -> String {
     };
     let mut parts = vec![status];
     if !pr.reviewers.is_empty() {
-        let approved = pr.approvals();
-        let total = pr.reviewers.len();
-        parts.push(format!("{approved}/{total} approved"));
-        let rejected = pr.reviewers.iter().filter(|r| r.rejected()).count();
+        let summary = pr.review_summary();
+        parts.push(summary.label());
+        let rejected = summary.rejected.len();
         if rejected > 0 {
             parts.push(format!("{rejected} rejected"));
         }

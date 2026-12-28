@@ -4184,16 +4184,6 @@ mod tests {
         open_diff_review_menu(runtime);
         click(runtime, key);
     }
-    fn open_diff_comments_menu(runtime: &mut Runtime<State>) {
-        if !runtime
-            .state
-            .diff_view
-            .as_ref()
-            .is_some_and(|view| view.comments_menu_open)
-        {
-            click(runtime, "diff-comments-menu");
-        }
-    }
     fn open_diff_file_menu(runtime: &mut Runtime<State>) {
         if !runtime
             .state
@@ -7273,7 +7263,7 @@ mod tests {
             assert!(runtime.find("diff-content-diff").is_none(), "{size:?}");
             assert!(
                 runtime.find("diff-comments-menu").is_none(),
-                "{size:?} image header has no inert comment-filter chevron"
+                "{size:?} image header has no inert comment-filter menu"
             );
             assert!(
                 runtime.find("diff-comments-toggle").is_some(),
@@ -7286,10 +7276,6 @@ mod tests {
             assert!(
                 runtime.find("diff-view-menu").is_none(),
                 "{size:?} image header has no View menu"
-            );
-            assert!(
-                keyed_prefix_elements(&runtime, "diff-thread-filter-").is_empty(),
-                "{size:?}"
             );
             assert!(runtime.find("diff-image-loading").is_none(), "{size:?}");
 
@@ -15481,14 +15467,21 @@ mod tests {
                     "diff-next-unreviewed",
                     "diff-review-menu",
                     "diff-comments-toggle",
-                    "diff-comments-menu",
+                    "diff-comments-toggle-system",
+                    "diff-thread-filter-all",
+                    "diff-thread-filter-unresolved",
+                    "diff-thread-filter-mine",
+                    "diff-file-viewed",
                     "diff-file-menu",
                     "diff-view-menu",
                 ] {
-                    let [x, _, width, _] = keyed_rect(&runtime, key);
+                    let [x, y, width, height] = keyed_rect(&runtime, key);
                     assert!(
-                        x >= -0.5 && x + width <= size.0 + 0.5,
-                        "{key} escapes the window at {scale}x {size:?}: x={x} width={width}"
+                        x >= -0.5
+                            && y >= -0.5
+                            && x + width <= size.0 + 0.5
+                            && y + height <= size.1 + 0.5,
+                        "{key} escapes the window at {scale}x {size:?}: x={x} y={y} width={width} height={height}"
                     );
                 }
                 for (open, keys) in [
@@ -15513,14 +15506,6 @@ mod tests {
                     (
                         open_diff_file_menu as fn(&mut Runtime<State>),
                         vec!["diff-file-reload"],
-                    ),
-                    (
-                        open_diff_comments_menu as fn(&mut Runtime<State>),
-                        vec![
-                            "diff-thread-filter-all",
-                            "diff-thread-filter-unresolved",
-                            "diff-thread-filter-mine",
-                        ],
                     ),
                 ] {
                     open(&mut runtime);
@@ -19076,7 +19061,14 @@ mod tests {
                 runtime.find("jira-link-search-button").is_none(),
                 "{size:?} has no separate search button"
             );
-            assert!(runtime.find("jira-link-hint").is_some(), "{size:?}");
+            assert!(runtime.find("jira-link-hint").is_none(), "{size:?}");
+            assert!(
+                element_info(&runtime, "jira-link-search")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("Searches as you type")),
+                "{size:?} the search hint moves into the input tooltip"
+            );
             assert!(runtime.find("jira-create-open").is_some(), "{size:?}");
 
             runtime.update(|s, _| {
@@ -19829,12 +19821,16 @@ mod tests {
         assert_eq!(runtime.state.jira_link.query.text, "gateway");
         assert_eq!(runtime.state.jira_link.results.len(), 1);
         assert!(
-            runtime.find("jira-link-result-PROJ-41053").is_some(),
-            "the result list stays visible for the next link"
+            runtime.find("jira-link-result-PROJ-41053").is_none(),
+            "the linked result leaves the result list instead of repeating the linked card"
         );
         assert!(
-            runtime.find("jira-link-linked-PROJ-41053").is_some(),
-            "the linked result is marked instead of disappearing"
+            runtime.find("jira-issue-PROJ-41053").is_some(),
+            "the linked card is the single place the linked issue appears"
+        );
+        assert!(
+            runtime.find("jira-link-all-linked").is_some(),
+            "an all-linked result set explains why the result list is empty"
         );
         assert!(
             runtime.find("jira-link-success").is_some(),
@@ -19848,6 +19844,74 @@ mod tests {
         assert!(notice.contains("PR title:"), "{notice}");
         assert!(notice.contains(updated.title.as_str()), "{notice}");
         assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn jira_link_panel_removes_helper_copy_and_dedupes_linked_results() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::jira_link, size);
+            runtime.state.backend = None;
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("jira-link-hint").is_none(), "{size:?}");
+            assert!(runtime.find("jira-link-results-hint").is_none(), "{size:?}");
+            assert!(
+                element_info(&runtime, "jira-link-search")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("Press Enter to search now")),
+                "{size:?} search hint moves into the input tooltip"
+            );
+            assert!(
+                runtime.find("jira-link-result-PROJ-41851").is_none(),
+                "{size:?} an already-linked issue leaves the result list"
+            );
+            assert!(
+                runtime.find("jira-link-result-PROJ-41053").is_some(),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| {
+                        !element.exiting && element.key.as_deref() == Some("jira-issue-PROJ-41851")
+                    })
+                    .count(),
+                1,
+                "{size:?} the linked issue appears once"
+            );
+            assert!(
+                element_info(&runtime, "jira-link-result-PROJ-41053")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("update the pull request title")),
+                "{size:?} the Link action names the title update"
+            );
+
+            runtime.update(|s, _| {
+                s.jira_link.results = s
+                    .jira_issues
+                    .get("PROJ-41851")
+                    .cloned()
+                    .into_iter()
+                    .collect();
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("jira-link-all-linked").is_some(),
+                "{size:?} an all-linked result set has a compact explanation"
+            );
+            assert!(runtime.find("jira-link-result-PROJ-41851").is_none());
+            assert!(runtime.find("jira-issue-PROJ-41851").is_some());
+
+            runtime.update(|s, _| {
+                s.jira_link.results.clear();
+                s.jira_link.query = rune::TextEdit::new("");
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("jira-link-hint").is_none(), "{size:?}");
+            assert!(runtime.find("jira-link-empty").is_none(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
     }
     #[test]
     fn jira_create_success_updates_the_linked_card_and_shared_header_title() {
@@ -21430,6 +21494,368 @@ mod tests {
         }
     }
     #[test]
+    fn pr_viewed_progress_slot_stays_shared_across_tabs_and_widths() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_conflicts, size);
+            for (tab, label) in [
+                (None, "conflicts"),
+                (Some("pr-tab-overview"), "overview"),
+                (Some("pr-tab-commits"), "commits"),
+                (Some("pr-tab-updates"), "updates"),
+                (Some("pr-tab-diff"), "diff"),
+            ] {
+                if let Some(tab) = tab {
+                    click(&mut runtime, tab);
+                }
+                assert_eq!(
+                    element_text(&runtime, "pr-viewed-summary").as_deref(),
+                    Some("2/118 viewed"),
+                    "{label} keeps the PR review-progress slot at {size:?}"
+                );
+                let summaries = runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| {
+                        !element.exiting && element.key.as_deref() == Some("pr-viewed-summary")
+                    })
+                    .count();
+                assert_eq!(summaries, 1, "{label} has one shared summary at {size:?}");
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{label} at {size:?} starts no work"
+                );
+            }
+        }
+    }
+    #[test]
+    fn diff_viewed_control_works_in_compact_and_source_modes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.state.backend = None;
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.auto_advance = false;
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("2/118 viewed"),
+                "{size:?}"
+            );
+            if runtime.find("diff-files-viewed").is_some() {
+                assert_eq!(
+                    element_text(&runtime, "diff-files-viewed").as_deref(),
+                    Some("2/118 viewed"),
+                    "{size:?}"
+                );
+            }
+            assert!(runtime.find("diff-next-unreviewed").is_some(), "{size:?}");
+            assert!(runtime.find("diff-file-viewed").is_some(), "{size:?}");
+            assert!(
+                element_info(&runtime, "diff-file-viewed")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("(V)")),
+                "{size:?} the header viewed control names its shortcut"
+            );
+
+            click(&mut runtime, "diff-file-viewed");
+            assert!(
+                runtime
+                    .state
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|view| view.is_viewed("/src/Catalog.Api/Program.cs")),
+                "{size:?} the header control marks the current file"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("3/118 viewed"),
+                "{size:?}"
+            );
+            if runtime.find("diff-files-viewed").is_some() {
+                assert_eq!(
+                    element_text(&runtime, "diff-files-viewed").as_deref(),
+                    Some("3/118 viewed"),
+                    "{size:?} the tree stays a local detail"
+                );
+            }
+
+            install_diff_source_browser(&mut runtime);
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.list_mode = state::DiffListMode::Source;
+                    let selected = view.selected.clone();
+                    if let Some(source) = view.source.as_mut() {
+                        source.selected = selected;
+                    }
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("3/118 viewed"),
+                "Source mode keeps the shared summary at {size:?}"
+            );
+            assert!(
+                runtime.find("diff-file-viewed").is_some(),
+                "Source mode keeps the current-file viewed control at {size:?}"
+            );
+            assert!(
+                runtime.find("diff-next-unreviewed").is_some(),
+                "Source mode keeps Next unreviewed reachable at {size:?}"
+            );
+            click(&mut runtime, "diff-file-viewed");
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("2/118 viewed"),
+                "the Source-mode control toggles the same PR marks at {size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
+    fn update_scope_keeps_pr_wide_progress_and_bulk_actions() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.update(|s, _| {
+                if let Some(view) = s.diff_view.as_mut() {
+                    view.selected_update = Some(6);
+                    view.files = view.all_files.iter().take(2).cloned().collect();
+                    view.viewed.clear();
+                    view.selected = view.files.get(1).map(|change| change.path.clone());
+                    view.tree_revision = view.tree_revision.wrapping_add(1);
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("0/118 viewed"),
+                "{size:?} header stays PR-wide"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-tab-diff-count").as_deref(),
+                Some("118"),
+                "{size:?} tab badge stays PR-wide"
+            );
+            if runtime.find("diff-files-viewed").is_none() {
+                click(&mut runtime, "diff-files-toggle");
+            }
+            assert_eq!(
+                element_text(&runtime, "diff-files-viewed").as_deref(),
+                Some("0/2 viewed"),
+                "{size:?} tree shows the update-local count"
+            );
+
+            open_diff_review_menu(&mut runtime);
+            assert!(
+                text_in_keyed_row(&runtime, "Mark all PR files viewed", "diff-mark-all-viewed"),
+                "{size:?} Mark all names its PR-wide scope"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Reset PR viewed marks", "diff-reset-viewed"),
+                "{size:?} Reset names its PR-wide scope"
+            );
+            assert!(
+                element_info(&runtime, "diff-mark-all-viewed")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("this pull request")),
+                "{size:?} Mark all help names the PR-wide scope"
+            );
+            click(&mut runtime, "diff-mark-all-viewed");
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("118/118 viewed"),
+                "{size:?} Mark all is PR-wide"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-tab-diff-count").as_deref(),
+                Some("118"),
+                "{size:?}"
+            );
+            if runtime.find("diff-files-viewed").is_some() {
+                assert_eq!(
+                    element_text(&runtime, "diff-files-viewed").as_deref(),
+                    Some("2/2 viewed"),
+                    "{size:?} scoped tree count stays local"
+                );
+            }
+            let pr = runtime
+                .state
+                .diff_view
+                .as_ref()
+                .expect("diff view")
+                .pr
+                .clone();
+            let stats = runtime.state.diff_stats_for(&pr).expect("PR stats");
+            assert_eq!((stats.files, stats.viewed), (118, 118), "{size:?}");
+            {
+                let view = runtime.state.diff_view.as_ref().expect("diff view");
+                assert_eq!(view.viewed_count(), 2, "{size:?} scoped count");
+                assert_eq!(view.pr_viewed_count(), 118, "{size:?} PR count");
+            }
+
+            choose_diff_review(&mut runtime, "diff-reset-viewed");
+            assert_eq!(
+                element_text(&runtime, "pr-viewed-summary").as_deref(),
+                Some("0/118 viewed"),
+                "{size:?} Reset is PR-wide"
+            );
+            if runtime.find("diff-files-viewed").is_some() {
+                assert_eq!(
+                    element_text(&runtime, "diff-files-viewed").as_deref(),
+                    Some("0/2 viewed"),
+                    "{size:?}"
+                );
+            }
+            assert_eq!(
+                runtime.state.diff_stats_for(&pr).map(|stats| stats.viewed),
+                Some(0),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
+    fn overview_and_diff_share_comment_filter_state_counts_and_system_toggle() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::diff_viewer, size);
+            runtime.update(|s, _| {
+                let (key, threads) = {
+                    let view = s.diff_view.as_ref().expect("diff view");
+                    (
+                        view.key.clone(),
+                        view.threads.threads().cloned().collect::<Vec<_>>(),
+                    )
+                };
+                s.pr_threads_cache.insert(
+                    key,
+                    crate::state::CachedThreads {
+                        fetched_at: std::time::Instant::now(),
+                        threads,
+                    },
+                );
+            });
+            assert!(text_in_keyed_row(
+                &runtime,
+                "All 6",
+                "diff-thread-filter-all"
+            ));
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Unresolved 4",
+                "diff-thread-filter-unresolved"
+            ));
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Mine 2",
+                "diff-thread-filter-mine"
+            ));
+            click(&mut runtime, "diff-thread-filter-mine");
+            assert_eq!(
+                runtime.state.pr_thread_filter,
+                crate::comments::PrThreadFilter::Mine
+            );
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "diff-thread-filter-mine")
+                    .iter()
+                    .any(|state| state == "selected"),
+                "{size:?}"
+            );
+            click(&mut runtime, "diff-comments-toggle-system");
+            assert!(runtime.state.pr_comments_show_system, "{size:?}");
+            assert!(text_in_keyed_row(
+                &runtime,
+                "All 7",
+                "diff-thread-filter-all"
+            ));
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Unresolved 5",
+                "diff-thread-filter-unresolved"
+            ));
+
+            click(&mut runtime, "pr-tab-overview");
+            assert_eq!(
+                runtime.state.pr_thread_filter,
+                crate::comments::PrThreadFilter::Mine,
+                "{size:?} the filter survives switching to Overview"
+            );
+            assert!(runtime.state.pr_comments_show_system, "{size:?}");
+            assert!(text_in_keyed_row(&runtime, "All 7", "pr-thread-filter-all"));
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Unresolved 5",
+                "pr-thread-filter-unresolved"
+            ));
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Mine 2",
+                "pr-thread-filter-mine"
+            ));
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "pr-thread-filter-mine")
+                    .iter()
+                    .any(|state| state == "selected"),
+                "{size:?}"
+            );
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Hide system",
+                "pr-comments-toggle-system"
+            ));
+            assert!(
+                runtime.find("pr-comment-thread-9107").is_none(),
+                "{size:?} system activity stays filtered by Mine"
+            );
+            assert!(runtime.find("pr-comment-thread-9101").is_some());
+            click(&mut runtime, "pr-thread-filter-all");
+            assert!(
+                runtime.find("pr-comment-thread-9107").is_some(),
+                "{size:?} Show system carried over to Overview"
+            );
+
+            click(&mut runtime, "pr-thread-filter-unresolved");
+            assert_eq!(
+                runtime.state.pr_thread_filter,
+                crate::comments::PrThreadFilter::Unresolved
+            );
+            click(&mut runtime, "pr-tab-diff");
+            assert_eq!(
+                runtime.state.pr_thread_filter,
+                crate::comments::PrThreadFilter::Unresolved,
+                "{size:?} the Overview filter survives switching to Diff"
+            );
+            assert!(
+                a11y_states(
+                    &runtime.accessibility_json(),
+                    "diff-thread-filter-unresolved"
+                )
+                .iter()
+                .any(|state| state == "selected"),
+                "{size:?}"
+            );
+            assert!(text_in_keyed_row(
+                &runtime,
+                "All 7",
+                "diff-thread-filter-all"
+            ));
+            assert!(text_in_keyed_row(
+                &runtime,
+                "Unresolved 5",
+                "diff-thread-filter-unresolved"
+            ));
+            assert_eq!(
+                runtime.state.diff_defaults.thread_filter,
+                crate::comments::PrThreadFilter::All
+            );
+            assert_eq!(runtime.state.db.pref("diff_thread_filter").unwrap(), None);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
     fn diff_comments_split_control_and_menu_filter_threads() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::diff_viewer, size);
@@ -21441,9 +21867,8 @@ mod tests {
             assert!(runtime.state.diff_view.as_ref().unwrap().comments_hidden);
             assert!(runtime.find("diff-inline-9101").is_none(), "{size:?}");
 
-            // The filter menu stays reachable while the cards are hidden, and choosing a filter
+            // The shared filter stays reachable while the cards are hidden, and choosing a filter
             // reveals the cards it filters.
-            open_diff_comments_menu(&mut runtime);
             for key in [
                 "diff-thread-filter-all",
                 "diff-thread-filter-unresolved",
@@ -21453,23 +21878,24 @@ mod tests {
             }
             click(&mut runtime, "diff-thread-filter-mine");
             let view = runtime.state.diff_view.as_ref().expect("diff view");
-            assert_eq!(view.thread_filter, crate::comments::PrThreadFilter::Mine);
+            assert_eq!(
+                runtime.state.pr_thread_filter,
+                crate::comments::PrThreadFilter::Mine
+            );
             assert!(!view.comments_hidden);
             assert!(
                 runtime.find("diff-inline-9101").is_some(),
                 "{size:?} choosing a filter shows comments"
             );
-
-            open_diff_comments_menu(&mut runtime);
             assert!(
                 a11y_states(&runtime.accessibility_json(), "diff-thread-filter-mine")
                     .iter()
-                    .any(|state| state == "checked"),
+                    .any(|state| state == "selected"),
                 "{size:?} Mine reads as selected"
             );
             click(&mut runtime, "diff-thread-filter-unresolved");
             assert_eq!(
-                runtime.state.diff_view.as_ref().unwrap().thread_filter,
+                runtime.state.pr_thread_filter,
                 crate::comments::PrThreadFilter::Unresolved
             );
             assert!(runtime.find("diff-thread-9102").is_none(), "{size:?}");
@@ -21534,7 +21960,7 @@ mod tests {
                 "diff-file-prev",
                 "diff-file-next",
                 "diff-comments-toggle",
-                "diff-comments-menu",
+                "diff-file-viewed",
                 "diff-content-diff",
                 "diff-content-file",
                 "diff-view-menu",
@@ -21681,7 +22107,6 @@ mod tests {
         for open in [
             open_diff_view_menu as Opener,
             open_diff_review_menu,
-            open_diff_comments_menu,
             open_diff_file_menu,
         ] {
             let mut runtime = render_sized(fixtures::diff_viewer, (1360.0, 860.0));
@@ -25667,21 +26092,17 @@ mod tests {
             Some("1")
         );
 
-        open_diff_comments_menu(&mut runtime);
         click(&mut runtime, "diff-thread-filter-mine");
         assert_eq!(
-            runtime.state.diff_defaults.thread_filter,
+            runtime.state.pr_thread_filter,
             crate::comments::PrThreadFilter::Mine
         );
         assert_eq!(
-            runtime
-                .state
-                .db
-                .pref("diff_thread_filter")
-                .unwrap()
-                .as_deref(),
-            Some("mine")
+            runtime.state.diff_defaults.thread_filter,
+            crate::comments::PrThreadFilter::All,
+            "the diff toolbar never rewrites the explicit Settings default"
         );
+        assert_eq!(runtime.state.db.pref("diff_thread_filter").unwrap(), None);
         // Choosing a filter reveals comments, so hide them again to verify visibility persists.
         assert!(!runtime.state.diff_defaults.comments_hidden);
         click(&mut runtime, "diff-comments-toggle");
@@ -25696,7 +26117,8 @@ mod tests {
             Some("1")
         );
 
-        // Reopening the same PR, or opening a different one, starts from the remembered values.
+        // Reopening the same PR starts from the remembered presentation values and keeps the
+        // per-PR comment filter.
         runtime.update(|s, _| {
             s.close_diff_view();
             s.diff_view = None;
@@ -25711,7 +26133,10 @@ mod tests {
         assert!(!view.auto_advance);
         assert!(view.hide_viewed);
         assert!(view.comments_hidden);
-        assert_eq!(view.thread_filter, crate::comments::PrThreadFilter::Mine);
+        assert_eq!(
+            runtime.state.pr_thread_filter,
+            crate::comments::PrThreadFilter::Mine
+        );
     }
     #[test]
     fn settings_search_filters_categories_and_shows_a_clear_no_match() {
@@ -28135,6 +28560,114 @@ mod tests {
                     |toast| toast.error && toast.text.contains("No Azure DevOps provider")
                 ),
                 "{size:?}: row Reapprove sends instead of refusing as a duplicate"
+            );
+            assert!(inbox.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
+    fn reapproval_is_not_counted_as_current_approval_in_summaries() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (scene, label) in [
+                (fixtures::pr_reapprove as fn(&mut State), "dark"),
+                (fixtures::pr_reapprove_light, "light"),
+            ] {
+                let mut runtime = render_sized(scene, size);
+                runtime.state.backend = None;
+                runtime.frame(1.0 / 60.0);
+                assert_eq!(
+                    element_text(&runtime, "pr-reviewers-summary").as_deref(),
+                    Some("1/2 approved, 1 reapproval needed"),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    !has_text(&runtime, "2/2 approved"),
+                    "{label} {size:?} no summary calls a reapproval requested PR fully approved"
+                );
+                assert!(
+                    element_info(&runtime, "pr-reviewers-summary")
+                        .help
+                        .as_deref()
+                        .is_some_and(|help| help.contains("reapproval requested from Alex Morgan")),
+                    "{label} {size:?}"
+                );
+                let problems = text_fit_problems(&runtime);
+                assert!(
+                    problems.is_empty(),
+                    "{label} {size:?} reapproval summary clips text: {problems:#?}"
+                );
+                let summary_color = element_info(&runtime, "pr-reviewers-summary").text_color;
+                let row_color = element_info(&runtime, "pr-reviewer-vote-0").text_color;
+                assert_eq!(
+                    summary_color, row_color,
+                    "{label} {size:?} reapproval summary shares the Reapprove warning tone"
+                );
+
+                let pr = runtime
+                    .state
+                    .selected_pr_ref()
+                    .cloned()
+                    .expect("selected PR");
+                assert_eq!(pr.approvals(), 1, "{label} {size:?}");
+                let summary = pr.review_summary();
+                assert_eq!(summary.approved, 1, "{label} {size:?}");
+                assert_eq!(summary.reapproval, vec!["Alex Morgan"], "{label} {size:?}");
+
+                runtime.update(|s, _| s.pr_review_sheet = Some(pr.key()));
+                runtime.frame(1.0 / 60.0);
+                assert_eq!(
+                    element_text(&runtime, "pr-review-sheet-reviewers-summary").as_deref(),
+                    Some("1/2 approved, 1 reapproval needed"),
+                    "{label} {size:?} Review details sheet agrees with the card"
+                );
+                assert_eq!(
+                    element_info(&runtime, "pr-review-sheet-reviewers-summary").text_color,
+                    element_info(&runtime, "pr-review-sheet-reviewer-vote-0").text_color,
+                    "{label} {size:?} Review details sheet uses the warning tone"
+                );
+                assert!(text_in_keyed_row(
+                    &runtime,
+                    "Reapprove",
+                    "pr-review-sheet-reviewer-vote-0"
+                ));
+            }
+
+            let mut inbox = render_sized(fixtures::pull_requests_inbox, size);
+            inbox.state.backend = None;
+            inbox.update(|s, _| {
+                edit_pr(s, 31915, |pr| {
+                    for reviewer in &mut pr.reviewers {
+                        if reviewer
+                            .unique_name
+                            .eq_ignore_ascii_case("alex@contoso.com")
+                        {
+                            reviewer.vote = 10;
+                            reviewer.is_reapprove = true;
+                        }
+                    }
+                });
+            });
+            settle(&mut inbox);
+            assert_eq!(
+                element_text(&inbox, "pr-row-review-31915").as_deref(),
+                Some("1/2 approved, 1 reapproval needed"),
+                "{size:?} inbox row summary"
+            );
+            let help = element_label(&inbox, "pr-row-review-31915").expect("review help");
+            assert!(
+                help.contains("reapproval requested from Alex Morgan"),
+                "{size:?}: {help}"
+            );
+            if inbox.find("pr-row-review-31931").is_some() {
+                assert_ne!(
+                    element_info(&inbox, "pr-row-review-31915").text_color,
+                    element_info(&inbox, "pr-row-review-31931").text_color,
+                    "{size:?} a reapproval row is not green-approved"
+                );
+            }
+            let problems = text_fit_problems(&inbox);
+            assert!(
+                problems.is_empty(),
+                "{size:?} reapproval inbox row clips text: {problems:#?}"
             );
             assert!(inbox.state.shared.drain().is_empty(), "{size:?}");
         }
@@ -36621,7 +37154,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     fn diff_thread_filters_and_mention_results_render_without_requests() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::diff_viewer, size);
-            open_diff_comments_menu(&mut runtime);
             for key in [
                 "diff-thread-filter-all",
                 "diff-thread-filter-unresolved",
@@ -36629,7 +37161,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             ] {
                 assert!(runtime.find(key).is_some(), "{key} renders at {size:?}");
             }
-            press(&mut runtime, plain_key(rune::Key::Escape));
             runtime.update(|s, _| {
                 s.set_diff_thread_filter(crate::comments::PrThreadFilter::Unresolved)
             });
@@ -41374,7 +41905,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
     }
 
-    #[test]
     #[test]
     fn pin_naming_and_pinned_pipelines_are_consistent_across_shell() {
         let mut runtime = render_sized(fixtures::dashboard, (1360.0, 860.0));

@@ -381,7 +381,7 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(card_title(k, "Inline comment filter").grow(1.0))
+                .child(card_title(k, "Default comment filter").grow(1.0))
                 .child(diff_thread_filter_choices(s, k)),
         );
     col()

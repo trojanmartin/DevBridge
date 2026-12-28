@@ -3071,7 +3071,8 @@ pub struct DiffDefaults {
     pub hide_viewed: bool,
     /// Hide inline comment cards and their gutter counts. Off by default.
     pub comments_hidden: bool,
-    /// Inline comment thread filter. Defaults to showing all threads.
+    /// Initial comment filter for a newly opened pull request, set explicitly in Settings.
+    /// Changing the filter inside a PR is per-PR and never rewrites this preference.
     pub thread_filter: PrThreadFilter,
 }
 
@@ -3778,7 +3779,6 @@ fn whole_file_preview_lines(text: &str) -> u32 {
 enum DiffMenu {
     Review,
     View,
-    Comments,
     File,
 }
 
@@ -3807,8 +3807,6 @@ pub struct DiffView {
     pub review_menu_open: bool,
     /// The file-header View menu is open. Local UI state only.
     pub view_menu_open: bool,
-    /// The file-header Comments filter menu is open. Local UI state only.
-    pub comments_menu_open: bool,
     /// The file-header `⋯` overflow menu is open. Local UI state only.
     pub file_menu_open: bool,
     pub loading_files: bool,
@@ -3869,8 +3867,6 @@ pub struct DiffView {
     /// diff threads. Refreshed when the view opens and when its threads arrive; render only reads
     /// it and never fetches.
     pub prose: crate::prose::ProseLinks,
-    /// Active All / Unresolved / Mine inline-thread filter, seeded from the remembered default.
-    pub thread_filter: PrThreadFilter,
     /// The line the user last selected, highlighted in the diff.
     pub selected_line: Option<DiffLineSelection>,
     /// The code-text line span currently selected in this view, tracked from Rune's selection
@@ -3956,10 +3952,7 @@ impl DiffView {
     /// Whether any of the diff toolbar's popover menus is open. Menus mount as modal app
     /// overlays, so global keys and PR navigation stay blocked until the menu closes.
     pub fn menu_open(&self) -> bool {
-        self.review_menu_open
-            || self.view_menu_open
-            || self.comments_menu_open
-            || self.file_menu_open
+        self.review_menu_open || self.view_menu_open || self.file_menu_open
     }
 
     /// Changed files that match the filter, in Azure DevOps order (paths are sorted when the
@@ -4361,8 +4354,22 @@ impl DiffView {
         self.files.iter().find(|change| change.path == path)
     }
 
+    /// The full pull-request file list, independent of the active update scope. Older fixtures
+    /// and minimal tests only fill `files`, so fall back to that scope when `all_files` is empty.
+    pub fn pr_files(&self) -> &[PrChange] {
+        if self.all_files.is_empty() {
+            &self.files
+        } else {
+            &self.all_files
+        }
+    }
+
     pub fn total_files(&self) -> usize {
         self.files.len()
+    }
+
+    pub fn pr_total_files(&self) -> usize {
+        self.pr_files().len()
     }
 
     /// The nearest reviewable changed file before or after the selection in the filtered list.
@@ -4562,11 +4569,6 @@ impl DiffView {
         }
     }
 
-    /// All threads attached to a file, including file-level threads.
-    pub fn file_threads(&self, path: &str) -> &[PrThread] {
-        self.threads.file_threads(path)
-    }
-
     /// The line draft's range while a new line composer is open, for gutter highlighting.
     pub fn draft_line_range(&self) -> Option<(CommentSide, u32, u32)> {
         let composer = self.composer.as_ref()?;
@@ -4587,14 +4589,19 @@ impl DiffView {
         }
     }
 
-    /// Threads on a file that pass the active filter. Automatic system activity is hidden because
-    /// the diff has no show-system toggle; the Overview toggle stays independent.
-    pub fn visible_file_threads(&self, path: &str) -> Vec<&PrThread> {
+    /// Threads on a file that pass the active All / Unresolved / Mine filter and the shared
+    /// show-system toggle.
+    pub fn visible_file_threads(
+        &self,
+        path: &str,
+        filter: PrThreadFilter,
+        show_system: bool,
+    ) -> Vec<&PrThread> {
         self.threads
             .file_threads(path)
             .iter()
             .filter(|thread| {
-                thread_matches_filter(thread, self.thread_filter, self.me_unique.as_deref(), false)
+                thread_matches_filter(thread, filter, self.me_unique.as_deref(), show_system)
             })
             .collect()
     }
@@ -4625,9 +4632,17 @@ impl DiffView {
         self.viewed.contains(trimmed)
     }
 
-    /// Count only paths that still exist in this iteration.
+    /// Count viewed files in the current diff scope (the active update, or the whole PR).
     pub fn viewed_count(&self) -> usize {
         self.files
+            .iter()
+            .filter(|change| self.is_viewed(&change.path))
+            .count()
+    }
+
+    /// PR-wide review progress, never narrowed to the selected update scope.
+    pub fn pr_viewed_count(&self) -> usize {
+        self.pr_files()
             .iter()
             .filter(|change| self.is_viewed(&change.path))
             .count()
@@ -4651,6 +4666,7 @@ impl DiffView {
         self.viewed = self
             .files
             .iter()
+            .chain(self.pr_files().iter())
             .filter_map(|change| normalize_path(&change.path))
             .collect();
         if self.hide_viewed {
@@ -10663,11 +10679,11 @@ impl State {
     /// was closed.
     pub fn diff_stats_for(&self, pr: &PullRequest) -> Option<DiffStats> {
         if let Some(view) = self.diff_view.as_ref().filter(|view| view.key == pr.key())
-            && view.total_files() > 0
+            && view.pr_total_files() > 0
         {
             return Some(DiffStats {
-                files: view.total_files(),
-                viewed: view.viewed_count(),
+                files: view.pr_total_files(),
+                viewed: view.pr_viewed_count(),
                 threads: view.comment_count(),
             });
         }
@@ -13169,6 +13185,15 @@ impl State {
         if self.diff_view.as_ref().is_some_and(|view| view.key == key) {
             return;
         }
+        let switching_pr = self.selected_pr.as_deref() != Some(key.as_str())
+            && self
+                .pr_comments
+                .as_ref()
+                .map(|comments| comments.key.as_str())
+                != Some(key.as_str());
+        if switching_pr {
+            self.reset_pr_comment_preferences();
+        }
         self.selected_pr = Some(key.clone());
         self.pr_tab = PrTab::Diff;
         self.confirm_reject = None;
@@ -13195,7 +13220,6 @@ impl State {
             wrap: Some(defaults.wrap),
             hide_viewed: defaults.hide_viewed,
             comments_hidden: defaults.comments_hidden,
-            thread_filter: defaults.thread_filter,
             me_unique,
             ..DiffView::default()
         });
@@ -13531,7 +13555,7 @@ impl State {
             }
             return;
         }
-        self.pr_thread_filter = PrThreadFilter::All;
+        self.reset_pr_comment_preferences();
         let cached = self.pr_threads_cache.get(&key).cloned();
         let fresh = cached
             .as_ref()
@@ -13562,7 +13586,7 @@ impl State {
             .as_ref()
             .is_none_or(|comments| comments.key != key)
         {
-            self.pr_thread_filter = PrThreadFilter::All;
+            self.reset_pr_comment_preferences();
             self.pr_comments = Some(PrComments {
                 key: key.clone(),
                 pr: pr.clone(),
@@ -15561,7 +15585,7 @@ impl State {
             }
             (Some(selected), previous.map(|previous| previous.id), false)
         } else {
-            (all_iteration, None, true)
+            (all_iteration.clone(), None, true)
         };
         let viewed = if ready {
             iteration
@@ -15569,7 +15593,10 @@ impl State {
                 .map(|iteration| viewed_files_for(&self.db, &pr, iteration, &all_files))
                 .unwrap_or_default()
         } else {
-            HashSet::new()
+            all_iteration
+                .as_ref()
+                .map(|iteration| viewed_files_for(&self.db, &pr, iteration, &all_files))
+                .unwrap_or_default()
         };
         let Some(view) = self.diff_view.as_mut() else {
             return;
@@ -16073,14 +16100,6 @@ impl State {
         self.set_diff_menu_open(DiffMenu::View, false);
     }
 
-    pub fn open_diff_comments_menu(&mut self) {
-        self.set_diff_menu_open(DiffMenu::Comments, true);
-    }
-
-    pub fn close_diff_comments_menu(&mut self) {
-        self.set_diff_menu_open(DiffMenu::Comments, false);
-    }
-
     pub fn open_diff_file_menu(&mut self) {
         self.set_diff_menu_open(DiffMenu::File, true);
     }
@@ -16095,7 +16114,6 @@ impl State {
         if let Some(view) = self.diff_view.as_mut() {
             view.review_menu_open = false;
             view.view_menu_open = false;
-            view.comments_menu_open = false;
             view.file_menu_open = false;
         }
     }
@@ -16104,7 +16122,6 @@ impl State {
         if let Some(view) = self.diff_view.as_mut() {
             view.review_menu_open = open && menu == DiffMenu::Review;
             view.view_menu_open = open && menu == DiffMenu::View;
-            view.comments_menu_open = open && menu == DiffMenu::Comments;
             view.file_menu_open = open && menu == DiffMenu::File;
         }
     }
@@ -17093,9 +17110,16 @@ impl State {
         self.open_pr_composer(ThreadTarget::General, None)
     }
 
-    /// Show or hide automatic system activity threads in the PR Overview.
+    /// Show or hide automatic system activity threads on the shared Overview and Diff comment
+    /// surface.
     pub fn toggle_pr_comments_system(&mut self) {
         self.pr_comments_show_system = !self.pr_comments_show_system;
+    }
+
+    /// Seed the per-PR comment filter and system visibility when a different pull request opens.
+    fn reset_pr_comment_preferences(&mut self) {
+        self.pr_thread_filter = self.diff_defaults.thread_filter;
+        self.pr_comments_show_system = false;
     }
 
     /// Open a reply draft from a detail-card thread.
@@ -17300,25 +17324,15 @@ impl State {
             .filter(|name| !name.trim().is_empty())
     }
 
-    /// Apply the Overview All / Unresolved / Mine filter. Local UI state only.
+    /// Apply the shared per-PR All / Unresolved / Mine filter used by Overview and Diff.
     pub fn set_pr_thread_filter(&mut self, filter: PrThreadFilter) {
         self.pr_thread_filter = filter;
     }
 
-    /// Apply the diff All / Unresolved / Mine filter and remember it for later PR diffs.
+    /// Apply the same per-PR filter from the diff workspace. It never rewrites the global default
+    /// preference; Settings owns that cross-PR default explicitly.
     pub fn set_diff_thread_filter(&mut self, filter: PrThreadFilter) {
-        let Some(view) = self.diff_view.as_mut() else {
-            return;
-        };
-        if view.thread_filter == filter {
-            return;
-        }
-        view.thread_filter = filter;
-        self.remember_diff_defaults(DiffDefaults {
-            thread_filter: filter,
-            ..self.diff_defaults
-        });
-        self.note_diff_defaults_hint();
+        self.pr_thread_filter = filter;
     }
 
     /// Toggle the Overview thread header's overflow menu. Pressing the same trigger again closes
@@ -18400,8 +18414,8 @@ impl State {
         self.diff_stats.insert(
             view.key.clone(),
             DiffStats {
-                files: view.total_files(),
-                viewed: view.viewed_count(),
+                files: view.pr_total_files(),
+                viewed: view.pr_viewed_count(),
                 threads: view.comment_count(),
             },
         );
@@ -18462,13 +18476,17 @@ impl State {
         let Some(key) = viewed_pref_key(&view.pr) else {
             return;
         };
-        // A partial update scope only knows its own files. Preserve marks from other scopes and
-        // update/remove only the paths in the current file list.
+        // Viewed marks are pull-request-wide. Persist the whole PR file list as well as the active
+        // scope so Mark all / Reset stay PR-wide and partial scopes never drop other marks.
         let mut files = load_viewed_files(&self.db, &view.pr, iteration);
-        for change in &view.files {
+        let mut seen = HashSet::new();
+        for change in view.pr_files().iter().chain(view.files.iter()) {
             let Some(path) = normalize_path(&change.path) else {
                 continue;
             };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             if view.viewed.contains(&path) {
                 files.insert(path, change_identity(change));
             } else {
@@ -25992,7 +26010,7 @@ impl State {
             s.pr_commits = None;
             s.pr_updates = None;
             s.pr_conflicts = None;
-            s.pr_thread_filter = PrThreadFilter::All;
+            s.reset_pr_comment_preferences();
             // Opening the detail is the moment the user has actually seen this revision.
             s.mark_pr_seen(pr);
             s.open_pr_detail(pr);
@@ -28682,7 +28700,7 @@ impl State {
                 update,
                 result,
             } => {
-                let Some((pr, iteration)) = self
+                let Some((pr, iteration, all_iteration, all_files)) = self
                     .diff_view
                     .as_ref()
                     .filter(|view| {
@@ -28690,17 +28708,34 @@ impl State {
                             && view.selected_update == Some(update)
                             && view.update_request == request
                     })
-                    .map(|view| (view.pr.clone(), view.iteration.clone()))
+                    .map(|view| {
+                        (
+                            view.pr.clone(),
+                            view.iteration.clone(),
+                            view.all_iteration.clone(),
+                            view.all_files.clone(),
+                        )
+                    })
                 else {
                     return true;
                 };
                 let mut next_selection = None;
                 match result {
                     Ok(files) => {
-                        let viewed = iteration
-                            .as_ref()
-                            .map(|iteration| viewed_files_for(&self.db, &pr, iteration, &files))
+                        let pr_iteration = all_iteration.as_ref().or(iteration.as_ref());
+                        let mut viewed = pr_iteration
+                            .map(|iteration| {
+                                let pr_files = if all_files.is_empty() {
+                                    files.as_slice()
+                                } else {
+                                    all_files.as_slice()
+                                };
+                                viewed_files_for(&self.db, &pr, iteration, pr_files)
+                            })
                             .unwrap_or_default();
+                        if let Some(iteration) = &iteration {
+                            viewed.extend(viewed_files_for(&self.db, &pr, iteration, &files));
+                        }
                         if let Some(view) = self.diff_view.as_mut().filter(|view| {
                             view.key == key
                                 && view.selected_update == Some(update)
@@ -28732,7 +28767,6 @@ impl State {
                                 && view.update_request == request
                         }) {
                             view.files.clear();
-                            view.viewed.clear();
                             view.loading_files = false;
                             view.update_loading = false;
                             view.update_error = Some(error);
@@ -40146,6 +40180,85 @@ stages:
             .is_empty()
         );
     }
+    #[test]
+    fn update_scope_keeps_pr_wide_progress_and_bulk_actions() {
+        let mut state = State::init();
+        let pr = diff_pr();
+        let all_iteration = diff_iteration();
+        let update_iteration = PrIteration {
+            id: 8,
+            source_commit: "update-8".into(),
+            ..all_iteration.clone()
+        };
+        let all_files = vec![
+            PrChange {
+                path: "/src/One.cs".into(),
+                change_type: "edit".into(),
+                object_id: Some("one".into()),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Two.cs".into(),
+                change_type: "edit".into(),
+                object_id: Some("two".into()),
+                ..PrChange::default()
+            },
+            PrChange {
+                path: "/src/Three.cs".into(),
+                change_type: "edit".into(),
+                object_id: Some("three".into()),
+                ..PrChange::default()
+            },
+        ];
+        state.diff_view = Some(DiffView {
+            key: pr.key(),
+            pr: pr.clone(),
+            iteration: Some(update_iteration.clone()),
+            iterations: vec![all_iteration.clone(), update_iteration],
+            all_iteration: Some(all_iteration.clone()),
+            all_files: all_files.clone(),
+            selected_update: Some(8),
+            files: all_files[..2].to_vec(),
+            viewed: ["src/One.cs".to_string(), "src/Three.cs".to_string()]
+                .into_iter()
+                .collect(),
+            ..DiffView::default()
+        });
+
+        let stats = state.diff_stats_for(&pr).expect("stats");
+        assert_eq!(
+            (stats.files, stats.viewed),
+            (3, 2),
+            "the shared progress is derived from all PR files, not the update scope"
+        );
+        let view = state.diff_view.as_ref().expect("diff view");
+        assert_eq!(view.viewed_count(), 1, "the scope count stays local");
+        assert_eq!(view.pr_viewed_count(), 2);
+
+        state.mark_all_diff_viewed();
+        let view = state.diff_view.as_ref().expect("diff view");
+        assert_eq!(view.viewed_count(), 2, "the update scope is marked viewed");
+        assert_eq!(view.pr_total_files(), 3);
+        assert_eq!(view.pr_viewed_count(), 3);
+        let stats = state.diff_stats_for(&pr).expect("stats");
+        assert_eq!((stats.files, stats.viewed), (3, 3));
+        assert_eq!(
+            viewed_files_for(&state.db, &pr, &all_iteration, &all_files).len(),
+            3,
+            "Mark all persists every PR file, including files outside the update"
+        );
+
+        state.reset_diff_viewed();
+        let view = state.diff_view.as_ref().expect("diff view");
+        assert_eq!(view.viewed_count(), 0);
+        assert_eq!(view.pr_viewed_count(), 0);
+        let stats = state.diff_stats_for(&pr).expect("stats");
+        assert_eq!((stats.files, stats.viewed), (3, 0));
+        assert!(
+            viewed_files_for(&state.db, &pr, &all_iteration, &all_files).is_empty(),
+            "Reset clears the whole PR, including files outside the update"
+        );
+    }
     fn review_files() -> Vec<PrChange> {
         vec![
             PrChange {
@@ -43358,18 +43471,13 @@ stages:
         );
 
         state.set_diff_thread_filter(PrThreadFilter::Unresolved);
-        assert_eq!(
-            state.diff_view.as_ref().expect("diff open").thread_filter,
-            PrThreadFilter::Unresolved
-        );
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::Unresolved);
         assert_eq!(
             state.diff_defaults.thread_filter,
-            PrThreadFilter::Unresolved
+            PrThreadFilter::All,
+            "changing a PR filter never rewrites the explicit Settings default"
         );
-        assert_eq!(
-            state.db.pref(DIFF_THREAD_FILTER_PREF).unwrap().as_deref(),
-            Some("unresolved")
-        );
+        assert_eq!(state.db.pref(DIFF_THREAD_FILTER_PREF).unwrap(), None);
     }
     #[test]
     fn settings_diff_defaults_update_state_and_prefs_without_touching_the_view() {
@@ -43440,7 +43548,7 @@ stages:
         assert!(view.wraps(), "settings never change the open view");
         assert!(!view.hide_viewed);
         assert!(!view.comments_hidden);
-        assert_eq!(view.thread_filter, PrThreadFilter::All);
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::All);
         assert!(state.toast.is_none());
         assert_eq!(state.db.pref(DIFF_DEFAULTS_HINT_PREF).unwrap(), None);
     }
@@ -43467,7 +43575,7 @@ stages:
         assert_eq!(view.wrap, Some(false));
         assert!(view.hide_viewed);
         assert!(view.comments_hidden);
-        assert_eq!(view.thread_filter, PrThreadFilter::Mine);
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::Mine);
 
         state.close_diff_view();
         state.enter_diff_view(&pr);
@@ -43479,7 +43587,7 @@ stages:
         assert!(!view.wraps());
         assert!(view.hide_viewed);
         assert!(view.comments_hidden);
-        assert_eq!(view.thread_filter, PrThreadFilter::Mine);
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::Mine);
     }
     #[test]
     fn diff_toolbar_preferences_survive_pr_switch_and_state_restart() {
@@ -43499,7 +43607,7 @@ stages:
             wrap: false,
             hide_viewed: true,
             comments_hidden: true,
-            thread_filter: PrThreadFilter::Mine,
+            thread_filter: PrThreadFilter::All,
         };
         {
             let store = Store::open(&path).expect("open temp store");
@@ -43515,6 +43623,7 @@ stages:
             state.toggle_diff_hide_viewed();
             state.toggle_diff_comments();
             state.set_diff_thread_filter(PrThreadFilter::Mine);
+            assert_eq!(state.pr_thread_filter, PrThreadFilter::Mine);
             assert_eq!(state.diff_defaults, expected);
 
             state.close_diff_view();
@@ -43532,7 +43641,10 @@ stages:
             assert_eq!(view.wrap, Some(expected.wrap));
             assert_eq!(view.hide_viewed, expected.hide_viewed);
             assert_eq!(view.comments_hidden, expected.comments_hidden);
-            assert_eq!(view.thread_filter, expected.thread_filter);
+            assert_eq!(
+                state.pr_thread_filter, expected.thread_filter,
+                "another pull request starts from the explicit default"
+            );
         }
 
         let store = Store::open(&path).expect("reopen temp store");
@@ -43549,7 +43661,7 @@ stages:
         assert_eq!(view.wrap, Some(expected.wrap));
         assert_eq!(view.hide_viewed, expected.hide_viewed);
         assert_eq!(view.comments_hidden, expected.comments_hidden);
-        assert_eq!(view.thread_filter, expected.thread_filter);
+        assert_eq!(restarted.pr_thread_filter, expected.thread_filter);
         drop(restarted);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
@@ -45637,24 +45749,26 @@ stages:
     fn changing_the_pull_request_resets_the_thread_filter() {
         let mut state = State::init();
         state.backend = None;
+        state.set_diff_default_thread_filter(PrThreadFilter::Mine);
         let mut first = diff_pr();
         first.status = "active".into();
         state.load_pr_comments(&first, false);
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::Mine);
         state.pr_thread_filter = PrThreadFilter::Unresolved;
+        state.toggle_pr_comments_system();
 
         let mut second = first.clone();
         second.id = 99;
         state.load_pr_comments(&second, false);
-        assert_eq!(state.pr_thread_filter, PrThreadFilter::All);
         assert_eq!(
-            state.diff_view.as_ref().map(|view| view.thread_filter),
-            None
+            state.pr_thread_filter,
+            PrThreadFilter::Mine,
+            "a new PR starts from the explicit Settings default"
         );
+        assert!(!state.pr_comments_show_system);
         state.open_diff_view(&second);
-        assert_eq!(
-            state.diff_view.as_ref().map(|view| view.thread_filter),
-            Some(PrThreadFilter::All)
-        );
+        assert_eq!(state.pr_thread_filter, PrThreadFilter::Mine);
+        assert!(!state.pr_comments_show_system);
     }
     fn test_pending_approval(id: &str) -> PipelineApproval {
         PipelineApproval {
