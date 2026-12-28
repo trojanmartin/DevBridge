@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reqwest::StatusCode;
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, USER_AGENT};
+use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -310,9 +311,75 @@ fn fetch_release_at(url: &str) -> Result<Release, String> {
     Release::from_json(&body)
 }
 
-/// Fetch the latest public release. This is only called from a worker thread.
-pub fn fetch_latest() -> Result<Release, String> {
-    fetch_release_at(LATEST_RELEASE_URL)
+/// The result of one conditional `GET /releases/latest`. A `304 Not Modified` has no release
+/// body, so [`LatestCheck::not_modified`] is true and [`LatestCheck::release`] is `None`.
+#[derive(Clone, Debug)]
+pub struct LatestCheck {
+    pub release: Option<Release>,
+    /// The response `ETag`, when GitHub supplied one.
+    pub etag: Option<String>,
+    pub not_modified: bool,
+}
+
+fn response_etag(response: &reqwest::blocking::Response) -> Option<String> {
+    response
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Fetch the latest public release with an optional `If-None-Match` validator. This is only
+/// called from a worker thread. A `304 Not Modified` is reported as a distinct outcome instead
+/// of an error and never parses a release body.
+pub fn fetch_latest_conditional(etag: Option<&str>) -> Result<LatestCheck, String> {
+    fetch_latest_at(LATEST_RELEASE_URL, etag)
+}
+
+fn fetch_latest_at(url: &str, etag: Option<&str>) -> Result<LatestCheck, String> {
+    let client = http_client()?;
+    let mut request = client
+        .get(url)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(etag) = etag.map(str::trim).filter(|value| !value.is_empty()) {
+        request = request.header(IF_NONE_MATCH, etag);
+    }
+    let response = request.send().map_err(|error| {
+        format!(
+            "Could not check GitHub Releases: {error}. Open {RELEASES_PAGE_URL} to check manually."
+        )
+    })?;
+    let status = response.status();
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(LatestCheck {
+            release: None,
+            etag: response_etag(&response),
+            not_modified: true,
+        });
+    }
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(format!(
+            "GitHub is rate limiting update checks. Try again later or open {RELEASES_PAGE_URL}."
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "GitHub returned HTTP {} while checking for updates. Open {RELEASES_PAGE_URL} to check manually.",
+            status.as_u16()
+        ));
+    }
+    let etag = response_etag(&response);
+    let body = response
+        .text()
+        .map_err(|error| format!("Could not read the GitHub release response: {error}"))?;
+    let release = Release::from_json(&body)?;
+    Ok(LatestCheck {
+        release: Some(release),
+        etag,
+        not_modified: false,
+    })
 }
 
 /// Fetch the public release for one version, used once after a manual or external update to
@@ -1061,6 +1128,123 @@ mod tests {
             .is_some(),
             "the binary name is verified separately from the bundle layout"
         );
+    }
+
+    fn spawn_latest_stub(
+        responses: Vec<(u16, Option<&'static str>, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+        let address = listener.local_addr().expect("stub address");
+        let handle = std::thread::spawn(move || {
+            let mut seen_validators = Vec::new();
+            for (status, etag, body) in responses {
+                let (stream, _) = listener.accept().expect("accept stub request");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stub stream"));
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).expect("request line");
+                let mut validator = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).expect("request header") == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("if-none-match")
+                    {
+                        validator = Some(value.trim().to_string());
+                    }
+                }
+                seen_validators.push(validator);
+                let reason = match status {
+                    200 => "OK",
+                    304 => "Not Modified",
+                    _ => "Error",
+                };
+                let etag_header = etag
+                    .map(|value| format!("ETag: {value}\r\n"))
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{etag_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = stream;
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write stub response");
+                stream.flush().ok();
+            }
+            seen_validators
+        });
+        (
+            format!("http://{address}/repos/trojanmartin/DevBridge/releases/latest"),
+            handle,
+        )
+    }
+
+    #[test]
+    fn conditional_latest_check_handles_200_304_and_changed_etag() {
+        let newest_json = release_json().replace("1.4.0", "1.5.0");
+        let (url, handle) = spawn_latest_stub(vec![
+            (200, Some("\"etag-one\""), release_json().to_string()),
+            (304, Some("\"etag-one\""), String::new()),
+            (200, Some("\"etag-two\""), newest_json),
+        ]);
+
+        let first = fetch_latest_at(&url, None).expect("first check");
+        assert!(!first.not_modified);
+        assert_eq!(first.etag.as_deref(), Some("\"etag-one\""));
+        assert_eq!(
+            first.release.expect("release").tag_name,
+            "v1.4.0",
+            "a 200 response stores the etag and parses the release"
+        );
+
+        let second = fetch_latest_at(&url, first.etag.as_deref()).expect("revalidated check");
+        assert!(
+            second.not_modified,
+            "304 is a distinct outcome, not an error"
+        );
+        assert_eq!(second.etag.as_deref(), Some("\"etag-one\""));
+        assert!(
+            second.release.is_none(),
+            "a 304 response must not re-parse a release"
+        );
+
+        let third = fetch_latest_at(&url, second.etag.as_deref()).expect("changed release check");
+        assert!(!third.not_modified);
+        assert_eq!(third.etag.as_deref(), Some("\"etag-two\""));
+        assert_eq!(
+            third.release.expect("release").tag_name,
+            "v1.5.0",
+            "a 200 after a 304 parses the changed release"
+        );
+
+        let requests = handle.join().expect("stub thread");
+        assert_eq!(
+            requests,
+            vec![
+                None,
+                Some("\"etag-one\"".to_string()),
+                Some("\"etag-one\"".to_string())
+            ],
+            "the first check sends no validator; later checks send the stored etag"
+        );
+    }
+
+    #[test]
+    fn fetch_release_at_still_parses_tagged_release_without_conditional_headers() {
+        let (url, handle) =
+            spawn_latest_stub(vec![(200, Some("\"tag-etag\""), release_json().into())]);
+        let release = fetch_release_at(&url).expect("tagged release");
+        assert_eq!(release.tag_name, "v1.4.0");
+        let requests = handle.join().expect("stub thread");
+        assert_eq!(requests, vec![None]);
     }
 
     #[test]

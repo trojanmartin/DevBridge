@@ -223,6 +223,8 @@ const DIFF_DEFAULTS_HINT_PREF: &str = "diff_defaults_hint_seen";
 const UPDATE_AUTO_CHECK_PREF: &str = "update_auto_check";
 const UPDATE_LAST_CHECK_PREF: &str = "update_last_check";
 const UPDATE_SKIPPED_VERSION_PREF: &str = "update_skipped_version";
+/// The last `ETag` returned by GitHub Releases for conditional hourly checks.
+const UPDATE_LAST_ETAG_PREF: &str = "update_last_etag";
 /// The last package version that completed startup, used to show one-time release notes after
 /// an in-app or manual update.
 const UPDATE_LAST_VERSION_PREF: &str = "update_last_version";
@@ -5645,7 +5647,7 @@ pub enum Msg {
     },
     UpdateChecked {
         manual: bool,
-        result: Result<Release, String>,
+        result: Result<updater::LatestCheck, String>,
     },
     UpdateDownloaded(Result<StagedUpdate, String>),
     WhatsNewFetched(Result<Release, String>),
@@ -5753,6 +5755,8 @@ pub struct UpdateState {
     pub error: Option<String>,
     pub skipped_version: Option<String>,
     pub last_checked: Option<String>,
+    /// The last `ETag` from `GET /releases/latest`, passed as `If-None-Match` on the next check.
+    pub last_etag: Option<String>,
     pub auto_check: bool,
     /// The next automatic check, armed from `poll`. Tests and headless runs never arm it.
     next_auto_check: Option<f64>,
@@ -5771,6 +5775,7 @@ impl Default for UpdateState {
             error: None,
             skipped_version: None,
             last_checked: None,
+            last_etag: None,
             auto_check: true,
             next_auto_check: None,
         }
@@ -6229,6 +6234,9 @@ pub struct State {
     pub release_tracker_url: TextEdit,
     /// The saved, normalized URL used for requests.
     pub release_tracker_base: String,
+    /// Normalized base URL fingerprint plus the shared read-only client, so polls reuse its
+    /// connection and TLS pool. The constructor depends only on the base URL.
+    release_tracker_client_cache: Option<(String, ReleaseTrackerClient)>,
     pub release_tracker_status: Option<(bool, String)>,
     /// An explicit "Test connection" read is in flight.
     pub release_tracker_checking: bool,
@@ -6434,6 +6442,11 @@ fn load_update_state(db: &Store) -> UpdateState {
             .filter(|value| crate::model::parse_time(value).is_some()),
         skipped_version: db
             .pref(UPDATE_SKIPPED_VERSION_PREF)
+            .ok()
+            .flatten()
+            .filter(|value| !value.trim().is_empty()),
+        last_etag: db
+            .pref(UPDATE_LAST_ETAG_PREF)
             .ok()
             .flatten()
             .filter(|value| !value.trim().is_empty()),
@@ -7088,6 +7101,7 @@ impl State {
             pr_reviewer_change_seq: 0,
             release_tracker_url: TextEdit::new(release_tracker_url),
             release_tracker_base,
+            release_tracker_client_cache: None,
             release_tracker_status: None,
             release_tracker_checking: false,
             release_tracker_verified_at: None,
@@ -11983,8 +11997,29 @@ impl State {
         format!("release-list|{}", self.release_tracker_base)
     }
 
-    fn release_tracker_client(&self) -> Result<ReleaseTrackerClient, String> {
-        ReleaseTrackerClient::new(&self.release_tracker_base).map_err(|err| err.message())
+    fn release_tracker_client(&mut self) -> Result<ReleaseTrackerClient, String> {
+        let base = match crate::release_tracker::normalize_base_url(&self.release_tracker_base) {
+            Ok(base) => base,
+            Err(err) => {
+                self.release_tracker_client_cache = None;
+                return Err(err.message());
+            }
+        };
+        if let Some((cached_base, client)) = &self.release_tracker_client_cache
+            && *cached_base == base
+        {
+            return Ok(client.clone());
+        }
+        match ReleaseTrackerClient::new(&base) {
+            Ok(client) => {
+                self.release_tracker_client_cache = Some((base, client.clone()));
+                Ok(client)
+            }
+            Err(err) => {
+                self.release_tracker_client_cache = None;
+                Err(err.message())
+            }
+        }
     }
 
     fn load_releases(&mut self, force: bool) {
@@ -12474,6 +12509,7 @@ impl State {
             Ok(base) => {
                 let changed = base != self.release_tracker_base;
                 self.release_tracker_base = base.clone();
+                self.release_tracker_client_cache = None;
                 self.release_tracker_url = TextEdit::new(base.clone());
                 let _ = self.db.set_pref("release_tracker_url", &base);
                 self.release_tracker_status = Some((true, "ReleaseTracker URL saved.".into()));
@@ -12820,11 +12856,12 @@ impl State {
         self.update.last_checked = Some(checked_at.clone());
         let _ = self.db.set_pref(UPDATE_LAST_CHECK_PREF, &checked_at);
 
+        let etag = self.update.last_etag.clone();
         let shared = Arc::clone(&self.shared);
         let spawned = thread::Builder::new()
             .name("devbridge-update-check".into())
             .spawn(move || {
-                let result = updater::fetch_latest();
+                let result = updater::fetch_latest_conditional(etag.as_deref());
                 shared.post(Msg::UpdateChecked { manual, result });
             });
         if spawned.is_err() {
@@ -31307,41 +31344,62 @@ impl State {
             Msg::UpdateChecked { manual, result } => {
                 self.update.manual = manual;
                 match result {
-                    Ok(release) => match release.version() {
-                        Ok(version) => {
-                            let current = updater::Version::parse(env!("CARGO_PKG_VERSION"))
-                                .expect("the package version is a valid semantic version");
-                            if version > current {
-                                let skipped = self
-                                    .update
-                                    .skipped_version
-                                    .as_deref()
-                                    .and_then(updater::Version::parse)
-                                    .is_some_and(|skipped| skipped == version);
-                                self.update.phase = UpdatePhase::Available;
-                                self.update.release = Some(release);
-                                self.update.error = None;
-                                let can_prompt = manual
-                                    || (!skipped
-                                        && self.screen != Screen::Setup
-                                        && !self.modal_overlay_open());
-                                if can_prompt {
-                                    self.update.modal_open = true;
+                    Ok(check) => {
+                        if let Some(etag) = check.etag.clone() {
+                            self.update.last_etag = Some(etag.clone());
+                            let _ = self.db.set_pref(UPDATE_LAST_ETAG_PREF, &etag);
+                        } else if !check.not_modified {
+                            self.update.last_etag = None;
+                            let _ = self.db.set_pref(UPDATE_LAST_ETAG_PREF, "");
+                        }
+                        if check.not_modified {
+                            self.update.phase = UpdatePhase::UpToDate;
+                            self.update.error = None;
+                            self.update.modal_open = false;
+                            return true;
+                        }
+                        let Some(release) = check.release else {
+                            self.update.phase = UpdatePhase::Error;
+                            self.update.error = Some("GitHub returned no release metadata.".into());
+                            self.update.modal_open = false;
+                            return true;
+                        };
+                        match release.version() {
+                            Ok(version) => {
+                                let current = updater::Version::parse(env!("CARGO_PKG_VERSION"))
+                                    .expect("the package version is a valid semantic version");
+                                if version > current {
+                                    let skipped = self
+                                        .update
+                                        .skipped_version
+                                        .as_deref()
+                                        .and_then(updater::Version::parse)
+                                        .is_some_and(|skipped| skipped == version);
+                                    self.update.phase = UpdatePhase::Available;
+                                    self.update.release = Some(release);
+                                    self.update.error = None;
+                                    let can_prompt = manual
+                                        || (!skipped
+                                            && self.screen != Screen::Setup
+                                            && !self.modal_overlay_open());
+                                    if can_prompt {
+                                        self.update.modal_open = true;
+                                    }
+                                } else {
+                                    self.update.phase = UpdatePhase::UpToDate;
+                                    self.update.release = Some(release);
+                                    self.update.error = None;
+                                    self.update.modal_open = false;
                                 }
-                            } else {
-                                self.update.phase = UpdatePhase::UpToDate;
+                            }
+                            Err(error) => {
+                                self.update.phase = UpdatePhase::Error;
                                 self.update.release = Some(release);
-                                self.update.error = None;
+                                self.update.error = Some(error);
                                 self.update.modal_open = false;
                             }
                         }
-                        Err(error) => {
-                            self.update.phase = UpdatePhase::Error;
-                            self.update.release = Some(release);
-                            self.update.error = Some(error);
-                            self.update.modal_open = false;
-                        }
-                    },
+                    }
                     Err(error) => {
                         self.update.phase = UpdatePhase::Error;
                         self.update.error = Some(error);
@@ -45328,6 +45386,16 @@ stages:
             }],
         }
     }
+    fn update_checked(manual: bool, result: Result<Release, String>) -> Msg {
+        Msg::UpdateChecked {
+            manual,
+            result: result.map(|release| updater::LatestCheck {
+                release: Some(release),
+                etag: None,
+                not_modified: false,
+            }),
+        }
+    }
     #[test]
     fn update_checks_open_prompt_only_for_a_newer_release() {
         let mut state = State::init();
@@ -45336,10 +45404,7 @@ stages:
         assert!(automatic_update_checks_disabled());
         state.screen = Screen::Dashboard;
 
-        assert!(state.apply(Msg::UpdateChecked {
-            manual: false,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(state.apply(update_checked(false, Ok(update_release("v9.0.0")))));
         assert_eq!(state.update.phase, UpdatePhase::Available);
         assert!(state.update.modal_open);
         assert_eq!(
@@ -45354,19 +45419,13 @@ stages:
         );
 
         let mut up_to_date = State::init();
-        assert!(up_to_date.apply(Msg::UpdateChecked {
-            manual: true,
-            result: Ok(update_release("v0.0.1")),
-        }));
+        assert!(up_to_date.apply(update_checked(true, Ok(update_release("v0.0.1")))));
         assert_eq!(up_to_date.update.phase, UpdatePhase::UpToDate);
         assert!(!up_to_date.update.modal_open);
         assert!(up_to_date.update.error.is_none());
 
         let mut failed = State::init();
-        assert!(failed.apply(Msg::UpdateChecked {
-            manual: true,
-            result: Err("offline".into()),
-        }));
+        assert!(failed.apply(update_checked(true, Err("offline".into()))));
         assert_eq!(failed.update.phase, UpdatePhase::Error);
         assert_eq!(failed.update.error.as_deref(), Some("offline"));
         assert!(!failed.update.modal_open);
@@ -45376,17 +45435,11 @@ stages:
         let mut state = State::init();
         state.screen = Screen::Dashboard;
         state.update.skipped_version = Some("9.0.0".into());
-        assert!(state.apply(Msg::UpdateChecked {
-            manual: false,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(state.apply(update_checked(false, Ok(update_release("v9.0.0")))));
         assert_eq!(state.update.phase, UpdatePhase::Available);
         assert!(!state.update.modal_open, "automatic prompt is skipped");
 
-        assert!(state.apply(Msg::UpdateChecked {
-            manual: true,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(state.apply(update_checked(true, Ok(update_release("v9.0.0")))));
         assert!(
             state.update.modal_open,
             "manual checks always show the prompt"
@@ -45428,6 +45481,103 @@ stages:
             .set_pref(UPDATE_LAST_CHECK_PREF, "not a time")
             .unwrap();
         assert!(load_update_state(&store).last_checked.is_none());
+
+        store
+            .set_pref(UPDATE_LAST_ETAG_PREF, "\"etag-three\"")
+            .unwrap();
+        assert_eq!(
+            load_update_state(&store).last_etag.as_deref(),
+            Some("\"etag-three\"")
+        );
+    }
+    #[test]
+    fn update_check_etag_is_saved_and_304_reports_up_to_date_without_a_release() {
+        let mut state = State::init();
+        state.screen = Screen::Dashboard;
+        assert!(
+            state.update.last_etag.is_none(),
+            "the first check has no stored validator"
+        );
+        assert!(
+            state.db.pref(UPDATE_LAST_ETAG_PREF).unwrap().is_none(),
+            "no etag preference is stored before the first response"
+        );
+
+        assert!(state.apply(Msg::UpdateChecked {
+            manual: false,
+            result: Ok(updater::LatestCheck {
+                release: Some(update_release("v0.0.1")),
+                etag: Some("\"etag-two\"".into()),
+                not_modified: false,
+            }),
+        }));
+        assert_eq!(state.update.phase, UpdatePhase::UpToDate);
+        assert_eq!(state.update.last_etag.as_deref(), Some("\"etag-two\""));
+        assert_eq!(
+            state.db.pref(UPDATE_LAST_ETAG_PREF).unwrap().as_deref(),
+            Some("\"etag-two\"")
+        );
+
+        assert!(state.apply(Msg::UpdateChecked {
+            manual: true,
+            result: Ok(updater::LatestCheck {
+                release: None,
+                etag: Some("\"etag-two\"".into()),
+                not_modified: true,
+            }),
+        }));
+        assert_eq!(state.update.phase, UpdatePhase::UpToDate);
+        assert!(!state.update.modal_open);
+        assert!(state.update.error.is_none());
+        assert_eq!(state.update.last_etag.as_deref(), Some("\"etag-two\""));
+    }
+    #[test]
+    fn release_tracker_client_is_shared_and_rebuilds_when_base_url_changes() {
+        let mut state = State::init();
+        state.release_tracker_base = "https://release-tracker.example.com".into();
+        let _first = state.release_tracker_client().expect("client");
+        let first_fingerprint = state
+            .release_tracker_client_cache
+            .as_ref()
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .expect("client cache");
+        assert_eq!(first_fingerprint, "https://release-tracker.example.com");
+        let _second = state.release_tracker_client().expect("cached client");
+        assert_eq!(
+            state
+                .release_tracker_client_cache
+                .as_ref()
+                .map(|(fingerprint, _)| fingerprint.clone()),
+            Some(first_fingerprint.clone()),
+            "an unchanged base URL reuses the same client"
+        );
+
+        state.release_tracker_url = TextEdit::new("https://other.example.com/");
+        state.save_release_tracker();
+        assert!(state.release_tracker_client_cache.is_none());
+        assert_eq!(state.release_tracker_base, "https://other.example.com");
+        let _third = state.release_tracker_client().expect("rebuilt client");
+        assert_eq!(
+            state
+                .release_tracker_client_cache
+                .as_ref()
+                .map(|(fingerprint, _)| fingerprint.as_str()),
+            Some("https://other.example.com")
+        );
+
+        state.release_tracker_base = "https://third.example.com".into();
+        let _fourth = state.release_tracker_client().expect("fingerprint rebuild");
+        assert_eq!(
+            state
+                .release_tracker_client_cache
+                .as_ref()
+                .map(|(fingerprint, _)| fingerprint.as_str()),
+            Some("https://third.example.com")
+        );
+
+        state.release_tracker_base = "ftp://invalid.example.com".into();
+        assert!(state.release_tracker_client().is_err());
+        assert!(state.release_tracker_client_cache.is_none());
     }
     #[test]
     fn automatic_update_checks_wait_until_onboarding_finishes() {
@@ -45454,20 +45604,14 @@ stages:
         let mut state = State::init();
         state.screen = Screen::Dashboard;
         state.settings_open = true;
-        assert!(state.apply(Msg::UpdateChecked {
-            manual: false,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(state.apply(update_checked(false, Ok(update_release("v9.0.0")))));
         assert_eq!(state.update.phase, UpdatePhase::Available);
         assert!(
             !state.update.modal_open,
             "an automatic check must not steal focus from Settings"
         );
 
-        assert!(state.apply(Msg::UpdateChecked {
-            manual: true,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(state.apply(update_checked(true, Ok(update_release("v9.0.0")))));
         assert!(
             state.update.modal_open,
             "a manual check still opens the update prompt over Settings"
@@ -45475,19 +45619,13 @@ stages:
 
         let mut onboarding = State::init();
         assert_eq!(onboarding.screen, Screen::Setup);
-        assert!(onboarding.apply(Msg::UpdateChecked {
-            manual: false,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(onboarding.apply(update_checked(false, Ok(update_release("v9.0.0")))));
         assert_eq!(onboarding.update.phase, UpdatePhase::Available);
         assert!(
             !onboarding.update.modal_open,
             "an automatic result that arrives during onboarding stays in Settings-only state"
         );
-        assert!(onboarding.apply(Msg::UpdateChecked {
-            manual: true,
-            result: Ok(update_release("v9.0.0")),
-        }));
+        assert!(onboarding.apply(update_checked(true, Ok(update_release("v9.0.0")))));
         assert!(onboarding.update.modal_open);
     }
     #[test]
