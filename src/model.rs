@@ -1128,17 +1128,26 @@ impl ApprovalDecision {
         }
     }
 
-    pub fn modal_title(self) -> &'static str {
-        match self {
-            ApprovalDecision::Approve => "Approve this check?",
-            ApprovalDecision::Reject => "Reject this check?",
-        }
-    }
-
-    pub fn confirm_label(self) -> &'static str {
-        match self {
-            ApprovalDecision::Approve => "Approve check",
-            ApprovalDecision::Reject => "Reject check",
+    /// Action-specific confirmation heading built from the deployment/check name, for example
+    /// "Approve production deployment?" or "Reject production deployment?".
+    pub fn modal_title(self, approval_label: &str) -> String {
+        let label = approval_label.trim();
+        let target = label
+            .get(..8)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("approve "))
+            .map(|_| label[8..].trim())
+            .filter(|rest| !rest.is_empty());
+        let checkpoint = label
+            .get(..label.len().saturating_sub(9))
+            .filter(|_| label.to_ascii_lowercase().ends_with(" approval"))
+            .map(str::trim)
+            .filter(|target| !target.is_empty());
+        match target.or(checkpoint) {
+            Some(target) => format!("{} {target}?", self.row_label()),
+            None if label.is_empty() || label.eq_ignore_ascii_case("approval") => {
+                format!("{} approval?", self.row_label())
+            }
+            None => format!("{} {label}?", self.row_label()),
         }
     }
 
@@ -2360,7 +2369,18 @@ mod tests {
         assert_eq!(ApprovalDecision::Approve.api_status(), "approved");
         assert_eq!(ApprovalDecision::Reject.api_status(), "rejected");
         assert_eq!(ApprovalDecision::Approve.row_label(), "Approve");
-        assert_eq!(ApprovalDecision::Reject.modal_title(), "Reject this check?");
+        assert_eq!(
+            ApprovalDecision::Approve.modal_title("Approve production deployment"),
+            "Approve production deployment?"
+        );
+        assert_eq!(
+            ApprovalDecision::Reject.modal_title("Approve production deployment"),
+            "Reject production deployment?"
+        );
+        assert_eq!(
+            ApprovalDecision::Reject.modal_title("Checkpoint approval"),
+            "Reject Checkpoint?"
+        );
     }
 
     #[test]

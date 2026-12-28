@@ -119,9 +119,17 @@ pub fn segmented_compact(k: &Kit) -> El {
         .fill(k.c.layer_02)
 }
 
-/// One labelled status line with a pass/warn marker, shared by Settings → Links and the
-/// onboarding Links step.
-pub fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -> El {
+/// One labelled status line with a labelled pass/warn marker and an optional inline help hint,
+/// shared by Settings → Links and the onboarding Links step.
+pub fn link_status_row(
+    k: &Kit,
+    label: &str,
+    value: &str,
+    status: &str,
+    ok: bool,
+    help: &str,
+    key: &str,
+) -> El {
     let tone = if ok { Tone::Success } else { Tone::Warning };
     let brand = match label {
         "Finicky" => Some(&icons::LINK),
@@ -132,7 +140,7 @@ pub fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -
         Some(i) => icon(i, 13.0).color(k.c.icon_faint),
         None => el().w(13.0).h(13.0),
     };
-    row()
+    let mut row = row()
         .key(key)
         .w_full()
         .gap(10.0)
@@ -149,9 +157,24 @@ pub fn link_status_row(k: &Kit, label: &str, value: &str, ok: bool, key: &str) -
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .grow(1.0)
+                .min_w(0.0)
                 .wrap_anywhere(),
         )
-        .child(icon(if ok { &icons::CHECK } else { &icons::WARNING }, 14.0).color(tone_fg(k, tone)))
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .shrink()
+                .child(
+                    icon(if ok { &icons::CHECK } else { &icons::WARNING }, 14.0)
+                        .color(tone_fg(k, tone)),
+                )
+                .child(text(status).font(k.ty.small).color(tone_fg(k, tone))),
+        );
+    if !help.is_empty() {
+        row = row.help(help.to_string());
+    }
+    row
 }
 
 pub fn card(k: &Kit) -> El {

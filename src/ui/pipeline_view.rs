@@ -1183,7 +1183,11 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                 .gap(5.0)
                 .center_y()
                 .child(icon(&icons::STAR, 11.0).color(k.c.icon_muted))
-                .child(text("Pinned").font(k.ty.small_medium).color(k.c.text_faint)),
+                .child(
+                    text("Pinned pipelines")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_faint),
+                ),
         );
         for pipeline in pinned {
             let latest = s.pipeline_latest_run(pipeline);

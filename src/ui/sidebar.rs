@@ -153,15 +153,16 @@ fn unfiltered_repo_empty(s: &State, views: &[crate::state::SidebarProjectView<'_
 fn tree(s: &State, k: &Kit) -> El {
     let views = s.sidebar_view();
     let empty_scope = unfiltered_repo_empty(s, &views);
+    let pinned = s.sidebar_pinned_pipelines();
     let mut body = col().w_full().padding(10.0).gap(2.0);
+    if !pinned.is_empty() {
+        body = body.child(pinned_pipelines(k, &pinned, "sidebar-favourite", false));
+    }
     body = body.child(repositories_header(s, k, &views, empty_scope));
     if views.is_empty() || empty_scope {
         body = body.child(repositories_empty(s, k));
     } else {
         body = body.child(project_list(s, k, &views));
-    }
-    if s.sidebar_pinned_only {
-        body = body.child(pinned_pipelines(s, k));
     }
     let body = highlight_filter_matches(
         body,
@@ -299,12 +300,7 @@ fn repositories_empty(s: &State, k: &Kit) -> El {
         )
     } else if s.sidebar_pinned_only {
         (
-            if s.sidebar_pinned_pipelines().is_empty() {
-                "No pinned repositories yet. Pin a repository to see it here."
-            } else {
-                "No pinned repositories. Pinned pipelines are below."
-            }
-            .into(),
+            "No pinned repositories yet. Pin a repository to see it here.".into(),
             Some(
                 text_action(k, "Show all", k.c.text_accent, |s: &mut State| {
                     s.sidebar_pinned_only = false;
@@ -782,9 +778,20 @@ fn repo_row_el(k: &Kit, data: &RepoRow, grip: El) -> El {
         })
 }
 
-fn pinned_pipelines(s: &State, k: &Kit) -> El {
-    let favourites = s.sidebar_pinned_pipelines();
-    let mut section = col().w_full().gap(2.0).pt(8.0);
+/// Dedicated pinned pipelines section shared by the expanded sidebar and the collapsed rail's
+/// jump popover. It is independent of the repository-only All | Pinned facet.
+fn pinned_pipelines(
+    k: &Kit,
+    favourites: &[&crate::model::Favorite],
+    key_prefix: &str,
+    close_rail: bool,
+) -> El {
+    let section_key = if close_rail {
+        "rail-pinned-pipelines"
+    } else {
+        "sidebar-pinned-pipelines"
+    };
+    let mut section = col().w_full().gap(2.0).pt(8.0).key(section_key);
     section = section.child(
         row()
             .w_full()
@@ -798,17 +805,8 @@ fn pinned_pipelines(s: &State, k: &Kit) -> El {
                     .color(k.c.text_faint),
             ),
     );
-    if favourites.is_empty() {
-        return section.child(
-            row().w_full().px(8.0).py(3.0).child(
-                text("No pinned pipelines.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            ),
-        );
-    }
     for favourite in favourites {
-        let favourite = favourite.clone();
+        let favourite = (*favourite).clone();
         let label = favourite.name.clone();
         let project = favourite.project.clone();
         section = section.child(
@@ -831,14 +829,19 @@ fn pinned_pipelines(s: &State, k: &Kit) -> El {
                     )
                     .child(text(project).font(k.ty.small).color(k.c.text_faint)),
             )
-            .key(format!("sidebar-favourite-{}", favourite.key()))
+            .key(format!("{key_prefix}-{}", favourite.key()))
             .role("treeitem")
             .label("Pinned pipeline")
             .focusable(true)
             .focus_fill(k.c.hover)
             .no_focus_ring()
             .help("Open the pinned pipeline")
-            .on_press(move |s: &mut State| open_favorite(s, &favourite)),
+            .on_press(move |s: &mut State| {
+                open_favorite(s, &favourite);
+                if close_rail {
+                    s.close_rail_repos();
+                }
+            }),
         );
     }
     section
@@ -1620,9 +1623,15 @@ fn workspace_tree(s: &State, k: &Kit) -> El {
 /// switching repositories never requires expanding the whole sidebar.
 pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
     let views = s.sidebar_view();
+    let pinned = s.sidebar_pinned_pipelines();
     let empty_scope = unfiltered_repo_empty(s, &views);
     let visible: usize = views.iter().map(|view| view.repos.len()).sum();
-    let rows = views.iter().map(|view| 1 + view.repos.len()).sum::<usize>() + 2;
+    let pinned_rows = if pinned.is_empty() {
+        0
+    } else {
+        pinned.len() + 1
+    };
+    let rows = views.iter().map(|view| 1 + view.repos.len()).sum::<usize>() + pinned_rows + 2;
     let height = (110.0 + rows as f32 * 30.0).clamp(180.0, 420.0);
     let mut list = col().w_full().gap(2.0);
     if views.is_empty() || empty_scope {
@@ -1703,7 +1712,7 @@ pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
             );
         }
     }
-    let body = col()
+    let mut body_col = col()
         .key("rail-repos-card")
         .w(320.0)
         .h(height)
@@ -1711,7 +1720,11 @@ pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
         .gap(4.0)
         .role("dialog")
         .label("Repositories")
-        .child(filter_field(s, k).w_full())
+        .child(filter_field(s, k).w_full());
+    if !pinned.is_empty() {
+        body_col = body_col.child(pinned_pipelines(k, &pinned, "rail-favourite", true));
+    }
+    let body = body_col
         .child({
             let header = row()
                 .w_full()

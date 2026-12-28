@@ -759,9 +759,17 @@ fn org_display_name(s: &State, org_url: &str) -> String {
         .unwrap_or_else(|| org_url.to_string())
 }
 
+fn cross_project_crumbs(scope_key: &str, leaf: Option<Crumb>) -> Vec<Crumb> {
+    let mut crumbs = vec![Crumb::current("All projects", scope_key)];
+    if let Some(leaf) = leaf {
+        crumbs.push(leaf);
+    }
+    crumbs
+}
+
 fn topbar_crumbs(s: &State) -> Vec<Crumb> {
     match s.screen {
-        Screen::Dashboard => vec![Crumb::current("All projects", "crumb-dashboard")],
+        Screen::Dashboard => cross_project_crumbs("crumb-dashboard", None),
         Screen::Repositories => {
             if let Some(repo) = s.selected_repo_ref() {
                 let mut crumbs = vec![
@@ -864,45 +872,11 @@ fn topbar_crumbs(s: &State) -> Vec<Crumb> {
                 current.selectable = true;
                 crumbs.push(current);
                 crumbs
-            } else if let Some(repo) = s.selected_repo_ref() {
-                vec![
-                    Crumb::link(
-                        repo.name.clone(),
-                        "crumb-repo",
-                        CrumbAction::RepositoryBrowse { key: repo.key() },
-                        format!("Open the {} repository", repo.name),
-                    ),
-                    Crumb::link(
-                        repo.project.clone(),
-                        "crumb-project",
-                        CrumbAction::RepositoriesProject {
-                            org_url: repo.org_url.clone(),
-                            project: repo.project.clone(),
-                        },
-                        format!("Open the {} project's repositories", repo.project),
-                    ),
-                    Crumb::current("All pull requests", "crumb-pr-inbox"),
-                ]
-            } else if let (Some(org_url), Some(project)) =
-                (s.scope_org.as_deref(), s.scope_project.as_deref())
-            {
-                vec![
-                    Crumb::link(
-                        project.to_string(),
-                        "crumb-project",
-                        CrumbAction::RepositoriesProject {
-                            org_url: org_url.to_string(),
-                            project: project.to_string(),
-                        },
-                        format!("Open the {project} project's repositories"),
-                    ),
-                    Crumb::current("All pull requests", "crumb-pr-inbox"),
-                ]
             } else {
-                vec![
-                    Crumb::current("All projects", "crumb-scope"),
-                    Crumb::current("All pull requests", "crumb-pr-inbox"),
-                ]
+                cross_project_crumbs(
+                    "crumb-scope",
+                    Some(Crumb::current("All pull requests", "crumb-pr-inbox")),
+                )
             }
         }
         Screen::Pipelines => {
@@ -963,14 +937,7 @@ fn topbar_crumbs(s: &State) -> Vec<Crumb> {
             {
                 return vec![Crumb::current(pipeline.name.clone(), "crumb-pipeline")];
             }
-            let (org, project) = (s.scope_org.as_deref(), s.scope_project.as_deref());
-            match (org, project) {
-                (_, Some(project)) => vec![Crumb::current(project, "crumb-scope")],
-                (Some(org), None) => {
-                    vec![Crumb::current(org_display_name(s, org), "crumb-scope")]
-                }
-                (None, None) => vec![Crumb::current("All projects", "crumb-scope")],
-            }
+            cross_project_crumbs("crumb-scope", None)
         }
         Screen::Releases => {
             if let Some(version) = s.selected_release.as_deref() {
@@ -1205,7 +1172,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, _compact: bool) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .expanded(s.repo_actions_menu)
-                    .help("Repository actions: favourite and Azure DevOps")
+                    .help("Repository actions: pin and Azure DevOps")
                     .on_press(|s: &mut State| s.toggle_repo_actions_menu())
                     .build(k)
                     .key("repo-actions-menu-toggle"),

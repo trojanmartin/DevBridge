@@ -417,6 +417,24 @@ pub fn markdown(
         .on_inline_text_key(revision)
 }
 
+/// Normalize a GitHub release body before rendering it with the shared Markdown renderer.
+/// Release notes keep headings, list markers, emphasis and links; legacy bullet glyph lines are
+/// converted to standard Markdown list items so older releases use the same spacing.
+pub fn normalize_release_notes(body: &str) -> String {
+    body.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('•') {
+                let indent = &line[..line.len() - trimmed.len()];
+                format!("{indent}- {}", rest.trim_start())
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Apply the app's body style to a prose Markdown body. Kept separate so each surface can choose
 /// its own typography while sharing the inline decoration rules.
 pub fn styled(
