@@ -630,6 +630,7 @@ pub fn segment_button<S: 'static>(
     k.interactive(base)
         .focusable(true)
         .role("tab")
+        .checked(selected)
         .on_press(move |s: &mut S| pointer(s))
         .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
             if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")

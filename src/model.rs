@@ -477,6 +477,77 @@ impl MergeStrategy {
     }
 }
 
+/// Cached review progress for one pull request, derived only from reviewer votes and flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewSummary<'a> {
+    /// Current approvals. Reapproval-flagged approvals are excluded.
+    pub approved: usize,
+    pub total: usize,
+    /// Reviewers whose approval Azure DevOps flagged for reapproval.
+    pub reapproval: Vec<&'a str>,
+    /// Required reviewers who have neither approved nor rejected.
+    pub required_pending: Vec<&'a str>,
+    pub rejected: Vec<&'a str>,
+}
+
+impl ReviewSummary<'_> {
+    pub fn label(&self) -> String {
+        if self.total == 0 {
+            "No reviewers".to_string()
+        } else if !self.reapproval.is_empty() {
+            let noun = if self.reapproval.len() == 1 {
+                "reapproval"
+            } else {
+                "reapprovals"
+            };
+            format!(
+                "{}/{} approved, {} {noun} needed",
+                self.approved,
+                self.total,
+                self.reapproval.len()
+            )
+        } else {
+            format!("{}/{} approved", self.approved, self.total)
+        }
+    }
+
+    pub fn help(&self) -> String {
+        let mut help = if self.total == 0 {
+            "No reviewers requested".to_string()
+        } else {
+            format!("{} of {} reviewers approved", self.approved, self.total)
+        };
+        if !self.required_pending.is_empty() {
+            help.push_str(&format!(
+                "; waiting on required {}",
+                join_names(&self.required_pending)
+            ));
+        }
+        if !self.rejected.is_empty() {
+            help.push_str(&format!("; rejected by {}", join_names(&self.rejected)));
+        }
+        if !self.reapproval.is_empty() {
+            help.push_str(&format!(
+                "; reapproval requested from {}",
+                join_names(&self.reapproval)
+            ));
+        }
+        help
+    }
+}
+
+fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        _ => {
+            let (last, rest) = names.split_last().expect("non-empty names");
+            format!("{} and {last}", rest.join(", "))
+        }
+    }
+}
+
 impl PullRequest {
     pub fn key(&self) -> String {
         format!("{}|{}|{}", self.org_url, self.project, self.id)
@@ -608,8 +679,46 @@ impl PullRequest {
         })
     }
 
+    /// Current approvals only: an approval Azure DevOps marked for reapproval no longer counts
+    /// as approved until the reviewer refreshes it.
     pub fn approvals(&self) -> usize {
-        self.reviewers.iter().filter(|r| r.approved()).count()
+        self.reviewers
+            .iter()
+            .filter(|r| r.approved() && !r.requires_reapproval())
+            .count()
+    }
+
+    /// Shared review summary used by the PR header, Reviewers card, Review details sheet and
+    /// inbox rows so reapproval never appears as a current approval in one place and a warning
+    /// in another.
+    pub fn review_summary(&self) -> ReviewSummary<'_> {
+        let total = self.reviewers.len();
+        let approved = self.approvals();
+        let reapproval = self
+            .reviewers
+            .iter()
+            .filter(|reviewer| reviewer.requires_reapproval())
+            .map(|reviewer| reviewer.name.as_str())
+            .collect();
+        let required_pending = self
+            .reviewers
+            .iter()
+            .filter(|reviewer| reviewer.required && !reviewer.approved() && !reviewer.rejected())
+            .map(|reviewer| reviewer.name.as_str())
+            .collect();
+        let rejected = self
+            .reviewers
+            .iter()
+            .filter(|reviewer| reviewer.rejected())
+            .map(|reviewer| reviewer.name.as_str())
+            .collect();
+        ReviewSummary {
+            approved,
+            total,
+            reapproval,
+            required_pending,
+            rejected,
+        }
     }
 
     /// Whether a local page filter matches this row. The filter covers the fields the inbox

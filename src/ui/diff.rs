@@ -571,7 +571,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .gap(0.0);
     // The scope bar also hosts the review cluster, so it stays present for changed-file browsing
     // even before the iteration list arrives.
-    workspace = workspace.child(update_scope_controls(k, view, layers));
+    workspace = workspace.child(update_scope_controls(s, k, view, layers));
     col()
         .key("diff-view")
         .w_full()
@@ -751,7 +751,7 @@ fn source_preview_selected(view: &DiffView) -> bool {
 /// The push/update scope chooser. Chips keep the control inline and scrollable without another
 /// popover layer; `All changes` restores the full PR diff and each `Update N` compares that
 /// iteration with the previous push.
-fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
+fn update_scope_controls(s: &State, k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
     let mut options = vec!["All changes".to_string()];
     let mut details = vec![Some("Every change in the pull request".to_string())];
     for iteration in view.iterations.iter().rev() {
@@ -795,14 +795,57 @@ fn update_scope_controls(k: &Kit, view: &DiffView, layers: &mut Vec<El>) -> El {
             );
     }
     row_el = row_el.child(el().grow(1.0));
+    // The comment filter is the same per-PR segmented control and Show system toggle as the
+    // Overview, so counts and active state match across tabs and stay reachable in Source mode.
+    let show_system = s.pr_comments_show_system;
+    let counts = crate::comments::thread_filter_counts(
+        view.threads.threads(),
+        view.me_unique.as_deref().or(s.signed_in_unique_name()),
+        show_system,
+    );
+    let system_count = view
+        .threads
+        .threads()
+        .filter(|thread| thread.is_system())
+        .count();
+    row_el = row_el.child(super::prs::pr_thread_filter_control(
+        k,
+        counts,
+        s.pr_thread_filter,
+        "diff-thread-filter-",
+        false,
+        |s: &mut State, filter| {
+            s.set_diff_thread_filter(filter);
+            s.show_diff_comments();
+        },
+    ));
+    if system_count > 0 {
+        row_el = row_el.child(
+            text_action(
+                k,
+                if show_system {
+                    "Hide system"
+                } else {
+                    "Show system"
+                },
+                k.c.text_muted,
+                |s: &mut State| s.toggle_pr_comments_system(),
+            )
+            .key("diff-comments-toggle-system")
+            .help(if show_system {
+                "Hide automatic Azure DevOps activity comments"
+            } else {
+                "Show automatic Azure DevOps activity comments"
+            }),
+        );
+    }
     if view.update_loading {
         row_el = row_el.child(Spinner::new().size(11.0).build(k).key("diff-scope-loading"));
     }
     // Review-workspace chrome lives on the full-width scope bar so the changed-file tree header
-    // stays a calm list header at 1360, where the pane is only ~340 points wide.
-    if view.list_mode == DiffListMode::Changed {
-        row_el = row_el.child(review_controls(k, view, view.unreviewed_count(), layers));
-    }
+    // stays a calm list header at 1360, where the pane is only ~340 points wide. It stays
+    // reachable in Source mode and at compact widths.
+    row_el = row_el.child(review_controls(k, view, view.unreviewed_count(), layers));
     let mut bar = col()
         .key("diff-scope-bar")
         .w_full()
@@ -838,7 +881,11 @@ fn file_list(k: &Kit, view: &DiffView, width: Option<f32>, show_back: bool, _pri
                 ))
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted)
-                .key("diff-files-viewed"),
+                .key("diff-files-viewed")
+                .help(match view.selected_update {
+                    Some(update) => format!("Viewed files in this update (Update {update})"),
+                    None => "Viewed files in this pull request".to_string(),
+                }),
             );
     } else {
         let commit = view.short_source_commit().unwrap_or("source");
@@ -1055,11 +1102,11 @@ fn review_controls(k: &Kit, view: &DiffView, remaining: usize, layers: &mut Vec<
             diff_menu_row(
                 k,
                 "diff-mark-all-viewed",
-                "Mark all viewed",
+                "Mark all PR files viewed",
                 None,
                 false,
                 false,
-                "Mark every changed file in this pull request as viewed",
+                "Mark every changed file in this pull request as viewed, including files outside this update scope",
                 |s: &mut State| {
                     s.mark_all_diff_viewed();
                     s.close_diff_review_menu();
@@ -1068,11 +1115,11 @@ fn review_controls(k: &Kit, view: &DiffView, remaining: usize, layers: &mut Vec<
             diff_menu_row(
                 k,
                 "diff-reset-viewed",
-                "Reset viewed",
+                "Reset PR viewed marks",
                 None,
                 false,
                 false,
-                "Clear every viewed mark for this pull request",
+                "Clear every viewed mark for this pull request, including files outside this update scope",
                 |s: &mut State| {
                     s.reset_diff_viewed();
                     s.close_diff_review_menu();
@@ -1905,7 +1952,7 @@ fn file_panel(
     let threads: Vec<&PrThread> = if view.comments_hidden {
         Vec::new()
     } else {
-        view.visible_file_threads(&path)
+        view.visible_file_threads(&path, s.pr_thread_filter, s.pr_comments_show_system)
     };
     let inline = inline_layout(&threads, display_lines);
     let mut body = col().w_full().grow(1.0).min_h(0.0).gap(0.0);
@@ -2528,12 +2575,10 @@ fn change_map_column(markers: &[&DiffChangeMarker], tone: &str, color: Color) ->
     column
 }
 
-/// One Comments split control: the primary press shows or hides inline threads, and the attached
-/// chevron opens the All / Unresolved / Mine filter. The menu stays reachable while comments are
-/// hidden, and choosing a filter reveals the cards it filters. Raster diffs have no inline line
-/// threads, so they keep only the primary toggle and no filter chevron.
-fn comments_control(k: &Kit, view: &DiffView, change: &PrChange, layers: &mut Vec<El>) -> El {
-    let toggle = IconButton::new(&icons::COMMENT)
+/// The primary inline-comments visibility toggle. The All / Unresolved / Mine filter and Show
+/// system toggle live in the scope bar with the Overview's shared per-PR state.
+fn comments_control(k: &Kit, view: &DiffView) -> El {
+    IconButton::new(&icons::COMMENT)
         .variant(if view.comments_hidden {
             IconButtonVariant::Ghost
         } else {
@@ -2547,69 +2592,28 @@ fn comments_control(k: &Kit, view: &DiffView, change: &PrChange, layers: &mut Ve
         })
         .on_press(|s: &mut State| s.toggle_diff_comments())
         .build(k)
-        .key("diff-comments-toggle");
-    // Raster diffs have no inline line threads, so their filter menu has nothing to act on.
-    if crate::diff::is_image_path(&change.path) {
-        return row().gap(1.0).center_y().child(toggle);
-    }
-    let path = change.display_path();
-    let counts = crate::comments::thread_filter_counts(
-        view.file_threads(path).iter(),
-        view.me_unique.as_deref(),
-        false,
-    );
-    let trigger = IconButton::new(&icons::CHEVRON_DOWN)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .expanded(view.comments_menu_open)
-        .help(if view.comments_menu_open {
-            "Hide comment filters"
-        } else {
-            "Comment filters"
-        })
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-            s.open_diff_comments_menu();
-            tx.focus_when_shown("diff-thread-filter-all", true);
-        })
-        .build(k)
-        .key("diff-comments-menu");
-    if view.comments_menu_open {
-        let mut rows = Vec::new();
-        let mut order = Vec::new();
-        for (index, filter) in crate::comments::PrThreadFilter::ALL.into_iter().enumerate() {
-            let key = format!("diff-thread-filter-{}", filter.key());
-            rows.push(diff_menu_row(
-                k,
-                key.clone(),
-                format!("{} ({})", filter.label(), counts[index]),
-                Some(view.thread_filter == filter),
-                true,
-                false,
-                "Filter inline comment threads",
-                move |s: &mut State| {
-                    s.set_diff_thread_filter(filter);
-                    s.show_diff_comments();
-                    s.close_diff_comments_menu();
-                },
-            ));
-            order.push(key);
-        }
-        let body = diff_menu_body(
-            "diff-comments-menu-card",
-            "Comment filters",
-            220.0,
-            rows,
-            order,
-        );
-        push_diff_menu(
-            k,
-            "diff-comments-menu",
-            body,
-            |s: &mut State| s.close_diff_comments_menu(),
-            layers,
-        );
-    }
-    row().gap(1.0).center_y().child(toggle).child(trigger)
+        .key("diff-comments-toggle")
+}
+
+/// Visible per-file viewed control in the file header, so compact code view and Source mode can
+/// still mark the current file viewed without opening the changed-files tree.
+fn file_viewed_control(k: &Kit, view: &DiffView, change: &PrChange) -> El {
+    let viewed = view.is_viewed(&change.path);
+    let path = change.path.clone();
+    let label = if viewed { "Viewed" } else { "Mark viewed" };
+    let help = if viewed {
+        format!("Mark this file unviewed ({})", super::shortcut_label("v"))
+    } else {
+        format!("Mark this file viewed ({})", super::shortcut_label("v"))
+    };
+    k.interactive(checkbox(k, viewed))
+        .key("diff-file-viewed")
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .role("checkbox")
+        .checked(viewed)
+        .on_press(move |s: &mut State| s.toggle_diff_viewed(&path))
 }
 
 /// The file header's one overflow menu. Reload stays an explicit user action; the row keeps no
@@ -2760,7 +2764,8 @@ fn file_header(
         })
         .build(k)
         .key("diff-file-next");
-    let comments = comments_control(k, view, change, layers);
+    let viewed = file_viewed_control(k, view, change);
+    let comments = comments_control(k, view);
     let find = diff_find_button(k);
     let overflow = file_overflow_menu(k, view, layers);
     let controls = view_controls(k, view, Some(change), icon_controls, layers);
@@ -2780,6 +2785,7 @@ fn file_header(
             .child(change_status)
             .child(update_label)
             .child(stats)
+            .child(viewed)
             .child(prev)
             .child(next)
             .child(comments)
@@ -2798,6 +2804,7 @@ fn file_header(
             .child(change_status)
             .child(update_label)
             .child(stats)
+            .child(viewed)
             .child(prev)
             .child(next)
             .child(comments)
@@ -2930,9 +2937,9 @@ fn whole_file_body(
             pane_width("diff-whole-file-split-lines")
         };
         let columns = diff_columns_layout(s.diff_columns_ratio, measured);
-        whole_file_split_body(k, view, change, path, compact, find_hits, columns)
+        whole_file_split_body(s, k, change, path, compact, find_hits, columns)
     } else {
-        whole_file_unified_body(k, view, change, path, compact, find_hits)
+        whole_file_unified_body(s, k, change, path, compact, find_hits)
     }
 }
 
@@ -2941,13 +2948,18 @@ fn whole_file_body(
 /// threads for the selected side render under their rows, and the loaded diff supplies the same
 /// scrollbar change map as the unified view.
 fn whole_file_unified_body(
+    s: &State,
     k: &Kit,
-    view: &DiffView,
     change: &PrChange,
     path: &str,
     compact: bool,
     find_hits: &FindHits,
 ) -> El {
+    let Some(view) = s.diff_view.as_ref() else {
+        return el();
+    };
+    let filter = s.pr_thread_filter;
+    let show_system = s.pr_comments_show_system;
     let side = view.file_side;
     let find_lines = find_ui::line_map(&find_hits.hits, 0);
     let marks = whole_file_marks(view, change);
@@ -2959,7 +2971,7 @@ fn whole_file_unified_body(
     let mut thread_ranges: Vec<(u32, u32)> = Vec::new();
     let mut inline_total = 0usize;
     if !view.comments_hidden {
-        for thread in view.visible_file_threads(path) {
+        for thread in view.visible_file_threads(path, filter, show_system) {
             if let Some((thread_side, start, end)) = thread.anchor_range()
                 && thread_side == comment_side
             {
@@ -3350,13 +3362,15 @@ fn whole_file_split_side<'a>(
     change: &PrChange,
     path: &str,
     side: FileSide,
+    filter: crate::comments::PrThreadFilter,
+    show_system: bool,
 ) -> WholeFileSplitSide<'a> {
     let comment_side = whole_file_comment_side(side);
     let mut threads: BTreeMap<u32, Vec<&PrThread>> = BTreeMap::new();
     let mut thread_ranges: Vec<(u32, u32)> = Vec::new();
     let mut threads_total = 0usize;
     if !view.comments_hidden {
-        for thread in view.visible_file_threads(path) {
+        for thread in view.visible_file_threads(path, filter, show_system) {
             if let Some((thread_side, start, end)) = thread.anchor_range()
                 && thread_side == comment_side
             {
@@ -3390,16 +3404,21 @@ fn whole_file_split_side<'a>(
 /// The minimum window keeps two columns, matching the side-by-side diff: the compact layout shows
 /// the code pane full width, so each side still has a readable half.
 fn whole_file_split_body(
+    s: &State,
     k: &Kit,
-    view: &DiffView,
     change: &PrChange,
     path: &str,
     compact: bool,
     find_hits: &FindHits,
     columns: DiffColumnsLayout,
 ) -> El {
-    let base = whole_file_split_side(view, change, path, FileSide::Base);
-    let source = whole_file_split_side(view, change, path, FileSide::Source);
+    let Some(view) = s.diff_view.as_ref() else {
+        return el();
+    };
+    let filter = s.pr_thread_filter;
+    let show_system = s.pr_comments_show_system;
+    let base = whole_file_split_side(view, change, path, FileSide::Base, filter, show_system);
+    let source = whole_file_split_side(view, change, path, FileSide::Source, filter, show_system);
     let base_find = find_ui::line_map(&find_hits.hits, 0);
     let source_find = find_ui::line_map(&find_hits.hits, 1);
     let change_markers = view

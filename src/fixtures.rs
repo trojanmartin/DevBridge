@@ -4490,7 +4490,6 @@ pub fn diff_viewer(s: &mut State) {
         thread_error: None,
         comment_edit: None,
         me_unique: Some("alex@contoso.com".into()),
-        thread_filter: crate::comments::PrThreadFilter::All,
         selected_line: None,
         composer: None,
         viewed: viewed_fixture_files(),

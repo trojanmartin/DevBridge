@@ -1712,62 +1712,25 @@ struct ReviewProgress {
     help: String,
 }
 
-fn review_progress(pr: &PullRequest) -> ReviewProgress {
-    let approved = pr.approvals();
-    let total = pr.reviewers.len();
-    let required_pending: Vec<&str> = pr
-        .reviewers
-        .iter()
-        .filter(|reviewer| reviewer.required && !reviewer.approved() && !reviewer.rejected())
-        .map(|reviewer| reviewer.name.as_str())
-        .collect();
-    let rejected: Vec<&str> = pr
-        .reviewers
-        .iter()
-        .filter(|reviewer| reviewer.rejected())
-        .map(|reviewer| reviewer.name.as_str())
-        .collect();
-    let tone = if !rejected.is_empty() {
+fn review_summary_tone(summary: &crate::model::ReviewSummary<'_>) -> Tone {
+    if !summary.rejected.is_empty() {
         Tone::Danger
-    } else if !required_pending.is_empty() {
+    } else if !summary.required_pending.is_empty() || !summary.reapproval.is_empty() {
         Tone::Warning
-    } else if total > 0 && approved == total {
+    } else if summary.total > 0 && summary.approved == summary.total {
         Tone::Success
     } else {
         Tone::Muted
-    };
-    let reapprove: Vec<&str> = pr
-        .reviewers
-        .iter()
-        .filter(|reviewer| reviewer.requires_reapproval())
-        .map(|reviewer| reviewer.name.as_str())
-        .collect();
-    let label = if total == 0 {
-        "No reviewers".to_string()
-    } else {
-        format!("{approved}/{total} approved")
-    };
-    let mut help = if total == 0 {
-        "No reviewers requested".to_string()
-    } else {
-        format!("{approved} of {total} reviewers approved")
-    };
-    if !required_pending.is_empty() {
-        help.push_str(&format!(
-            "; waiting on required {}",
-            human_names(&required_pending)
-        ));
     }
-    if !rejected.is_empty() {
-        help.push_str(&format!("; rejected by {}", human_names(&rejected)));
+}
+
+fn review_progress(pr: &PullRequest) -> ReviewProgress {
+    let summary = pr.review_summary();
+    ReviewProgress {
+        label: summary.label(),
+        tone: review_summary_tone(&summary),
+        help: summary.help(),
     }
-    if !reapprove.is_empty() {
-        help.push_str(&format!(
-            "; reapproval requested from {}",
-            human_names(&reapprove)
-        ));
-    }
-    ReviewProgress { label, tone, help }
 }
 
 pub(super) struct Readiness {
@@ -2862,13 +2825,15 @@ fn pr_header_status(s: &State, k: &Kit, pr: &PullRequest, copyable: bool) -> El 
                 .help("Build and policy checks for this pull request"),
         );
     }
-    if s.pr_tab.normalized() != PrTab::Diff
-        && let Some(stats) = s.diff_stats_for(pr).filter(|stats| stats.files > 0)
-    {
+    if let Some(stats) = s.diff_stats_for(pr).filter(|stats| stats.files > 0) {
         let viewed = text(format!("{}/{} viewed", stats.viewed, stats.files))
             .font(k.ty.small_medium)
             .color(k.c.text_muted)
-            .key("pr-viewed-summary");
+            .key("pr-viewed-summary")
+            .help(format!(
+                "{} of {} pull request files marked viewed",
+                stats.viewed, stats.files
+            ));
         summary = summary.child(if copyable {
             selectable_text(k, viewed)
         } else {
@@ -3277,7 +3242,7 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .diff_view
         .as_ref()
         .filter(|view| view.key == pr.key())
-        .map(|view| view.total_files())
+        .map(|view| view.pr_total_files())
         .or_else(|| s.diff_stats_for(pr).map(|stats| stats.files))
         .unwrap_or(0);
     let commits_count = s
@@ -3692,11 +3657,33 @@ pub(super) fn pr_review_sheet(s: &State, k: &Kit, pr: &PullRequest) -> El {
 }
 
 fn pr_review_reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let summary = pr.review_summary();
+    let tone = review_summary_tone(&summary);
+    let color = if tone == Tone::Muted {
+        k.c.text_faint
+    } else {
+        tone_fg(k, tone)
+    };
+    let mut header = row().w_full().min_w(0.0).gap(8.0).center_y().child(
+        text("Reviewers")
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .grow(1.0),
+    );
+    if summary.total > 0 {
+        header = header.child(
+            text(summary.label())
+                .font(k.ty.small)
+                .color(color)
+                .key("pr-review-sheet-reviewers-summary")
+                .help(summary.help()),
+        );
+    }
     let section = col()
         .w_full()
         .gap(8.0)
         .key("pr-review-reviewers")
-        .child(text("Reviewers").font(k.ty.ui_medium).color(k.c.text_base));
+        .child(header);
     if pr.reviewers.is_empty() {
         return section.child(
             text("No reviewers assigned.")
@@ -5655,8 +5642,8 @@ fn pr_detail_card(
 /// Reviewer approvals belong to the same readiness story as policy checks, so they render inside
 /// the Checks & policies card instead of as a separate block in the description card.
 fn reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
-    let approved = pr.approvals();
-    let total_reviewers = pr.reviewers.len();
+    let summary = pr.review_summary();
+    let tone = review_summary_tone(&summary);
     let mut section = col()
         .w_full()
         .min_w(0.0)
@@ -5666,15 +5653,22 @@ fn reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .w_full()
         .min_w(0.0)
         .center_y()
+        .gap(6.0)
         .child(selectable_section_label(k, "Reviewers"))
         .child(el().grow(1.0));
-    if total_reviewers > 0 {
-        header = header.child(selectable_text(
-            k,
-            text(format!("{approved}/{total_reviewers} approved"))
+    if summary.total > 0 {
+        let color = if tone == Tone::Muted {
+            k.c.text_faint
+        } else {
+            tone_fg(k, tone)
+        };
+        header = header.child(
+            text(summary.label())
                 .font(k.ty.small)
-                .color(k.c.text_faint),
-        ));
+                .color(color)
+                .key("pr-reviewers-summary")
+                .help(summary.help()),
+        );
     }
     section = section.child(header);
     let waiting: Vec<&str> = pr
@@ -6399,7 +6393,8 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
             .on_submit(|s: &mut State, _| s.search_jira_link_now())
             .build(k)
             .w_full()
-            .key("jira-link-search"),
+            .key("jira-link-search")
+            .help("Searches as you type. Press Enter to search now."),
     );
     if let Some(error) = &link.error {
         block = block.child(
@@ -6419,138 +6414,112 @@ fn jira_link_search(s: &State, k: &Kit, pr: &PullRequest, linked: &[String]) -> 
                     text("Searching Jira…").font(k.ty.ui).color(k.c.text_muted),
                 )),
         );
-    } else if !link.results.is_empty() {
-        let mut results = col().w_full().gap(4.0).key("jira-link-results");
-        for issue in link
+    } else {
+        let unlinked: Vec<&JiraIssue> = link
             .results
             .iter()
+            .filter(|issue| !linked.iter().any(|key| key == &issue.key))
             .take(crate::state::JIRA_LINK_RESULT_LIMIT)
-        {
-            let already = linked.iter().any(|key| key == &issue.key);
-            let tone = jira_tone(issue);
-            let summary = if issue.summary.trim().is_empty() {
-                "No summary".to_string()
-            } else {
-                issue.summary.clone()
-            };
-            let issue_key = issue.key.clone();
-            let title_preview = (!already).then(|| s.jira_title_with_issue(pr, issue));
-            let mut item = col()
-                .w_full()
-                .gap(4.0)
-                .padding(8.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .key(format!("jira-link-result-{}", issue_key))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(status_text(k, &issue_key, tone, false))
-                        .child(
-                            text(summary.clone())
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .help(summary),
-                        )
-                        .child(
-                            if busy && link.busy_key.as_deref() == Some(issue_key.as_str()) {
-                                Spinner::new().size(12.0).build(k)
-                            } else if already {
-                                text("Linked")
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_muted)
-                                    .key(format!("jira-link-linked-{}", issue_key))
-                            } else {
-                                let link_action =
-                                    text("Link").font(k.ty.small_medium).color(k.c.text_accent);
-                                match &title_preview {
-                                    Some(title) => {
-                                        link_action.help(format!("Pull request title: {title}"))
-                                    }
-                                    None => link_action,
-                                }
-                            },
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text(issue.issue_type.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            status_text(k, &jira_status_label(issue), jira_tone(issue), false)
-                                .key(format!("jira-link-status-{}", issue.key)),
-                        ),
+            .collect();
+        if !unlinked.is_empty() {
+            let mut results = col().w_full().gap(4.0).key("jira-link-results");
+            for issue in unlinked {
+                let tone = jira_tone(issue);
+                let summary = if issue.summary.trim().is_empty() {
+                    "No summary".to_string()
+                } else {
+                    issue.summary.clone()
+                };
+                let issue_key = issue.key.clone();
+                let title_preview = s.jira_title_with_issue(pr, issue);
+                let link_help = format!(
+                    "Link {issue_key} and update the pull request title to: {title_preview}"
                 );
-            if !already && !busy {
-                let issue = issue.clone();
-                item = k
-                    .interactive(item)
-                    .on_press(move |s: &mut State| s.select_jira_link_result(&issue));
-                if let Some(title) = title_preview {
-                    item = item.help(format!(
-                        "Link {issue_key} and update the pull request title to: {title}"
-                    ));
+                let mut item = col()
+                    .w_full()
+                    .gap(4.0)
+                    .padding(8.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .key(format!("jira-link-result-{}", issue_key))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(status_text(k, &issue_key, tone, false))
+                            .child(
+                                text(summary.clone())
+                                    .font(k.ty.ui)
+                                    .color(k.c.text_base)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help(summary),
+                            )
+                            .child(
+                                if busy && link.busy_key.as_deref() == Some(issue_key.as_str()) {
+                                    Spinner::new().size(12.0).build(k)
+                                } else {
+                                    text("Link")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_accent)
+                                        .help(link_help.clone())
+                                },
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(issue.issue_type.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(
+                                status_text(k, &jira_status_label(issue), jira_tone(issue), false)
+                                    .key(format!("jira-link-status-{}", issue.key)),
+                            ),
+                    );
+                if !busy {
+                    let issue = issue.clone();
+                    item = k
+                        .interactive(item)
+                        .on_press(move |s: &mut State| s.select_jira_link_result(&issue))
+                        .help(link_help);
+                } else {
+                    item = item.opacity(0.6);
                 }
-            } else if already {
-                item = item.help(format!(
-                    "{issue_key} is already linked to this pull request"
-                ));
-            } else {
-                item = item.opacity(0.6);
+                results = results.child(item);
             }
-            results = results.child(item);
-        }
-        block = block.child(
-            col()
-                .w_full()
-                .max_h(280.0)
-                .scroll(ScrollSpec::default())
-                .key("jira-link-results-scroll")
-                .child(results)
-                .scroll_bar(k),
-        );
-        if link
-            .results
-            .iter()
-            .any(|issue| !linked.iter().any(|key| key == &issue.key))
-        {
+            block = block.child(
+                col()
+                    .w_full()
+                    .max_h(280.0)
+                    .scroll(ScrollSpec::default())
+                    .key("jira-link-results-scroll")
+                    .child(results)
+                    .scroll_bar(k),
+            );
+        } else if !link.results.is_empty() {
             block = block.child(selectable_text(
                 k,
-                text("Click a result to link it. Linking updates the pull request title.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .wrap_anywhere()
-                    .key("jira-link-results-hint"),
+                text("All matching Jira issues are already linked.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .key("jira-link-all-linked"),
+            ));
+        } else if !link.query.text.trim().is_empty() {
+            block = block.child(selectable_text(
+                k,
+                text("No matching Jira issues.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .key("jira-link-empty"),
             ));
         }
-    } else if !link.query.text.trim().is_empty() {
-        block = block.child(selectable_text(
-            k,
-            text("No matching Jira issues.")
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .key("jira-link-empty"),
-        ));
-    } else {
-        block = block.child(selectable_text(
-            k,
-            text("Searches as you type. Press Enter to search now.")
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .wrap_anywhere()
-                .key("jira-link-hint"),
-        ));
     }
     block
 }
