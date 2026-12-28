@@ -44,9 +44,8 @@ use crate::explorer::{
 };
 use crate::find::{FindHits, FindState};
 use crate::jira::{
-    self, JiraClient, JiraCompletionItem, JiraCompletionPlan, JiraConfig, JiraError,
-    JiraFollowupResult, JiraFollowupTarget, JiraIssue, JiraIssueDraft, JiraIssueType,
-    JiraProjectMetadata, JiraUser,
+    self, JiraClient, JiraCompletionItem, JiraCompletionPlan, JiraConfig, JiraFollowupResult,
+    JiraFollowupTarget, JiraIssue, JiraIssueDraft, JiraIssueType, JiraProjectMetadata, JiraUser,
 };
 use crate::model::{
     ApprovalDecision, Environment, Favorite, GroupMember, IdentityRef, Me, MergeStrategy,
@@ -2377,6 +2376,45 @@ impl OrgForm {
 struct JiraCacheEntry {
     fetched_at: String,
     issue: JiraIssue,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct JiraProjectMetadataCacheEntry {
+    fetched_at: String,
+    metadata: JiraProjectMetadata,
+}
+
+/// Cache key for the shared [`JiraClient`]. The client reads and validates the URL, email and
+/// API token into its Basic auth header when built, so a token hash is part of the fingerprint;
+/// the raw token never enters the key.
+fn jira_client_fingerprint(base_url: &str, email: &str, token: &str) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    format!(
+        "{}|{}|{:016x}",
+        base_url.trim().trim_end_matches('/'),
+        email.trim(),
+        hasher.finish()
+    )
+}
+
+/// Read cached Jira project metadata without touching the network. The boolean reports whether
+/// the entry is still inside the project-metadata TTL window.
+fn cached_jira_project_metadata(
+    db: &Store,
+    cache_key: &str,
+) -> Option<(JiraProjectMetadata, bool)> {
+    db.cache_get(cache_key)
+        .ok()
+        .flatten()
+        .and_then(|payload| serde_json::from_str::<JiraProjectMetadataCacheEntry>(&payload).ok())
+        .map(|entry| {
+            let fresh = age_secs(&entry.fetched_at)
+                .is_some_and(|age| age < JIRA_PROJECT_METADATA_TTL.as_secs() as i64);
+            (entry.metadata, fresh)
+        })
 }
 
 /// Read one cached Jira issue without touching the network. The boolean reports whether the
@@ -6069,6 +6107,13 @@ pub struct State {
     pub jira: JiraSettings,
     pub jira_token: Option<String>,
     pub jira_token_checked: bool,
+    /// Fingerprint (`base_url|email|token-hash`) plus the shared client with its HTTP pool and
+    /// `/field` discovery cache. Rebuilt only when the fingerprint changes.
+    jira_client_cache: Option<(String, JiraClient)>,
+    #[cfg(test)]
+    jira_test_issue_results: Option<HashMap<String, Result<Option<JiraIssue>, String>>>,
+    #[cfg(test)]
+    jira_test_issue_batches: Vec<Vec<String>>,
     pub jira_user: Option<JiraUser>,
     pub jira_issues: HashMap<String, JiraIssue>,
     pub jira_loading: HashSet<String>,
@@ -6967,6 +7012,11 @@ impl State {
             },
             jira_token: None,
             jira_token_checked: false,
+            jira_client_cache: None,
+            #[cfg(test)]
+            jira_test_issue_results: None,
+            #[cfg(test)]
+            jira_test_issue_batches: Vec::new(),
             jira_user: None,
             jira_issues: HashMap::new(),
             jira_loading: HashSet::new(),
@@ -14833,9 +14883,17 @@ impl State {
     }
 
     /// Seed the short-lived project metadata cache. Fixtures and tests use this to stay
-    /// deterministic; production fills it from the read-only Jira endpoints.
+    /// deterministic; production fills it from the read-only Jira endpoints. The entry is also
+    /// persisted so it survives a restart within the same TTL.
     pub fn cache_jira_project_metadata(&mut self, project: &str, metadata: JiraProjectMetadata) {
         let key = self.jira_project_metadata_key(project);
+        let db_key = self.jira_project_metadata_db_key(project);
+        if let Ok(payload) = serde_json::to_string(&JiraProjectMetadataCacheEntry {
+            fetched_at: now_iso(),
+            metadata: metadata.clone(),
+        }) {
+            let _ = self.db.cache_put(&db_key, &payload);
+        }
         self.jira_project_metadata.insert(
             key,
             JiraProjectMetadataCache {
@@ -14851,6 +14909,10 @@ impl State {
             self.jira.base_url.text.trim().trim_end_matches('/'),
             project.trim().to_ascii_uppercase()
         )
+    }
+
+    fn jira_project_metadata_db_key(&self, project: &str) -> String {
+        format!("jira-meta|{}", self.jira_project_metadata_key(project))
     }
 
     /// Load components and versions for the form's project. Cached values appear immediately and
@@ -14877,10 +14939,26 @@ impl State {
             return;
         }
         let cache_key = self.jira_project_metadata_key(&project);
-        let cached = self.jira_project_metadata.get(&cache_key).cloned();
-        let fresh = cached
+        let mut cached = self.jira_project_metadata.get(&cache_key).cloned();
+        let mut fresh = cached
             .as_ref()
             .is_some_and(|cache| cache.fetched_at.elapsed() < JIRA_PROJECT_METADATA_TTL);
+        if !fresh {
+            let db_key = self.jira_project_metadata_db_key(&project);
+            if let Some((metadata, persisted_fresh)) =
+                cached_jira_project_metadata(&self.db, &db_key)
+                && persisted_fresh
+            {
+                let entry = JiraProjectMetadataCache {
+                    fetched_at: Instant::now(),
+                    metadata,
+                };
+                self.jira_project_metadata
+                    .insert(cache_key.clone(), entry.clone());
+                cached = Some(entry);
+                fresh = true;
+            }
+        }
         if let Some(cache) = &cached {
             let components = cache.metadata.components.clone();
             let fix_versions = cache.metadata.fix_versions.clone();
@@ -20403,6 +20481,9 @@ impl State {
         let projects = self.jira.projects.text.trim().to_string();
         let new_token = self.jira.token.text.trim().to_string();
         let enabled = self.jira.enabled;
+        self.jira_client_cache = None;
+        self.jira_project_metadata.clear();
+        let _ = self.db.cache_delete_prefix("jira-meta|");
         let _ = self.db.set_pref("jira_url", &base_url);
         let _ = self.db.set_pref("jira_email", &email);
         let _ = self.db.set_pref("jira_projects", &projects);
@@ -20486,6 +20567,7 @@ impl State {
     pub fn clear_jira_token(&mut self) {
         self.jira_token = None;
         self.jira_token_checked = true;
+        self.jira_client_cache = None;
         self.jira_user = None;
         self.jira.token = TextEdit::default();
         self.jira.busy = true;
@@ -20505,14 +20587,35 @@ impl State {
             .ok();
     }
 
-    fn jira_client(&self) -> Option<JiraClient> {
-        let base_url = self.jira.base_url.text.trim();
-        let email = self.jira.email.text.trim();
-        let token = self.jira_token.as_deref()?;
+    /// Return the shared Jira client, rebuilding only when the auth-relevant settings change.
+    ///
+    /// [`JiraClient::new`] bakes the Basic auth header (base URL, email and token) into the
+    /// client at construction, so the fingerprint includes the URL, email and a hash of the
+    /// token. The token itself is never stored in the fingerprint. Clones share the HTTP
+    /// connection pool and the `/field` Epic Link discovery cache.
+    fn jira_client(&mut self) -> Option<JiraClient> {
+        let base_url = self.jira.base_url.text.trim().to_string();
+        let email = self.jira.email.text.trim().to_string();
+        let token = self.jira_token.clone()?;
         if base_url.is_empty() || email.is_empty() {
             return None;
         }
-        JiraClient::new(&JiraConfig::new(base_url, email), token).ok()
+        let fingerprint = jira_client_fingerprint(&base_url, &email, &token);
+        if let Some((cached_fingerprint, client)) = &self.jira_client_cache
+            && *cached_fingerprint == fingerprint
+        {
+            return Some(client.clone());
+        }
+        match JiraClient::new(&JiraConfig::new(&base_url, &email), &token) {
+            Ok(client) => {
+                self.jira_client_cache = Some((fingerprint, client.clone()));
+                Some(client)
+            }
+            Err(_) => {
+                self.jira_client_cache = None;
+                None
+            }
+        }
     }
 
     /// Whether the auto-complete/complete modals should show the optional Jira follow-up section:
@@ -20722,7 +20825,7 @@ impl State {
     /// issue details for a transition, and a missing token all block the submit with a clear
     /// message; nothing is written here.
     fn prepare_jira_followup_plan(
-        &self,
+        &mut self,
         pr: &PullRequest,
         draft: &JiraFollowupDraft,
     ) -> Result<Option<JiraCompletionPlan>, String> {
@@ -21124,6 +21227,106 @@ impl State {
         }
     }
 
+    fn jira_base_key(&self) -> String {
+        self.jira
+            .base_url
+            .text
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    /// Networking guard for issue reads. Unit tests can opt into a deterministic fake batch
+    /// transport without reaching Jira.
+    fn jira_issue_network_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            jira_network_enabled() || self.jira_test_issue_results.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            jira_network_enabled()
+        }
+    }
+
+    /// Apply the per-PR/per-key cache and in-flight guards for up to six keys. Returns the keys
+    /// that still need a network read; accepted keys are marked in `jira_loading` immediately so
+    /// a second PR sharing a key never queues it twice.
+    fn jira_pr_issue_requests(
+        &mut self,
+        keys: Vec<String>,
+        base: &str,
+        force: bool,
+    ) -> Vec<String> {
+        let mut requests = Vec::new();
+        for key in keys.into_iter().take(6) {
+            if self.jira_loading.contains(&key) || (!force && self.jira_issues.contains_key(&key)) {
+                continue;
+            }
+            let cache_key = format!("jira|{base}|{key}");
+            if let Some((issue, fresh)) = cached_jira_issue(&self.db, &cache_key) {
+                // Show cached issue data straight away; refresh stale entries in the background.
+                self.jira_issues.insert(key.clone(), issue);
+                if fresh && !force {
+                    continue;
+                }
+            }
+            if !self.jira_issue_network_enabled() {
+                continue;
+            }
+            self.jira_loading.insert(key.clone());
+            requests.push(key);
+        }
+        requests
+    }
+
+    /// Start one worker for a batch of issue reads. Each result still arrives as `Msg::JiraIssue`
+    /// so per-key loading cleanup, cache writes and error handling stay unchanged.
+    fn start_jira_issue_requests(&mut self, client: JiraClient, requests: Vec<String>) {
+        if requests.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(results) = self.jira_test_issue_results.clone() {
+            self.jira_test_issue_batches.push(requests.clone());
+            for key in requests {
+                let result = results.get(&key).cloned().unwrap_or(Ok(None));
+                self.shared.post(Msg::JiraIssue { key, result });
+            }
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let worker_requests = requests.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-jira-issues".into())
+            .spawn(move || {
+                let results = client.issues_batched(&worker_requests);
+                let mut returned = HashSet::new();
+                for (key, result) in results {
+                    returned.insert(key.clone());
+                    let result = match result {
+                        Ok(issue) => Ok(issue),
+                        Err(err) => Err(err.message()),
+                    };
+                    shared.post(Msg::JiraIssue { key, result });
+                }
+                for key in worker_requests {
+                    if !returned.contains(&key) {
+                        shared.post(Msg::JiraIssue {
+                            key,
+                            result: Ok(None),
+                        });
+                    }
+                }
+            });
+        if spawned.is_err() {
+            for key in requests {
+                self.jira_loading.remove(&key);
+            }
+            self.jira_error = Some("Could not start the Jira issue worker.".into());
+        }
+    }
+
     fn load_jira_pr(&mut self, pr: &PullRequest, force: bool) {
         if !self.jira.enabled {
             return;
@@ -21141,47 +21344,9 @@ impl State {
         let Some(client) = self.jira_client() else {
             return;
         };
-        let base = self
-            .jira
-            .base_url
-            .text
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let mut requests = Vec::new();
-        for key in keys.into_iter().take(6) {
-            if self.jira_loading.contains(&key) || (!force && self.jira_issues.contains_key(&key)) {
-                continue;
-            }
-            let cache_key = format!("jira|{base}|{key}");
-            if let Some((issue, fresh)) = cached_jira_issue(&self.db, &cache_key) {
-                // Show cached issue data straight away; refresh stale entries in the background.
-                self.jira_issues.insert(key.clone(), issue);
-                if fresh && !force {
-                    continue;
-                }
-            }
-            if !jira_network_enabled() {
-                continue;
-            }
-            self.jira_loading.insert(key.clone());
-            requests.push(key);
-        }
-        for key in requests {
-            let client = client.clone();
-            let shared = Arc::clone(&self.shared);
-            thread::Builder::new()
-                .name("devbridge-jira-issue".into())
-                .spawn(move || {
-                    let result = match client.issue(&key) {
-                        Ok(issue) => Ok(Some(issue)),
-                        Err(JiraError::NotFound(_)) => Ok(None),
-                        Err(err) => Err(err.message()),
-                    };
-                    shared.post(Msg::JiraIssue { key, result });
-                })
-                .ok();
-        }
+        let base = self.jira_base_key();
+        let requests = self.jira_pr_issue_requests(keys, &base, force);
+        self.start_jira_issue_requests(client, requests);
     }
 
     fn load_jira_for_selected(&mut self) {
@@ -21216,9 +21381,25 @@ impl State {
             _ => return,
         };
         prs.truncate(20);
-        for pr in &prs {
-            self.load_jira_pr(pr, false);
+        if !prs.iter().any(|pr| !self.linked_jira_keys(pr).is_empty()) {
+            return;
         }
+        if self.jira_token.is_none() {
+            if !self.jira_token_checked {
+                self.load_jira_token();
+            }
+            return;
+        }
+        let Some(client) = self.jira_client() else {
+            return;
+        };
+        let base = self.jira_base_key();
+        let mut requests = Vec::new();
+        for pr in &prs {
+            let keys = self.linked_jira_keys(pr);
+            requests.extend(self.jira_pr_issue_requests(keys, &base, false));
+        }
+        self.start_jira_issue_requests(client, requests);
     }
 
     pub fn open_org_form(&mut self) {
@@ -29845,6 +30026,7 @@ impl State {
                 match result {
                     Ok(metadata) => {
                         let cache_key = self.jira_project_metadata_key(&project);
+                        let db_key = self.jira_project_metadata_db_key(&project);
                         if let Some(form) = self.jira_create.as_mut() {
                             form.components = metadata.components.clone();
                             form.fix_versions = metadata.fix_versions.clone();
@@ -29863,6 +30045,12 @@ impl State {
                                 .filter(|key| metadata.epics.iter().any(|known| &known.key == key));
                             form.metadata_loading = false;
                             form.metadata_error = None;
+                        }
+                        if let Ok(payload) = serde_json::to_string(&JiraProjectMetadataCacheEntry {
+                            fetched_at: now_iso(),
+                            metadata: metadata.clone(),
+                        }) {
+                            let _ = self.db.cache_put(&db_key, &payload);
                         }
                         self.jira_project_metadata.insert(
                             cache_key,
@@ -30257,6 +30445,7 @@ impl State {
                     Ok(Some(token)) => {
                         self.jira_token = Some(token);
                         self.jira_token_checked = true;
+                        self.jira_client_cache = None;
                         if self.jira.status.is_none() {
                             self.jira.status = Some((true, "Jira token loaded.".into()));
                         }
@@ -30268,6 +30457,7 @@ impl State {
                     Ok(None) => {
                         self.jira_token = None;
                         self.jira_token_checked = true;
+                        self.jira_client_cache = None;
                         self.jira.status = Some((
                             false,
                             "No Jira API token is stored. Add one in Settings.".into(),
@@ -30293,6 +30483,7 @@ impl State {
                 token,
                 user,
             } => {
+                self.jira_client_cache = None;
                 self.jira.busy = false;
                 if let Some(token) = token {
                     self.jira_token = Some(token);
@@ -43942,6 +44133,195 @@ stages:
         assert!(form.project_hint().contains("first configured project"));
     }
     #[test]
+    fn jira_client_is_shared_and_rebuilds_when_credentials_change() {
+        let mut state = State::init();
+        state.jira.base_url = TextEdit::new("https://contoso.atlassian.net");
+        state.jira.email = TextEdit::new("alex@contoso.com");
+        state.jira_token = Some("token-one".into());
+        let first = state.jira_client().expect("client");
+        let first_fingerprint = state
+            .jira_client_cache
+            .as_ref()
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .expect("client cache");
+        assert!(first_fingerprint.contains("https://contoso.atlassian.net|alex@contoso.com"));
+        assert!(!first_fingerprint.contains("token-one"));
+        let second = state.jira_client().expect("cached client");
+        assert_eq!(
+            state
+                .jira_client_cache
+                .as_ref()
+                .map(|(fingerprint, _)| fingerprint.clone()),
+            Some(first_fingerprint.clone()),
+            "an unchanged fingerprint reuses the same client"
+        );
+        drop(first);
+        drop(second);
+
+        state.jira_token = Some("token-two".into());
+        let _ = state.jira_client().expect("rebuilt client");
+        let changed_fingerprint = state
+            .jira_client_cache
+            .as_ref()
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .expect("rebuilt cache");
+        assert_ne!(first_fingerprint, changed_fingerprint);
+
+        assert!(state.apply(Msg::JiraToken(Ok(None))));
+        assert!(state.jira_client_cache.is_none());
+        assert!(state.jira_client().is_none());
+    }
+
+    #[test]
+    fn jira_visible_prs_batch_missing_keys_into_one_worker() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        state.backend = crate::backend::Backend::detect();
+        state.repo_selection.clear();
+        state.jira.enabled = true;
+        state.jira.base_url = TextEdit::new("https://contoso.atlassian.net");
+        state.jira.email = TextEdit::new("alex@contoso.com");
+        state.jira.projects = TextEdit::new("PROJ");
+        state.jira_token = Some("test-token".into());
+        state.jira_token_checked = true;
+        state.screen = Screen::PullRequests;
+        state.pr_view = PrView::Open;
+
+        let project = state
+            .projects
+            .iter()
+            .find(|project| state.selected.contains(&project.key()))
+            .cloned()
+            .expect("selected fixture project");
+        let mut prs = Vec::new();
+        for index in 1..=20 {
+            prs.push(PullRequest {
+                org_url: project.org_url.clone(),
+                org_name: project.org_name.clone(),
+                project: project.name.clone(),
+                repo: "Catalog".into(),
+                id: index as i64,
+                title: format!("feat: PROJ-{index}"),
+                source: format!("feature/{index}"),
+                status: "active".into(),
+                ..PullRequest::default()
+            });
+        }
+        let snapshot = crate::model::Snapshot {
+            org_url: project.org_url.clone(),
+            project: project.name.clone(),
+            repos: vec![Repo {
+                org_url: project.org_url.clone(),
+                org_name: project.org_name.clone(),
+                project: project.name.clone(),
+                id: "repo".into(),
+                name: "Catalog".into(),
+                ..Repo::default()
+            }],
+            prs_open: prs.clone(),
+            ..crate::model::Snapshot::default()
+        };
+        state.snapshots.clear();
+        state.snapshots.insert(
+            crate::model::Snapshot::key(&snapshot.org_url, &snapshot.project),
+            snapshot,
+        );
+
+        let mut fake_results = HashMap::new();
+        for index in 1..=20 {
+            let key = format!("PROJ-{index}");
+            fake_results.insert(
+                key.clone(),
+                Ok(Some(JiraIssue {
+                    key,
+                    summary: format!("Issue {index}"),
+                    ..JiraIssue::default()
+                })),
+            );
+        }
+        state.jira_test_issue_results = Some(fake_results);
+        state.jira_test_issue_batches.clear();
+
+        state.load_jira_for_visible_prs();
+        assert_eq!(
+            state.jira_test_issue_batches.len(),
+            1,
+            "20 visible PRs start exactly one batched worker"
+        );
+        let batch = state.jira_test_issue_batches[0].clone();
+        assert_eq!(batch.len(), 20);
+        assert!(batch.contains(&"PROJ-1".to_string()));
+        assert!(batch.contains(&"PROJ-20".to_string()));
+        assert_eq!(state.jira_loading.len(), 20);
+
+        let messages = state.shared.drain();
+        assert_eq!(messages.len(), 20);
+        for msg in messages {
+            assert!(matches!(msg, Msg::JiraIssue { .. }));
+            assert!(state.apply(msg));
+        }
+        assert!(state.jira_loading.is_empty());
+        assert_eq!(state.jira_issues.len(), 20);
+        assert_eq!(
+            state
+                .jira_issues
+                .get("PROJ-20")
+                .map(|issue| issue.summary.as_str()),
+            Some("Issue 20")
+        );
+
+        state.load_jira_for_visible_prs();
+        assert_eq!(
+            state.jira_test_issue_batches.len(),
+            1,
+            "settled in-memory keys start no new batch"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Drop the just-written issue cache so only PROJ-1 is a fresh persisted hit.
+        let _ = state.db.clear_cache();
+        state.jira_issues.clear();
+        let payload = serde_json::to_string(&JiraCacheEntry {
+            fetched_at: now_iso(),
+            issue: JiraIssue {
+                key: "PROJ-1".into(),
+                summary: "Cached".into(),
+                ..JiraIssue::default()
+            },
+        })
+        .expect("cache payload");
+        state
+            .db
+            .cache_put("jira|https://contoso.atlassian.net|PROJ-1", &payload)
+            .unwrap();
+        state.load_jira_for_visible_prs();
+        assert_eq!(state.jira_test_issue_batches.len(), 2);
+        let second_batch = state.jira_test_issue_batches[1].clone();
+        assert_eq!(second_batch.len(), 19);
+        assert!(!second_batch.contains(&"PROJ-1".to_string()));
+        assert_eq!(
+            state
+                .jira_issues
+                .get("PROJ-1")
+                .map(|issue| issue.summary.as_str()),
+            Some("Cached"),
+            "a fresh persisted issue hydrates without being requested"
+        );
+
+        state.shared.drain();
+        state.jira_issues.clear();
+        state.jira_loading.clear();
+        state.jira_test_issue_batches.clear();
+        let pr = prs[0].clone();
+        state.load_jira_pr(&pr, true);
+        assert_eq!(
+            state.jira_test_issue_batches,
+            vec![vec!["PROJ-1".to_string()]],
+            "the single-PR path uses the same batched worker"
+        );
+    }
+
+    #[test]
     fn jira_create_metadata_uses_cache_and_tracks_selections() {
         let mut state = State::init();
         crate::fixtures::jira_prs(&mut state);
@@ -44003,6 +44383,80 @@ stages:
         assert!(form.selected_fix_version.is_none());
         assert!(state.shared.drain().is_empty());
     }
+    #[test]
+    fn jira_create_metadata_survives_a_store_reopen_and_fresh_cache_starts_no_worker() {
+        let path = std::env::temp_dir().join(format!(
+            "devbridge-jira-meta-state-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        {
+            let mut state = State::init_with_store(Store::open(&path).expect("open temp store"));
+            crate::fixtures::jira_prs(&mut state);
+            state.cache_jira_project_metadata(
+                "PROJ",
+                JiraProjectMetadata {
+                    components: vec!["Platform".into(), "Checkout".into()],
+                    fix_versions: vec!["1.5.0".into(), "1.4.59".into()],
+                    epics: Vec::new(),
+                },
+            );
+            assert!(
+                state
+                    .db
+                    .cache_get("jira-meta|https://contoso.atlassian.net|PROJ")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        {
+            let mut state = State::init_with_store(Store::open(&path).expect("reopen temp store"));
+            crate::fixtures::jira_prs(&mut state);
+            assert!(
+                state.jira_project_metadata.is_empty(),
+                "a restarted state starts with no in-memory metadata"
+            );
+            open_offline_jira_create(&mut state);
+            let form = state.jira_create.as_ref().expect("create form");
+            assert_eq!(form.components, vec!["Platform", "Checkout"]);
+            assert_eq!(form.fix_versions, vec!["1.5.0", "1.4.59"]);
+            assert!(!form.metadata_loading);
+            assert!(form.metadata_error.is_none());
+            assert!(
+                state
+                    .jira_project_metadata
+                    .contains_key("https://contoso.atlassian.net|PROJ"),
+                "the persisted metadata hydrates the in-memory cache"
+            );
+            assert!(
+                state.shared.drain().is_empty(),
+                "a fresh persisted entry must not start a worker"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn saving_jira_settings_clears_persisted_project_metadata() {
+        let mut state = State::init();
+        crate::fixtures::jira_prs(&mut state);
+        state.cache_jira_project_metadata("PROJ", JiraProjectMetadata::default());
+        let key = "jira-meta|https://contoso.atlassian.net|PROJ";
+        assert!(state.db.cache_get(key).unwrap().is_some());
+        state.save_jira();
+        assert!(
+            !state
+                .jira_project_metadata
+                .contains_key("https://contoso.atlassian.net|PROJ")
+        );
+        assert!(state.db.cache_get(key).unwrap().is_none());
+    }
+
     #[test]
     fn jira_create_metadata_messages_update_only_the_current_request() {
         let mut state = State::init();
@@ -46414,10 +46868,15 @@ stages:
             Some(&JiraFollowupTarget::Fixed)
         );
         state.toggle_jira_followup_pr_comment(JiraFollowupSurface::AutoComplete);
-        let action = state.pr_action.as_ref().expect("auto-complete modal");
-        assert!(action.jira_followup.pr_comment);
+        let jira_followup = state
+            .pr_action
+            .as_ref()
+            .expect("auto-complete modal")
+            .jira_followup
+            .clone();
+        assert!(jira_followup.pr_comment);
         let plan = state
-            .prepare_jira_followup_plan(&pr, &action.jira_followup)
+            .prepare_jira_followup_plan(&pr, &jira_followup)
             .unwrap()
             .expect("plan");
         assert_eq!(plan.items.len(), 2);

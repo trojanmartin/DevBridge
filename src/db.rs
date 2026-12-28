@@ -541,6 +541,7 @@ impl Store {
         for (prefix, limit) in [
             ("run|", 200_i64),
             ("jira|", 400_i64),
+            ("jira-meta|", 100_i64),
             ("release-list|", 10_i64),
             ("release-detail|", 200_i64),
             ("release-jira-ref|", 400_i64),
@@ -556,6 +557,13 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    pub fn cache_delete_prefix(&mut self, prefix: &str) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM cache WHERE key LIKE ?1",
+            params![format!("{prefix}%")],
+        )
     }
 }
 
@@ -790,6 +798,36 @@ mod tests {
         assert_eq!(loaded.repos[0].name, "GatewayApi");
         assert!(loaded.from_cache);
         assert_eq!(store.load_snapshots().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn jira_project_metadata_cache_survives_a_store_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "devbridge-jira-meta-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let key = "jira-meta|https://example.atlassian.net|PROJ";
+        let payload = r#"{"fetched_at":"2026-12-28T00:00:00Z","metadata":{"components":["Platform"],"fix_versions":["1.5.0"],"epics":[]}}"#;
+        {
+            let mut store = Store::open(&path).expect("open temp store");
+            store.cache_put(key, payload).unwrap();
+        }
+        let mut store = Store::open(&path).expect("reopen temp store");
+        assert_eq!(store.cache_get(key).unwrap().as_deref(), Some(payload));
+        assert_eq!(
+            store.cache_delete_prefix("jira-meta|").unwrap(),
+            1,
+            "settings invalidation removes persisted project metadata"
+        );
+        assert!(store.cache_get(key).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     #[test]

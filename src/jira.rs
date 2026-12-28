@@ -18,7 +18,7 @@
 // what the current screen uses.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -50,6 +50,8 @@ const ISSUE_FIELDS: &str =
 const MAX_PARALLEL_REQUESTS: usize = 4;
 /// Jira 8.2.0 returns at most 100 results per search page.
 const MAX_SEARCH_RESULTS: u32 = 100;
+/// Jira accepts bounded JQL clauses; issue reads are requested in batches of this size.
+const ISSUES_BATCH_CHUNK_SIZE: usize = 50;
 
 /// One scoped worker's indexed issues, including a possible panic from `join`.
 type IssueBatch = std::thread::Result<Result<Vec<(usize, JiraIssue)>, JiraError>>;
@@ -200,7 +202,7 @@ impl JiraAssignee {
 }
 
 /// The selectable project metadata used by the inline create form.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraProjectMetadata {
     pub components: Vec<String>,
     pub fix_versions: Vec<String>,
@@ -1238,6 +1240,54 @@ impl JiraClient {
         Ok(found.into_iter().map(|(_, issue)| issue).collect())
     }
 
+    /// Fetch several issues in search chunks of at most 50 keys.
+    ///
+    /// Returns one entry per valid unique input key, in first-seen order. Keys missing from a
+    /// successful search response and keys answered with 404 map to `Ok(None)`, matching
+    /// [`issues`](Self::issues). If a chunk's search fails, that chunk falls back to the per-key
+    /// [`issue`](Self::issue) path so a search outage cannot fail or skip otherwise readable issues.
+    pub fn issues_batched(
+        &self,
+        keys: &[String],
+    ) -> Vec<(String, Result<Option<JiraIssue>, JiraError>)> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for key in keys {
+            let Ok(key) = normalize_issue_key(key) else {
+                continue;
+            };
+            if seen.insert(key.clone()) {
+                unique.push(key);
+            }
+        }
+        let mut results = Vec::with_capacity(unique.len());
+        for chunk in unique.chunks(ISSUES_BATCH_CHUNK_SIZE) {
+            let jql = batched_issues_jql(chunk);
+            match self.search(&jql, chunk.len() as u32) {
+                Ok(issues) => {
+                    let mut by_key: HashMap<String, JiraIssue> = issues
+                        .into_iter()
+                        .map(|issue| (issue.key.to_ascii_uppercase(), issue))
+                        .collect();
+                    for key in chunk {
+                        results.push((key.clone(), Ok(by_key.remove(key.as_str()))));
+                    }
+                }
+                Err(_) => {
+                    for key in chunk {
+                        let result = match self.issue(key) {
+                            Ok(issue) => Ok(Some(issue)),
+                            Err(JiraError::NotFound(_)) => Ok(None),
+                            Err(err) => Err(err),
+                        };
+                        results.push((key.clone(), result));
+                    }
+                }
+            }
+        }
+        results
+    }
+
     /// `GET /rest/api/2/search` with a URL-encoded JQL query.
     ///
     /// `max` is clamped to 1..=`MAX_SEARCH_RESULTS`. An empty query returns no issues without
@@ -1281,13 +1331,30 @@ impl JiraClient {
 
     /// `GET /rest/api/2/project/{key}/components`, `/versions` and the project's epics.
     /// Read-only project metadata for the inline create form; archived versions are omitted.
+    /// The three reads are independent and run concurrently. Component and version failures
+    /// still fail the call in that precedence order; an epics failure is tolerated as empty.
     pub fn project_metadata(&self, project_key: &str) -> Result<JiraProjectMetadata, JiraError> {
         validate_project_key(project_key)?;
         let project = encode_component(project_key.trim());
-        let components = self.get_json(&format!("project/{project}/components"), &[])?;
-        let versions = self.get_json(&format!("project/{project}/versions"), &[])?;
+        let components_path = format!("project/{project}/components");
+        let versions_path = format!("project/{project}/versions");
+        let (components, versions, epics) = std::thread::scope(|scope| {
+            let components = scope.spawn(|| self.get_json(&components_path, &[]));
+            let versions = scope.spawn(|| self.get_json(&versions_path, &[]));
+            let epics = scope.spawn(|| self.epics(project_key));
+            (components.join(), versions.join(), epics.join())
+        });
+        let components = join_json_result(components)?;
+        let versions = join_json_result(versions)?;
         let mut metadata = parse_project_metadata(&components, &versions);
-        metadata.epics = self.epics(project_key).unwrap_or_default();
+        metadata.epics = match epics {
+            Ok(result) => result.unwrap_or_default(),
+            Err(_) => {
+                return Err(JiraError::Http(
+                    "A Jira request worker stopped unexpectedly.".into(),
+                ));
+            }
+        };
         Ok(metadata)
     }
 
@@ -1417,6 +1484,17 @@ impl JiraClient {
             return Ok(Value::Null);
         }
         serde_json::from_str(&body).map_err(|err| JiraError::Parse(err.to_string()))
+    }
+}
+
+fn join_json_result(
+    result: std::thread::Result<Result<Value, JiraError>>,
+) -> Result<Value, JiraError> {
+    match result {
+        Ok(result) => result,
+        Err(_) => Err(JiraError::Http(
+            "A Jira request worker stopped unexpectedly.".into(),
+        )),
     }
 }
 
@@ -1637,6 +1715,17 @@ pub fn link_search_jql(query: &str, projects: &[String]) -> String {
             projects.join(", ")
         )
     }
+}
+
+/// JQL selecting an explicit set of issue keys, quoting and escaping each value. Callers pass
+/// keys normalized by [`normalize_issue_key`].
+fn batched_issues_jql(keys: &[String]) -> String {
+    let list = keys
+        .iter()
+        .map(|key| format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("key in ({list}) ORDER BY key")
 }
 
 /// Strip punctuation that users naturally type around search terms. Quotes are escaped rather
@@ -3274,6 +3363,321 @@ mod tests {
         assert!(
             api.calls().is_empty(),
             "an invalid comment never posts to Jira"
+        );
+    }
+
+    fn local_client(base_url: &str) -> JiraClient {
+        JiraClient {
+            base_url: base_url.to_string(),
+            email: "dev@example.com".into(),
+            api_version: DEFAULT_API_VERSION,
+            http: Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("test http client"),
+            authorization: basic_auth_header("dev@example.com", "test-token"),
+            epic_field: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn serve_stub_connection<F>(
+        mut stream: std::net::TcpStream,
+        recorded: &Mutex<Vec<String>>,
+        handler: &F,
+    ) where
+        F: Fn(&str) -> (u16, String),
+    {
+        use std::io::{BufRead, BufReader, Write};
+
+        let Ok(clone) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(clone);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let target = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" || header == "\n"
+            {
+                break;
+            }
+        }
+        recorded.lock().expect("requests").push(target.clone());
+        let (status, body) = handler(&target);
+        let reason = match status {
+            200 => "OK",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "Status",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn start_jira_stub<F>(
+        expected_requests: usize,
+        handler: F,
+    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+        let join = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..expected_requests {
+                let (stream, _) = listener.accept().expect("accept test request");
+                let recorded = Arc::clone(&recorded);
+                let handler = Arc::clone(&handler);
+                workers.push(std::thread::spawn(move || {
+                    serve_stub_connection(stream, &recorded, handler.as_ref());
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        (format!("http://{address}"), requests, join)
+    }
+
+    #[test]
+    fn project_metadata_runs_components_versions_and_epics_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let handler_active = Arc::clone(&active);
+        let handler_max = Arc::clone(&max_active);
+        let (base_url, requests, join) = start_jira_stub(4, move |target| {
+            let now = handler_active.fetch_add(1, Ordering::SeqCst) + 1;
+            handler_max.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            let response = if target.ends_with("/project/PROJ/components") {
+                (200, r#"[{"id":"1","name":"Platform"}]"#.to_string())
+            } else if target.ends_with("/project/PROJ/versions") {
+                (
+                    200,
+                    r#"[{"id":"2","name":"1.5.0","released":false,"archived":false}]"#.to_string(),
+                )
+            } else if target == "/rest/api/2/field" {
+                (200, "[]".to_string())
+            } else if target.starts_with("/rest/api/2/search?") {
+                (200, r#"{"issues":[]}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            };
+            handler_active.fetch_sub(1, Ordering::SeqCst);
+            response
+        });
+
+        let client = local_client(&base_url);
+        let metadata = client.project_metadata("PROJ").expect("project metadata");
+        assert_eq!(metadata.components, vec!["Platform"]);
+        assert_eq!(metadata.fix_versions, vec!["1.5.0"]);
+        assert!(metadata.epics.is_empty());
+        assert!(
+            max_active.load(Ordering::SeqCst) >= 2,
+            "components, versions and epics should overlap instead of running sequentially"
+        );
+        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.ends_with("/components"))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.ends_with("/versions"))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("/rest/api/2/search"))
+        );
+        let _ = join.join();
+    }
+
+    #[test]
+    fn issues_batched_maps_missing_keys_to_none_with_one_search_request() {
+        let (base_url, requests, join) = start_jira_stub(2, |target| {
+            if target == "/rest/api/2/field" {
+                (200, "[]".to_string())
+            } else if target.starts_with("/rest/api/2/search?") {
+                (
+                    200,
+                    r#"{"issues":[
+                      {"key":"PROJ-1","fields":{"summary":"One","status":{"name":"Open","statusCategory":{"key":"new","name":"To Do"}},"issuetype":{"name":"Story"},"updated":"2026-11-20T09:14:00.000+0000"}},
+                      {"key":"PROJ-2","fields":{"summary":"Two","status":{"name":"Done","statusCategory":{"key":"done","name":"Done"}},"issuetype":{"name":"Task"},"updated":"2026-11-20T09:14:00.000+0000"}}
+                    ]}"#
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let client = local_client(&base_url);
+        let keys = vec![
+            "PROJ-1".to_string(),
+            "PROJ-2".to_string(),
+            "PROJ-3".to_string(),
+        ];
+        let results = client.issues_batched(&keys);
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0, "PROJ-1");
+        assert_eq!(
+            results[0]
+                .1
+                .as_ref()
+                .expect("first result")
+                .as_ref()
+                .expect("found issue")
+                .summary,
+            "One"
+        );
+        assert_eq!(results[1].0, "PROJ-2");
+        assert_eq!(
+            results[1]
+                .1
+                .as_ref()
+                .expect("second result")
+                .as_ref()
+                .expect("found issue")
+                .summary,
+            "Two"
+        );
+        assert_eq!(results[2].0, "PROJ-3");
+        assert!(
+            results[2].1.as_ref().expect("third result").is_none(),
+            "keys absent from the search response map to Ok(None)"
+        );
+        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("/rest/api/2/search?"))
+                .count(),
+            1,
+            "one search request covers the whole batch"
+        );
+        assert!(
+            requests.iter().all(|request| !request.contains("/issue/")),
+            "a successful batch never falls back to per-key reads"
+        );
+        let _ = join.join();
+    }
+
+    #[test]
+    fn issues_batched_falls_back_to_per_key_reads_when_search_fails() {
+        let (base_url, requests, join) = start_jira_stub(4, |target| {
+            if target == "/rest/api/2/field" {
+                (200, "[]".to_string())
+            } else if target.starts_with("/rest/api/2/search?") {
+                (500, r#"{"errorMessages":["boom"]}"#.to_string())
+            } else if target.contains("/issue/PROJ-1") {
+                (
+                    200,
+                    r#"{"key":"PROJ-1","fields":{"summary":"One","status":{"name":"Open","statusCategory":{"key":"new","name":"To Do"}},"issuetype":{"name":"Story"},"updated":"2026-11-20T09:14:00.000+0000"}}"#
+                        .to_string(),
+                )
+            } else if target.contains("/issue/PROJ-2") {
+                (404, "{}".to_string())
+            } else {
+                (500, "{}".to_string())
+            }
+        });
+        let client = local_client(&base_url);
+        let keys = vec!["PROJ-1".to_string(), "PROJ-2".to_string()];
+        let results = client.issues_batched(&keys);
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0]
+                .1
+                .as_ref()
+                .expect("fallback result")
+                .as_ref()
+                .expect("per-key issue")
+                .summary,
+            "One"
+        );
+        assert!(
+            results[1].1.as_ref().expect("fallback result").is_none(),
+            "a per-key 404 is still skipped as Ok(None)"
+        );
+        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("/rest/api/2/search?"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.contains("/issue/PROJ-"))
+                .count(),
+            2
+        );
+        let _ = join.join();
+    }
+
+    #[test]
+    fn issues_batched_chunks_keys_by_fifty() {
+        let (base_url, requests, join) = start_jira_stub(3, |target| {
+            if target == "/rest/api/2/field" {
+                (200, "[]".to_string())
+            } else if target.starts_with("/rest/api/2/search?") {
+                (200, r#"{"issues":[]}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let client = local_client(&base_url);
+        let keys: Vec<String> = (1..=51).map(|index| format!("PROJ-{index}")).collect();
+        let results = client.issues_batched(&keys);
+        assert_eq!(results.len(), 51);
+        assert!(
+            results
+                .iter()
+                .all(|(_, result)| result.as_ref().is_ok_and(Option::is_none))
+        );
+        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("/rest/api/2/search?"))
+                .count(),
+            2,
+            "51 keys require two search requests"
+        );
+        let _ = join.join();
+    }
+
+    #[test]
+    fn batched_issues_jql_quotes_and_escapes_keys() {
+        assert_eq!(
+            batched_issues_jql(&["PROJ-1".to_string(), "PROJ-2".to_string()]),
+            r#"key in ("PROJ-1","PROJ-2") ORDER BY key"#
+        );
+        assert_eq!(
+            batched_issues_jql(&[r#"A"B\C"#.to_string()]),
+            r#"key in ("A\"B\\C") ORDER BY key"#
         );
     }
 
