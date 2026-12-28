@@ -16025,7 +16025,7 @@ mod tests {
     #[test]
     fn pr_detail_comments_render_under_the_description_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::pr_detail, size);
+            let runtime = render_sized(fixtures::pr_detail, size);
             assert!(
                 runtime.find("pr-tab-comments").is_none(),
                 "{size:?} must not offer a Comments tab"
@@ -16071,18 +16071,6 @@ mod tests {
             assert!(
                 comments[1] + comments[3] <= detail[1] + detail[3] + 1.0,
                 "{size:?} comments should stay inside the Overview card: {comments:?} vs {detail:?}"
-            );
-
-            // The retired tab must restore as Overview instead of leaving no active tab.
-            runtime.update(|s, _| {
-                s.pr_tab = crate::state::PrTab::Comments;
-            });
-            settle(&mut runtime);
-            assert!(runtime.find("pr-detail").is_some(), "{size:?}");
-            assert!(runtime.find("pr-comments").is_some(), "{size:?}");
-            assert_eq!(
-                runtime.state.pr_tab.normalized(),
-                crate::state::PrTab::Overview
             );
         }
     }
@@ -26479,7 +26467,6 @@ mod tests {
         let mut ready = available_update_state("v9.0.0");
         ready.update.phase = state::UpdatePhase::Ready;
         ready.update.staged = Some(updater::StagedUpdate {
-            version: updater::Version::parse("9.0.0").expect("version"),
             target: updater::Target::MacOsArm64,
             staged_path: std::path::PathBuf::from("/tmp/DevBridge.app"),
             temp_dir: std::path::PathBuf::from("/tmp/devbridge-update-test"),
@@ -37837,7 +37824,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
 
         // Manual editing marks the draft dirty; reset restores the generated preview.
-        state.edit_conflict_result("manually merged\n");
+        {
+            let draft = state.pr_conflicts.as_mut().unwrap().draft.as_mut().unwrap();
+            draft.editor = rune::TextEdit::new("manually merged\n");
+        }
+        state.sync_conflict_result_edit();
         let draft = state.pr_conflicts.as_ref().unwrap().draft.as_ref().unwrap();
         assert!(draft.manual_dirty);
         assert_eq!(draft.result_text(), "manually merged\n");
@@ -37898,7 +37889,12 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
 
         // Manual typing into the result editor enables Apply/reset locally.
-        runtime.update(|s, _| s.edit_conflict_result("manual result\n"));
+        runtime.update(|s, _| {
+            if let Some(draft) = s.pr_conflicts.as_mut().and_then(|c| c.draft.as_mut()) {
+                draft.editor = rune::TextEdit::new("manual result\n");
+            }
+        });
+        runtime.update(|s, _| s.sync_conflict_result_edit());
         settle(&mut runtime);
         assert!(runtime.find("conflict-result-dirty").is_some());
         assert!(!disabled(&runtime, "conflict-reset-101"));

@@ -1103,7 +1103,7 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, _compact: bool) -> El {
     // The breadcrumb names the open pull request, so it joins the copyable detail text. Keep the
     // diff workspace out of it: the source/code panes already own Cmd+A there, and a second
     // selectable group would make select-all without a prior click ambiguous.
-    let copyable_pr_context = s.selected_pr_ref().is_some() && s.pr_tab.normalized() != PrTab::Diff;
+    let copyable_pr_context = s.selected_pr_ref().is_some() && s.pr_tab != PrTab::Diff;
     let heading = topbar_title(s);
     let mut title_el = text(heading.clone())
         .key("topbar-title")

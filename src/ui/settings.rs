@@ -2076,25 +2076,6 @@ fn divider_vertical(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }
 
-/// A settings section inside the already-bordered modal frame. It keeps the padded-card
-/// geometry and inset fill without drawing a second border.
-fn section_card(k: &Kit) -> El {
-    col()
-        .fill(k.c.bg_base)
-        .radius(k.radius.lg)
-        .padding(16.0)
-        .gap(12.0)
-}
-
-/// A card heading with a subtle leading brand mark.
-fn brand_title(k: &Kit, glyph: &'static rune::Icon, label: &str) -> El {
-    row()
-        .gap(7.0)
-        .center_y()
-        .child(icon(glyph, 14.0).color(k.c.icon_muted))
-        .child(card_title(k, label))
-}
-
 fn release_tracker(s: &State, k: &Kit) -> El {
     let configured = !s.release_tracker_base.trim().is_empty();
     let mut card = section_card(k)

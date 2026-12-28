@@ -314,7 +314,6 @@ impl Store {
                 project: row.get(2)?,
                 item_id: row.get(3)?,
                 name: row.get(4)?,
-                accessed_at: row.get(5)?,
             })
         })?;
         rows.collect()
@@ -393,7 +392,6 @@ impl Store {
                 org_url: row.get(0)?,
                 project: row.get(1)?,
                 pr_id: row.get(2)?,
-                followed_at: row.get(3)?,
             })
         })?;
         rows.collect()
@@ -690,7 +688,6 @@ mod tests {
             project: "Alpha".into(),
             item_id: "42".into(),
             name: "GatewayApi".into(),
-            accessed_at: now_iso(),
         };
         store.touch_recent(&recent).unwrap();
         assert_eq!(store.recents(5).unwrap().len(), 1);

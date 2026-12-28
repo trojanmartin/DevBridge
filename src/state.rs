@@ -396,22 +396,6 @@ pub enum PrTab {
     Conflicts,
     Commits,
     Updates,
-    /// Legacy value from the retired Comments tab. It is never rendered or offered in the tab
-    /// bar; history/session restores normalize it to [`PrTab::Overview`], where PR-level threads
-    /// now live below the description.
-    #[allow(dead_code)]
-    Comments,
-}
-
-impl PrTab {
-    /// Older history/session entries may still carry the retired Comments tab. Treat it as
-    /// Overview instead of restoring a dead tab.
-    pub(crate) fn normalized(self) -> Self {
-        match self {
-            PrTab::Comments => PrTab::Overview,
-            tab => tab,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1624,7 +1608,6 @@ impl PipelineStatusFilter {
 pub struct SyncState {
     pub in_flight: usize,
     pub last_synced: Option<String>,
-    pub started_at: Option<String>,
     pub error: Option<String>,
     pub ticks: u64,
 }
@@ -7249,7 +7232,7 @@ impl State {
                         && self.pr_tab == PrTab::Diff
                 })
                 .map(|view| view.key.clone()),
-            pr_tab: selected_pr.as_ref().map(|_| self.pr_tab.normalized()),
+            pr_tab: selected_pr.as_ref().map(|_| self.pr_tab),
             selected_release: if on_releases {
                 self.selected_release.clone()
             } else {
@@ -7329,12 +7312,12 @@ impl State {
         let target = match self.screen {
             Screen::Dashboard => Some(FocusTarget::Dashboard),
             Screen::PullRequests => Some(if self.selected_pr.is_some() {
-                match self.pr_tab.normalized() {
+                match self.pr_tab {
                     PrTab::Diff => FocusTarget::DiffView,
                     PrTab::Conflicts => FocusTarget::PrConflicts,
                     PrTab::Commits => FocusTarget::PrCommits,
                     PrTab::Updates => FocusTarget::PrUpdates,
-                    PrTab::Overview | PrTab::Comments => FocusTarget::PrDetail,
+                    PrTab::Overview => FocusTarget::PrDetail,
                 }
             } else {
                 FocusTarget::PrList
@@ -7354,12 +7337,12 @@ impl State {
             Screen::Repositories => Some(if self.selected_repo.is_none() {
                 FocusTarget::SidebarRepositories
             } else if self.selected_pr.is_some() {
-                match self.pr_tab.normalized() {
+                match self.pr_tab {
                     PrTab::Diff => FocusTarget::DiffView,
                     PrTab::Conflicts => FocusTarget::PrConflicts,
                     PrTab::Commits => FocusTarget::PrCommits,
                     PrTab::Updates => FocusTarget::PrUpdates,
-                    PrTab::Overview | PrTab::Comments => FocusTarget::RepoPrDetail,
+                    PrTab::Overview => FocusTarget::RepoPrDetail,
                 }
             } else if self.repo_mode == RepoMode::PullRequests {
                 FocusTarget::RepoPrQueue
@@ -7633,7 +7616,7 @@ impl State {
             .diff
             .clone()
             .filter(|key| selected_pr.as_deref() == Some(key.as_str()) && self.pr_exists(key));
-        let mut pr_tab = location.pr_tab.unwrap_or(PrTab::Overview).normalized();
+        let mut pr_tab = location.pr_tab.unwrap_or(PrTab::Overview);
         if pr_tab == PrTab::Diff && diff.is_none() {
             pr_tab = PrTab::Overview;
         }
@@ -11778,7 +11761,6 @@ impl State {
             project: project.into(),
             item_id: item_id.into(),
             name: name.into(),
-            accessed_at: now_iso(),
         };
         let _ = self.db.touch_recent(&recent);
         let key = recent.key();
@@ -13443,7 +13425,6 @@ impl State {
     }
 
     fn show_pr_shell_tab(&mut self, tab: PrTab) {
-        let tab = tab.normalized();
         if self.pr_tab == tab {
             return;
         }
@@ -13459,7 +13440,6 @@ impl State {
             PrTab::Conflicts => FocusTarget::PrConflicts,
             PrTab::Commits => FocusTarget::PrCommits,
             PrTab::Updates => FocusTarget::PrUpdates,
-            PrTab::Comments => FocusTarget::PrDetail,
         });
     }
 
@@ -13849,24 +13829,6 @@ impl State {
         self.load_conflict_content();
     }
 
-    #[allow(dead_code)]
-    pub fn select_conflict_path(&mut self, path: &str) -> bool {
-        let normalized = conflicts::normalize_path(path);
-        let Some(state) = self.pr_conflicts.as_ref() else {
-            return false;
-        };
-        let Some(id) = state
-            .conflicts
-            .iter()
-            .find(|conflict| conflict.path == normalized)
-            .map(|conflict| conflict.id)
-        else {
-            return false;
-        };
-        self.select_conflict(id);
-        true
-    }
-
     pub fn close_conflict_detail(&mut self) {
         if let Some(state) = self.pr_conflicts.as_mut() {
             state.show_detail = false;
@@ -14131,20 +14093,6 @@ impl State {
     }
 
     /// Replace the manual result text (state-level helper for tests and explicit edits).
-    #[allow(dead_code)]
-    pub fn edit_conflict_result(&mut self, text: &str) {
-        let Some(state) = self.pr_conflicts.as_mut() else {
-            return;
-        };
-        let Some(draft) = state.draft.as_mut() else {
-            return;
-        };
-        draft.editor = TextEdit::new(text.to_string());
-        let preview = draft.preview();
-        draft.manual_dirty = draft.editor.text != preview;
-        draft.editor_revision = draft.editor_revision.wrapping_add(1);
-    }
-
     /// Called by the result TextArea's change hook after the user edits the field.
     pub fn sync_conflict_result_edit(&mut self) {
         let Some(state) = self.pr_conflicts.as_mut() else {
@@ -21786,7 +21734,6 @@ impl State {
             self.reset_repo_pr_history();
         }
         self.sync.in_flight = queued;
-        self.sync.started_at = Some(now_iso());
         self.sync.error = None;
         self.sync.ticks = self.sync.ticks.wrapping_add(1);
     }
@@ -21807,7 +21754,6 @@ impl State {
             && tx.send(RefreshJob { org, project }).is_ok()
         {
             self.sync.in_flight += 1;
-            self.sync.started_at = Some(now_iso());
         }
     }
 
@@ -26144,8 +26090,7 @@ impl State {
 
     fn poll_open_pr_conflicts(&mut self, pr: &PullRequest) -> bool {
         let key = pr.key();
-        let relevant =
-            pr.is_active() && (pr.has_conflicts() || self.pr_tab.normalized() == PrTab::Conflicts);
+        let relevant = pr.is_active() && (pr.has_conflicts() || self.pr_tab == PrTab::Conflicts);
         if !relevant {
             return false;
         }
@@ -26282,7 +26227,7 @@ impl State {
             self.load_pr_updates(pr, false);
         }
         let conflicts_relevant =
-            pr.is_active() && (pr.has_conflicts() || self.pr_tab.normalized() == PrTab::Conflicts);
+            pr.is_active() && (pr.has_conflicts() || self.pr_tab == PrTab::Conflicts);
         let conflicts_settled = self.pr_conflicts.as_ref().is_some_and(|state| {
             state.key == key && (state.loading || state.loaded || state.error.is_some())
         });
@@ -26312,7 +26257,7 @@ impl State {
         self.load_pr_updates(pr, true);
         let conflicts_relevant = pr.is_active()
             && (pr.has_conflicts()
-                || self.pr_tab.normalized() == PrTab::Conflicts
+                || self.pr_tab == PrTab::Conflicts
                 || self
                     .pr_conflicts
                     .as_ref()
@@ -27926,7 +27871,6 @@ impl State {
                 if self.sync.in_flight == 0 {
                     self.sync.last_synced = Some(now_iso());
                     let _ = self.db.set_pref("last_sync", &now_iso());
-                    self.sync.started_at = None;
                     self.sync.error = self
                         .snapshots
                         .values()
@@ -43957,7 +43901,6 @@ stages:
         let mut state = State::init();
         state.update.phase = UpdatePhase::Ready;
         state.update.staged = Some(StagedUpdate {
-            version: updater::Version::parse("9.0.0").expect("version"),
             target: updater::Target::MacOsArm64,
             staged_path: std::path::PathBuf::from("/tmp/DevBridge.app"),
             temp_dir: std::path::PathBuf::from("/tmp/devbridge-update-test"),
@@ -43974,7 +43917,6 @@ stages:
         state.update.phase = UpdatePhase::Downloading;
         state.update.install_when_ready = true;
         assert!(state.apply(Msg::UpdateDownloaded(Ok(StagedUpdate {
-            version: updater::Version::parse("9.0.0").expect("version"),
             target: updater::Target::MacOsArm64,
             staged_path: std::path::PathBuf::from("/tmp/DevBridge.app"),
             temp_dir: std::path::PathBuf::from("/tmp/devbridge-update-test"),
@@ -44024,7 +43966,6 @@ stages:
         state.update.phase = UpdatePhase::Downloading;
         state.update.release = Some(update_release(&format!("v{current}")));
         assert!(state.apply(Msg::UpdateDownloaded(Ok(StagedUpdate {
-            version: updater::Version::parse(current).expect("version"),
             target: updater::Target::MacOsArm64,
             staged_path: std::path::PathBuf::from("/tmp/DevBridge.app"),
             temp_dir: std::path::PathBuf::from("/tmp/devbridge-update-test"),

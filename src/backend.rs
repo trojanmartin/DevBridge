@@ -15,9 +15,8 @@ use crate::explorer::{
     BranchStats, RepoCodeSearchPage, RepoCommit, RepoCommitChange, RepoRefKind, RepoTreePage,
 };
 use crate::model::{
-    ApprovalDecision, BranchPolicyScope, BuildArtifact, GroupMember, IdentityRef, MergeStrategy,
-    NewPullRequest, Org, PipelineApproval, PipelineRun, Policy, Project, PullRequest, Repo,
-    RepoTag, Reviewer, RunDetail, Snapshot, TestSummary,
+    ApprovalDecision, BranchPolicyScope, GroupMember, IdentityRef, MergeStrategy, NewPullRequest,
+    Org, PipelineRun, Policy, Project, PullRequest, Repo, RepoTag, Reviewer, RunDetail, Snapshot,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -211,17 +210,6 @@ impl Backend {
         repository: &str,
     ) -> Result<Vec<RepoTag>, AzRestError> {
         self.rest.tags(org_url, project, repository)
-    }
-
-    /// Branch names for a repository, used by the pipeline branch picker and the file explorer.
-    #[allow(dead_code)]
-    pub fn branches(
-        &self,
-        org_url: &str,
-        project: &str,
-        repository: &str,
-    ) -> Result<Vec<String>, AzRestError> {
-        self.rest.branches(org_url, project, repository)
     }
 
     /// Branch names with their cached tip commit ids, used by ref forms and delete guards.
@@ -538,27 +526,6 @@ impl Backend {
         self.rest.run_log_full(org_url, project, build_id, log_id)
     }
 
-    /// Pending approvals for the scoped project. Read-only; callers match them to a run.
-    #[allow(dead_code)]
-    pub fn pending_approvals(
-        &self,
-        org_url: &str,
-        project: &str,
-    ) -> Result<Vec<PipelineApproval>, AzRestError> {
-        self.rest.pending_approvals(org_url, project)
-    }
-
-    /// Pending approvals matched to one build through its timeline.
-    #[allow(dead_code)]
-    pub fn run_approvals(
-        &self,
-        org_url: &str,
-        project: &str,
-        build_id: i64,
-    ) -> Result<Vec<PipelineApproval>, AzRestError> {
-        self.rest.run_approvals(org_url, project, build_id)
-    }
-
     /// Approve or reject one pipeline approval after explicit confirmation.
     pub fn update_approval(
         &self,
@@ -570,30 +537,6 @@ impl Backend {
     ) -> Result<(), AzRestError> {
         self.rest
             .update_approval(org_url, project, approval_id, decision, comment)
-    }
-
-    /// Build artifacts for one run. Read-only and bounded.
-    #[allow(dead_code)]
-    pub fn run_artifacts(
-        &self,
-        org_url: &str,
-        project: &str,
-        build_id: i64,
-    ) -> Result<Vec<BuildArtifact>, AzRestError> {
-        self.rest.run_artifacts(org_url, project, build_id)
-    }
-
-    /// Aggregated test counts for one build, with a bounded fallback over test runs.
-    #[allow(dead_code)]
-    pub fn test_summary(
-        &self,
-        org_url: &str,
-        project: &str,
-        build_id: i64,
-        build_uri: &str,
-    ) -> Result<Option<TestSummary>, AzRestError> {
-        self.rest
-            .test_summary(org_url, project, build_id, build_uri)
     }
 
     pub fn policies(

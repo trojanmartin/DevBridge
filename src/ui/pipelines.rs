@@ -19,25 +19,6 @@ use crate::model::{
 };
 use crate::state::{RunDetailTab, RunLog, RunView, State, first_error_line};
 
-fn section_label(k: &Kit, label: &str) -> El {
-    text(label).font(section(k)).color(k.c.text_faint)
-}
-
-fn loading_bar(k: &Kit, height: f32, grow: f32) -> El {
-    el().h(height)
-        .w(0.0)
-        .grow(grow)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
-}
-
-fn loading_line(k: &Kit, height: f32, grow: f32) -> El {
-    row()
-        .w_full()
-        .child(loading_bar(k, height, grow))
-        .child(el().w(0.0).grow(100.0 - grow))
-}
-
 fn timeline_loading(k: &Kit) -> El {
     let mut rows = col()
         .w_full()

@@ -115,31 +115,17 @@ pub struct ReleaseComponent {
     #[serde(default)]
     pub resolved_version: Option<String>,
     #[serde(default)]
-    pub service_key: Option<String>,
-    #[serde(default)]
     pub service_display_name: Option<String>,
-    #[serde(default)]
-    pub azure_project: Option<String>,
     #[serde(default)]
     pub source_commit: Option<String>,
     #[serde(default)]
-    pub candidate_kind: Option<String>,
-    #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
-    pub requires_preparation: bool,
-    #[serde(default)]
     pub build_id: Option<i64>,
-    #[serde(default)]
-    pub build_url: Option<String>,
-    #[serde(default)]
-    pub build_tag: Option<String>,
     #[serde(default)]
     pub warning: Option<String>,
     #[serde(default)]
     pub commits: Vec<ReleaseCommit>,
-    #[serde(default)]
-    pub missing_commits: Vec<ReleaseCommit>,
     #[serde(default)]
     pub jira_key: Option<String>,
     #[serde(default)]
@@ -172,19 +158,11 @@ pub struct ReleaseDetail {
     #[serde(default)]
     pub version: String,
     #[serde(default)]
-    pub base_version: Option<String>,
-    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub platform_helm_version: String,
     #[serde(default)]
-    pub platform_helm_changed: bool,
-    #[serde(default)]
-    pub manifest_yaml: String,
-    #[serde(default)]
     pub git_path: Option<String>,
-    #[serde(default)]
-    pub git_branch: Option<String>,
     #[serde(default)]
     pub git_commit: Option<String>,
     #[serde(default)]
@@ -205,12 +183,6 @@ pub struct ReleaseDetail {
     pub created_by: String,
     #[serde(default)]
     pub created_at: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-    #[serde(default)]
-    pub last_synchronized_at: Option<String>,
-    #[serde(default)]
-    pub is_imported: bool,
     #[serde(default)]
     pub attention_reason: Option<String>,
     #[serde(default)]
@@ -289,8 +261,6 @@ pub struct ReleasePullRequest {
     pub source_branch: String,
     #[serde(default)]
     pub target_branch: String,
-    #[serde(default)]
-    pub merge_commit_id: Option<String>,
     #[serde(default)]
     pub jira_keys: Vec<String>,
     #[serde(default)]

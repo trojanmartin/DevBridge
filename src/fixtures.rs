@@ -855,14 +855,14 @@ fn build_policy(name: &str, status: &str) -> Policy {
 
 fn recents() -> Vec<Recent> {
     vec![
-        recent("repo", "Platform", "repo-gateway", "GatewayApi", 8),
-        recent("repo", "Mobile", "repo-mobile-app", "MobileApp", 21),
-        recent("pipeline", "Platform", "101", "Catalog CI", 33),
-        recent("repo", "Web", "repo-storefront", "Storefront", 90),
+        recent("repo", "Platform", "repo-gateway", "GatewayApi"),
+        recent("repo", "Mobile", "repo-mobile-app", "MobileApp"),
+        recent("pipeline", "Platform", "101", "Catalog CI"),
+        recent("repo", "Web", "repo-storefront", "Storefront"),
     ]
 }
 
-fn recent(kind: &str, project: &str, id: &str, name: &str, minutes: i64) -> Recent {
+fn recent(kind: &str, project: &str, id: &str, name: &str) -> Recent {
     let (org_url, _) = if project == "Mobile" {
         (FABRIKAM, "fabrikam")
     } else {
@@ -874,7 +874,6 @@ fn recent(kind: &str, project: &str, id: &str, name: &str, minutes: i64) -> Rece
         project: project.into(),
         item_id: id.into(),
         name: name.into(),
-        accessed_at: ago(minutes),
     }
 }
 
@@ -1643,8 +1642,6 @@ fn release_component(
             }
             .to_string(),
         ),
-        azure_project: Some("Platform".into()),
-        candidate_kind: Some(if rc { "ReleaseCandidate" } else { "Main" }.into()),
         state: Some(if rc { "CandidateReady" } else { "Stable" }.into()),
         ..ReleaseComponent::default()
     }
@@ -1805,7 +1802,6 @@ fn release_pull_request(
         url: format!("https://dev.azure.com/contoso/Platform/_git/{repository}/pullrequest/{id}"),
         source_branch: source.into(),
         target_branch: "main".into(),
-        merge_commit_id: Some(format!("{id:x}")),
         jira_keys: jira_keys.iter().map(|key| (*key).to_string()).collect(),
         created_by: Some("Alex Morgan".into()),
         jira_issues: Some(jira_issues),
@@ -1852,11 +1848,7 @@ fn release_detail_fixture() -> ReleaseDetail {
         version: "2.9.0".into(),
         state: "Stable".into(),
         platform_helm_version: "4.1.0".into(),
-        manifest_yaml:
-            "platform:\n  catalog-api:\n    version: v1.10.2\n  gateway-api:\n    version: v2.4.0\n"
-                .into(),
         git_path: Some("releases/2.9.0.yaml".into()),
-        git_branch: Some("main".into()),
         git_commit: Some("abc123".into()),
         git_url: Some(
             "https://dev.azure.com/contoso/Platform/_git/Release?path=releases/2.9.0.yaml".into(),
@@ -1875,8 +1867,6 @@ fn release_detail_fixture() -> ReleaseDetail {
         }),
         created_by: "azure-devops".into(),
         created_at: Some(ago(1_440)),
-        updated_at: Some(ago(1_440)),
-        is_imported: true,
         components: vec![
             {
                 let mut component = release_component(
@@ -3916,7 +3906,6 @@ pub fn update_ready(s: &mut State) {
     update_prompt(s);
     s.update.phase = UpdatePhase::Ready;
     s.update.staged = Some(updater::StagedUpdate {
-        version: updater::Version::parse("0.4.0").expect("fixture update version"),
         target: updater::Target::MacOsArm64,
         staged_path: std::path::PathBuf::from("/private/tmp/DevBridge.app"),
         temp_dir: std::path::PathBuf::from("/private/tmp/devbridge-update-fixture"),

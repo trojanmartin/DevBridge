@@ -15,7 +15,7 @@ use crate::comments::{PrThread, PrThreadComment, PrThreadFilter, ThreadStatus};
 use crate::icons;
 use crate::jira::{JiraIssue, JiraIssueType};
 use crate::model::{
-    MergeStrategy, Policy, PullRequest, Reviewer, canonical_web_url, encode_component,
+    MergeStrategy, Policy, PullRequest, Reviewer, canonical_web_url, encode_component, join_names,
     relative_time,
 };
 use crate::state::{
@@ -2641,7 +2641,7 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     // The diff workspace already owns text selection for source and code. A second selection
     // group there would make Cmd+A without a prior click ambiguous, so keep the shared header's
     // labels plain on the Diff tab and copyable everywhere else.
-    let copyable = s.pr_tab.normalized() != PrTab::Diff;
+    let copyable = s.pr_tab != PrTab::Diff;
     let copy_text = |el: El| if copyable { selectable_text(k, el) } else { el };
     let mut card = padded_card(k).w_full().gap(5.0).key("pr-shell-header");
     if copyable {
@@ -3253,7 +3253,7 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .as_ref()
         .filter(|state| state.key == pr.key() && state.loaded)
         .map(|state| state.iterations.len());
-    let active_tab = s.pr_tab.normalized();
+    let active_tab = s.pr_tab;
     let conflict_state = s
         .pr_conflicts
         .as_ref()
@@ -3308,7 +3308,6 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 "pr-tab-updates",
                 "Pull request update history",
             ),
-            PrTab::Comments => continue,
         };
         let active = active_tab == tab;
         let pr = pr.clone();
@@ -3325,7 +3324,6 @@ fn pr_tabs(s: &State, k: &Kit, pr: &PullRequest) -> El {
                     PrTab::Conflicts => s.show_pr_conflicts_tab(),
                     PrTab::Commits => s.show_pr_commits_tab(),
                     PrTab::Updates => s.show_pr_updates_tab(),
-                    PrTab::Comments => {}
                 },
             )
             .help(help),
@@ -3554,8 +3552,8 @@ fn detail_layout(
     let narrow_comments = pr_detail_card_narrow(pane_width_hint, wide);
     let header = pr_shell_header(s, k, pr, !wide);
     let tabs = pr_tabs(s, k, pr);
-    let content = match s.pr_tab.normalized() {
-        PrTab::Overview | PrTab::Comments => overview_layout(s, k, pr, wide, narrow_comments),
+    let content = match s.pr_tab {
+        PrTab::Overview => overview_layout(s, k, pr, wide, narrow_comments),
         PrTab::Conflicts => super::conflicts::page(s, k, !wide),
         PrTab::Commits => pr_commits_view(s, k, pr),
         PrTab::Updates => pr_updates_view(s, k, pr),
@@ -5676,7 +5674,7 @@ fn reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .map(|reviewer| reviewer.name.as_str())
         .collect();
     if !waiting.is_empty() {
-        let waiting_label = format!("Waiting on {}", human_names(&waiting));
+        let waiting_label = format!("Waiting on {}", join_names(&waiting));
         section = section.child(selectable_text(
             k,
             text(waiting_label.clone())
@@ -5695,7 +5693,7 @@ fn reviewers_section(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .map(|reviewer| reviewer.name.as_str())
         .collect();
     if !rejected.is_empty() {
-        let rejected_label = format!("Required reviewer rejected: {}", human_names(&rejected));
+        let rejected_label = format!("Required reviewer rejected: {}", join_names(&rejected));
         section = section.child(selectable_text(
             k,
             text(rejected_label.clone())
@@ -6127,18 +6125,6 @@ fn plain_description(value: &str) -> String {
         .replace('\r', "\n")
         .trim()
         .to_string()
-}
-
-fn human_names(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [only] => (*only).to_string(),
-        [first, second] => format!("{first} and {second}"),
-        _ => {
-            let (last, rest) = names.split_last().expect("non-empty names");
-            format!("{} and {last}", rest.join(", "))
-        }
-    }
 }
 
 fn jira_detail_card(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {

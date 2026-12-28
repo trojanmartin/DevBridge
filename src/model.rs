@@ -536,7 +536,7 @@ impl ReviewSummary<'_> {
     }
 }
 
-fn join_names(names: &[&str]) -> String {
+pub(crate) fn join_names(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [only] => (*only).to_string(),
@@ -653,14 +653,6 @@ impl PullRequest {
         })
     }
 
-    /// Whether the signed-in user is an individual reviewer who still needs to act (or must
-    /// reapprove after newer changes). Group reviewers are handled by
-    /// [`Self::awaiting_my_review_with`] once their members are resolved.
-    #[allow(dead_code)]
-    pub fn awaiting_my_review(&self, me: Option<&Me>) -> bool {
-        self.awaiting_my_review_with(me, |_| false)
-    }
-
     /// Group-aware variant: `is_group_member` answers whether the signed-in user is a member of
     /// the given group reviewer. Individual reviewer matches keep their existing behavior.
     pub fn awaiting_my_review_with(
@@ -773,7 +765,6 @@ pub struct FollowedPr {
     pub org_url: String,
     pub project: String,
     pub pr_id: i64,
-    pub followed_at: String,
 }
 
 impl FollowedPr {
@@ -1194,25 +1185,6 @@ impl PipelineApproval {
         }
         names
     }
-
-    /// All recorded comments (step comments and approval-level comments), without empties.
-    #[allow(dead_code)]
-    pub fn recorded_comments(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for comment in &self.comments {
-            let comment = comment.trim();
-            if !comment.is_empty() {
-                out.push(comment.to_string());
-            }
-        }
-        for step in &self.steps {
-            let comment = step.comment.trim();
-            if !comment.is_empty() && !out.iter().any(|existing| existing == comment) {
-                out.push(comment.to_string());
-            }
-        }
-        out
-    }
 }
 
 /// The explicit approve/reject choice sent to the Azure DevOps approvals PATCH.
@@ -1582,7 +1554,6 @@ pub struct Recent {
     pub project: String,
     pub item_id: String,
     pub name: String,
-    pub accessed_at: String,
 }
 
 impl Recent {
@@ -2470,10 +2441,6 @@ mod tests {
         assert_eq!(
             approval.approver_names(),
             vec!["Marta Kovač".to_string(), "alex@contoso.com".to_string()]
-        );
-        assert_eq!(
-            approval.recorded_comments(),
-            vec!["Looked at the logs".to_string(), "Ready".to_string()]
         );
         assert_eq!(ApprovalDecision::Approve.api_status(), "approved");
         assert_eq!(ApprovalDecision::Reject.api_status(), "rejected");

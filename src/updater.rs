@@ -324,7 +324,6 @@ pub fn fetch_release(version: &Version) -> Result<Release, String> {
 /// A fully verified update unpacked in a private temporary directory.
 #[derive(Clone, Debug)]
 pub struct StagedUpdate {
-    pub version: Version,
     pub target: Target,
     /// The staged `DevBridge.app` directory or `DevBridge.exe`, depending on the target.
     pub staged_path: PathBuf,
@@ -342,23 +341,17 @@ impl StagedUpdate {
     }
 }
 
-/// A helper process that has been started to install an update after the app quits. The fields
-/// describe the spawned helper for state transitions, diagnostics and tests; normal rendering
-/// never reads them because the app quits immediately after installation starts.
-#[allow(dead_code)]
+/// A helper process that has been started to install an update after the app quits. It exists as
+/// an opaque marker for state transitions; normal rendering never inspects it because the app
+/// quits immediately after installation starts.
 #[derive(Clone, Debug)]
-pub struct Installer {
-    pub helper: PathBuf,
-    pub target: String,
-    pub version: Version,
-}
+pub struct Installer;
 
 /// Download the matching archive and checksum manifest, verify the hash and unpack the portable
 /// build into a unique temporary directory. The caller owns the directory until installation (or
 /// error), and the installer helper removes it after a successful swap.
 pub fn download_and_stage(release: &Release) -> Result<StagedUpdate, String> {
     let target = Target::current().ok_or_else(Target::unsupported_message)?;
-    let version = release.version()?;
     let asset = select_asset(release, target)?;
     let temp_dir = unique_temp_dir()?;
     let result = (|| {
@@ -374,7 +367,7 @@ pub fn download_and_stage(release: &Release) -> Result<StagedUpdate, String> {
         let checksums = parse_checksums(&sums);
         verify_file_sha256(&zip_path, &asset.name, &checksums)?;
 
-        extract_archive(target, &zip_path, &temp_dir, version)
+        extract_archive(target, &zip_path, &temp_dir)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -567,20 +560,15 @@ fn unique_temp_dir() -> Result<PathBuf, String> {
     Err("Could not create a unique update staging directory.".into())
 }
 
-fn extract_archive(
-    target: Target,
-    zip: &Path,
-    temp_dir: &Path,
-    version: Version,
-) -> Result<StagedUpdate, String> {
+fn extract_archive(target: Target, zip: &Path, temp_dir: &Path) -> Result<StagedUpdate, String> {
     match target {
-        Target::MacOsArm64 => extract_macos(zip, temp_dir, version),
-        Target::WindowsX64 => extract_windows(zip, temp_dir, version),
+        Target::MacOsArm64 => extract_macos(zip, temp_dir),
+        Target::WindowsX64 => extract_windows(zip, temp_dir),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn extract_macos(zip: &Path, temp_dir: &Path, version: Version) -> Result<StagedUpdate, String> {
+fn extract_macos(zip: &Path, temp_dir: &Path) -> Result<StagedUpdate, String> {
     let unpacked = temp_dir.join("unpacked");
     fs::create_dir(&unpacked)
         .map_err(|error| format!("Could not prepare the update archive: {error}"))?;
@@ -622,7 +610,6 @@ fn extract_macos(zip: &Path, temp_dir: &Path, version: Version) -> Result<Staged
         return Err("The update is missing DevBridge.app/Contents/MacOS/devbridge.".into());
     }
     Ok(StagedUpdate {
-        version,
         target: Target::MacOsArm64,
         staged_path: app,
         temp_dir: temp_dir.to_path_buf(),
@@ -630,12 +617,12 @@ fn extract_macos(zip: &Path, temp_dir: &Path, version: Version) -> Result<Staged
 }
 
 #[cfg(not(target_os = "macos"))]
-fn extract_macos(_zip: &Path, _temp_dir: &Path, _version: Version) -> Result<StagedUpdate, String> {
+fn extract_macos(_zip: &Path, _temp_dir: &Path) -> Result<StagedUpdate, String> {
     Err(Target::unsupported_message())
 }
 
 #[cfg(windows)]
-fn extract_windows(zip: &Path, temp_dir: &Path, version: Version) -> Result<StagedUpdate, String> {
+fn extract_windows(zip: &Path, temp_dir: &Path) -> Result<StagedUpdate, String> {
     let unpacked = temp_dir.join("unpacked");
     fs::create_dir(&unpacked)
         .map_err(|error| format!("Could not prepare the update archive: {error}"))?;
@@ -666,7 +653,6 @@ fn extract_windows(zip: &Path, temp_dir: &Path, version: Version) -> Result<Stag
         return Err("The update archive is missing DevBridge.exe at its root.".into());
     }
     Ok(StagedUpdate {
-        version,
         target: Target::WindowsX64,
         staged_path: executable,
         temp_dir: temp_dir.to_path_buf(),
@@ -674,11 +660,7 @@ fn extract_windows(zip: &Path, temp_dir: &Path, version: Version) -> Result<Stag
 }
 
 #[cfg(not(windows))]
-fn extract_windows(
-    _zip: &Path,
-    _temp_dir: &Path,
-    _version: Version,
-) -> Result<StagedUpdate, String> {
+fn extract_windows(_zip: &Path, _temp_dir: &Path) -> Result<StagedUpdate, String> {
     Err(Target::unsupported_message())
 }
 
@@ -780,11 +762,7 @@ fn install_macos(staged: &StagedUpdate) -> Result<Installer, String> {
         .spawn()
         .map_err(|error| format!("Could not start the update installer: {error}"))?;
 
-    Ok(Installer {
-        helper,
-        target: bundle.display().to_string(),
-        version: staged.version.clone(),
-    })
+    Ok(Installer)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -855,11 +833,7 @@ Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
         .spawn()
         .map_err(|error| format!("Could not start the update installer: {error}"))?;
 
-    Ok(Installer {
-        helper,
-        target: executable.display().to_string(),
-        version: staged.version.clone(),
-    })
+    Ok(Installer)
 }
 
 #[cfg(not(windows))]

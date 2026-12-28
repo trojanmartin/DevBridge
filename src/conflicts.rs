@@ -114,7 +114,6 @@ impl ConflictType {
         })
     }
 
-    #[allow(dead_code)]
     pub fn api_value(self) -> i64 {
         match self {
             ConflictType::AddAdd => 1,
@@ -228,8 +227,6 @@ pub struct ConflictResolution {
     pub merge_type: Option<i64>,
     pub action: Option<i64>,
     pub user_merged_content: Option<Vec<u8>>,
-    pub user_merged_blob: Option<String>,
-    pub rename_path: Option<String>,
     pub author_id: Option<String>,
 }
 
@@ -273,8 +270,6 @@ pub struct PrConflict {
     pub resolution_error: Option<String>,
     pub resolved_by: Option<String>,
     pub resolved_date: Option<String>,
-    #[allow(dead_code)]
-    pub url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,8 +498,6 @@ fn parse_resolution(value: Option<&Value>) -> Option<ConflictResolution> {
         merge_type: parse_merge_type(value.get("mergeType")),
         action: parse_resolution_action(value.get("action")),
         user_merged_content: bytes,
-        user_merged_blob: value_s(value.get("userMergedBlob")),
-        rename_path: value_s(value.get("renamePath")),
         author_id: value
             .get("author")
             .and_then(|author| value_s(author.get("id"))),
@@ -557,7 +550,6 @@ pub fn parse_conflict(value: &Value) -> Option<PrConflict> {
         resolution_error: value_s(value.get("resolutionError")),
         resolved_by,
         resolved_date: value_s(value.get("resolvedDate")),
-        url: value_s(value.get("url")),
     })
 }
 

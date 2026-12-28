@@ -192,6 +192,41 @@ pub fn section_label(k: &Kit, label: &str) -> El {
     text(label).font(section(k)).color(k.c.text_faint)
 }
 
+/// An indeterminate progress fill inside a loading row; `grow` is the visible share.
+pub fn loading_bar(k: &Kit, height: f32, grow: f32) -> El {
+    el().h(height)
+        .w(0.0)
+        .grow(grow)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+}
+
+pub fn loading_line(k: &Kit, height: f32, grow: f32) -> El {
+    row()
+        .w_full()
+        .child(loading_bar(k, height, grow))
+        .child(el().w(0.0).grow(100.0 - grow))
+}
+
+/// A section inside an already-bordered modal frame. It keeps the padded-card geometry and
+/// inset fill without drawing a second border.
+pub fn section_card(k: &Kit) -> El {
+    col()
+        .fill(k.c.bg_base)
+        .radius(k.radius.lg)
+        .padding(16.0)
+        .gap(12.0)
+}
+
+/// A card heading with a subtle leading brand mark.
+pub fn brand_title(k: &Kit, glyph: &'static Icon, label: &str) -> El {
+    row()
+        .gap(7.0)
+        .center_y()
+        .child(icon(glyph, 14.0).color(k.c.icon_muted))
+        .child(card_title(k, label))
+}
+
 /// Stable ids of the app's additions to Rune's selectable-text context menu.
 pub const LOOK_UP_MENU_ID: &str = "look-up";
 pub const TRANSLATE_MENU_ID: &str = "translate-selection";
@@ -449,15 +484,7 @@ pub fn text_action<S: 'static>(
     color: Color,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    k.interactive(
-        row()
-            .h(INLINE_TARGET)
-            .px(6.0)
-            .center()
-            .radius(k.radius.sm)
-            .child(text(label).font(k.ty.small_medium).color(color)),
-    )
-    .on_press(on_press)
+    text_action_tx(k, label, color, move |s, _| on_press(s))
 }
 
 /// [`text_action`] for an action that needs the transaction, such as opening a URL.

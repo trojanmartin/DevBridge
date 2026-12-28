@@ -1099,6 +1099,7 @@ impl AzRest {
         id: i64,
     ) -> Result<RunDetail, AzRestError> {
         let run = self.run(org_url, project, id)?;
+        let build_uri = run.build_uri.clone();
         let mut detail = RunDetail {
             run,
             fetched_at: now_iso(),
@@ -1110,7 +1111,22 @@ impl AzRest {
             project,
             &format!("build/builds/{id}/timeline?api-version=7.1"),
         );
-        let timeline_loaded = match self.request(Method::GET, &url, None) {
+        // The four follow-up reads are independent (only the run itself is a precondition), so
+        // issue them concurrently like the snapshot does; each failure keeps its own field.
+        let (timeline, approvals, artifacts, tests) = std::thread::scope(|scope| {
+            let timeline = scope.spawn(|| self.request(Method::GET, &url, None));
+            let approvals = scope.spawn(|| self.pending_approvals(org_url, project));
+            let artifacts = scope.spawn(|| self.run_artifacts(org_url, project, id));
+            let tests = scope.spawn(|| self.test_summary(org_url, project, id, &build_uri));
+            (
+                join(timeline, "timeline"),
+                join(approvals, "pending approvals"),
+                join(artifacts, "build artifacts"),
+                join(tests, "test summary"),
+            )
+        });
+
+        let timeline_loaded = match timeline {
             Ok(value) => {
                 detail.records = parse_timeline(&value);
                 true
@@ -1125,7 +1141,7 @@ impl AzRest {
         // documented Approval object has no build/pipeline id, so query pending approvals for the
         // project and keep only those whose id appears on this run's timeline (the
         // Checkpoint.Approval record carries the approval id).
-        match self.pending_approvals(org_url, project) {
+        match approvals {
             Ok(approvals) => {
                 if timeline_loaded {
                     detail.approvals = approvals_for_run(approvals, &detail.run, &detail.records);
@@ -1141,12 +1157,12 @@ impl AzRest {
             Err(err) => detail.approvals_error = Some(err.message()),
         }
 
-        match self.run_artifacts(org_url, project, id) {
+        match artifacts {
             Ok(artifacts) => detail.artifacts = artifacts,
             Err(err) => detail.artifacts_error = Some(err.message()),
         }
 
-        match self.test_summary(org_url, project, id, &detail.run.build_uri) {
+        match tests {
             Ok(summary) => detail.tests = summary.filter(|summary| !summary.is_empty()),
             Err(err) => detail.tests_error = Some(err.message()),
         }
@@ -1165,27 +1181,6 @@ impl AzRest {
         let url = pending_approvals_url(org_url, project);
         let value = self.request(Method::GET, &url, None)?;
         Ok(parse_pending_approvals(&value))
-    }
-
-    /// Pending approvals matched to one build through its timeline. Best-effort read for callers
-    /// that do not already hold the run detail.
-    #[allow(dead_code)]
-    pub fn run_approvals(
-        &self,
-        org_url: &str,
-        project: &str,
-        build_id: i64,
-    ) -> Result<Vec<PipelineApproval>, AzRestError> {
-        let run = self.run(org_url, project, build_id)?;
-        let timeline_url = project_api(
-            org_url,
-            project,
-            &format!("build/builds/{build_id}/timeline?api-version=7.1"),
-        );
-        let timeline = self.request(Method::GET, &timeline_url, None)?;
-        let records = parse_timeline(&timeline);
-        let approvals = self.pending_approvals(org_url, project)?;
-        Ok(approvals_for_run(approvals, &run, &records))
     }
 
     /// Approve or reject one pipeline approval after explicit user confirmation. Mutating; sends
@@ -3937,14 +3932,6 @@ fn parse_tags(value: &Value) -> Vec<RepoTag> {
     tags
 }
 
-#[allow(dead_code)]
-fn parse_branches(value: &Value) -> Vec<String> {
-    parse_branch_refs(value)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect()
-}
-
 fn parse_branch_refs(value: &Value) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for item in array_items(value) {
@@ -6095,10 +6082,17 @@ mod tests {
                 { "name": "refs/heads/" }
             ]
         });
-        assert_eq!(parse_branches(&value), vec!["alpha", "main", "Zeta"]);
         assert_eq!(
-            parse_branches(&json!({ "value": [] })),
-            Vec::<String>::new()
+            parse_branch_refs(&value),
+            vec![
+                ("alpha".to_string(), String::new()),
+                ("main".to_string(), String::new()),
+                ("Zeta".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(
+            parse_branch_refs(&json!({ "value": [] })),
+            Vec::<(String, String)>::new()
         );
     }
     #[test]

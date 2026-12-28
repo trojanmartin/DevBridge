@@ -32,10 +32,6 @@ const PREVIEW_LINES: usize = if conflicts::MAX_REGION_PREVIEW_LINES < 12 {
 const PREVIEW_LINE_CHARS: usize = 320;
 const PICK_PREVIEW_LINES: usize = 40;
 
-fn section_label(k: &Kit, label: &str) -> El {
-    text(label).font(section(k)).color(k.c.text_faint)
-}
-
 fn status_tone(status: ResolutionStatus) -> Tone {
     match status {
         ResolutionStatus::Unresolved => Tone::Warning,
