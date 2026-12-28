@@ -1149,6 +1149,12 @@ struct Location {
     pr_tab: Option<PrTab>,
     selected_release: Option<String>,
     release_detail_tab: ReleaseDetailTab,
+    /// The page filter text at this location. Restored on Back/Forward so returning to a
+    /// filtered list keeps the query; clearing it is an explicit action or leaving the screen.
+    search: String,
+    /// The release detail filter is separate from the list query so drilling into a release
+    /// preserves the list filter and starts the detail with a clean evidence filter.
+    release_detail_search: String,
     repo_mode: RepoMode,
     repo_files_view: RepoFilesView,
     pr_view: PrView,
@@ -5708,6 +5714,9 @@ pub struct State {
     pub refresh_tx: Option<Sender<RefreshJob>>,
     pub db: Store,
     pub search: TextEdit,
+    /// Filter for the opened release detail's evidence. Kept separate from the release list
+    /// search so opening or closing a release leaves the list query intact.
+    pub release_detail_search: TextEdit,
     /// Command palette state is transient: it is never written to `ui_session`.
     pub palette_open: bool,
     pub palette: TextEdit,
@@ -6696,6 +6705,7 @@ impl State {
             refresh_tx,
             db,
             search: TextEdit::default(),
+            release_detail_search: TextEdit::default(),
             palette_open: false,
             palette: TextEdit::default(),
             palette_index: 0,
@@ -7234,6 +7244,8 @@ impl State {
             } else {
                 ReleaseDetailTab::Services
             },
+            search: self.search.text.clone(),
+            release_detail_search: self.release_detail_search.text.clone(),
             repo_mode: if on_repositories {
                 self.repo_mode
             } else {
@@ -7362,8 +7374,42 @@ impl State {
         if self.history_pending {
             return;
         }
+        self.sync_current_history_search();
         self.seed_history();
         self.history_pending = true;
+    }
+
+    /// Keep the current history entry's page filters in step with the live fields so a list
+    /// filter typed before opening a detail or stepping Back/Forward is restored with the list.
+    pub(crate) fn sync_current_history_search(&mut self) {
+        if self.history.is_empty() || self.history_index >= self.history.len() {
+            return;
+        }
+        let entry = &mut self.history[self.history_index];
+        entry.search = self.search.text.clone();
+        entry.release_detail_search = self.release_detail_search.text.clone();
+    }
+
+    /// The page filter bound by the mounted in-content search field. Releases detail owns its
+    /// own query while the list keeps the shared list filter.
+    pub fn page_search(&self) -> &TextEdit {
+        if self.screen == Screen::Releases && self.selected_release.is_some() {
+            &self.release_detail_search
+        } else {
+            &self.search
+        }
+    }
+
+    pub fn page_search_mut(&mut self) -> &mut TextEdit {
+        if self.screen == Screen::Releases && self.selected_release.is_some() {
+            &mut self.release_detail_search
+        } else {
+            &mut self.search
+        }
+    }
+
+    pub fn clear_page_search(&mut self) {
+        *self.page_search_mut() = TextEdit::default();
     }
 
     /// Run a compound UI navigation as one history entry. Used by sidebar and overlay helpers
@@ -7446,6 +7492,7 @@ impl State {
             return;
         }
         self.commit_navigation();
+        self.sync_current_history_search();
         if self.history_index == 0 {
             return;
         }
@@ -7459,6 +7506,7 @@ impl State {
             return;
         }
         self.commit_navigation();
+        self.sync_current_history_search();
         if self.history_index + 1 >= self.history.len() {
             return;
         }
@@ -7581,7 +7629,7 @@ impl State {
         let previous_release = self.selected_release.clone();
 
         self.screen = location.screen;
-        self.search = TextEdit::default();
+        self.search = TextEdit::new(location.search.clone());
         self.scope_org = scope_org;
         self.scope_project = scope_project;
         self.selected_repo = selected_repo;
@@ -7732,6 +7780,7 @@ impl State {
         if previous_release != self.selected_release {
             self.reset_release_filters();
         }
+        self.release_detail_search = TextEdit::new(location.release_detail_search.clone());
         self.release_detail_tab = if location.screen == Screen::Releases {
             location.release_detail_tab
         } else {
@@ -11501,7 +11550,6 @@ impl State {
                 PrView::Open
             };
             s.reset_pr_filters();
-            s.search = TextEdit::default();
             s.repo_pr_search = TextEdit::default();
 
             let repository = s
@@ -11644,7 +11692,6 @@ impl State {
     pub fn open_pr(&mut self, pr: &PullRequest) {
         self.navigation_batch(|s| {
             s.set_screen(Screen::PullRequests);
-            s.search = TextEdit::default();
             s.select_project(pr.org_url.clone(), pr.project.clone());
             // A merged PR only lists under its own view; open PRs return to the full open list so
             // the detail pane and the list agree. Membership in a cached merged list is
@@ -11973,11 +12020,11 @@ impl State {
     }
 
     /// Reset every detail-only filter when a release opens or closes. The release list's own
-    /// search field is separate and intentionally untouched.
+    /// search field stays untouched so Back, title close and the list itself keep the query.
     fn reset_release_filters(&mut self) {
         // The list filter selects which release to open; it must not hide that release's
         // evidence after the drill-down. The content toolbar filters the detail once open.
-        self.search = TextEdit::default();
+        self.release_detail_search = TextEdit::default();
         self.release_detail_tab = ReleaseDetailTab::Services;
         self.release_service_filter = ReleaseServiceFilter::All;
         self.release_pr_state_filter = ReleasePrStateFilter::All;
@@ -12363,6 +12410,7 @@ impl State {
         }
         self.screen = screen;
         self.search = TextEdit::default();
+        self.release_detail_search = TextEdit::default();
         self.run_view = None;
         self.next_run_refresh = None;
         self.trigger = None;
@@ -18912,6 +18960,58 @@ impl State {
         }
     }
 
+    /// The repository a New pull request action targets on the current screen. Repository
+    /// workspaces use the selected repository; the global Pull requests screen uses the open
+    /// PR's repository, a single repository filter, or the current scoped repository.
+    pub fn pr_create_target(&self) -> Option<Repo> {
+        if !matches!(self.screen, Screen::Repositories | Screen::PullRequests) {
+            return None;
+        }
+        if self.screen == Screen::PullRequests {
+            if let Some(pr) = self.selected_pr_ref()
+                && let Some(repo) = self.repo_for_pr(pr)
+            {
+                return Some(repo.clone());
+            }
+            if self.pr_repos.len() == 1 {
+                let name = &self.pr_repos[0];
+                if let Some(repo) = self
+                    .snapshots
+                    .values()
+                    .flat_map(|snapshot| snapshot.repos.iter())
+                    .find(|repo| {
+                        repo.name == *name
+                            && self.repo_allowed(&repo.org_url, &repo.project, &repo.name)
+                    })
+                {
+                    return Some(repo.clone());
+                }
+            }
+            if let Some(repo) = self.selected_repo_ref() {
+                return Some(repo.clone());
+            }
+            if let (Some(org_url), Some(project)) =
+                (self.scope_org.as_deref(), self.scope_project.as_deref())
+            {
+                let repos: Vec<&Repo> = self
+                    .snapshots
+                    .values()
+                    .flat_map(|snapshot| snapshot.repos.iter())
+                    .filter(|repo| {
+                        repo.org_url == org_url
+                            && repo.project == project
+                            && self.repo_allowed(&repo.org_url, &repo.project, &repo.name)
+                    })
+                    .collect();
+                if repos.len() == 1 {
+                    return Some(repos[0].clone());
+                }
+            }
+            return None;
+        }
+        self.selected_repo_ref().cloned()
+    }
+
     /// Open the repository's New pull request form. The target defaults to the repository's
     /// default branch and the branch picker reads through the existing cached branch path.
     /// Nothing is written until the user submits the form.
@@ -18919,7 +19019,7 @@ impl State {
         if self.pr_create.is_some() {
             return false;
         }
-        let Some(repo) = self.selected_repo_ref().cloned() else {
+        let Some(repo) = self.pr_create_target() else {
             self.toast("Open a repository before creating a pull request.", true);
             return false;
         };

@@ -277,7 +277,7 @@ impl ReleaseColumns {
 }
 
 fn overview(s: &State, k: &Kit, compact: bool) -> El {
-    let query = s.search.text.trim();
+    let query = s.page_search().text.trim();
     let releases: Vec<&ReleaseManifest> = s
         .releases
         .releases
@@ -385,7 +385,7 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                 Some(
                     Button::new("Clear filter")
                         .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut State| s.search = rune::TextEdit::default())
+                        .on_press(|s: &mut State| s.clear_page_search())
                         .build(k),
                 ),
             ));
@@ -980,7 +980,7 @@ fn pr_state_filters_active(s: &State) -> bool {
 }
 
 fn pr_filter_active(s: &State) -> bool {
-    !s.search.text.trim().is_empty() || pr_state_filters_active(s)
+    !s.page_search().text.trim().is_empty() || pr_state_filters_active(s)
 }
 
 fn service_filters_active(s: &State) -> bool {
@@ -990,7 +990,7 @@ fn service_filters_active(s: &State) -> bool {
 }
 
 fn jira_filters_active(s: &State) -> bool {
-    !s.search.text.trim().is_empty()
+    !s.page_search().text.trim().is_empty()
         || s.release_jira_fix_filter.is_some()
         || s.release_jira_status_filter.is_some()
         || s.release_show_maintenance_prs
@@ -1269,7 +1269,7 @@ fn service_matrix(
     maintenance_prs: usize,
     compact: bool,
 ) -> El {
-    let query = s.search.text.trim();
+    let query = s.page_search().text.trim();
     let visible: Vec<(&ServiceRow, Vec<&ReleasePullRequest>)> = rows
         .iter()
         .filter(|service| service_row_matches(s, service, query))
@@ -1446,7 +1446,7 @@ fn service_matrix(
             s.release_pr_state_filter = ReleasePrStateFilter::All;
             s.release_pr_jira_filter = ReleasePrJiraFilter::All;
             s.release_show_maintenance_prs = false;
-            s.search = rune::TextEdit::default();
+            s.clear_page_search();
         })
         .key("release-service-clear-filter")
     });
@@ -2076,7 +2076,7 @@ fn jira_view(
         ));
     }
 
-    let query = s.search.text.trim();
+    let query = s.page_search().text.trim();
     let visible: Vec<&ReleaseJiraPair> = evidence
         .jira_items
         .iter()
@@ -2411,7 +2411,7 @@ fn jira_filter_controls(
             s.release_jira_fix_filter = None;
             s.release_jira_status_filter = None;
             s.release_show_maintenance_prs = false;
-            s.search = rune::TextEdit::default();
+            s.clear_page_search();
         })
         .key("release-jira-clear-filters")
     });
