@@ -16167,6 +16167,11 @@ mod tests {
             .snapshot(org_url, project_name)
             .cloned()
             .expect("snapshot");
+        let repo_name = snapshot
+            .repos
+            .first()
+            .map(|repo| repo.name.clone())
+            .expect("a repo");
         if let Some(pr) = snapshot.prs_open.first().cloned() {
             eprintln!("SCENARIO\tS2\tpr-open {}", pr.key());
             state.screen = state::Screen::PullRequests;
@@ -16174,6 +16179,22 @@ mod tests {
             pump(&mut state, &mut tx, 1500, 10.0);
             pump(&mut state, &mut tx, 0, 10.0);
         }
+        state.screen = state::Screen::Dashboard;
+        pump(&mut state, &mut tx, 0, 10.0);
+
+        eprintln!("SCENARIO\tS3\trepo-open {}", repo_name);
+        let repo = snapshot
+            .repos
+            .iter()
+            .find(|r| r.name == repo_name)
+            .cloned()
+            .expect("repo from snapshot");
+        state.screen = state::Screen::Repositories;
+        state.select_repo(&repo);
+        pump(&mut state, &mut tx, 1500, 10.0);
+        pump(&mut state, &mut tx, 6000, 10.0);
+        pump(&mut state, &mut tx, 6000, 10.0);
+        pump(&mut state, &mut tx, 0, 10.0);
         state.screen = state::Screen::Dashboard;
         pump(&mut state, &mut tx, 0, 10.0);
 

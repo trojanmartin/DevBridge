@@ -5906,6 +5906,9 @@ pub struct State {
     pub repo_search_scope_open: bool,
     /// Bounded read-only README data for the Browse landing preview, keyed by `Repo::key()`.
     pub repo_readme: HashMap<String, RepoReadmeState>,
+    /// Repositories whose README load is waiting for the explorer root tree reply so it can
+    /// reuse that listing instead of fetching the root twice. Memory only.
+    repo_readme_waiting_root: HashSet<String>,
     /// The topbar `⋯` repository actions popover. Transient.
     pub repo_actions_menu: bool,
     /// The Refs toolbar More actions menu. Transient.
@@ -6858,6 +6861,7 @@ impl State {
             repo_files_view: RepoFilesView::Browse,
             repo_search_scope_open: false,
             repo_readme: HashMap::new(),
+            repo_readme_waiting_root: HashSet::new(),
             repo_actions_menu: false,
             repo_refs_menu: false,
             repo_commit_menu: None,
@@ -15410,23 +15414,55 @@ impl State {
                 });
                 if let Some(iteration) = iteration {
                     let mut readable = 0usize;
-                    for change in plan {
-                        let result = backend
-                            .diff_file(&pr.org_url, &pr.project, &pr.repo, &change, &iteration)
-                            .map_err(|err| err.message());
-                        let is_readable = result
-                            .as_ref()
-                            .is_ok_and(|diff| !diff.binary && !diff.too_large);
-                        shared.post(Msg::DiffPrefetchFile {
-                            key: worker_key.clone(),
-                            request,
-                            path: change.path.clone(),
-                            result,
-                        });
-                        if is_readable {
-                            readable += 1;
-                            if readable >= DIFF_PREFETCH_FILES {
-                                break;
+                    let backend = &backend;
+                    let pr = &pr;
+                    let iteration = &iteration;
+                    'plan: for batch in plan.chunks(2) {
+                        let results: Vec<(String, Result<FileDiff, String>)> =
+                            std::thread::scope(|scope| {
+                                let handles: Vec<_> = batch
+                                    .iter()
+                                    .map(|change| {
+                                        let path = change.path.clone();
+                                        let handle = scope.spawn(move || {
+                                            backend
+                                                .diff_file(
+                                                    &pr.org_url,
+                                                    &pr.project,
+                                                    &pr.repo,
+                                                    change,
+                                                    iteration,
+                                                )
+                                                .map_err(|err| err.message())
+                                        });
+                                        (path, handle)
+                                    })
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .map(|(path, handle)| {
+                                        let result = handle.join().unwrap_or_else(|_| {
+                                            Err("Could not read the file diff.".into())
+                                        });
+                                        (path, result)
+                                    })
+                                    .collect()
+                            });
+                        for (path, result) in results {
+                            let is_readable = result
+                                .as_ref()
+                                .is_ok_and(|diff| !diff.binary && !diff.too_large);
+                            shared.post(Msg::DiffPrefetchFile {
+                                key: worker_key.clone(),
+                                request,
+                                path,
+                                result,
+                            });
+                            if is_readable {
+                                readable += 1;
+                                if readable >= DIFF_PREFETCH_FILES {
+                                    break 'plan;
+                                }
                             }
                         }
                     }
@@ -20257,6 +20293,7 @@ impl State {
         self.repo_edit_discard = None;
         self.repo_branch_lists.clear();
         self.repo_readme.clear();
+        self.repo_readme_waiting_root.clear();
         self.expanded_projects.clear();
         self.jira_issues.clear();
         self.jira_loading.clear();
@@ -22078,6 +22115,7 @@ impl State {
             if let Some(repo_key) = &repo_key {
                 self.repo_explorer.remove(repo_key);
                 self.repo_readme.remove(repo_key);
+                self.repo_readme_waiting_root.remove(repo_key);
                 self.repo_code_search.remove(repo_key);
             }
             if self.selected_repo.as_deref() == repo_key.as_deref() {
@@ -22129,6 +22167,8 @@ impl State {
         self.repo_explorer
             .retain(|key, _| !key.starts_with(&prefix));
         self.repo_readme.retain(|key, _| !key.starts_with(&prefix));
+        self.repo_readme_waiting_root
+            .retain(|key| !key.starts_with(&prefix));
         if self
             .selected_repo
             .as_deref()
@@ -23621,6 +23661,7 @@ impl State {
                 return;
             }
         }
+        self.repo_readme_waiting_root.remove(&key);
         let previous = self.repo_readme.get(&key).cloned().unwrap_or_default();
         let readme = previous.readme;
         let loaded_at = previous.loaded_at;
@@ -23635,6 +23676,7 @@ impl State {
                 .map(|(key, _)| key.clone());
             if let Some(evict) = evict {
                 self.repo_readme.remove(&evict);
+                self.repo_readme_waiting_root.remove(&evict);
             }
         }
         self.repo_readme.insert(
@@ -23655,6 +23697,33 @@ impl State {
             state.loaded_at = Some(Instant::now());
             return;
         };
+        // Once the explorer root listing has loaded, choose the README from that same tree so a
+        // repository open only pays for the capped content read. While the root request is in
+        // flight, wait for its reply instead of fetching the listing a second time.
+        let root = self
+            .repo_explorer
+            .get(&key)
+            .and_then(|explorer| explorer.dirs.get("/"));
+        if root.is_some_and(|dir| dir.loading) {
+            self.repo_readme_waiting_root.insert(key);
+            return;
+        }
+        let root_readme_path = root
+            .filter(|dir| dir.loaded && !dir.loading)
+            .map(|dir| crate::az_rest::readme_path(&dir.entries));
+        let readme_path = match root_readme_path {
+            Some(Some(path)) => Some(path),
+            Some(None) => {
+                if let Some(state) = self.repo_readme.get_mut(&key) {
+                    state.loading = false;
+                    state.readme = None;
+                    state.readme_error = None;
+                    state.loaded_at = Some(Instant::now());
+                }
+                return;
+            }
+            None => None,
+        };
         let (org_url, project, repository, default_branch) = (
             repo.org_url.clone(),
             repo.project.clone(),
@@ -23666,9 +23735,15 @@ impl State {
         thread::Builder::new()
             .name("devbridge-repo-readme".into())
             .spawn(move || {
-                let readme = backend
-                    .repo_readme(&org_url, &project, &repository, &default_branch)
-                    .map_err(|err| err.message());
+                let readme = if let Some(path) = readme_path {
+                    backend
+                        .repo_readme_at(&org_url, &project, &repository, &path, &default_branch)
+                        .map_err(|err| err.message())
+                } else {
+                    backend
+                        .repo_readme(&org_url, &project, &repository, &default_branch)
+                        .map_err(|err| err.message())
+                };
                 shared.post(Msg::RepoReadme {
                     key: worker_key,
                     request,
@@ -30359,6 +30434,15 @@ impl State {
                     state.finish_search_request(&dir);
                 }
                 self.advance_repo_explorer_search(&repo_key);
+                if dir == "/" && self.repo_readme_waiting_root.remove(&repo_key) {
+                    let pending = self
+                        .repo_readme
+                        .get(&repo_key)
+                        .is_some_and(|state| state.loading);
+                    if pending && let Some(repo) = self.repo_for_repo_key(&repo_key) {
+                        self.load_repo_readme(&repo, true);
+                    }
+                }
                 true
             }
             Msg::RepoExplorerFile {
@@ -35769,6 +35853,193 @@ mod tests {
         let readme = state.repo_readme.values().next().expect("readme cache");
         assert!(readme.readme_error.is_none());
     }
+    fn readme_mock(requests: Arc<Mutex<Vec<String>>>) -> crate::backend::Backend {
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+                requests.lock().expect("request log").push(url.to_string());
+                if url.contains("includeContent=true") {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "path": "/README.md",
+                        "gitObjectType": "blob",
+                        "content": "# Gateway\n"
+                    })))
+                } else if url.contains("scopePath=") {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "value": [
+                            { "path": "/README.md", "gitObjectType": "blob", "size": 10 },
+                            { "path": "/src", "gitObjectType": "tree" }
+                        ]
+                    })))
+                } else {
+                    Ok(crate::az_rest::MockReply::status(404))
+                }
+            });
+        crate::backend::Backend::test_with_rest(rest)
+    }
+    fn readme_wait_for_result(state: &mut State, repo: &crate::model::Repo) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if state
+                .repo_readme(repo)
+                .is_some_and(|readme| !readme.loading)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "README worker timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn seed_explorer_repo(state: &mut State, repo: &crate::model::Repo) {
+        state.snapshots.insert(
+            Snapshot::key(&repo.org_url, &repo.project),
+            Snapshot {
+                org_url: repo.org_url.clone(),
+                project: repo.project.clone(),
+                repos: vec![repo.clone()],
+                ..Snapshot::default()
+            },
+        );
+    }
+    #[test]
+    fn repository_readme_reuses_a_loaded_root_tree_with_one_request() {
+        let mut state = State::init();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        state.backend = Some(readme_mock(Arc::clone(&requests)));
+        let repo = explorer_repo();
+        seed_explorer_repo(&mut state, &repo);
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.apply_tree_page(
+            "/",
+            RepoTreePage {
+                entries: vec![
+                    explorer_entry("/src", true),
+                    explorer_entry("/README.md", false),
+                ],
+                truncated: false,
+            },
+        );
+        state.repo_explorer.insert(repo.key(), explorer);
+
+        state.load_repo_readme(&repo, true);
+        assert!(
+            state
+                .repo_readme(&repo)
+                .is_some_and(|readme| readme.loading)
+        );
+        readme_wait_for_result(&mut state, &repo);
+
+        let readme = state.repo_readme(&repo).expect("README state");
+        assert_eq!(
+            readme.readme.as_ref().map(|readme| readme.path.as_str()),
+            Some("/README.md")
+        );
+        assert_eq!(
+            readme.readme.as_ref().map(|readme| readme.content.as_str()),
+            Some("# Gateway\n")
+        );
+        let requests = requests.lock().expect("request log");
+        assert_eq!(
+            requests.len(),
+            1,
+            "a loaded root tree leaves only the content read: {requests:?}"
+        );
+        assert!(requests[0].contains("includeContent=true"));
+        assert!(requests[0].contains("path=%2FREADME.md"));
+        assert!(!requests.iter().any(|url| url.contains("scopePath=")));
+    }
+    #[test]
+    fn repository_readme_waits_for_a_loading_root_tree_then_reads_once() {
+        let mut state = State::init();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        state.backend = Some(readme_mock(Arc::clone(&requests)));
+        let repo = explorer_repo();
+        seed_explorer_repo(&mut state, &repo);
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let generation = explorer.generation;
+        explorer.dirs.insert(
+            "/".into(),
+            crate::explorer::RepoTreeDir {
+                loading: true,
+                ..crate::explorer::RepoTreeDir::default()
+            },
+        );
+        state.repo_explorer.insert(repo.key(), explorer);
+
+        state.load_repo_readme(&repo, true);
+        assert!(
+            state
+                .repo_readme(&repo)
+                .is_some_and(|readme| readme.loading)
+        );
+        assert!(state.repo_readme_waiting_root.contains(&repo.key()));
+        assert!(
+            state.shared.drain().is_empty(),
+            "waiting for the root tree starts no README worker"
+        );
+        assert!(requests.lock().expect("request log").is_empty());
+
+        assert!(state.apply(Msg::RepoExplorerTree {
+            repo_key: repo.key(),
+            generation,
+            dir: "/".into(),
+            result: Ok(RepoTreePage {
+                entries: vec![
+                    explorer_entry("/src", true),
+                    explorer_entry("/README.md", false),
+                ],
+                truncated: false,
+            }),
+        }));
+        assert!(!state.repo_readme_waiting_root.contains(&repo.key()));
+        assert!(
+            state
+                .repo_readme(&repo)
+                .is_some_and(|readme| readme.loading)
+        );
+        readme_wait_for_result(&mut state, &repo);
+        let requests = requests.lock().expect("request log");
+        assert_eq!(
+            requests.len(),
+            1,
+            "the root reply reuses its listing for the README: {requests:?}"
+        );
+        assert!(requests[0].contains("includeContent=true"));
+        assert!(!requests.iter().any(|url| url.contains("scopePath=")));
+    }
+    #[test]
+    fn repository_readme_falls_back_to_the_tree_request_when_the_root_failed_or_absent() {
+        for failed in [false, true] {
+            let mut state = State::init();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            state.backend = Some(readme_mock(Arc::clone(&requests)));
+            let repo = explorer_repo();
+            seed_explorer_repo(&mut state, &repo);
+            if failed {
+                let mut explorer =
+                    RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+                explorer.apply_tree_error("/", "root unavailable".into());
+                state.repo_explorer.insert(repo.key(), explorer);
+            }
+            state.load_repo_readme(&repo, true);
+            readme_wait_for_result(&mut state, &repo);
+            let readme = state.repo_readme(&repo).expect("README state");
+            assert_eq!(
+                readme.readme.as_ref().map(|readme| readme.path.as_str()),
+                Some("/README.md")
+            );
+            let requests = requests.lock().expect("request log");
+            assert_eq!(
+                requests.len(),
+                2,
+                "the fallback reads the root and then the content: {requests:?}"
+            );
+            assert!(requests[0].contains("scopePath=%2F"));
+            assert!(requests[1].contains("includeContent=true"));
+        }
+    }
     #[test]
     fn branch_refs_and_policy_scopes_load_concurrently_and_keep_partial_policy_failure() {
         let (refs_started_tx, refs_started_rx) = mpsc::channel::<()>();
@@ -37672,6 +37943,89 @@ mod tests {
             state.shared.drain().is_empty(),
             "a fresh prefetch does not start a second request when the viewer opens"
         );
+    }
+    #[test]
+    fn diff_prefetch_worker_batches_in_plan_order_and_stops_after_three_readable() {
+        let mut state = State::init();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+                seen.lock().expect("request log").push(url.to_string());
+                if url.contains("/iterations?") {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "value": [{
+                            "id": 7,
+                            "sourceRefCommit": { "commitId": "source" },
+                            "targetRefCommit": { "commitId": "target" },
+                            "commonRefCommit": { "commitId": "base" },
+                            "createdDate": "2026-01-02T03:04:05Z"
+                        }]
+                    })))
+                } else if url.contains("/changes?") {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "changeEntries": [
+                            { "item": { "path": "/a.rs" }, "changeType": "edit" },
+                            { "item": { "path": "/b.rs" }, "changeType": "edit" },
+                            { "item": { "path": "/c.rs" }, "changeType": "edit" },
+                            { "item": { "path": "/d.rs" }, "changeType": "edit" },
+                            { "item": { "path": "/e.rs" }, "changeType": "edit" },
+                            { "item": { "path": "/f.rs" }, "changeType": "edit" }
+                        ]
+                    })))
+                } else if url.contains("includeContent=true") {
+                    let path = ["a", "b", "c", "d", "e", "f"]
+                        .iter()
+                        .find(|name| url.contains(&format!("path=%2F{name}.rs")))
+                        .map(|name| format!("/{name}.rs"))
+                        .expect("known content path");
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "path": path,
+                        "content": format!("content for {path}\n")
+                    })))
+                } else {
+                    panic!("unexpected prefetch URL {url}")
+                }
+            });
+        state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+        let mut pr = diff_pr();
+        pr.status = "active".into();
+        let key = pr.key();
+        state.pr_threads_cache.insert(
+            key.clone(),
+            CachedThreads {
+                fetched_at: Instant::now(),
+                threads: Vec::new(),
+            },
+        );
+
+        state.prefetch_diff(&pr);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut paths = Vec::new();
+        let mut saw_done = false;
+        while !saw_done {
+            for msg in state.shared.drain() {
+                match msg {
+                    Msg::DiffPrefetchFile { path, .. } => paths.push(path),
+                    Msg::DiffPrefetchDone { .. } => saw_done = true,
+                    _ => {}
+                }
+            }
+            if saw_done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "prefetch worker timed out with paths {paths:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(paths, ["/a.rs", "/b.rs", "/c.rs"]);
+        let requests = requests.lock().expect("request log");
+        assert!(requests.iter().any(|url| url.contains("path=%2Fa.rs")));
+        assert!(requests.iter().any(|url| url.contains("path=%2Fd.rs")));
+        assert!(!requests.iter().any(|url| url.contains("path=%2Fe.rs")));
+        assert!(!requests.iter().any(|url| url.contains("path=%2Ff.rs")));
     }
     #[test]
     fn diff_prefetch_expires_and_never_selects_binary_or_oversized_diffs() {

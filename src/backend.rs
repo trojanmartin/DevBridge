@@ -368,6 +368,24 @@ impl Backend {
             .repo_readme(org_url, project, repository, default_branch)
     }
 
+    /// The README preview at a path already chosen from the cached root listing.
+    pub fn repo_readme_at(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        branch: &str,
+    ) -> Result<Option<crate::model::RepoReadme>, AzRestError> {
+        self.rest
+            .repo_readme_at(org_url, project, repository, path, branch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_rest(rest: AzRest) -> Backend {
+        Backend { rest }
+    }
+
     /// One read-only directory of a repository at a branch or tag.
     pub fn repo_tree(
         &self,

@@ -309,6 +309,44 @@ pub struct AzRest {
     /// answer keeps a typed query from repeating a request that cannot succeed. An explicit retry
     /// clears it for that organization.
     code_search_off: Arc<Mutex<HashSet<String>>>,
+    /// Test-only deterministic transport so REST tests never touch the network or global auth.
+    #[cfg(test)]
+    mock: Option<Arc<MockHandler>>,
+}
+
+#[cfg(test)]
+pub(crate) type MockHandler =
+    dyn Fn(&str, &str, Option<&Value>, &str, usize) -> Result<MockReply, AzRestError> + Send + Sync;
+
+/// One canned response for the test-only REST transport.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct MockReply {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub truncated: bool,
+}
+
+#[cfg(test)]
+impl MockReply {
+    pub(crate) fn json(value: Value) -> MockReply {
+        MockReply {
+            status: 200,
+            content_type: "application/json".into(),
+            body: value.to_string().into_bytes(),
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn status(status: u16) -> MockReply {
+        MockReply {
+            status,
+            content_type: "application/json".into(),
+            body: Vec::new(),
+            truncated: false,
+        }
+    }
 }
 
 struct RawResponse {
@@ -511,6 +549,21 @@ impl AzRest {
             client,
             user_ids: Arc::new(Mutex::new(HashMap::new())),
             code_search_off: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            mock: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_mock(
+        handler: impl Fn(&str, &str, Option<&Value>, &str, usize) -> Result<MockReply, AzRestError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> AzRest {
+        AzRest {
+            mock: Some(Arc::new(handler)),
+            ..AzRest::new()
         }
     }
 
@@ -872,6 +925,59 @@ impl AzRest {
         };
         Ok(Some(RepoReadme {
             path,
+            content,
+            truncated: char_count > README_RENDER_CHARS,
+        }))
+    }
+
+    /// Read a README preview from a path already chosen from the root listing. Callers that
+    /// reuse the explorer tree only pay for the capped content read.
+    pub fn repo_readme_at(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        branch: &str,
+    ) -> Result<Option<RepoReadme>, AzRestError> {
+        let branch = strip_ref(branch.trim());
+        if branch.is_empty() {
+            return Ok(None);
+        }
+        let content = self.file_content_at(
+            org_url,
+            project,
+            repository,
+            path,
+            &branch,
+            RepoRefKind::Branch.version_type(),
+        )?;
+        if content.missing {
+            return Ok(None);
+        }
+        if content.binary {
+            return Err(AzRestError::Malformed(format!(
+                "{path} looks binary and cannot be rendered as Markdown."
+            )));
+        }
+        if content.too_large {
+            return Err(AzRestError::Malformed(
+                content
+                    .note
+                    .unwrap_or_else(|| "The README is too large to render.".into()),
+            ));
+        }
+        let Some(text) = content.text else {
+            return Ok(None);
+        };
+        let char_count = text.chars().count();
+        let content = if char_count > README_RENDER_CHARS {
+            text.chars().take(README_RENDER_CHARS).collect()
+        } else {
+            text
+        };
+        Ok(Some(RepoReadme {
+            path: path.to_string(),
             content,
             truncated: char_count > README_RENDER_CHARS,
         }))
@@ -1637,23 +1743,26 @@ impl AzRest {
         change: &PrChange,
         iteration: &PrIteration,
     ) -> diff::PrImageSides {
-        let mut sides = diff::PrImageSides::default();
-        if let Some((path, commit)) = diff::file_content_request(change, iteration, FileSide::Base)
-        {
-            sides.base = Some(
-                self.commit_file_bytes(org_url, project, repository, path, commit)
-                    .map_err(|err| err.message()),
-            );
-        }
-        if let Some((path, commit)) =
-            diff::file_content_request(change, iteration, FileSide::Source)
-        {
-            sides.source = Some(
-                self.commit_file_bytes(org_url, project, repository, path, commit)
-                    .map_err(|err| err.message()),
-            );
-        }
-        sides
+        let base_request = diff::file_content_request(change, iteration, FileSide::Base);
+        let source_request = diff::file_content_request(change, iteration, FileSide::Source);
+        let (base, source) = std::thread::scope(|scope| {
+            let base = base_request.map(|(path, commit)| {
+                scope.spawn(move || {
+                    self.commit_file_bytes(org_url, project, repository, path, commit)
+                })
+            });
+            let source = source_request.map(|(path, commit)| {
+                scope.spawn(move || {
+                    self.commit_file_bytes(org_url, project, repository, path, commit)
+                })
+            });
+            let base =
+                base.map(|handle| join(handle, "base image side").map_err(|err| err.message()));
+            let source =
+                source.map(|handle| join(handle, "source image side").map_err(|err| err.message()));
+            (base, source)
+        });
+        diff::PrImageSides { base, source }
     }
 
     /// Read one image attached to a pull request (images pasted into the description or a
@@ -1779,29 +1888,45 @@ impl AzRest {
         change: &PrChange,
         iteration: &PrIteration,
     ) -> Result<FileDiff, AzRestError> {
-        let new = if change.deleted() {
-            FileContent::empty()
-        } else {
-            self.file_content(
-                org_url,
-                project,
-                repository,
-                &change.path,
-                &iteration.source_commit,
-            )?
-        };
-        let old = if change.added() {
-            FileContent::empty()
-        } else {
-            let old_path = change.original_path.as_deref().unwrap_or(&change.path);
-            self.file_content(
-                org_url,
-                project,
-                repository,
-                old_path,
-                iteration.commit_for(FileSide::Base),
-            )?
-        };
+        let (old, new) = std::thread::scope(|scope| {
+            let new_handle = if change.deleted() {
+                None
+            } else {
+                Some(scope.spawn(move || {
+                    self.file_content(
+                        org_url,
+                        project,
+                        repository,
+                        &change.path,
+                        &iteration.source_commit,
+                    )
+                }))
+            };
+            let old_handle = if change.added() {
+                None
+            } else {
+                let old_path = change.original_path.as_deref().unwrap_or(&change.path);
+                Some(scope.spawn(move || {
+                    self.file_content(
+                        org_url,
+                        project,
+                        repository,
+                        old_path,
+                        iteration.commit_for(FileSide::Base),
+                    )
+                }))
+            };
+            // Keep today's error precedence: the new side wins when both reads fail.
+            let new = match new_handle {
+                Some(handle) => join(handle, "new file side")?,
+                None => FileContent::empty(),
+            };
+            let old = match old_handle {
+                Some(handle) => join(handle, "old file side")?,
+                None => FileContent::empty(),
+            };
+            Ok::<_, AzRestError>((old, new))
+        })?;
         Ok(diff::build_file_diff(change, old, new))
     }
 
@@ -2419,6 +2544,11 @@ impl AzRest {
         url: &str,
         body: Option<&Value>,
     ) -> Result<Value, AzRestError> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            let reply = mock(method.as_str(), url, body, "application/json", usize::MAX)?;
+            return mock_json_reply(url, reply);
+        }
         let mut force_refresh = false;
         loop {
             let auth = AuthConfig::shared().authorization(force_refresh)?;
@@ -2527,6 +2657,28 @@ impl AzRest {
         accept: &str,
         limit: usize,
     ) -> Result<RawResponse, AzRestError> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            let reply = mock("GET", url, None, accept, limit)?;
+            if !(200..300).contains(&reply.status) {
+                let text = String::from_utf8_lossy(&reply.body);
+                return Err(AzRestError::Http {
+                    status: reply.status,
+                    url: url.to_string(),
+                    body: short_error_body(&text),
+                });
+            }
+            let mut body = reply.body;
+            let truncated = reply.truncated || body.len() > limit;
+            if truncated {
+                body.truncate(limit);
+            }
+            return Ok(RawResponse {
+                content_type: reply.content_type,
+                body,
+                truncated,
+            });
+        }
         let mut force_refresh = false;
         loop {
             let auth = AuthConfig::shared().authorization(force_refresh)?;
@@ -2628,6 +2780,29 @@ impl AzRest {
             });
         }
     }
+}
+
+#[cfg(test)]
+fn mock_json_reply(url: &str, reply: MockReply) -> Result<Value, AzRestError> {
+    let text = String::from_utf8_lossy(&reply.body);
+    if reply.status == 203 || reply.content_type.contains("text/html") {
+        return Err(AzRestError::Malformed(format!(
+            "Azure DevOps returned a sign-in page for {url}. The saved credential may not \
+             grant access to this organization."
+        )));
+    }
+    if !(200..300).contains(&reply.status) {
+        return Err(AzRestError::Http {
+            status: reply.status,
+            url: url.to_string(),
+            body: short_error_body(&text),
+        });
+    }
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&text)
+        .map_err(|err| AzRestError::Malformed(format!("invalid JSON from {url}: {err}")))
 }
 
 fn fetch_token(program: &Path) -> Result<Token, AzRestError> {
@@ -3624,7 +3799,7 @@ fn map_repo_file_push_error(error: AzRestError) -> RepoFilePushError {
 /// The rendered README for a root listing. README.md wins, then other Markdown variants, then a
 /// plain README, with reports and text last. Matching is case-insensitive so `readme.md` works on
 /// repositories that do not use the conventional casing.
-fn readme_path(entries: &[RepoTreeEntry]) -> Option<String> {
+pub(crate) fn readme_path(entries: &[RepoTreeEntry]) -> Option<String> {
     let mut best: Option<((usize, usize), &str)> = None;
     for entry in entries.iter().filter(|entry| !entry.is_folder) {
         let name = entry
@@ -3787,7 +3962,9 @@ fn repo_commit_changes_url(
         org_url,
         project,
         &format!(
-            "git/repositories/{}/commits/{}/changes?api-version=7.1",
+            // Ask for one entry past the client cap (`explorer::MAX_COMMIT_CHANGES` = 1000) so
+            // the parser can still report `truncated` while huge commits stop downloading early.
+            "git/repositories/{}/commits/{}/changes?$top=1001&api-version=7.1",
             encode_component(repository),
             encode_component(commit_id)
         ),
@@ -6214,6 +6391,236 @@ mod tests {
         let none = vec![entry("/docs", true), entry("/Catalog.sln", false)];
         assert_eq!(readme_path(&none), None);
     }
+    #[test]
+    fn repo_readme_at_reads_the_supplied_path_and_reuses_the_readme_rules() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let long_text = "a".repeat(README_RENDER_CHARS + 5);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("path=%2Fdocs%2Freadme.txt") {
+                Ok(MockReply::json(json!({
+                    "path": "/docs/readme.txt",
+                    "gitObjectType": "blob",
+                    "content": "# Gateway\n"
+                })))
+            } else if url.contains("path=%2Ftruncated.md") {
+                Ok(MockReply::json(json!({
+                    "path": "/truncated.md",
+                    "gitObjectType": "blob",
+                    "content": long_text
+                })))
+            } else if url.contains("path=%2Fmissing.md") {
+                Ok(MockReply::json(json!({ "path": "/missing.md" })))
+            } else if url.contains("path=%2Fbinary.md") {
+                Ok(MockReply::json(json!({ "isBinary": true })))
+            } else if url.contains("path=%2Fhuge.md") {
+                Ok(MockReply {
+                    status: 200,
+                    content_type: "application/json".into(),
+                    body: b"{}".to_vec(),
+                    truncated: true,
+                })
+            } else {
+                panic!("unexpected URL {url}")
+            }
+        });
+
+        let readme = rest
+            .repo_readme_at(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/docs/readme.txt",
+                "refs/heads/main",
+            )
+            .expect("readme")
+            .expect("some readme");
+        assert_eq!(readme.path, "/docs/readme.txt");
+        assert_eq!(readme.content, "# Gateway\n");
+        assert!(!readme.truncated);
+        {
+            let urls = urls.lock().expect("url log");
+            assert_eq!(urls.len(), 1);
+            assert!(urls[0].contains("path=%2Fdocs%2Freadme.txt"));
+            assert!(urls[0].contains("versionDescriptor.version=main"));
+            assert!(urls[0].contains("versionDescriptor.versionType=branch"));
+            assert!(urls[0].contains("includeContent=true"));
+        }
+
+        let truncated = rest
+            .repo_readme_at(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/truncated.md",
+                "main",
+            )
+            .expect("truncated")
+            .expect("some readme");
+        assert!(truncated.truncated);
+        assert_eq!(truncated.content.chars().count(), README_RENDER_CHARS);
+
+        assert!(
+            rest.repo_readme_at(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/missing.md",
+                "main",
+            )
+            .expect("missing")
+            .is_none()
+        );
+        let binary = rest
+            .repo_readme_at(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/binary.md",
+                "main",
+            )
+            .expect_err("binary README");
+        assert!(binary.message().contains("looks binary"));
+        let huge = rest
+            .repo_readme_at(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/huge.md",
+                "main",
+            )
+            .expect_err("oversized README");
+        assert!(huge.message().contains("larger than"));
+        assert!(
+            rest.repo_readme_at(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/docs/readme.txt",
+                "refs/heads/",
+            )
+            .expect("empty branch")
+            .is_none()
+        );
+        assert_eq!(urls.lock().expect("url log").len(), 5);
+    }
+    #[test]
+    fn pr_image_sides_keeps_both_per_side_errors_when_both_fail() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("request log").push(url.to_string());
+            if url.contains("path=%2Fassets%2Fbase.png") {
+                Ok(MockReply::status(500))
+            } else if url.contains("path=%2Fassets%2Fsource.png") {
+                Ok(MockReply::status(503))
+            } else {
+                panic!("unexpected image URL {url}")
+            }
+        });
+        let change = PrChange {
+            path: "/assets/source.png".into(),
+            original_path: Some("/assets/base.png".into()),
+            change_type: "edit".into(),
+            ..PrChange::default()
+        };
+        let iteration = PrIteration {
+            id: 7,
+            source_commit: "source-sha".into(),
+            target_commit: "target-sha".into(),
+            common_commit: "base-sha".into(),
+            created: String::new(),
+        };
+        let sides = rest.pr_image_sides(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            &change,
+            &iteration,
+        );
+        let base = sides
+            .base
+            .expect("base side requested")
+            .expect_err("base failed");
+        assert!(base.contains("HTTP 500"), "{base}");
+        assert!(base.contains("path=%2Fassets%2Fbase.png"), "{base}");
+        let source = sides
+            .source
+            .expect("source side requested")
+            .expect_err("source failed");
+        assert!(source.contains("HTTP 503"), "{source}");
+        assert!(source.contains("path=%2Fassets%2Fsource.png"), "{source}");
+        assert_eq!(requests.lock().expect("request log").len(), 2);
+    }
+    #[test]
+    fn pr_file_diff_reads_both_sides_and_prefers_the_new_side_error() {
+        let rest = AzRest::test_with_mock(|_method, url, _body, _accept, _limit| {
+            if url.contains("path=%2Fsrc%2FFoo.cs") && url.contains("version=source-sha") {
+                Ok(MockReply::status(500))
+            } else if url.contains("path=%2Fsrc%2FFoo.cs") && url.contains("version=base-sha") {
+                Ok(MockReply::status(503))
+            } else {
+                panic!("unexpected file URL {url}")
+            }
+        });
+        let change = PrChange {
+            path: "/src/Foo.cs".into(),
+            change_type: "edit".into(),
+            ..PrChange::default()
+        };
+        let iteration = PrIteration {
+            id: 7,
+            source_commit: "source-sha".into(),
+            target_commit: "target-sha".into(),
+            common_commit: "base-sha".into(),
+            created: String::new(),
+        };
+        let error = rest
+            .pr_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                &change,
+                &iteration,
+            )
+            .expect_err("both sides failed");
+        assert!(error.message().contains("HTTP 500"), "{}", error.message());
+        assert!(
+            error.message().contains("version=source-sha"),
+            "{}",
+            error.message()
+        );
+
+        let rest = AzRest::test_with_mock(|_method, url, _body, _accept, _limit| {
+            if url.contains("version=source-sha") {
+                Ok(MockReply::json(json!({
+                    "path": "/src/Foo.cs",
+                    "content": "new\n"
+                })))
+            } else if url.contains("version=base-sha") {
+                Ok(MockReply::json(json!({
+                    "path": "/src/Foo.cs",
+                    "content": "old\n"
+                })))
+            } else {
+                panic!("unexpected file URL {url}")
+            }
+        });
+        let diff = rest
+            .pr_file_diff(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                &change,
+                &iteration,
+            )
+            .expect("diff");
+        assert_eq!(diff.path, "src/Foo.cs");
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        assert!(diff.note.is_none());
+    }
     const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFUlEQVR42mP4z2DznwGE//8HETb/AUjJCOnJEx7YAAAAAElFTkSuQmCC";
     fn tiny_png() -> Vec<u8> {
         STANDARD.decode(TINY_PNG_BASE64).expect("tiny PNG fixture")
@@ -7760,6 +8167,41 @@ mod tests {
         );
         assert!(changes.iter().any(|change| change.is_folder));
         assert!(changes.iter().all(|change| change.path.starts_with('/')));
+    }
+    #[test]
+    fn repo_commit_changes_url_requests_one_past_the_client_cap() {
+        let url = repo_commit_changes_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            "9f2c4e1a",
+        );
+        assert!(
+            url.ends_with("/commits/9f2c4e1a/changes?$top=1001&api-version=7.1"),
+            "{url}"
+        );
+        let entries = (0..crate::explorer::MAX_COMMIT_CHANGES + 1)
+            .map(|index| {
+                json!({
+                    "item": { "path": format!("/src/file-{index}.rs"), "gitObjectType": "blob" },
+                    "changeType": "edit"
+                })
+            })
+            .collect::<Vec<_>>();
+        let (changes, truncated) = parse_commit_changes(&json!({ "changes": entries }));
+        assert!(truncated);
+        assert_eq!(changes.len(), crate::explorer::MAX_COMMIT_CHANGES);
+        let exact = (0..crate::explorer::MAX_COMMIT_CHANGES)
+            .map(|index| {
+                json!({
+                    "item": { "path": format!("/src/file-{index}.rs"), "gitObjectType": "blob" },
+                    "changeType": "edit"
+                })
+            })
+            .collect::<Vec<_>>();
+        let (changes, truncated) = parse_commit_changes(&json!({ "changes": exact }));
+        assert!(!truncated);
+        assert_eq!(changes.len(), crate::explorer::MAX_COMMIT_CHANGES);
     }
     #[test]
     fn branch_stats_url_names_one_branch_and_base() {
