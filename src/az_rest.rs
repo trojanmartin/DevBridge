@@ -309,9 +309,35 @@ pub struct AzRest {
     /// answer keeps a typed query from repeating a request that cannot succeed. An explicit retry
     /// clears it for that organization.
     code_search_off: Arc<Mutex<HashSet<String>>>,
+    /// Which test-summary endpoint answered for an organization. A legacy-only organization
+    /// would otherwise pay for a failing modern-host request on every run detail and poll tick.
+    /// Only definitive summary parses are remembered; the test-runs fallback is never cached.
+    test_summary_route: Arc<Mutex<HashMap<String, TestRoute>>>,
+    /// Organizations whose Git Items endpoint answered a raw `$format=OctetStream` text read.
+    /// Probed lazily on the first text read per organization.
+    text_octet_ok: Arc<Mutex<HashSet<String>>>,
+    /// Organizations where octet-stream text reads fell back to the JSON GitItem path, so later
+    /// reads go straight to JSON without repeating the probe.
+    text_octet_unavailable: Arc<Mutex<HashSet<String>>>,
     /// Test-only deterministic transport so REST tests never touch the network or global auth.
     #[cfg(test)]
     mock: Option<Arc<MockHandler>>,
+}
+
+/// The two test-summary endpoints whose response shapes are shared by [`parse_test_result_summary`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestRoute {
+    Modern,
+    Legacy,
+}
+
+/// Classification of a raw octet-stream text read.
+enum RawTextRead {
+    Content(FileContent),
+    Missing,
+    /// The raw response cannot be classified identically to the JSON GitItem path; retry once
+    /// through that path for this read and stop probing octet-stream for the organization.
+    Fallback,
 }
 
 #[cfg(test)]
@@ -549,6 +575,9 @@ impl AzRest {
             client,
             user_ids: Arc::new(Mutex::new(HashMap::new())),
             code_search_off: Arc::new(Mutex::new(HashSet::new())),
+            test_summary_route: Arc::new(Mutex::new(HashMap::new())),
+            text_octet_ok: Arc::new(Mutex::new(HashSet::new())),
+            text_octet_unavailable: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             mock: None,
         }
@@ -1061,6 +1090,28 @@ impl AzRest {
         }
     }
 
+    fn remembered_test_summary_route(&self, org: &str) -> Option<TestRoute> {
+        self.test_summary_route
+            .lock()
+            .ok()
+            .and_then(|routes| routes.get(org).copied())
+    }
+
+    fn remember_test_summary_route(&self, org: &str, route: TestRoute) {
+        if let Ok(mut routes) = self.test_summary_route.lock() {
+            routes.insert(org.to_string(), route);
+        }
+    }
+
+    /// Forget a remembered test-summary route for an organization so the next read probes the
+    /// modern endpoint first again.
+    pub fn reset_test_summary_route(&self, org_url: &str) {
+        let org = code_search_org(org_url);
+        if let Ok(mut routes) = self.test_summary_route.lock() {
+            routes.remove(&org);
+        }
+    }
+
     pub fn pull_requests(
         &self,
         org_url: &str,
@@ -1319,6 +1370,10 @@ impl AzRest {
 
     /// Test result counts for one build. Tries the documented Test Results summary endpoint,
     /// then its legacy org-host route, then a bounded summary over the build's test runs.
+    ///
+    /// A route that definitively answered is remembered per organization so a legacy-only
+    /// organization skips the failing modern-host request on later reads. The test-runs fallback
+    /// is never remembered and never changes the remembered summary route.
     pub fn test_summary(
         &self,
         org_url: &str,
@@ -1326,19 +1381,27 @@ impl AzRest {
         build_id: i64,
         build_uri: &str,
     ) -> Result<Option<TestSummary>, AzRestError> {
-        let modern_url = test_summary_url(org_url, project, build_id);
-        let modern_result = self.request(Method::GET, &modern_url, None);
-        if let Ok(value) = &modern_result
-            && let Some(summary) = parse_test_result_summary(value)
-        {
-            return Ok(Some(summary));
-        }
-        let legacy_url = legacy_test_summary_url(org_url, project, build_id);
-        let legacy_result = self.request(Method::GET, &legacy_url, None);
-        if let Ok(value) = &legacy_result
-            && let Some(summary) = parse_test_result_summary(value)
-        {
-            return Ok(Some(summary));
+        let org = code_search_org(org_url);
+        let (first, second) = match self.remembered_test_summary_route(&org) {
+            Some(TestRoute::Legacy) => (TestRoute::Legacy, TestRoute::Modern),
+            _ => (TestRoute::Modern, TestRoute::Legacy),
+        };
+        let mut modern_result: Option<Result<Value, AzRestError>> = None;
+        for route in [first, second] {
+            let url = match route {
+                TestRoute::Modern => test_summary_url(org_url, project, build_id),
+                TestRoute::Legacy => legacy_test_summary_url(org_url, project, build_id),
+            };
+            let result = self.request(Method::GET, &url, None);
+            if let Ok(value) = &result
+                && let Some(summary) = parse_test_result_summary(value)
+            {
+                self.remember_test_summary_route(&org, route);
+                return Ok(Some(summary));
+            }
+            if route == TestRoute::Modern {
+                modern_result = Some(result);
+            }
         }
         if !build_uri.trim().is_empty() {
             let runs_url = test_runs_url(org_url, project, build_uri);
@@ -1351,7 +1414,9 @@ impl AzRest {
         }
         // The summary endpoint's failure is the most useful message; fallback failures are only
         // reported when the primary parsed but the fallbacks did not (which yields no error).
-        modern_result.map(|_| None)
+        modern_result
+            .expect("the modern test-summary endpoint is always attempted when both summaries fail")
+            .map(|_| None)
     }
 
     pub fn run_log(
@@ -1833,7 +1898,96 @@ impl AzRest {
         )
     }
 
+    fn text_octet_unavailable(&self, org: &str) -> bool {
+        self.text_octet_unavailable
+            .lock()
+            .map(|orgs| orgs.contains(org))
+            .unwrap_or(false)
+    }
+
+    fn mark_text_octet_ok(&self, org: &str) {
+        if let Ok(mut ok) = self.text_octet_ok.lock() {
+            ok.insert(org.to_string());
+        }
+        if let Ok(mut unavailable) = self.text_octet_unavailable.lock() {
+            unavailable.remove(org);
+        }
+    }
+
+    fn mark_text_octet_unavailable(&self, org: &str) {
+        if let Ok(mut ok) = self.text_octet_ok.lock() {
+            ok.remove(org);
+        }
+        if let Ok(mut unavailable) = self.text_octet_unavailable.lock() {
+            unavailable.insert(org.to_string());
+        }
+    }
+
+    /// Raw octet-stream read for a text file, bounded to one byte past the text cap.
+    ///
+    /// `Ok(RawTextRead::Missing)` is a 404 (matching the JSON path with no retry). Other HTTP
+    /// errors are returned to the caller, which falls back to the JSON path and remembers that
+    /// this organization does not serve raw text.
+    fn file_content_raw_at(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        path: &str,
+        version: &str,
+        version_type: &str,
+    ) -> Result<RawTextRead, AzRestError> {
+        let url = repo_file_text_url(org_url, project, repository, path, version, version_type);
+        let response = match self.request_limited(
+            &url,
+            "application/octet-stream",
+            diff::MAX_FILE_BYTES + 1,
+        ) {
+            Ok(response) => response,
+            Err(AzRestError::Http { status: 404, .. }) => return Ok(RawTextRead::Missing),
+            Err(err) => return Err(err),
+        };
+        // An empty body is ambiguous: the JSON path can distinguish an empty file from a
+        // folder or missing item through GitItem metadata, so let it answer.
+        if response.body.is_empty() {
+            return Ok(RawTextRead::Fallback);
+        }
+        // Some proxies ignore `$format=OctetStream` and return the JSON GitItem wrapper, whose
+        // folder/binary/missing metadata cannot be inferred from raw bytes.
+        if response.content_type.contains("application/json") {
+            return Ok(RawTextRead::Fallback);
+        }
+        if response.body.iter().take(8 * 1024).any(|byte| *byte == 0) {
+            return Ok(RawTextRead::Content(FileContent::binary()));
+        }
+        // Invalid UTF-8 matches the JSON path's `isBinary` outcome for extensionless binary
+        // files; a valid UTF-8 file never contains U+FFFD after lossy decoding.
+        {
+            let text = String::from_utf8_lossy(&response.body);
+            if text.contains('\u{FFFD}') {
+                return Ok(RawTextRead::Content(FileContent::binary()));
+            }
+        }
+        if response.truncated {
+            return Ok(RawTextRead::Content(FileContent::too_large(format!(
+                "File is larger than {} and was not loaded.",
+                diff::human_size(diff::MAX_FILE_BYTES)
+            ))));
+        }
+        // `content_from_text` applies the same binary, size and line-count rules the JSON path
+        // uses on the decoded GitItem content.
+        let text = String::from_utf8_lossy(&response.body);
+        Ok(RawTextRead::Content(diff::content_from_text(
+            path,
+            text.into_owned(),
+        )))
+    }
+
     /// The shared bounded file read. `version_type` is `commit`, `branch` or `tag`.
+    ///
+    /// Text files try the raw octet-stream route first (one request, no JSON wrapper) with a
+    /// one-time per-organization fallback to the JSON GitItem path. A 404 maps to missing in
+    /// both paths without retrying, and every caller-visible result matches the JSON path.
     fn file_content_at(
         &self,
         org_url: &str,
@@ -1845,6 +1999,26 @@ impl AzRest {
     ) -> Result<FileContent, AzRestError> {
         if diff::is_binary_path(path) {
             return Ok(FileContent::binary());
+        }
+        let org = code_search_org(org_url);
+        if !self.text_octet_unavailable(&org) {
+            match self.file_content_raw_at(
+                org_url,
+                project,
+                repository,
+                path,
+                version,
+                version_type,
+            ) {
+                Ok(RawTextRead::Content(content)) => {
+                    self.mark_text_octet_ok(&org);
+                    return Ok(content);
+                }
+                Ok(RawTextRead::Missing) => return Ok(FileContent::missing()),
+                Ok(RawTextRead::Fallback) | Err(_) => {
+                    self.mark_text_octet_unavailable(&org);
+                }
+            }
         }
         let url = repo_file_url(org_url, project, repository, path, version, version_type);
         let response = match self.request_limited(&url, "application/json", MAX_ITEM_RESPONSE_BYTES)
@@ -3874,7 +4048,7 @@ fn repo_file_url(
 }
 
 /// The same Items endpoint, asked for raw octet-stream bytes instead of a JSON GitItem wrapper.
-/// Azure DevOps honours `$format=octet-stream` by streaming the blob directly.
+/// Azure DevOps honours `$format=OctetStream` by streaming the blob directly.
 fn pr_attachment_url(
     org_url: &str,
     project: &str,
@@ -3905,7 +4079,31 @@ fn repo_file_bytes_url(
         org_url,
         project,
         &format!(
-            "git/repositories/{}/items?path={}&versionDescriptor.version={}&versionDescriptor.versionType={}&$format=octet-stream&api-version=7.1",
+            "git/repositories/{}/items?path={}&versionDescriptor.version={}&versionDescriptor.versionType={}&$format=OctetStream&api-version=7.1",
+            encode_component(repository),
+            encode_component(path),
+            encode_component(version),
+            encode_component(version_type)
+        ),
+    )
+}
+
+/// The same Items endpoint as [`repo_file_bytes_url`], used for raw text reads. It mirrors
+/// [`repo_file_url`]'s path and version descriptor without `includeContent`, which asks the
+/// server to stream the blob directly instead of wrapping it in a JSON GitItem.
+fn repo_file_text_url(
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    path: &str,
+    version: &str,
+    version_type: &str,
+) -> String {
+    project_api(
+        org_url,
+        project,
+        &format!(
+            "git/repositories/{}/items?path={}&versionDescriptor.version={}&versionDescriptor.versionType={}&$format=OctetStream&api-version=7.1",
             encode_component(repository),
             encode_component(path),
             encode_component(version),
@@ -6398,27 +6596,38 @@ mod tests {
         let long_text = "a".repeat(README_RENDER_CHARS + 5);
         let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
             seen.lock().expect("url log").push(url.to_string());
+            assert!(
+                url.contains("$format=OctetStream") && !url.contains("includeContent=true"),
+                "text reads use the raw octet-stream route: {url}"
+            );
             if url.contains("path=%2Fdocs%2Freadme.txt") {
-                Ok(MockReply::json(json!({
-                    "path": "/docs/readme.txt",
-                    "gitObjectType": "blob",
-                    "content": "# Gateway\n"
-                })))
+                Ok(MockReply {
+                    status: 200,
+                    content_type: "application/octet-stream".into(),
+                    body: b"# Gateway\n".to_vec(),
+                    truncated: false,
+                })
             } else if url.contains("path=%2Ftruncated.md") {
-                Ok(MockReply::json(json!({
-                    "path": "/truncated.md",
-                    "gitObjectType": "blob",
-                    "content": long_text
-                })))
+                Ok(MockReply {
+                    status: 200,
+                    content_type: "application/octet-stream".into(),
+                    body: long_text.clone().into_bytes(),
+                    truncated: false,
+                })
             } else if url.contains("path=%2Fmissing.md") {
-                Ok(MockReply::json(json!({ "path": "/missing.md" })))
+                Ok(MockReply::status(404))
             } else if url.contains("path=%2Fbinary.md") {
-                Ok(MockReply::json(json!({ "isBinary": true })))
+                Ok(MockReply {
+                    status: 200,
+                    content_type: "application/octet-stream".into(),
+                    body: b"bin\0ary".to_vec(),
+                    truncated: false,
+                })
             } else if url.contains("path=%2Fhuge.md") {
                 Ok(MockReply {
                     status: 200,
-                    content_type: "application/json".into(),
-                    body: b"{}".to_vec(),
+                    content_type: "application/octet-stream".into(),
+                    body: b"partial".to_vec(),
                     truncated: true,
                 })
             } else {
@@ -6445,7 +6654,8 @@ mod tests {
             assert!(urls[0].contains("path=%2Fdocs%2Freadme.txt"));
             assert!(urls[0].contains("versionDescriptor.version=main"));
             assert!(urls[0].contains("versionDescriptor.versionType=branch"));
-            assert!(urls[0].contains("includeContent=true"));
+            assert!(urls[0].contains("$format=OctetStream"));
+            assert!(!urls[0].contains("includeContent=true"));
         }
 
         let truncated = rest
@@ -6652,10 +6862,238 @@ mod tests {
         assert!(url.contains("path=%2Fassets%2FLogo%20Mark.PNG"));
         assert!(url.contains("versionDescriptor.version=refs%2Fheads%2Fmain"));
         assert!(url.contains("versionDescriptor.versionType=branch"));
-        assert!(url.contains("$format=octet-stream"));
+        assert!(url.contains("$format=OctetStream"));
         assert!(!url.contains("includeContent=true"));
         assert!(url.ends_with("api-version=7.1"));
         assert_eq!(IMAGE_ACCEPT, "application/octet-stream");
+    }
+    fn octet_reply(body: Vec<u8>) -> MockReply {
+        MockReply {
+            status: 200,
+            content_type: "application/octet-stream".into(),
+            body,
+            truncated: false,
+        }
+    }
+    #[test]
+    fn repo_file_text_url_mirrors_the_versioned_item_url_as_octet_stream() {
+        let url = repo_file_text_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "Catalog",
+            "/src/main.rs",
+            "refs/heads/main",
+            "branch",
+        );
+        assert!(url.contains("path=%2Fsrc%2Fmain.rs"));
+        assert!(url.contains("versionDescriptor.version=refs%2Fheads%2Fmain"));
+        assert!(url.contains("versionDescriptor.versionType=branch"));
+        assert!(url.contains("$format=OctetStream"));
+        assert!(!url.contains("includeContent="));
+        assert!(url.ends_with("api-version=7.1"));
+    }
+    #[test]
+    fn text_octet_read_succeeds_identically_and_is_remembered_per_organization() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("$format=OctetStream") {
+                assert_eq!(accept, "application/octet-stream");
+                Ok(octet_reply(b"fn main() {}\n".to_vec()))
+            } else if url.contains("includeContent=true") {
+                Ok(MockReply::json(json!({
+                    "path": "/src/app.rs",
+                    "gitObjectType": "blob",
+                    "content": "fn main() {}\n"
+                })))
+            } else {
+                panic!("unexpected file URL {url}")
+            }
+        });
+        let org = "https://dev.azure.com/contoso";
+        let first = rest
+            .file_content(org, "Platform", "Catalog", "/src/app.rs", "abc123")
+            .expect("first text read");
+        let expected = diff::content_from_text("/src/app.rs", "fn main() {}\n".into());
+        assert_eq!(first, expected);
+        assert_eq!(first, FileContent::text("fn main() {}\n"));
+        assert!(
+            rest.text_octet_ok
+                .lock()
+                .expect("octet ok set")
+                .contains("contoso")
+        );
+        assert!(
+            !rest
+                .text_octet_unavailable
+                .lock()
+                .expect("octet unavailable set")
+                .contains("contoso")
+        );
+        let second = rest
+            .file_content(org, "Platform", "Catalog", "/src/app.rs", "abc123")
+            .expect("second text read");
+        assert_eq!(second, first);
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 2, "one raw request per read: {urls:?}");
+        for url in urls.iter() {
+            assert!(url.contains("$format=OctetStream"), "{url}");
+            assert!(!url.contains("includeContent=true"), "{url}");
+            assert!(url.contains("path=%2Fsrc%2Fapp.rs"), "{url}");
+            assert!(url.contains("versionDescriptor.version=abc123"), "{url}");
+            assert!(
+                url.contains("versionDescriptor.versionType=commit"),
+                "{url}"
+            );
+        }
+    }
+    #[test]
+    fn text_octet_http_error_falls_back_to_json_and_disables_the_route() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("$format=OctetStream") {
+                Ok(MockReply::status(400))
+            } else if url.contains("includeContent=true") {
+                Ok(MockReply::json(json!({
+                    "path": "/a.txt",
+                    "gitObjectType": "blob",
+                    "content": "hello\n"
+                })))
+            } else {
+                panic!("unexpected file URL {url}")
+            }
+        });
+        let org = "https://dev.azure.com/contoso";
+        let content = rest
+            .file_content(org, "Platform", "Catalog", "/a.txt", "sha")
+            .expect("JSON fallback read");
+        assert_eq!(content, FileContent::text("hello\n"));
+        assert!(
+            !rest
+                .text_octet_ok
+                .lock()
+                .expect("octet ok set")
+                .contains("contoso")
+        );
+        assert!(
+            rest.text_octet_unavailable
+                .lock()
+                .expect("octet unavailable set")
+                .contains("contoso")
+        );
+        {
+            let urls = urls.lock().expect("url log");
+            assert_eq!(urls.len(), 2, "octet then JSON fallback: {urls:?}");
+            assert!(urls[0].contains("$format=OctetStream"));
+            assert!(!urls[0].contains("includeContent=true"));
+            assert!(urls[1].contains("includeContent=true"));
+            assert!(!urls[1].contains("$format=OctetStream"));
+        }
+        rest.file_content(org, "Platform", "Catalog", "/a.txt", "sha")
+            .expect("second read");
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 3, "later reads skip octet: {urls:?}");
+        assert!(urls[2].contains("includeContent=true"));
+        assert!(!urls[2].contains("$format=OctetStream"));
+    }
+    #[test]
+    fn text_octet_404_is_missing_without_a_json_retry() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("$format=OctetStream") {
+                Ok(MockReply::status(404))
+            } else {
+                panic!("404 must not retry the JSON path: {url}")
+            }
+        });
+        let content = rest
+            .file_content(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/gone.txt",
+                "sha",
+            )
+            .expect("missing file");
+        assert!(content.missing);
+        assert!(content.note.is_none());
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].contains("$format=OctetStream"));
+    }
+    #[test]
+    fn text_octet_nul_sniff_is_binary_without_fallback() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("$format=OctetStream") {
+                Ok(octet_reply(b"abc\0def".to_vec()))
+            } else {
+                panic!("binary sniff must not fall back to JSON: {url}")
+            }
+        });
+        let content = rest
+            .file_content(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/blob.txt",
+                "sha",
+            )
+            .expect("binary content");
+        assert!(content.binary);
+        assert!(content.note.is_none());
+        assert!(!content.missing);
+        assert!(
+            rest.text_octet_ok
+                .lock()
+                .expect("octet ok set")
+                .contains("contoso")
+        );
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 1);
+    }
+    #[test]
+    fn text_octet_folder_falls_back_to_the_json_folder_note() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("$format=OctetStream") {
+                Ok(MockReply::status(400))
+            } else if url.contains("includeContent=true") {
+                Ok(MockReply::json(json!({ "path": "/src", "isFolder": true })))
+            } else {
+                panic!("unexpected folder URL {url}")
+            }
+        });
+        let content = rest
+            .repo_file_content(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "Catalog",
+                "/src",
+                "main",
+                RepoRefKind::Branch,
+            )
+            .expect("folder fallback");
+        let expected = parse_file_content(&json!({ "path": "/src", "isFolder": true }), "/src");
+        assert_eq!(content, expected);
+        assert!(content.missing);
+        assert_eq!(
+            content.note.as_deref(),
+            Some("This path is a folder, not a file.")
+        );
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 2, "octet then JSON: {urls:?}");
+        assert!(urls[0].contains("$format=OctetStream"));
+        assert!(urls[1].contains("includeContent=true"));
     }
     #[test]
     fn parse_image_body_accepts_raw_and_octet_stream_bodies() {
@@ -8745,6 +9183,170 @@ mod tests {
         .expect("defensive zero summary");
         assert_eq!(malformed.total, 0);
         assert_eq!(malformed.passed, 0);
+    }
+    fn test_summary_payload(total: i32) -> Value {
+        json!({
+            "aggregatedResultsAnalysis": {
+                "totalTests": total,
+                "resultsByOutcome": { "Passed": { "count": total } }
+            }
+        })
+    }
+    #[test]
+    fn test_summary_remembers_the_modern_route_after_success() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("vstmr.dev.azure.com") {
+                Ok(MockReply::json(test_summary_payload(3)))
+            } else {
+                panic!("unexpected test-summary URL {url}")
+            }
+        });
+        let org = "https://dev.azure.com/contoso";
+        let first = rest
+            .test_summary(org, "Platform", 42, "vstfs:///Build/Build/42")
+            .expect("first summary")
+            .expect("some summary");
+        assert_eq!(first.total, 3);
+        let second = rest
+            .test_summary(org, "Platform", 42, "vstfs:///Build/Build/42")
+            .expect("second summary")
+            .expect("some summary");
+        assert_eq!(second, first);
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 2, "modern only on both calls: {urls:?}");
+        assert!(urls.iter().all(|url| url.contains("vstmr.dev.azure.com")));
+        assert!(!urls.iter().any(|url| url.contains("ResultSummaryByBuild")));
+        assert_eq!(
+            rest.remembered_test_summary_route("contoso"),
+            Some(TestRoute::Modern)
+        );
+    }
+    #[test]
+    fn test_summary_remembers_a_legacy_only_route_per_organization() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("vstmr.dev.azure.com") {
+                Ok(MockReply::status(500))
+            } else if url.contains("ResultSummaryByBuild") {
+                Ok(MockReply::json(test_summary_payload(7)))
+            } else {
+                panic!("unexpected test-summary URL {url}")
+            }
+        });
+        let org = "https://dev.azure.com/contoso";
+        let first = rest
+            .test_summary(org, "Platform", 42, "")
+            .expect("first summary")
+            .expect("some summary");
+        assert_eq!(first.total, 7);
+        {
+            let urls = urls.lock().expect("url log");
+            assert_eq!(urls.len(), 2, "modern then legacy: {urls:?}");
+            assert!(urls[0].contains("vstmr.dev.azure.com"));
+            assert!(urls[1].contains("ResultSummaryByBuild"));
+        }
+        let second = rest
+            .test_summary(org, "Platform", 42, "")
+            .expect("second summary")
+            .expect("some summary");
+        assert_eq!(second, first);
+        {
+            let urls = urls.lock().expect("url log");
+            assert_eq!(urls.len(), 3, "legacy only on the second call: {urls:?}");
+            assert!(
+                urls[2].contains("ResultSummaryByBuild"),
+                "the failing modern route is skipped: {urls:?}"
+            );
+        }
+        assert_eq!(
+            rest.remembered_test_summary_route("contoso"),
+            Some(TestRoute::Legacy)
+        );
+
+        // Another organization has its own route entry and probes modern first.
+        let other = rest
+            .test_summary("https://dev.azure.com/fabrikam", "Platform", 42, "")
+            .expect("other org summary")
+            .expect("some summary");
+        assert_eq!(other.total, 7);
+        {
+            let urls = urls.lock().expect("url log");
+            assert_eq!(
+                urls.len(),
+                5,
+                "fabrikam probes modern then legacy: {urls:?}"
+            );
+            assert!(urls[3].contains("vstmr.dev.azure.com/fabrikam"));
+            assert!(urls[4].contains("fabrikam"));
+            assert!(urls[4].contains("ResultSummaryByBuild"));
+        }
+        assert_eq!(
+            rest.remembered_test_summary_route("fabrikam"),
+            Some(TestRoute::Legacy)
+        );
+
+        rest.reset_test_summary_route("https://dev.azure.com/Contoso");
+        assert_eq!(rest.remembered_test_summary_route("contoso"), None);
+        assert_eq!(
+            rest.remembered_test_summary_route("fabrikam"),
+            Some(TestRoute::Legacy)
+        );
+        rest.test_summary(org, "Platform", 42, "")
+            .expect("after reset");
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 7, "a reset org probes modern first: {urls:?}");
+        assert!(urls[5].contains("vstmr.dev.azure.com/contoso"));
+        assert!(urls[6].contains("contoso"));
+        assert!(urls[6].contains("ResultSummaryByBuild"));
+    }
+    #[test]
+    fn test_summary_runs_fallback_is_never_cached_as_a_summary_route() {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&urls);
+        let rest = AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+            seen.lock().expect("url log").push(url.to_string());
+            if url.contains("vstmr.dev.azure.com") || url.contains("ResultSummaryByBuild") {
+                Ok(MockReply::status(500))
+            } else if url.contains("/test/runs?") {
+                Ok(MockReply::json(json!({
+                    "value": [{ "totalTests": 5, "passedTests": 5 }]
+                })))
+            } else {
+                panic!("unexpected test-summary URL {url}")
+            }
+        });
+        let org = "https://dev.azure.com/contoso";
+        let uri = "vstfs:///Build/Build/42";
+        let first = rest
+            .test_summary(org, "Platform", 42, uri)
+            .expect("runs fallback summary")
+            .expect("some summary");
+        assert_eq!(first.total, 5);
+        assert_eq!(rest.remembered_test_summary_route("contoso"), None);
+        {
+            let urls = urls.lock().expect("url log");
+            assert_eq!(urls.len(), 3, "modern then legacy then runs: {urls:?}");
+            assert!(urls[0].contains("vstmr.dev.azure.com"));
+            assert!(urls[1].contains("ResultSummaryByBuild"));
+            assert!(urls[2].contains("/test/runs?"));
+        }
+        let second = rest
+            .test_summary(org, "Platform", 42, uri)
+            .expect("second runs fallback summary")
+            .expect("some summary");
+        assert_eq!(second, first);
+        assert_eq!(rest.remembered_test_summary_route("contoso"), None);
+        let urls = urls.lock().expect("url log");
+        assert_eq!(urls.len(), 6, "both summary routes retried: {urls:?}");
+        assert!(
+            urls[3].contains("vstmr.dev.azure.com"),
+            "modern is still first when nothing was cached: {urls:?}"
+        );
     }
     #[test]
     fn full_log_parsing_uses_the_higher_cap_and_text_serialization_is_plain() {

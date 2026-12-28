@@ -459,6 +459,11 @@ impl Backend {
         self.rest.reset_code_search_capability(org_url);
     }
 
+    /// Forget a remembered test-summary route for an organization.
+    pub fn reset_test_summary_route(&self, org_url: &str) {
+        self.rest.reset_test_summary_route(org_url);
+    }
+
     /// One read-only file at a branch or tag for the repository explorer.
     pub fn repo_file_content(
         &self,

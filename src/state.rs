@@ -24492,6 +24492,7 @@ impl State {
     pub fn retry_repo_code_search(&mut self, repo: &crate::model::Repo) {
         if let Some(backend) = self.backend.clone() {
             backend.reset_code_search_capability(&repo.org_url);
+            backend.reset_test_summary_route(&repo.org_url);
         }
         let skip = {
             let state = self.ensure_repo_code_search(repo);
@@ -35863,6 +35864,13 @@ mod tests {
                         "gitObjectType": "blob",
                         "content": "# Gateway\n"
                     })))
+                } else if url.contains("$format=OctetStream") && url.contains("path=%2FREADME.md") {
+                    Ok(crate::az_rest::MockReply {
+                        status: 200,
+                        content_type: "application/octet-stream".into(),
+                        body: b"# Gateway\n".to_vec(),
+                        truncated: false,
+                    })
                 } else if url.contains("scopePath=") {
                     Ok(crate::az_rest::MockReply::json(serde_json::json!({
                         "value": [
@@ -35946,7 +35954,8 @@ mod tests {
             1,
             "a loaded root tree leaves only the content read: {requests:?}"
         );
-        assert!(requests[0].contains("includeContent=true"));
+        assert!(requests[0].contains("$format=OctetStream"));
+        assert!(!requests[0].contains("includeContent=true"));
         assert!(requests[0].contains("path=%2FREADME.md"));
         assert!(!requests.iter().any(|url| url.contains("scopePath=")));
     }
@@ -36006,7 +36015,8 @@ mod tests {
             1,
             "the root reply reuses its listing for the README: {requests:?}"
         );
-        assert!(requests[0].contains("includeContent=true"));
+        assert!(requests[0].contains("$format=OctetStream"));
+        assert!(!requests[0].contains("includeContent=true"));
         assert!(!requests.iter().any(|url| url.contains("scopePath=")));
     }
     #[test]
@@ -36037,7 +36047,8 @@ mod tests {
                 "the fallback reads the root and then the content: {requests:?}"
             );
             assert!(requests[0].contains("scopePath=%2F"));
-            assert!(requests[1].contains("includeContent=true"));
+            assert!(requests[1].contains("$format=OctetStream"));
+            assert!(!requests[1].contains("includeContent=true"));
         }
     }
     #[test]
@@ -37973,16 +37984,25 @@ mod tests {
                             { "item": { "path": "/f.rs" }, "changeType": "edit" }
                         ]
                     })))
-                } else if url.contains("includeContent=true") {
+                } else if url.contains("/items?") {
                     let path = ["a", "b", "c", "d", "e", "f"]
                         .iter()
                         .find(|name| url.contains(&format!("path=%2F{name}.rs")))
                         .map(|name| format!("/{name}.rs"))
                         .expect("known content path");
-                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
-                        "path": path,
-                        "content": format!("content for {path}\n")
-                    })))
+                    if url.contains("$format=OctetStream") {
+                        Ok(crate::az_rest::MockReply {
+                            status: 200,
+                            content_type: "application/octet-stream".into(),
+                            body: format!("content for {path}\n").into_bytes(),
+                            truncated: false,
+                        })
+                    } else {
+                        Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                            "path": path,
+                            "content": format!("content for {path}\n")
+                        })))
+                    }
                 } else {
                     panic!("unexpected prefetch URL {url}")
                 }
