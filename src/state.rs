@@ -23768,6 +23768,51 @@ impl State {
             .filter(|repo| self.repo_allowed(&repo.org_url, &repo.project, &repo.name))
     }
 
+    /// Resolve a pipeline run's repository from the cached snapshot. Only repositories still
+    /// selected for sync are returned, so branch links never open a hidden repository.
+    pub fn repo_for_pipeline_run(&self, run: &PipelineRun) -> Option<&Repo> {
+        let repo_name = run.repo.trim();
+        if repo_name.is_empty() {
+            return None;
+        }
+        self.snapshot(&run.org_url, &run.project)?
+            .repos
+            .iter()
+            .find(|repo| repo.name.eq_ignore_ascii_case(repo_name))
+            .filter(|repo| self.repo_allowed(&repo.org_url, &repo.project, &repo.name))
+    }
+
+    /// Open a pipeline run's source branch in the repository Files browser. Only cached,
+    /// sync-selected repositories resolve, so render never triggers network work and missing
+    /// repositories stay plain text instead of dead links.
+    pub fn open_pipeline_run_branch(&mut self, run: &PipelineRun) -> bool {
+        let branch = run.source_branch.trim();
+        if branch.is_empty() {
+            return false;
+        }
+        let Some(repo) = self.repo_for_pipeline_run(run).cloned() else {
+            return false;
+        };
+        let branch = branch.to_string();
+        {
+            let action_run = run.clone();
+            if self.guard_repo_edit(move |s| {
+                s.open_pipeline_run_branch(&action_run);
+            }) {
+                return true;
+            }
+        }
+        self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
+        self.navigation_batch(|s| {
+            s.set_screen(Screen::Repositories);
+            s.select_project(repo.org_url.clone(), repo.project.clone());
+            s.select_repo(&repo);
+            s.browse_repo_branch(&repo, &branch);
+        });
+        true
+    }
+
     /// Open a pull request in its repository workspace. Returns `false` without changing the
     /// current location when the repository is missing from the cache, so a stale Dashboard row
     /// can never fall back to the global pull-request inbox.

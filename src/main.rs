@@ -11584,6 +11584,11 @@ mod tests {
             Some("main"),
             "a non-PR run keeps its branch name"
         );
+        assert_eq!(
+            element_role(&runtime, "pipeline-list-subject-8842"),
+            Some("link"),
+            "a non-PR run branch is a link to the cached repository branch"
+        );
         assert!(
             has_text(
                 &runtime,
@@ -11626,6 +11631,146 @@ mod tests {
         assert_eq!(detail.state.screen, Screen::Repositories);
         assert_eq!(detail.state.selected_pr_ref().map(|pr| pr.id), Some(31915));
         assert!(detail.find("pr-detail").is_some());
+    }
+    #[test]
+    fn pipeline_run_branch_link_opens_the_repository_branch_without_run_detail() {
+        fn assert_branch(runtime: &mut Runtime<State>, key: &str, repo_name: &str, branch: &str) {
+            assert_eq!(
+                element_info(runtime, key).help.as_deref(),
+                Some(format!("Open branch {branch} in DevBridge").as_str()),
+                "the branch link names its destination in the tooltip"
+            );
+            click(runtime, key);
+            assert_eq!(runtime.state.screen, Screen::Repositories);
+            assert_eq!(
+                runtime
+                    .state
+                    .selected_repo_ref()
+                    .map(|repo| repo.name.as_str()),
+                Some(repo_name)
+            );
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
+            assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::Browse);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_explorer(&repo)
+                    .expect("explorer")
+                    .reference,
+                Some(crate::explorer::RepoRef::new(
+                    crate::explorer::RepoRefKind::Branch,
+                    branch
+                ))
+            );
+            assert!(runtime.state.run_view.is_none(), "no run detail opens");
+            assert!(!runtime.state.pipeline_detail_open);
+            assert!(!runtime.state.pipeline_inspector_open);
+        }
+
+        // Runs list row.
+        let mut overview = render(fixtures::pipelines_overview);
+        assert_eq!(
+            element_role(&overview, "pipeline-list-subject-8842"),
+            Some("link")
+        );
+        assert_branch(
+            &mut overview,
+            "pipeline-list-subject-8842",
+            "Catalog",
+            "main",
+        );
+
+        // Pipeline detail recent-runs list.
+        let mut detail = render(fixtures::pipelines_detail);
+        assert_eq!(
+            element_role(&detail, "pipeline-definition-subject-8842"),
+            Some("link")
+        );
+        assert_branch(
+            &mut detail,
+            "pipeline-definition-subject-8842",
+            "Catalog",
+            "main",
+        );
+
+        // Inspector run subject.
+        let mut inspector = render(fixtures::pipelines_inspector_running);
+        assert_eq!(
+            element_role(&inspector, "pipeline-inspector-subject-8842"),
+            Some("link")
+        );
+        assert_branch(
+            &mut inspector,
+            "pipeline-inspector-subject-8842",
+            "Catalog",
+            "main",
+        );
+
+        // Run detail meta strip "Branch" value.
+        let mut run = render(fixtures::pipelines_live);
+        assert_eq!(element_role(&run, "run-meta-branch"), Some("link"));
+        assert_branch(&mut run, "run-meta-branch", "Catalog", "main");
+
+        // A missing repository stays plain text rather than a dead link.
+        let mut missing = render(fixtures::pipelines_overview);
+        missing.update(|state, _| {
+            for snapshot in state.snapshots.values_mut() {
+                for run in &mut snapshot.runs {
+                    if run.id == 8842 {
+                        run.repo = "Retired".into();
+                    }
+                }
+            }
+        });
+        missing.frame(0.0);
+        assert_eq!(
+            element_text(&missing, "pipeline-list-subject-8842").as_deref(),
+            Some("main")
+        );
+        assert_ne!(
+            element_role(&missing, "pipeline-list-subject-8842"),
+            Some("link"),
+            "an unresolved run repository keeps plain branch text"
+        );
+    }
+    #[test]
+    fn pipeline_run_branch_link_activates_from_the_keyboard() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        runtime.update(|_, tx| tx.focus("pipeline-list-subject-8842", false));
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-list-subject-8842")
+        );
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        assert_eq!(repo.name, "Catalog");
+        assert_eq!(
+            runtime
+                .state
+                .repo_explorer(&repo)
+                .expect("explorer")
+                .reference,
+            Some(crate::explorer::RepoRef::new(
+                crate::explorer::RepoRefKind::Branch,
+                "main"
+            ))
+        );
+        assert!(runtime.state.run_view.is_none());
+
+        let mut meta = render(fixtures::pipelines_live);
+        meta.update(|_, tx| tx.focus("run-meta-branch", false));
+        for _ in 0..3 {
+            meta.frame(1.0 / 60.0);
+        }
+        press(&mut meta, plain_key(rune::Key::Text(" ".into())));
+        assert_eq!(meta.state.screen, Screen::Repositories);
+        assert_eq!(meta.state.repo_files_view, state::RepoFilesView::Browse);
+        assert!(meta.state.run_view.is_none());
     }
     #[test]
     fn pipeline_run_pr_title_fetches_on_demand_and_updates_rows() {

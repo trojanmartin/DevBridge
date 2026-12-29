@@ -9,7 +9,7 @@ use rune_kit::{
 
 use super::components::*;
 use super::pipeline_view::{
-    approval_display_label, run_status_marker, test_summary_line, timeline_status,
+    approval_display_label, branch_label_el, run_status_marker, test_summary_line, timeline_status,
     unavailable_section_text,
 };
 use crate::icons;
@@ -430,25 +430,41 @@ fn live_indicator(k: &Kit) -> El {
 
 fn meta_strip(s: &State, k: &Kit, show_system: bool, run: &PipelineRun) -> El {
     s.note_pipeline_run_pr_visible(run);
+    let pr_info = s.pipeline_run_pr_info(run);
     let subject = s.pipeline_run_subject(run);
-    let subject_label = if s.pipeline_run_pr_info(run).is_some() {
+    let subject_label = if pr_info.is_some() {
         "Pull request"
     } else {
         "Branch"
     };
-    let item = |label: &str, value: String| {
+    let item = |label: &str, value: El| {
         col()
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
             .child(section_label(k, label))
-            .child(
-                text(value)
-                    .font(k.ty.ui)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .help(label.to_string()),
-            )
+            .child(value)
+    };
+    let text_value = |label: &str, value: String| {
+        text(value)
+            .font(k.ty.ui)
+            .color(k.c.text_base)
+            .truncate()
+            .help(label.to_string())
+    };
+    let subject_value = if pr_info.is_some() {
+        text_value(subject_label, subject)
+    } else {
+        let clickable = s.repo_for_pipeline_run(run).is_some();
+        branch_label_el(
+            k,
+            run,
+            "run-meta-branch".to_string(),
+            k.ty.ui,
+            k.c.text_base,
+            false,
+            clickable,
+        )
     };
     padded_card(k)
         .padding(12.0)
@@ -458,11 +474,17 @@ fn meta_strip(s: &State, k: &Kit, show_system: bool, run: &PipelineRun) -> El {
                 .w_full()
                 .gap(14.0)
                 .wrap()
-                .child(item("Duration", run.duration()))
-                .child(item(subject_label, subject))
-                .child(item("Requested by", run.requested_by.clone()))
-                .child(item("Queued", relative_time(&run.queue_time)))
-                .child(item("Run ID", run.id.to_string())),
+                .child(item("Duration", text_value("Duration", run.duration())))
+                .child(item(subject_label, subject_value))
+                .child(item(
+                    "Requested by",
+                    text_value("Requested by", run.requested_by.clone()),
+                ))
+                .child(item(
+                    "Queued",
+                    text_value("Queued", relative_time(&run.queue_time)),
+                ))
+                .child(item("Run ID", text_value("Run ID", run.id.to_string()))),
         )
         .child(super::pipeline_view::run_parameters_block(
             k,

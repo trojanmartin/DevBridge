@@ -16,7 +16,8 @@ use crate::state::{PipelineStatusFilter, State, first_error_line};
 
 /// The primary "what is this run building" label for a run row. PR builds show
 /// `PR #123 Title` (or `PR #123` while the title loads) as a clickable link to the PR; ordinary
-/// branch builds keep the branch name.
+/// branch builds show a clickable branch link when the run's repository is cached, or the plain
+/// branch name otherwise.
 pub(super) fn run_subject_el(
     s: &State,
     k: &Kit,
@@ -90,29 +91,85 @@ pub(super) fn run_subject_el(
             label_el
         }
     } else {
-        let branch = run.source_branch.clone();
-        let mut text_el = text(branch.clone())
-            .font(font)
-            .color(k.c.text_muted)
-            .truncate()
-            .help(branch)
-            .key(key);
-        if grow {
-            text_el = text_el.grow(1.0).min_w(0.0);
-        }
+        let clickable = s.repo_for_pipeline_run(run).is_some();
+        let label_el = branch_label_el(k, run, key, font, k.c.text_muted, grow, clickable);
         if with_icon {
+            let icon_color = if clickable {
+                k.c.icon_accent
+            } else {
+                k.c.icon_faint
+            };
             let mut row_el = row()
                 .gap(3.0)
                 .center_y()
-                .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
-                .child(text_el);
+                .child(icon(&icons::BRANCH, 9.0).color(icon_color))
+                .child(label_el);
             if grow {
                 row_el = row_el.grow(1.0).min_w(0.0);
             }
             row_el
         } else {
-            text_el
+            label_el
         }
+    }
+}
+
+/// A run's source branch label, shared by the runs list, inspector, recent-runs list and run
+/// detail meta strip. Clickable accent link when the run's repository is cached and selected for
+/// sync; plain text otherwise so missing repositories never render as dead links.
+pub(super) fn branch_label_el(
+    k: &Kit,
+    run: &PipelineRun,
+    key: String,
+    font: TextStyle,
+    plain_color: Color,
+    grow: bool,
+    clickable: bool,
+) -> El {
+    let branch = run.source_branch.clone();
+    let help = if clickable {
+        format!("Open branch {branch} in DevBridge")
+    } else {
+        branch.clone()
+    };
+    let mut text_el = text(branch)
+        .font(font)
+        .color(if clickable {
+            k.c.text_accent
+        } else {
+            plain_color
+        })
+        .truncate()
+        .help(help);
+    if grow {
+        text_el = text_el.grow(1.0).min_w(0.0);
+    }
+    if clickable {
+        let run_for_press = run.clone();
+        let run_for_key = run.clone();
+        k.interactive(text_el)
+            .key(key)
+            .role("link")
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .no_focus_ring()
+            .on_press(move |s: &mut State| {
+                s.open_pipeline_run_branch(&run_for_press);
+            })
+            .on_key(
+                move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if ev.key == rune::Key::Enter
+                        || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                    {
+                        s.open_pipeline_run_branch(&run_for_key);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+    } else {
+        text_el.key(key)
     }
 }
 
