@@ -1055,8 +1055,6 @@ struct FolderNode {
     count: usize,
     active: usize,
     failed: usize,
-    direct_active: usize,
-    direct_failed: usize,
 }
 
 impl FolderNode {
@@ -1111,8 +1109,6 @@ fn folder_tree(rows: &[PipelineRow<'_>]) -> FolderNode {
             node.failed += usize::from(row.failed);
         }
         node.pipelines.push(index);
-        node.direct_active += usize::from(row.running());
-        node.direct_failed += usize::from(row.failed);
     }
     root.sort_by_name();
     root
@@ -1227,16 +1223,13 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
             let select = pipeline.clone();
             section = section.child(
                 k.interactive(
-                    row()
-                        .w_full()
-                        .h(28.0)
-                        .pl(14.0)
-                        .pr(8.0)
-                        .gap(6.0)
-                        .center_y()
+                    tree_row(0)
                         .hover(k.c.layer_02)
+                        .child(tree_chevron_slot(None))
+                        .child(tree_icon_slot(None))
                         .child(
                             text(pipeline.name.clone())
+                                .key(format!("pipeline-tree-pinned-label-{}", pipeline.id))
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_muted)
                                 .grow(1.0)
@@ -1260,21 +1253,20 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
     let all_key = "pipeline-tree-all";
     body = body.child(
         k.interactive(
-            row()
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
+            tree_row(0)
                 .radius(k.radius.sm)
                 .fill(if all_selected {
                     selection_fill(k)
                 } else {
                     Color::TRANSPARENT
                 })
-                .child(icon(&icons::PIPELINE, 12.0).color(k.c.icon_faint))
+                .child(tree_chevron_slot(Some(
+                    icon(&icons::PIPELINE, 12.0).color(k.c.icon_faint),
+                )))
+                .child(tree_icon_slot(None))
                 .child(
                     text("All projects")
+                        .key("pipeline-tree-all-label")
                         .font(k.ty.small_medium)
                         .color(if all_selected {
                             k.c.text_base
@@ -1282,6 +1274,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                             k.c.text_muted
                         })
                         .grow(1.0)
+                        .min_w(0.0)
                         .truncate(),
                 ),
         )
@@ -1336,20 +1329,38 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
     )
 }
 
+const TREE_ROW_HEIGHT: f32 = 32.0;
+const TREE_ROW_PAD_RIGHT: f32 = 8.0;
 const TREE_INDENT_STEP: f32 = 16.0;
 const TREE_BASE_INSET: f32 = 6.0;
 const TREE_CHEVRON_SLOT: f32 = INLINE_TARGET;
 const TREE_ICON_SLOT: f32 = 18.0;
 const TREE_GUTTER_GAP: f32 = 4.0;
 
-/// One leading-gutter template shared by project, folder and pipeline rows: `base + depth`
-/// padding, a fixed chevron slot (empty for leaves), a fixed folder slot, then the label.
+/// One leading-gutter template shared by every tree row: `base + depth` padding, a fixed
+/// chevron slot (empty for leaves and pinned rows), a fixed folder/icon slot, then the label.
 fn tree_row_inset(depth: usize) -> f32 {
     TREE_BASE_INSET + depth as f32 * TREE_INDENT_STEP
 }
 
+/// Shared row shell: every tree row has the same height, right padding, gutter gap and
+/// vertical centring so only the depth inset changes from one row to the next.
+fn tree_row(depth: usize) -> El {
+    row()
+        .w_full()
+        .h(TREE_ROW_HEIGHT)
+        .pl(tree_row_inset(depth))
+        .pr(TREE_ROW_PAD_RIGHT)
+        .gap(TREE_GUTTER_GAP)
+        .center_y()
+}
+
 fn tree_chevron_slot(chevron: Option<El>) -> El {
-    let slot = row().w(TREE_CHEVRON_SLOT).shrink().center_y();
+    let slot = row()
+        .w(TREE_CHEVRON_SLOT)
+        .shrink()
+        .center_y()
+        .justify_center();
     match chevron {
         Some(chevron) => slot.child(chevron),
         None => slot,
@@ -1357,7 +1368,7 @@ fn tree_chevron_slot(chevron: Option<El>) -> El {
 }
 
 fn tree_icon_slot(marker: Option<El>) -> El {
-    let slot = row().w(TREE_ICON_SLOT).shrink().center_y();
+    let slot = row().w(TREE_ICON_SLOT).shrink().center_y().justify_center();
     match marker {
         Some(marker) => slot.child(marker),
         None => slot,
@@ -1381,13 +1392,7 @@ fn tree_project_header(
     let summary = group_summary(count, failed, active);
     let summary_help = summary.clone();
     k.interactive(
-        row()
-            .w_full()
-            .h(38.0)
-            .pl(tree_row_inset(0))
-            .pr(8.0)
-            .gap(TREE_GUTTER_GAP)
-            .center_y()
+        tree_row(0)
             .fill(if selected {
                 selection_fill(k)
             } else {
@@ -1505,13 +1510,7 @@ fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
     let paused = pipeline.paused;
     let disabled = pipeline.disabled || paused;
     k.interactive(
-        row()
-            .w_full()
-            .h(28.0)
-            .pl(tree_row_inset(depth))
-            .pr(8.0)
-            .gap(TREE_GUTTER_GAP)
-            .center_y()
+        tree_row(depth)
             .hover(k.c.layer_02)
             .child(tree_chevron_slot(None))
             .child(tree_icon_slot(None))
@@ -1553,33 +1552,16 @@ fn tree_folder_header(
     selected: bool,
     collapse_key: &str,
 ) -> El {
-    let is_root = node.path.is_empty();
-    let short_name = if is_root {
-        "Root".to_string()
-    } else {
-        node.name.clone()
-    };
+    let short_name = node.name.clone();
     let key = collapse_key.to_string();
     let project = collapse_key
         .rsplit_once('|')
         .map(|(project, _)| project.to_string());
     let folder = node.path.clone();
     let toggle_key = collapse_key.to_string();
-    let count = if is_root {
-        node.pipelines.len()
-    } else {
-        node.count
-    };
-    let active = if is_root {
-        node.direct_active
-    } else {
-        node.active
-    };
-    let failed = if is_root {
-        node.direct_failed
-    } else {
-        node.failed
-    };
+    let count = node.count;
+    let active = node.active;
+    let failed = node.failed;
     let summary = group_summary(count, failed, active);
     let summary_help = summary.clone();
     let toggle = (!node.children.is_empty()).then(|| {
@@ -1601,13 +1583,7 @@ fn tree_folder_header(
         )
         .key(format!("pipeline-tree-folder-toggle-{collapse_key}"))
     });
-    let header = row()
-        .w_full()
-        .h(34.0)
-        .pl(tree_row_inset(depth))
-        .pr(6.0)
-        .gap(TREE_GUTTER_GAP)
-        .center_y()
+    let header = tree_row(depth)
         .fill(if selected {
             selection_fill(k)
         } else {
@@ -1630,11 +1606,7 @@ fn tree_folder_header(
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .truncate()
-                        .help(if is_root {
-                            "Pipelines without a folder".to_string()
-                        } else {
-                            folder_label(&node.path)
-                        }),
+                        .help(folder_label(&node.path)),
                 )
                 .child(
                     text(summary)
@@ -1654,11 +1626,7 @@ fn tree_folder_header(
     .no_focus_ring()
     .help(format!(
         "{}, {count} pipeline{}{}",
-        if is_root {
-            "Root folder".to_string()
-        } else {
-            folder_label(&node.path)
-        },
+        folder_label(&node.path),
         if count == 1 { "" } else { "s" },
         if failed > 0 {
             format!(", {failed} failed")

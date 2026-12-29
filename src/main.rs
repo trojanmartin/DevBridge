@@ -43166,6 +43166,12 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 );
                 let x = |key: &str| keyed_rect(&runtime, key)[0];
                 let project_x = x(&project_label);
+                let top_level = [
+                    x("pipeline-tree-pinned-label-101"),
+                    x("pipeline-tree-pinned-label-301"),
+                    x("pipeline-tree-all-label"),
+                    project_x,
+                ];
                 let depth_one = [
                     x(&root_leaf),
                     x(&libraries_label),
@@ -43179,6 +43185,12 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     x(&identity_label),
                     x(&identity_api),
                 ];
+                for value in top_level {
+                    assert!(
+                        (value - top_level[0]).abs() <= 1.0,
+                        "top-level labels share one x at {theme:?} {size:?}: {top_level:?}"
+                    );
+                }
                 for value in depth_one {
                     assert!(
                         (value - depth_one[0]).abs() <= 1.0,
@@ -43198,6 +43210,58 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 assert!(
                     depth_one[0] + 10.0 <= depth_two[0],
                     "depth-2 rows indent past depth-1 at {theme:?} {size:?}: {depth_one:?} -> {depth_two:?}"
+                );
+                let root_leaf_row = format!(
+                    "pipeline-tree-pipeline-{}",
+                    definition_key(&runtime.state, "Platform", 101)
+                );
+                let row_heights = [
+                    keyed_rect(&runtime, "pipeline-tree-pinned-101")[3],
+                    keyed_rect(&runtime, "pipeline-tree-pinned-301")[3],
+                    keyed_rect(&runtime, "pipeline-tree-all")[3],
+                    keyed_rect(&runtime, &format!("pipeline-tree-project-{platform}"))[3],
+                    keyed_rect(&runtime, &format!("pipeline-tree-folder-{libraries}"))[3],
+                    keyed_rect(&runtime, &format!("pipeline-tree-folder-{api}"))[3],
+                    keyed_rect(&runtime, &root_leaf_row)[3],
+                ];
+                for height in row_heights {
+                    assert!(
+                        (height - row_heights[0]).abs() <= 0.1,
+                        "project, folder, leaf, pinned and All projects rows share one height at {theme:?} {size:?}: {row_heights:?}"
+                    );
+                }
+                for (row_key, label_key) in [
+                    ("pipeline-tree-pinned-101", "pipeline-tree-pinned-label-101"),
+                    ("pipeline-tree-all", "pipeline-tree-all-label"),
+                    (&root_leaf_row, &root_leaf),
+                ] {
+                    let row = keyed_rect(&runtime, row_key);
+                    let label = keyed_rect(&runtime, label_key);
+                    let row_center = row[1] + row[3] / 2.0;
+                    let label_center = label[1] + label[3] / 2.0;
+                    assert!(
+                        (row_center - label_center).abs() <= 0.5,
+                        "{label_key} centres in its row at {theme:?} {size:?}: {row:?} {label:?}"
+                    );
+                }
+                let project_row_key = format!("pipeline-tree-project-{platform}");
+                let project_row = keyed_rect(&runtime, &project_row_key);
+                let project_label_rect = keyed_rect(&runtime, &project_label);
+                let project_count_rect =
+                    keyed_rect(&runtime, &format!("pipeline-project-count-{platform}"));
+                let row_center = project_row[1] + project_row[3] / 2.0;
+                let label_top = project_label_rect[1] - project_row[1];
+                let count_bottom = project_row[1] + project_row[3]
+                    - (project_count_rect[1] + project_count_rect[3]);
+                assert!(
+                    (label_top - count_bottom).abs() <= 0.5,
+                    "project label and summary keep matching vertical padding at {theme:?} {size:?}: top {label_top}, bottom {count_bottom}"
+                );
+                let content_center =
+                    (project_label_rect[1] + project_count_rect[1] + project_count_rect[3]) / 2.0;
+                assert!(
+                    (row_center - content_center).abs() <= 0.5,
+                    "project label and summary column centres in its row at {theme:?} {size:?}"
                 );
             }
         }
