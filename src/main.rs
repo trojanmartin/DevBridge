@@ -141,6 +141,10 @@ fn main() {
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
+            (
+                "repository-branch-picker",
+                fixtures::repository_branch_picker,
+            ),
             ("repo-file-edit", fixtures::repo_file_edit),
             ("repo-file-edit-readme", fixtures::repo_file_edit_readme),
             ("repo-file-commit", fixtures::repo_file_commit),
@@ -628,13 +632,17 @@ mod tests {
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
-    const A11Y_SCENES: [(&str, Scene); 16] = [
+    const A11Y_SCENES: [(&str, Scene); 17] = [
         ("dashboard", fixtures::dashboard),
         ("pull-requests-inbox", fixtures::pull_requests_inbox),
         ("pull-requests", fixtures::pull_requests),
         ("diff-viewer", fixtures::diff_viewer),
         ("pr-conflicts", fixtures::pr_conflicts),
         ("repository-files", fixtures::repository_files),
+        (
+            "repository-branch-picker",
+            fixtures::repository_branch_picker,
+        ),
         ("repo-file-edit", fixtures::repo_file_edit),
         ("repo-file-commit", fixtures::repo_file_commit),
         ("repo-file-edit-discard", fixtures::repo_file_edit_discard),
@@ -2572,6 +2580,10 @@ mod tests {
             ("repositories", fixtures::repositories),
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
+            (
+                "repository-branch-picker",
+                fixtures::repository_branch_picker,
+            ),
             ("repo-file-edit", fixtures::repo_file_edit),
             ("repo-file-edit-readme", fixtures::repo_file_edit_readme),
             ("repo-file-commit", fixtures::repo_file_commit),

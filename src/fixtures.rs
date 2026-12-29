@@ -2387,6 +2387,19 @@ pub fn repository_files(s: &mut State) {
     s.repo_explorer.insert(repo.key(), explorer);
 }
 
+/// The repository Browse view with the shared branch picker open, so policy branches lead
+/// and carry their default/protected badges.
+pub fn repository_branch_picker(s: &mut State) {
+    repository_files(s);
+    let Some(repo) = s.selected_repo_ref() else {
+        return;
+    };
+    let Some(explorer) = s.repo_explorer.get_mut(&repo.key()) else {
+        return;
+    };
+    explorer.picker_open = true;
+}
+
 /// The in-place editor open on the selected C# file with a real unsaved edit.
 pub fn repo_file_edit(s: &mut State) {
     repository_files(s);
