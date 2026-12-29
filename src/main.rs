@@ -233,7 +233,6 @@ fn main() {
                 fixtures::pull_requests_saved_views_light,
             ),
             ("pull-requests-history", fixtures::pull_requests_history),
-            ("pull-requests-review", fixtures::pull_requests_review),
             ("pr-activity", fixtures::pr_activity),
             ("pipelines", fixtures::pipelines),
             ("pipelines-live", fixtures::pipelines_live),
@@ -2665,7 +2664,6 @@ mod tests {
                 fixtures::pull_requests_saved_views_light,
             ),
             ("pull-requests-history", fixtures::pull_requests_history),
-            ("pull-requests-review", fixtures::pull_requests_review),
             ("pr-activity", fixtures::pr_activity),
             ("pipelines", fixtures::pipelines),
             ("pipelines-live", fixtures::pipelines_live),
@@ -6002,7 +6000,7 @@ mod tests {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             for (view, key) in [
                 (state::PrView::Merged, rune::Key::Text(" ".into())),
-                (state::PrView::Review, rune::Key::Enter),
+                (state::PrView::Open, rune::Key::Enter),
             ] {
                 let tab = format!("tab-{}", view.label());
                 runtime.update(|_, tx| tx.focus(&tab, false));
@@ -6357,6 +6355,23 @@ mod tests {
             "a filtered list cannot trigger a page load"
         );
 
+        runtime.update(|s, _| s.pr_search_focus_changed(false));
+        assert!(
+            runtime.state.pr_inbox_history.error.is_some(),
+            "leaving the search field with an active query pages history in the background"
+        );
+
+        runtime.update(|s, _| {
+            s.search = rune::TextEdit::default();
+            s.pr_inbox_history = state::PrInboxHistory::default();
+            s.pr_inbox_scrolled = false;
+            s.pr_search_focus_changed(false);
+        });
+        assert!(
+            runtime.state.pr_inbox_history.error.is_none(),
+            "leaving an empty search field starts nothing"
+        );
+
         let mut tall = render(fixtures::pull_requests_inbox);
         let base = historical_pr(&tall.state);
         let rows: Vec<crate::model::PullRequest> = (0..18)
@@ -6396,6 +6411,204 @@ mod tests {
         );
     }
     #[test]
+    fn lazy_inbox_history_auto_loads_while_search_or_filter_is_active() {
+        let mut runtime = render(fixtures::pull_requests_inbox);
+        let older = historical_pr(&runtime.state);
+        runtime.update(|s, _| {
+            s.pr_view = state::PrView::Merged;
+            s.backend = None;
+            s.search = rune::TextEdit::new("catalog");
+            s.pr_inbox_history = state::PrInboxHistory::default();
+            s.load_older_inbox_prs();
+        });
+        let scope = runtime.state.pr_inbox_history.scope.clone();
+        assert!(!scope.is_empty());
+        assert!(runtime.state.pr_inbox_history.error.is_some());
+        runtime.update(|s, _| {
+            s.pr_inbox_history = state::PrInboxHistory {
+                scope: scope.clone(),
+                loading: true,
+                page: 0,
+                ..state::PrInboxHistory::default()
+            };
+            assert!(s.apply(state::Msg::PrInboxHistoryPage {
+                scope: scope.clone(),
+                page: 0,
+                result: Ok(state::PrInboxHistoryPage {
+                    rows: vec![older],
+                    has_more: true,
+                }),
+            }));
+        });
+        assert_eq!(runtime.state.pr_inbox_history.page, 1);
+        assert!(
+            runtime.state.pr_inbox_history.error.is_some(),
+            "an active search starts the next history page without waiting for scroll"
+        );
+
+        // A short page marks the track exhausted and never starts another request.
+        runtime.update(|s, _| {
+            s.pr_inbox_history = state::PrInboxHistory {
+                scope: scope.clone(),
+                loading: true,
+                page: 0,
+                ..state::PrInboxHistory::default()
+            };
+            assert!(s.apply(state::Msg::PrInboxHistoryPage {
+                scope: scope.clone(),
+                page: 0,
+                result: Ok(state::PrInboxHistoryPage {
+                    rows: Vec::new(),
+                    has_more: false,
+                }),
+            }));
+            assert!(s.pr_inbox_history.exhausted);
+            assert!(!s.pr_inbox_history.loading);
+            assert!(s.pr_inbox_history.error.is_none());
+        });
+
+        // Clearing the search returns to footer-driven paging: page arrival starts nothing.
+        runtime.update(|s, _| {
+            s.search = rune::TextEdit::new("");
+            s.pr_inbox_history = state::PrInboxHistory {
+                scope: scope.clone(),
+                loading: true,
+                page: 0,
+                ..state::PrInboxHistory::default()
+            };
+            assert!(s.apply(state::Msg::PrInboxHistoryPage {
+                scope: scope.clone(),
+                page: 0,
+                result: Ok(state::PrInboxHistoryPage {
+                    rows: Vec::new(),
+                    has_more: true,
+                }),
+            }));
+            assert!(!s.pr_inbox_history.loading);
+            assert!(s.pr_inbox_history.error.is_none());
+        });
+
+        // Changing a filter while a page is in flight never starts a parallel request.
+        runtime.update(|s, _| {
+            s.search = rune::TextEdit::new("catalog");
+            s.pr_inbox_history = state::PrInboxHistory {
+                scope: scope.clone(),
+                loading: true,
+                page: 0,
+                ..state::PrInboxHistory::default()
+            };
+            s.set_pr_author_selection(vec!["alex@contoso.com".into()]);
+            assert!(s.pr_inbox_history.loading);
+            assert!(s.pr_inbox_history.error.is_none());
+        });
+
+        // A filter change starts the chain without any scroll or footer visibility.
+        runtime.update(|s, _| {
+            s.pr_inbox_history = state::PrInboxHistory {
+                scope: scope.clone(),
+                ..state::PrInboxHistory::default()
+            };
+            s.search = rune::TextEdit::new("");
+            s.set_pr_repo_selection(vec!["Catalog".into()]);
+            assert!(
+                s.pr_inbox_history.error.is_some(),
+                "an active repository filter requests the first history page"
+            );
+        });
+
+        // The same chain covers the Open view's active-PR track.
+        runtime.update(|s, _| {
+            s.pr_view = state::PrView::Open;
+            s.search = rune::TextEdit::new("catalog");
+            s.backend = None;
+            s.pr_inbox_open = state::PrInboxOpen::default();
+            s.load_older_inbox_open_prs();
+        });
+        let open_scope = runtime.state.pr_inbox_open.scope.clone();
+        assert!(!open_scope.is_empty());
+        runtime.update(|s, _| {
+            s.pr_inbox_open = state::PrInboxOpen {
+                scope: open_scope.clone(),
+                loading: true,
+                page: 0,
+                ..state::PrInboxOpen::default()
+            };
+            assert!(s.apply(state::Msg::PrInboxOpenPage {
+                scope: open_scope.clone(),
+                page: 0,
+                result: Ok(state::PrInboxOpenPage {
+                    rows: Vec::new(),
+                    has_more: true,
+                }),
+            }));
+            assert!(s.pr_inbox_open.error.is_some());
+        });
+    }
+    #[test]
+    fn pr_branch_filters_narrow_the_inbox_and_render_chips() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            assert!(
+                runtime
+                    .find("pr-source-branch-filter-value-trigger")
+                    .is_some()
+            );
+            assert!(
+                runtime
+                    .find("pr-target-branch-filter-value-trigger")
+                    .is_some()
+            );
+
+            click(&mut runtime, "pr-source-branch-filter-value-trigger");
+            click(
+                &mut runtime,
+                "pr-source-branch-filter-option-feat/PROJ-41851-catalog-pagination",
+            );
+            assert_eq!(
+                runtime.state.pr_source_branch, "feat/PROJ-41851-catalog-pagination",
+                "{size:?}"
+            );
+            assert!(!runtime.state.pr_source_branch_filter.is_open(), "{size:?}");
+            let visible = ui::prs::visible_prs(&runtime.state);
+            assert_eq!(visible.len(), 1, "{size:?}");
+            assert_eq!(visible[0].id, 31915, "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-filter-chip-source-branch").as_deref(),
+                Some("Source: feat/PROJ-41851-catalog-pagination"),
+                "{size:?}"
+            );
+
+            click(&mut runtime, "pr-target-branch-filter-value-trigger");
+            click(&mut runtime, "pr-target-branch-filter-option-main");
+            assert_eq!(runtime.state.pr_target_branch, "main", "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-filter-chip-target-branch").as_deref(),
+                Some("Target: main"),
+                "{size:?}"
+            );
+            let visible = ui::prs::visible_prs(&runtime.state);
+            assert_eq!(visible.len(), 1, "{size:?}");
+            assert_eq!(visible[0].id, 31915, "{size:?}");
+
+            click(&mut runtime, "pr-filter-chip-source-branch");
+            assert!(runtime.state.pr_source_branch.is_empty(), "{size:?}");
+            assert_eq!(runtime.state.pr_target_branch, "main", "{size:?}");
+            let visible = ui::prs::visible_prs(&runtime.state);
+            assert!(!visible.is_empty(), "{size:?}");
+            assert!(
+                visible.iter().all(|pr| pr.target == "main"),
+                "{size:?} target filter stays active"
+            );
+
+            click(&mut runtime, "pr-filter-chip-target-branch");
+            assert!(runtime.state.pr_target_branch.is_empty(), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-chip-target-branch").is_none(),
+                "{size:?}"
+            );
+        }
+    }
+    #[test]
     fn lazy_inbox_open_pages_join_the_view_counts_and_footer_states() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
@@ -6413,7 +6626,7 @@ mod tests {
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
             assert!(runtime.find("pr-inbox-open-footer").is_some(), "{size:?}");
             assert!(runtime.find("pr-inbox-open-load").is_some(), "{size:?}");
-            let before_count: usize = element_text(&runtime, "tab-All open-count")
+            let before_count: usize = element_text(&runtime, "tab-Open-count")
                 .expect("open tab count")
                 .parse()
                 .expect("open tab count number");
@@ -6459,7 +6672,7 @@ mod tests {
                 1,
                 "the cached row stays deduped at {size:?}"
             );
-            let after_count: usize = element_text(&runtime, "tab-All open-count")
+            let after_count: usize = element_text(&runtime, "tab-Open-count")
                 .expect("open tab count")
                 .parse()
                 .expect("open tab count number");
@@ -8990,11 +9203,11 @@ mod tests {
         let mut runtime = render(fixtures::pull_requests);
         runtime.update(|state, _| state.close_pr());
         runtime.frame(1.0 / 60.0);
-        let (x, y) = runtime.find("tab-Awaiting my review").expect("review tab");
+        let (x, y) = runtime.find("tab-Merged").expect("merged tab");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert_eq!(runtime.state.pr_view, state::PrView::Review);
+        assert_eq!(runtime.state.pr_view, state::PrView::Merged);
 
         let (x, y) = runtime
             .find("pr-author-filter-value-trigger")
@@ -17306,10 +17519,10 @@ mod tests {
             .iter()
             .filter(|pr| runtime.state.pr_awaiting_my_review(pr))
             .count();
-        let tab_label = element_label(&runtime, "tab-Awaiting my review").expect("review view tab");
-        assert!(
-            tab_label.contains(&format!("{before}")),
-            "unresolved group count: {tab_label}"
+        assert_eq!(
+            element_text(&runtime, "tab-Open-count").and_then(|count| count.parse::<usize>().ok()),
+            Some(ui::prs::visible_prs(&runtime.state).len()),
+            "the Open tab count covers the unresolved list"
         );
 
         runtime.update(|s, _| {
@@ -17337,11 +17550,15 @@ mod tests {
             .iter()
             .filter(|pr| runtime.state.pr_awaiting_my_review(pr))
             .count();
-        assert_eq!(after, before + 1);
-        let tab_label = element_label(&runtime, "tab-Awaiting my review").expect("review view tab");
-        assert!(
-            tab_label.contains(&format!("{after}")),
-            "resolved group updates count: {tab_label}"
+        assert_eq!(
+            after,
+            before + 1,
+            "resolved group updates the awaiting-review count"
+        );
+        assert_eq!(
+            element_text(&runtime, "tab-Open-count").and_then(|count| count.parse::<usize>().ok()),
+            Some(ui::prs::visible_prs(&runtime.state).len()),
+            "the Open tab count stays in sync after group resolution"
         );
     }
 
@@ -37059,7 +37276,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             // A manual filter change that matches no preset clears every active chip, and choosing
             // another chip marks it instead.
             runtime.update(|s, _| {
-                s.pr_view = state::PrView::Review;
+                s.pr_view = state::PrView::Merged;
                 s.pr_authors.clear();
                 s.pr_projects.clear();
                 s.pr_sort = state::PrSort::Number;
@@ -37077,7 +37294,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             }
             click(&mut runtime, "pr-saved-view-0");
             settle(&mut runtime);
-            assert_eq!(runtime.state.pr_view, state::PrView::Review, "{size:?}");
+            assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
             assert_eq!(runtime.state.pr_sort, state::PrSort::Updated, "{size:?}");
             assert_eq!(runtime.state.pr_group, state::PrGroup::Project, "{size:?}");
             assert!(
@@ -37127,7 +37344,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
             press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
-            assert_eq!(runtime.state.pr_view, state::PrView::Review, "{size:?}");
+            assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
             assert_eq!(runtime.state.pr_sort, state::PrSort::Updated, "{size:?}");
             assert_eq!(runtime.state.pr_group, state::PrGroup::Project, "{size:?}");
         }

@@ -471,7 +471,10 @@ fn your_work_section(s: &State, k: &Kit, query: &str) -> El {
                 k.c.text_accent,
                 |s: &mut State| {
                     s.set_screen(Screen::PullRequests);
-                    s.pr_view = PrView::Mine;
+                    s.pr_view = PrView::Open;
+                    if let Some(unique) = s.signed_in_unique_name().map(str::to_string) {
+                        s.set_pr_author_selection(vec![unique]);
+                    }
                 },
             )
             .key("dashboard-my-prs-view-all"),

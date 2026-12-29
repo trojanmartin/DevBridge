@@ -655,6 +655,7 @@ impl PullRequest {
 
     /// Group-aware variant: `is_group_member` answers whether the signed-in user is a member of
     /// the given group reviewer. Individual reviewer matches keep their existing behavior.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn awaiting_my_review_with(
         &self,
         me: Option<&Me>,

@@ -964,6 +964,8 @@ fn install(s: &mut State) {
     s.pr_view = PrView::Open;
     s.pr_repos.clear();
     s.pr_authors.clear();
+    s.pr_source_branch.clear();
+    s.pr_target_branch.clear();
     s.pr_seen.clear();
     s.selected_pr = None;
     s.pr_detail = None;
@@ -3520,10 +3522,10 @@ pub fn pull_requests_saved_views(s: &mut State) {
     s.pr_presets = vec![
         PrFilterPreset {
             name: "Review queue".into(),
-            view: PrView::Review,
+            view: PrView::Open,
             projects: Vec::new(),
             repos: Vec::new(),
-            authors: Vec::new(),
+            authors: vec!["alex@contoso.com".into()],
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
@@ -3560,7 +3562,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
         },
         PrFilterPreset {
             name: "Everything waiting on my review across Platform and Web".into(),
-            view: PrView::Review,
+            view: PrView::Open,
             projects: Vec::new(),
             repos: Vec::new(),
             authors: Vec::new(),
@@ -3570,7 +3572,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
         },
         PrFilterPreset {
             name: "Recent activity".into(),
-            view: PrView::Updated,
+            view: PrView::Merged,
             projects: Vec::new(),
             repos: Vec::new(),
             authors: Vec::new(),
@@ -3583,6 +3585,8 @@ pub fn pull_requests_saved_views(s: &mut State) {
     s.pr_projects.clear();
     s.pr_repos.clear();
     s.pr_authors.clear();
+    s.pr_source_branch.clear();
+    s.pr_target_branch.clear();
     s.pr_sort = PrSort::Updated;
     s.pr_group = PrGroup::Project;
     s.pr_followed_only = false;
@@ -3641,12 +3645,6 @@ pub fn pull_requests_history(s: &mut State) {
         exhausted: true,
         page: 2,
     };
-}
-
-pub fn pull_requests_review(s: &mut State) {
-    install(s);
-    s.screen = Screen::PullRequests;
-    s.pr_view = PrView::Review;
 }
 
 /// A deterministic unread inbox: three never-opened PRs are New, two opened PRs changed after

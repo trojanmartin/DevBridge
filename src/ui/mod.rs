@@ -1252,9 +1252,7 @@ pub(crate) fn page_search_field(
         .color(k.c.text_base)
         .placeholder(placeholder, k.c.text_faint)
         .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
-            if focused {
-                s.disarm_pr_inbox_auto_load();
-            }
+            s.pr_search_focus_changed(focused);
         })
         .on_edit(|s: &mut State| {
             s.disarm_pr_inbox_auto_load();

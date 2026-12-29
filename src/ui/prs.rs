@@ -1,4 +1,4 @@
-//! Unified pull-request inbox with the milestone's five predefined views.
+//! Unified pull-request inbox with Open and Merged views.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -226,6 +226,14 @@ fn pr_author_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_author_filter
 }
 
+fn pr_source_branch_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_source_branch_filter
+}
+
+fn pr_target_branch_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_target_branch_filter
+}
+
 fn pr_sort_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_sort_filter
 }
@@ -371,6 +379,57 @@ fn pr_filter_select(
         .child(combo)
 }
 
+/// A single-select branch filter combobox. Branch values are suggestions from loaded rows; the
+/// state stores one branch substring and the first row clears it.
+#[allow(clippy::too_many_arguments)]
+fn pr_branch_filter_select(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    all_label: &str,
+    width: f32,
+    options: Vec<ComboboxOption>,
+    selected: &str,
+    state: &ComboboxState,
+    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
+    on_change: impl Fn(&mut State, &str) + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let mut choices = Vec::with_capacity(options.len() + 1);
+    choices.push(ComboboxOption {
+        id: PR_FILTER_ALL.into(),
+        label: all_label.into(),
+        detail: String::new(),
+        disabled: false,
+    });
+    if !selected.is_empty() && !options.iter().any(|option| option.id == selected) {
+        choices.push(ComboboxOption::new(selected, selected));
+    }
+    choices.extend(options);
+    let current = if selected.is_empty() {
+        PR_FILTER_ALL
+    } else {
+        selected
+    };
+    let combo = Combobox::new(key, state, &choices, access)
+        .label(label)
+        .current(Some(current))
+        .placeholder(all_label)
+        .search_placeholder(format!("Search {label}…"))
+        .empty_message("No matching branches")
+        .width(width)
+        .max_height(260.0)
+        .on_choose(move |s: &mut State, id: &str, _| {
+            let next = if id == PR_FILTER_ALL { "" } else { id };
+            on_change(s, next);
+        })
+        .build(k, layers);
+    col()
+        .gap(4.0)
+        .child(section_label(k, label).key(format!("{key}-label")))
+        .child(combo)
+}
+
 /// A compact single-choice select for the inbox's Sort and Group by controls. Unlike the filter
 /// comboboxes there is no "all" row: one option is always current.
 #[allow(clippy::too_many_arguments)]
@@ -485,6 +544,31 @@ fn repo_filter_options(
         .map(|(repo, count)| ComboboxOption {
             id: repo.clone(),
             label: format!("{repo} ({count})"),
+            detail: String::new(),
+            disabled: false,
+        })
+        .collect()
+}
+
+fn branch_filter_options(
+    open: &[&PullRequest],
+    merged: &[&PullRequest],
+    history: &[&PullRequest],
+    branch: impl Fn(&PullRequest) -> &str,
+) -> Vec<ComboboxOption> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for pr in open.iter().chain(merged.iter()).chain(history.iter()) {
+        let value = branch(pr);
+        if value.is_empty() {
+            continue;
+        }
+        *counts.entry(value.to_string()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(branch, count)| ComboboxOption {
+            id: branch.clone(),
+            label: format!("{branch} ({count})"),
             detail: String::new(),
             disabled: false,
         })
@@ -937,7 +1021,7 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
 
 /// The inbox's page-level view tabs. The strip spans the content grid, the active tab is marked
 /// by a bottom rule, and the full labels stay the stable keys at every window size.
-fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 5]) -> El {
+fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 2]) -> El {
     let mut tabs = page_tab_strip(k)
         .key("pr-view-tabs")
         .role("tablist")
@@ -1089,12 +1173,9 @@ fn pr_inbox_open_footer(s: &State, k: &Kit) -> El {
 
 pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let query = s.search.text.trim();
-    let me = s.env.user.as_ref();
     let (open, merged) = s.all_prs();
     let open_history = s.pr_inbox_open_rows_for_view();
     let history_only = s.pr_inbox_history_rows_for_view();
-    let mine_history = history_only.iter().filter(|p| p.is_mine(me)).count();
-    let mine_open_history = open_history.iter().filter(|p| p.is_mine(me)).count();
     let loaded_rows: Vec<&PullRequest> = open_history
         .iter()
         .chain(history_only.iter())
@@ -1104,17 +1185,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let counts = [
         open.len() + open_history.len(),
         merged.len() + history_only.len(),
-        open.iter()
-            .chain(merged.iter())
-            .filter(|p| p.is_mine(me))
-            .count()
-            + mine_history
-            + mine_open_history,
-        open.iter()
-            .chain(open_history.iter())
-            .filter(|p| s.pr_awaiting_my_review(p))
-            .count(),
-        open.len() + merged.len() + history_only.len() + open_history.len(),
     ];
 
     let prs = s.visible_prs();
@@ -1144,12 +1214,24 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     } else {
         Vec::new()
     };
+    let source_branch_options =
+        if !s.pr_source_branch.is_empty() || s.pr_source_branch_filter.is_open() {
+            branch_filter_options(&open, &merged, &loaded_rows, |pr| pr.source.as_str())
+        } else {
+            Vec::new()
+        };
+    let target_branch_options =
+        if !s.pr_target_branch.is_empty() || s.pr_target_branch_filter.is_open() {
+            branch_filter_options(&open, &merged, &loaded_rows, |pr| pr.target.as_str())
+        } else {
+            Vec::new()
+        };
 
     if s.pr_presets_open {
         layers.push(pr_presets_panel(s, k));
     }
 
-    let mut page = col().key("screen-prs").gap(14.0);
+    let mut page = col().key("screen-prs").gaps(8.0, 14.0);
 
     let mut summary = row()
         .key("pr-unread-summary")
@@ -1212,7 +1294,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .child(pr_following_chip(s, k));
         let mut header = col()
             .w_full()
-            .gap(8.0)
+            .gaps(6.0, 8.0)
             .child(toolbar)
             .child(pr_view_tabs(s, k, compact, &counts));
         if s.show_unread_markers {
@@ -1252,7 +1334,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         let mut filters = row()
             .key("pr-filters")
             .w_full()
-            .gap(gap)
+            .gaps(6.0, gap)
             .items_start()
             .flex_wrap();
         filters = filters.child(pr_filter_select(
@@ -1332,6 +1414,44 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 layers,
             ));
         }
+        filters = filters.child(pr_branch_filter_select(
+            k,
+            "pr-source-branch-filter",
+            "Source branch",
+            "All source branches",
+            width,
+            source_branch_options,
+            s.pr_source_branch.trim(),
+            &s.pr_source_branch_filter,
+            pr_source_branch_filter_state,
+            |s: &mut State, branch| {
+                if branch.is_empty() {
+                    s.clear_pr_source_branch_filter();
+                } else {
+                    s.set_pr_source_branch_filter(branch);
+                }
+            },
+            layers,
+        ));
+        filters = filters.child(pr_branch_filter_select(
+            k,
+            "pr-target-branch-filter",
+            "Target branch",
+            "All target branches",
+            width,
+            target_branch_options,
+            s.pr_target_branch.trim(),
+            &s.pr_target_branch_filter,
+            pr_target_branch_filter_state,
+            |s: &mut State, branch| {
+                if branch.is_empty() {
+                    s.clear_pr_target_branch_filter();
+                } else {
+                    s.set_pr_target_branch_filter(branch);
+                }
+            },
+            layers,
+        ));
 
         let sort_options = PrSort::ALL
             .into_iter()
@@ -1457,13 +1577,37 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 move |s: &mut State| s.set_pr_author_selection(remaining.clone()),
             ));
         }
+        let source_branch = s.pr_source_branch.trim();
+        if !source_branch.is_empty() {
+            active = true;
+            let value = source_branch.to_string();
+            trailing.push(pr_filter_chip(
+                k,
+                "pr-filter-chip-source-branch".into(),
+                format!("Source: {value}"),
+                format!("Remove source branch filter {value}"),
+                move |s: &mut State| s.clear_pr_source_branch_filter(),
+            ));
+        }
+        let target_branch = s.pr_target_branch.trim();
+        if !target_branch.is_empty() {
+            active = true;
+            let value = target_branch.to_string();
+            trailing.push(pr_filter_chip(
+                k,
+                "pr-filter-chip-target-branch".into(),
+                format!("Target: {value}"),
+                format!("Remove target branch filter {value}"),
+                move |s: &mut State| s.clear_pr_target_branch_filter(),
+            ));
+        }
         if active {
             trailing.push(
                 text_action(k, "Clear all", k.c.text_accent, |s: &mut State| {
                     s.clear_pr_inbox_filters();
                 })
                 .key("pr-filter-clear-all")
-                .help("Clear the project, repository, author and Following filters"),
+                .help("Clear the project, repository, author, source branch, target branch and Following filters"),
             );
         }
 
@@ -1505,6 +1649,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         && s.pr_authors.is_empty()
         && s.pr_repos.is_empty()
         && s.pr_projects.is_empty()
+        && s.pr_source_branch.trim().is_empty()
+        && s.pr_target_branch.trim().is_empty()
     {
         page = page.child(loading_state(k, "Loading pull requests from Azure DevOps…"));
         return page;
@@ -1534,10 +1680,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             } else {
                 match s.pr_view {
                     PrView::Open => "No open pull requests",
-                    PrView::Merged => "No recently merged pull requests",
-                    PrView::Mine => "You haven't created any pull requests here",
-                    PrView::Review => "Nothing is waiting for your review",
-                    PrView::Updated => "No recent pull request activity",
+                    PrView::Merged => "No merged pull requests",
                 }
             };
             page = page.child(padded_card(k).child(empty_state(

@@ -411,33 +411,36 @@ pub enum PrTab {
     Updates,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrView {
     #[default]
     Open,
     Merged,
-    Mine,
-    Review,
-    Updated,
+}
+
+impl<'de> serde::Deserialize<'de> for PrView {
+    /// Unknown or removed view names (`mine`, `review`, `updated`) fall back to Open so older
+    /// session and preset JSON still loads instead of dropping the whole payload.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("merged") => PrView::Merged,
+            _ => PrView::Open,
+        })
+    }
 }
 
 impl PrView {
-    pub const ALL: [PrView; 5] = [
-        PrView::Open,
-        PrView::Merged,
-        PrView::Mine,
-        PrView::Review,
-        PrView::Updated,
-    ];
+    pub const ALL: [PrView; 2] = [PrView::Open, PrView::Merged];
 
     pub fn label(self) -> &'static str {
         match self {
-            PrView::Open => "All open",
-            PrView::Merged => "Recently merged",
-            PrView::Mine => "Created by me",
-            PrView::Review => "Awaiting my review",
-            PrView::Updated => "Recently updated",
+            PrView::Open => "Open",
+            PrView::Merged => "Merged",
         }
     }
 
@@ -445,9 +448,6 @@ impl PrView {
         match self {
             PrView::Open => "Open",
             PrView::Merged => "Merged",
-            PrView::Mine => "Mine",
-            PrView::Review => "Review",
-            PrView::Updated => "Updated",
         }
     }
 
@@ -455,9 +455,6 @@ impl PrView {
         match self {
             PrView::Open => 0,
             PrView::Merged => 1,
-            PrView::Mine => 2,
-            PrView::Review => 3,
-            PrView::Updated => 4,
         }
     }
 }
@@ -5873,13 +5870,18 @@ pub struct State {
     pub pr_projects: Vec<String>,
     pub pr_repos: Vec<String>,
     pub pr_authors: Vec<String>,
+    /// Source and target branch substring filters for the global inbox. Empty means "all".
+    pub pr_source_branch: String,
+    pub pr_target_branch: String,
     /// Restrict the global inbox to app-local followed pull requests. Cleared with the other
-    /// filters; it never changes the five predefined views.
+    /// filters; it never changes the Open/Merged views.
     pub pr_followed_only: bool,
     /// Search/open state for the global inbox's filter comboboxes. Transient.
     pub pr_project_filter: ComboboxState,
     pub pr_repo_filter: ComboboxState,
     pub pr_author_filter: ComboboxState,
+    pub pr_source_branch_filter: ComboboxState,
+    pub pr_target_branch_filter: ComboboxState,
     pub pr_sort_filter: ComboboxState,
     pub pr_group_filter: ComboboxState,
     /// Named inbox view presets, persisted as one JSON pref.
@@ -6892,10 +6894,14 @@ impl State {
             pr_projects: Vec::new(),
             pr_repos: Vec::new(),
             pr_authors: Vec::new(),
+            pr_source_branch: String::new(),
+            pr_target_branch: String::new(),
             pr_followed_only: false,
             pr_project_filter: ComboboxState::default(),
             pr_repo_filter: ComboboxState::default(),
             pr_author_filter: ComboboxState::default(),
+            pr_source_branch_filter: ComboboxState::default(),
+            pr_target_branch_filter: ComboboxState::default(),
             pr_sort_filter: ComboboxState::default(),
             pr_group_filter: ComboboxState::default(),
             pr_presets,
@@ -8113,9 +8119,10 @@ impl State {
         ))
     }
 
-    /// Group-aware *Awaiting my review* for the inbox, dashboard and filters. Individual
-    /// reviewers keep their existing match; group rows count once members resolve to the
-    /// signed-in user's id, unique name or email.
+    /// Group-aware *Awaiting my review* helper used by tests and notification-oriented checks.
+    /// Individual reviewers keep their existing match; group rows count once members resolve to
+    /// the signed-in user's id, unique name or email.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pr_awaiting_my_review(&self, pr: &PullRequest) -> bool {
         let Some(me) = self.env.user.as_ref() else {
             return false;
@@ -9841,59 +9848,30 @@ impl State {
         merged: &[&'a PullRequest],
     ) -> Vec<&'a PullRequest> {
         let query = self.search.text.trim();
-        let me = self.env.user.as_ref();
         let mut prs: Vec<&PullRequest> = match self.pr_view {
             PrView::Open => open.to_vec(),
             PrView::Merged => merged.to_vec(),
-            PrView::Mine => open
-                .iter()
-                .chain(merged.iter())
-                .copied()
-                .filter(|p| p.is_mine(me))
-                .collect(),
-            PrView::Review => open
-                .iter()
-                .copied()
-                .filter(|p| self.pr_awaiting_my_review(p))
-                .collect(),
-            PrView::Updated => open.iter().chain(merged.iter()).copied().collect(),
         };
-        // Older completed rows loaded while scrolling join every view that already includes merged
-        // pull requests. Active rows loaded beyond the snapshot join every view that includes open
-        // pull requests. Both reads already drop cached duplicates, so one key set is enough to keep
-        // this linear instead of scanning the growing list for every older row.
-        if matches!(
-            self.pr_view,
-            PrView::Open | PrView::Mine | PrView::Review | PrView::Updated
-        ) {
+        // Older completed rows loaded while scrolling join the Merged view. Active rows loaded
+        // beyond the snapshot join the Open view. Both reads already drop cached duplicates, so
+        // one key set is enough to keep this linear instead of scanning for every older row.
+        if self.pr_view == PrView::Open {
             let mut seen: HashSet<(&str, &str, i64)> = prs
                 .iter()
                 .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
                 .collect();
             for pr in self.pr_inbox_open_rows_for_view() {
-                if self.pr_view == PrView::Mine && !pr.is_mine(me) {
-                    continue;
-                }
-                if self.pr_view == PrView::Review && !self.pr_awaiting_my_review(pr) {
-                    continue;
-                }
                 if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
                     prs.push(pr);
                 }
             }
         }
-        if matches!(
-            self.pr_view,
-            PrView::Merged | PrView::Mine | PrView::Updated
-        ) {
+        if self.pr_view == PrView::Merged {
             let mut seen: HashSet<(&str, &str, i64)> = prs
                 .iter()
                 .map(|pr| (pr.org_url.as_str(), pr.project.as_str(), pr.id))
                 .collect();
             for pr in self.pr_inbox_history_rows_for_view() {
-                if self.pr_view == PrView::Mine && !pr.is_mine(me) {
-                    continue;
-                }
                 if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
                     prs.push(pr);
                 }
@@ -9926,6 +9904,14 @@ impl State {
         }
         if self.pr_followed_only {
             prs.retain(|pr| self.followed_prs.contains(&pr.key()));
+        }
+        let source_branch = self.pr_source_branch.trim();
+        if !source_branch.is_empty() {
+            prs.retain(|pr| crate::model::contains_ignore_ascii_case(&pr.source, source_branch));
+        }
+        let target_branch = self.pr_target_branch.trim();
+        if !target_branch.is_empty() {
+            prs.retain(|pr| crate::model::contains_ignore_ascii_case(&pr.target, target_branch));
         }
         if let Some(id) = pr_number_query(query) {
             // A number-only query is a direct row lookup: `123` and `#123` mean PR 123, not the
@@ -11223,29 +11209,50 @@ impl State {
         self.pr_projects.clear();
         self.pr_repos.clear();
         self.pr_authors.clear();
+        self.pr_source_branch.clear();
+        self.pr_target_branch.clear();
         self.pr_followed_only = false;
         self.pr_project_filter.close();
         self.pr_repo_filter.close();
         self.pr_author_filter.close();
+        self.pr_source_branch_filter.close();
+        self.pr_target_branch_filter.close();
     }
 
-    /// Replace the selected inbox projects. Filtering is local-only: it never starts a fetch,
-    /// worker job or inbox history page.
+    /// Replace the selected inbox projects. Filtering is local-only; an active filter resumes
+    /// background history paging so the filtered view can see the whole history.
     pub fn set_pr_project_selection(&mut self, projects: Vec<String>) {
         self.pr_projects = projects;
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Replace the selected inbox repositories. Local-only, like every filter edit.
     pub fn set_pr_repo_selection(&mut self, repos: Vec<String>) {
         self.pr_repos = repos;
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Replace the selected inbox authors. Local-only, like every filter edit.
     pub fn set_pr_author_selection(&mut self, authors: Vec<String>) {
         self.pr_authors = authors;
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
+    }
+
+    /// Replace the source-branch substring filter. Local-only, like every filter edit.
+    pub fn set_pr_source_branch_filter(&mut self, branch: impl Into<String>) {
+        self.pr_source_branch = branch.into().trim().to_string();
+        self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
+    }
+
+    /// Replace the target-branch substring filter. Local-only, like every filter edit.
+    pub fn set_pr_target_branch_filter(&mut self, branch: impl Into<String>) {
+        self.pr_target_branch = branch.into().trim().to_string();
+        self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Clear the project selection and close its popover, leaving the other dimensions alone.
@@ -11253,6 +11260,7 @@ impl State {
         self.pr_projects.clear();
         self.pr_project_filter.close();
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Clear the repository selection and close its popover, leaving the other dimensions alone.
@@ -11260,6 +11268,7 @@ impl State {
         self.pr_repos.clear();
         self.pr_repo_filter.close();
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Clear the author selection and close its popover, leaving the other dimensions alone.
@@ -11267,6 +11276,23 @@ impl State {
         self.pr_authors.clear();
         self.pr_author_filter.close();
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
+    }
+
+    /// Clear the source-branch filter and close its popover.
+    pub fn clear_pr_source_branch_filter(&mut self) {
+        self.pr_source_branch.clear();
+        self.pr_source_branch_filter.close();
+        self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
+    }
+
+    /// Clear the target-branch filter and close its popover.
+    pub fn clear_pr_target_branch_filter(&mut self) {
+        self.pr_target_branch.clear();
+        self.pr_target_branch_filter.close();
+        self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Change the inbox sort. A new field starts in its natural direction (dates/numbers
@@ -11294,11 +11320,12 @@ impl State {
         self.repo_pr_sort_direction = self.repo_pr_sort_direction.toggled();
     }
 
-    /// Clear the three global inbox filters from the summary's **Clear all** action. Sort,
+    /// Clear every global inbox filter from the summary's **Clear all** action. Sort,
     /// grouping and the list cursor are view controls, not filters, so they stay put.
     pub fn clear_pr_inbox_filters(&mut self) {
         self.reset_pr_filters();
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
         self.request_focus(FocusTarget::PrList);
     }
 
@@ -11306,6 +11333,7 @@ impl State {
     pub fn toggle_pr_followed_filter(&mut self) {
         self.pr_followed_only = !self.pr_followed_only;
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
     }
 
     /// Whether this pull request carries an app-local follow marker.
@@ -11412,8 +11440,8 @@ impl State {
         self.close_pr_presets();
     }
 
-    /// Apply a saved view. This only changes local filter state, closes the panel and resets the
-    /// list cursor; it never starts a fetch or a history page.
+    /// Apply a saved view. This changes local filter state, closes the panel and resets the list
+    /// cursor; an active filter may resume background history paging for the current view.
     pub fn apply_pr_preset(&mut self, index: usize) {
         let Some(preset) = self.pr_presets.get(index).cloned() else {
             return;
@@ -11428,13 +11456,18 @@ impl State {
             .unwrap_or_else(|| preset.sort.default_direction());
         self.pr_group = preset.group;
         self.pr_followed_only = false;
+        self.pr_source_branch.clear();
+        self.pr_target_branch.clear();
         self.pr_project_filter.close();
         self.pr_repo_filter.close();
         self.pr_author_filter.close();
+        self.pr_source_branch_filter.close();
+        self.pr_target_branch_filter.close();
         self.pr_sort_filter.close();
         self.pr_group_filter.close();
         self.pr_cursor = None;
         self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
         self.close_pr_presets();
         self.request_focus(FocusTarget::PrList);
     }
@@ -11461,6 +11494,8 @@ impl State {
             || self.pr_project_filter.search().focused
             || self.pr_repo_filter.search().focused
             || self.pr_author_filter.search().focused
+            || self.pr_source_branch_filter.search().focused
+            || self.pr_target_branch_filter.search().focused
             || self.pr_sort_filter.search().focused
             || self.pr_group_filter.search().focused
             || self.pr_preset_name.focused
@@ -11517,10 +11552,58 @@ impl State {
             .join(";")
     }
 
-    /// Stop automatic history loading until the next scroll. The page filter calls this from its
-    /// edit handler, so typing can never start a request even when a filtered list becomes short.
+    /// Stop scroll-triggered history loading. The search field calls this on focus and on
+    /// every edit, so typing can never start a request even when a filtered list becomes
+    /// short. A deliberate filter choice or leaving the search field still pages history.
     pub fn disarm_pr_inbox_auto_load(&mut self) {
         self.pr_inbox_scrolled = false;
+    }
+
+    /// Search focus bookkeeping: arming the field pauses scroll-triggered paging, and
+    /// leaving it with an active query starts background paging into history.
+    pub fn pr_search_focus_changed(&mut self, focused: bool) {
+        if focused {
+            self.disarm_pr_inbox_auto_load();
+        } else {
+            self.maybe_auto_load_inbox_pages();
+        }
+    }
+
+    /// Whether the inbox is narrowed by search text or any filter. Active queries keep paging
+    /// history in the background so search and filters see the entire available history.
+    fn pr_inbox_has_active_query(&self) -> bool {
+        !self.search.text.trim().is_empty()
+            || !self.pr_projects.is_empty()
+            || !self.pr_repos.is_empty()
+            || !self.pr_authors.is_empty()
+            || self.pr_followed_only
+            || !self.pr_source_branch.trim().is_empty()
+            || !self.pr_target_branch.trim().is_empty()
+    }
+
+    /// Start the next page for the current inbox view when a search or filter is active. The
+    /// single-in-flight `loading` flag and stale-response guards let each page completion call
+    /// this again to walk the track until it is exhausted. Filter changes and leaving the
+    /// search field call this directly; rendering never does.
+    pub fn maybe_auto_load_inbox_pages(&mut self) {
+        if self.screen != Screen::PullRequests
+            || self.selected_pr.is_some()
+            || !self.pr_inbox_has_active_query()
+        {
+            return;
+        }
+        match self.pr_view {
+            PrView::Open => {
+                if self.pr_inbox_open.error.is_none() {
+                    self.load_older_inbox_open_prs_inner();
+                }
+            }
+            PrView::Merged => {
+                if self.pr_inbox_history.error.is_none() {
+                    self.load_older_inbox_prs_inner();
+                }
+            }
+        }
     }
 
     /// Explicitly load the next completed-PR page. This is the footer's action and the retry
@@ -21430,8 +21513,7 @@ impl State {
         let mut prs: Vec<PullRequest> = match screen {
             Screen::PullRequests => match view {
                 PrView::Merged => merged.into_iter().cloned().collect(),
-                PrView::Open | PrView::Review => open.into_iter().cloned().collect(),
-                PrView::Mine | PrView::Updated => open.into_iter().chain(merged).cloned().collect(),
+                PrView::Open => open.into_iter().cloned().collect(),
             },
             Screen::Repositories => open.into_iter().chain(merged).cloned().collect(),
             _ => return,
@@ -29021,6 +29103,7 @@ impl State {
                         self.pr_inbox_history.error = Some(error);
                     }
                 }
+                self.maybe_auto_load_inbox_pages();
                 true
             }
             Msg::PrInboxOpenPage {
@@ -29060,6 +29143,7 @@ impl State {
                         self.pr_inbox_open.error = Some(error);
                     }
                 }
+                self.maybe_auto_load_inbox_pages();
                 true
             }
             Msg::RepoPrHistoryPage {
@@ -34644,7 +34728,7 @@ mod tests {
         // Only active rows are targeted; completed history is not worth a policy request.
         state.inbox_checks.clear();
         state.pr_checks.clear();
-        state.pr_view = PrView::Updated;
+        state.pr_view = PrView::Merged;
         state.hydrate_inbox_checks(10.0);
         assert!(
             state
@@ -35387,6 +35471,70 @@ mod tests {
         assert!(!state.visible_prs().is_empty());
     }
     #[test]
+    fn inbox_branch_filters_match_source_and_target_substrings() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+
+        state.pr_source_branch = "catalog-pagination".into();
+        let rows = state.visible_prs();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|pr| crate::model::contains_ignore_ascii_case(
+                    &pr.source,
+                    "catalog-pagination"
+                ))
+        );
+        assert!(rows.iter().any(|pr| pr.id == 31915));
+
+        // Case-insensitive substring matching, including a partial branch prefix.
+        state.pr_source_branch = "FEAT/PROJ-41851".into();
+        let rows = state.visible_prs();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 31915);
+        state.pr_source_branch = "no-such-source".into();
+        assert!(state.visible_prs().is_empty());
+        state.pr_source_branch.clear();
+
+        state.pr_target_branch = "MAIN".into();
+        let rows = state.visible_prs();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|pr| crate::model::contains_ignore_ascii_case(&pr.target, "main"))
+        );
+        state.pr_target_branch = "devel".into();
+        let rows = state.visible_prs();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 1207);
+
+        // Source and target filters combine with AND and follow the active view.
+        state.pr_source_branch = "feat".into();
+        state.pr_target_branch = "main".into();
+        let rows = state.visible_prs();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|pr| {
+            crate::model::contains_ignore_ascii_case(&pr.source, "feat")
+                && crate::model::contains_ignore_ascii_case(&pr.target, "main")
+        }));
+        state.pr_view = PrView::Merged;
+        assert!(
+            state
+                .visible_prs()
+                .iter()
+                .all(
+                    |pr| crate::model::contains_ignore_ascii_case(&pr.source, "feat")
+                        && crate::model::contains_ignore_ascii_case(&pr.target, "main")
+                )
+        );
+
+        // Empty values restore the full list.
+        state.pr_source_branch.clear();
+        state.pr_target_branch.clear();
+        state.pr_view = PrView::Open;
+        assert_eq!(state.visible_prs().len(), state.all_open_prs().len());
+    }
+    #[test]
     fn inbox_page_filter_matches_branch_fields_and_keeps_number_lookup() {
         let mut state = State::init();
         seed(&mut state);
@@ -35520,7 +35668,7 @@ mod tests {
         state.with_navigation_batch(|s| {
             s.set_screen(Screen::PullRequests);
             s.select_project(org().url, "Platform".into());
-            s.pr_view = PrView::Review;
+            s.pr_view = PrView::Merged;
             s.pr_repos = vec!["GatewayApi".into(), "Catalog".into()];
             s.pr_authors = vec!["alex@contoso.com".into(), "marta@contoso.com".into()];
         });
@@ -35537,7 +35685,7 @@ mod tests {
         assert_eq!(state.screen, Screen::PullRequests);
         assert!(state.selected_pr.is_none());
         assert!(state.pr_detail.is_none());
-        assert_eq!(state.pr_view, PrView::Review);
+        assert_eq!(state.pr_view, PrView::Merged);
         assert_eq!(state.pr_repos, vec!["GatewayApi", "Catalog"]);
         assert_eq!(
             state.pr_authors,
@@ -35565,11 +35713,11 @@ mod tests {
         state.go_forward();
         assert_eq!(state.screen, Screen::PullRequests);
         assert!(state.selected_pr.is_none());
-        assert_eq!(state.pr_view, PrView::Review);
+        assert_eq!(state.pr_view, PrView::Merged);
         state.go_forward();
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
-        assert_eq!(state.pr_view, PrView::Review);
+        assert_eq!(state.pr_view, PrView::Merged);
         assert_eq!(state.pr_repos, vec!["GatewayApi", "Catalog"]);
         assert_eq!(
             state.pr_authors,
@@ -35884,7 +36032,7 @@ mod tests {
             screen: Some(Screen::PullRequests),
             scope_org: Some(org().url),
             scope_project: Some("Platform".into()),
-            pr_view: Some(PrView::Review),
+            pr_view: Some(PrView::Merged),
             pr_projects: Vec::new(),
             pr_repos: vec!["GatewayApi".into()],
             pr_authors: vec!["alex@contoso.com".into()],
@@ -35908,7 +36056,7 @@ mod tests {
             json.len()
         );
         assert!(json.contains("\"screen\":\"pull_requests\""));
-        assert!(json.contains("\"pr_view\":\"review\""));
+        assert!(json.contains("\"pr_view\":\"merged\""));
         assert!(!json.contains("search"));
         assert!(!json.contains("palette"));
         assert!(!json.contains("token"));
@@ -35986,8 +36134,8 @@ mod tests {
         assert_eq!(state.repo_files_view, RepoFilesView::Browse);
         assert_eq!(
             state.pr_view,
-            PrView::Review,
-            "the rest of the session survives"
+            PrView::Open,
+            "the removed review view falls back to Open and the rest of the session survives"
         );
 
         // The removed topbar modes still map to Files, and known sub-views still load.
@@ -36136,7 +36284,7 @@ mod tests {
         state.screen = Screen::PullRequests;
         state.scope_org = Some(org().url);
         state.scope_project = Some("Platform".into());
-        state.pr_view = PrView::Review;
+        state.pr_view = PrView::Open;
         state.pr_repos = vec!["GatewayApi".into()];
         state.pr_authors = vec!["alex@contoso.com".into()];
         state.selected_pr = Some("https://dev.azure.com/contoso|Platform|7".into());
@@ -36146,7 +36294,7 @@ mod tests {
         let payload = state.db.pref(SESSION_PREF).unwrap().expect("session pref");
         let saved: UiSession = serde_json::from_str(&payload).unwrap();
         assert_eq!(saved.screen, Some(Screen::PullRequests));
-        assert_eq!(saved.pr_view, Some(PrView::Review));
+        assert_eq!(saved.pr_view, Some(PrView::Open));
         assert_eq!(saved.scope_org.as_deref(), Some(org().url.as_str()));
         assert_eq!(
             saved.pr_repos.first().map(String::as_str),
@@ -36192,7 +36340,7 @@ mod tests {
             .prs_open[0]
             .author_unique = "alex@contoso.com".into();
         first.screen = Screen::PullRequests;
-        first.pr_view = PrView::Review;
+        first.pr_view = PrView::Merged;
         first.pr_projects = vec![project().key()];
         first.pr_repos = vec!["GatewayApi".into()];
         first.pr_authors = vec!["alex@contoso.com".into()];
@@ -36234,7 +36382,7 @@ mod tests {
             .author_unique = "alex@contoso.com".into();
         second.restore_session(serde_json::from_str(&payload).expect("saved session"));
         assert_eq!(second.screen, Screen::PullRequests);
-        assert_eq!(second.pr_view, PrView::Review);
+        assert_eq!(second.pr_view, PrView::Merged);
         assert_eq!(
             second.pr_projects.first().map(String::as_str),
             Some(project().key().as_str())
@@ -36264,10 +36412,10 @@ mod tests {
     }
     #[test]
     fn old_or_unknown_session_filters_fall_back_to_defaults() {
-        // Older payloads carry only the view/repo/author fields.
+        // Older payloads carry only the view/repo/author fields, including removed views.
         let old: UiSession =
             serde_json::from_str(r#"{"pr_view":"review","pr_repo":"GatewayApi"}"#).unwrap();
-        assert_eq!(old.pr_view, Some(PrView::Review));
+        assert_eq!(old.pr_view, Some(PrView::Open));
         assert!(old.pr_projects.is_empty());
         assert_eq!(old.pr_sort, None);
         assert_eq!(old.pr_group, None);
@@ -36279,7 +36427,7 @@ mod tests {
         state.pr_group = PrGroup::None;
         state.pr_followed_only = true;
         state.restore_session(old);
-        assert_eq!(state.pr_view, PrView::Review);
+        assert_eq!(state.pr_view, PrView::Open);
         assert_eq!(
             state.pr_repos.first().map(String::as_str),
             Some("GatewayApi")
@@ -36293,14 +36441,14 @@ mod tests {
         assert_eq!(state.pr_group, PrGroup::Project);
         assert!(!state.pr_followed_only);
 
-        // A removed view, sort or group degrades to its default instead of rejecting the
-        // workspace payload.
+        // A removed view falls back to Open and a removed sort or group degrades to its default
+        // instead of rejecting the workspace payload.
         let unknown: UiSession = serde_json::from_str(
             r#"{"screen":"pull_requests","pr_view":"galaxy","pr_sort":"sideways","pr_group":"moon"}"#,
         )
         .unwrap();
         assert_eq!(unknown.screen, Some(Screen::PullRequests));
-        assert_eq!(unknown.pr_view, None);
+        assert_eq!(unknown.pr_view, Some(PrView::Open));
         assert_eq!(unknown.pr_sort, None);
         assert_eq!(unknown.pr_group, None);
         let mut state = State::init();
@@ -36390,7 +36538,7 @@ mod tests {
 
         let stale = UiSession {
             screen: Some(Screen::PullRequests),
-            pr_view: Some(PrView::Mine),
+            pr_view: Some(PrView::Merged),
             pr_projects: vec!["https://dev.azure.com/contoso|Gone".into()],
             pr_repos: vec!["GhostRepo".into()],
             pr_authors: vec!["nobody@contoso.com".into()],
@@ -36403,7 +36551,7 @@ mod tests {
         assert!(kept.pr_projects.is_empty(), "the project no longer exists");
         assert!(kept.pr_repos.is_empty(), "the repository no longer exists");
         assert!(kept.pr_authors.is_empty(), "the author has no cached PRs");
-        assert_eq!(kept.pr_view, Some(PrView::Mine), "valid filters are kept");
+        assert_eq!(kept.pr_view, Some(PrView::Merged), "valid filters are kept");
         assert_eq!(kept.pr_sort, Some(PrSort::Title));
         assert_eq!(kept.pr_group, Some(PrGroup::None));
         assert_eq!(kept.pr_followed_only, Some(true));
@@ -46412,6 +46560,17 @@ stages:
         assert_eq!(migrated[0].repos, vec!["GatewayApi"]);
         assert_eq!(migrated[0].authors, vec!["alex@contoso.com"]);
 
+        // Removed saved-view views still load and fall back to Open; Merged stays Merged.
+        let old_views = parse_pr_filter_presets(
+            r#"[{"name":"Review queue","view":"review"},{"name":"Updated feed","view":"updated"},{"name":"Mine","view":"mine"},{"name":"Merged work","view":"merged"},{"name":"Unknown","view":"galaxy"}]"#,
+        );
+        assert_eq!(old_views.len(), 5);
+        assert_eq!(old_views[0].view, PrView::Open);
+        assert_eq!(old_views[1].view, PrView::Open);
+        assert_eq!(old_views[2].view, PrView::Open);
+        assert_eq!(old_views[3].view, PrView::Merged);
+        assert_eq!(old_views[4].view, PrView::Open);
+
         let mut state = State::init();
         crate::fixtures::pull_requests_inbox(&mut state);
         let platform = state
@@ -49982,10 +50141,10 @@ stages:
             "Platform Reviewers",
             "aadgp.1",
         )];
-        state.pr_view = PrView::Review;
+        let catalog = pr.clone();
         state.screen = Screen::PullRequests;
         assert!(
-            !state.visible_prs().iter().any(|row| row.id == 31915),
+            !state.pr_awaiting_my_review(&catalog),
             "unresolved group is not counted yet"
         );
         let key = group_members_key("https://dev.azure.com/contoso", "group-platform");
@@ -49999,7 +50158,7 @@ stages:
                 retry_at: None,
             },
         );
-        assert!(state.visible_prs().iter().any(|row| row.id == 31915));
+        assert!(state.pr_awaiting_my_review(&catalog));
         // Preview fixture snapshot PR still matched by unique name for individual reviewers.
         assert!(
             state.pr_awaiting_my_review(
