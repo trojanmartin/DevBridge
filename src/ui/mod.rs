@@ -14,6 +14,7 @@ mod palette;
 mod pipeline_view;
 mod pipelines;
 pub(crate) mod prs;
+mod ref_picker;
 mod releases;
 mod repos;
 mod settings;

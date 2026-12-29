@@ -519,15 +519,7 @@ fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
     let loading = state.is_some_and(|state| state.loading);
     let error = state.and_then(|state| state.error.as_deref());
     let suggestions =
-        s.branch_suggestions(&form.org_url, &form.project, &form.repo, &form.branch.text);
-    let default_branch = s
-        .snapshots
-        .values()
-        .flat_map(|snapshot| snapshot.repos.iter())
-        .find(|repo| {
-            repo.org_url == form.org_url && repo.project == form.project && repo.name == form.repo
-        })
-        .map(|repo| repo.default_branch.as_str());
+        s.branch_suggestion_entries(&form.org_url, &form.project, &form.repo, &form.branch.text);
 
     let mut content = col().w_full().gap(3.0);
     if let Some(error) = error {
@@ -564,11 +556,10 @@ fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
     }
 
     let mut list = col().w_full().gap(1.0);
-    for branch in &suggestions {
+    for entry in &suggestions {
+        let branch = &entry.name;
         let chosen = branch == form.branch.text.trim();
         let name = branch.clone();
-        let is_default = default_branch.is_some_and(|default| branch == default);
-        let is_protected = s.branch_is_protected(&form.org_url, &form.project, &form.repo, branch);
         list = list.child(
             k.interactive(
                 row()
@@ -599,7 +590,7 @@ fn branch_suggestions(s: &State, k: &Kit, form: &TriggerForm) -> El {
                             .truncate()
                             .grow(1.0),
                     )
-                    .child(branch_badges(k, is_default, is_protected)),
+                    .child(branch_badges(k, entry.is_default, entry.is_protected)),
             )
             .key(format!("trigger-branch-{branch}"))
             .on_press(move |s: &mut State| {
@@ -3122,27 +3113,15 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             let branch_state = s.branch_state(&pr.org_url, &pr.project, &pr.repo);
             let loading = branch_state.is_some_and(|state| state.loading);
             let error = branch_state.and_then(|state| state.error.as_deref());
-            let default_branch = s
-                .snapshot(&pr.org_url, &pr.project)
-                .and_then(|snapshot| {
-                    snapshot
-                        .repos
-                        .iter()
-                        .find(|repo| repo.name.eq_ignore_ascii_case(&pr.repo))
-                })
-                .map(|repo| repo.default_branch.clone());
-            let branches = branch_state
-                .map(|state| state.ordered_branches(default_branch.as_deref().unwrap_or("")))
-                .unwrap_or_default();
+            let entries = s.branch_picker_entries(&pr.org_url, &pr.project, &pr.repo);
             let current_target = pr.target.trim();
             let source_branch = pr.source.trim();
-            let selectable: Vec<String> = branches
+            let selectable: Vec<&crate::state::BranchEntry> = entries
                 .iter()
-                .filter(|branch| {
-                    !branch.as_str().eq_ignore_ascii_case(current_target)
-                        && !branch.as_str().eq_ignore_ascii_case(source_branch)
+                .filter(|entry| {
+                    !entry.name.eq_ignore_ascii_case(current_target)
+                        && !entry.name.eq_ignore_ascii_case(source_branch)
                 })
-                .cloned()
                 .collect();
             let mut block = col()
                 .w_full()
@@ -3155,7 +3134,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                         .wrap_anywhere()
                         .key("pr-change-target-current"),
                 );
-            if branches.is_empty() {
+            if entries.is_empty() {
                 if loading {
                     block = block.child(
                         Field::new()
@@ -3233,20 +3212,16 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             } else {
                 let options: Vec<ComboboxOption> = selectable
                     .iter()
-                    .map(|branch| {
-                        let mut option = ComboboxOption::new(branch.clone(), branch.clone());
-                        let is_default = default_branch
-                            .as_deref()
-                            .is_some_and(|default| branch == default);
-                        let is_protected =
-                            s.branch_is_protected(&pr.org_url, &pr.project, &pr.repo, branch);
-                        option.detail = branch_status_detail(is_default, is_protected);
+                    .map(|entry| {
+                        let mut option =
+                            ComboboxOption::new(entry.name.clone(), entry.name.clone());
+                        option.detail = branch_status_detail(entry.is_default, entry.is_protected);
                         option
                     })
                     .collect();
                 let current = selectable
                     .iter()
-                    .any(|candidate| candidate == branch.text.trim())
+                    .any(|entry| entry.name == branch.text.trim())
                     .then_some(branch.text.trim());
                 let combo =
                     Combobox::new(
@@ -3468,9 +3443,7 @@ fn pr_create_branch_field(
     let branch_state = s.branch_state(&form.repo.org_url, &form.repo.project, &form.repo.name);
     let loading = branch_state.is_some_and(|state| state.loading);
     let error = branch_state.and_then(|state| state.error.as_deref());
-    let branches = branch_state
-        .map(|state| state.ordered_branches(&form.repo.default_branch))
-        .unwrap_or_default();
+    let branches = s.branch_picker_entries(&form.repo.org_url, &form.repo.project, &form.repo.name);
     let manual = if source {
         form.source_manual
     } else {
@@ -3554,22 +3527,15 @@ fn pr_create_branch_field(
 
     let options: Vec<ComboboxOption> = branches
         .iter()
-        .map(|branch| {
-            let mut option = ComboboxOption::new(branch.clone(), branch.clone());
-            let is_default = branch == &form.repo.default_branch;
-            let is_protected = s.branch_is_protected(
-                &form.repo.org_url,
-                &form.repo.project,
-                &form.repo.name,
-                branch,
-            );
-            option.detail = branch_status_detail(is_default, is_protected);
+        .map(|entry| {
+            let mut option = ComboboxOption::new(entry.name.clone(), entry.name.clone());
+            option.detail = branch_status_detail(entry.is_default, entry.is_protected);
             option
         })
         .collect();
     let current = branches
         .iter()
-        .any(|branch| branch == value.text.trim())
+        .any(|entry| entry.name == value.text.trim())
         .then_some(value.text.trim());
     let combo = if source {
         Combobox::new(key, &form.source_picker, &options, pr_create_source_picker)

@@ -27789,6 +27789,54 @@ mod tests {
             "repo-explorer-ref-toggle"
         ));
 
+        let mut history = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        click(&mut history, "repo-commits-ref-toggle");
+        settle(&mut history);
+        assert!(text_in_keyed_row(
+            &history,
+            "default",
+            "repo-commits-branch-main"
+        ));
+        assert!(text_in_keyed_row(
+            &history,
+            "protected",
+            "repo-commits-branch-main"
+        ));
+        assert!(text_in_keyed_row(
+            &history,
+            "protected",
+            "repo-commits-branch-release/7.2"
+        ));
+        assert!(!text_in_keyed_row(
+            &history,
+            "protected",
+            "repo-commits-branch-feature/proj-41851-catalog"
+        ));
+
+        let mut create_branch = render_sized(fixtures::repo_create_branch, (1360.0, 860.0));
+        click(
+            &mut create_branch,
+            "repo-create-source-picker-value-trigger",
+        );
+        settle(&mut create_branch);
+        assert!(has_text(&create_branch, "default branch, protected"));
+        assert!(has_text(&create_branch, "protected"));
+        assert!(text_in_keyed_row(
+            &create_branch,
+            "default branch, protected",
+            "repo-create-source-picker-option-branch|main"
+        ));
+        assert!(text_in_keyed_row(
+            &create_branch,
+            "protected",
+            "repo-create-source-picker-option-branch|release/2.4"
+        ));
+        assert!(!text_in_keyed_row(
+            &create_branch,
+            "protected",
+            "repo-create-source-picker-option-branch|feature/catalog-cache"
+        ));
+
         let trigger = render(fixtures::trigger);
         assert!(text_in_keyed_row(
             &trigger,
@@ -27883,13 +27931,28 @@ mod tests {
             let mut history = render_sized(fixtures::repository_commits, size);
             scramble_catalog_branches(&mut history);
             click(&mut history, "repo-commits-ref-toggle");
-            let main = keyed_rect(&history, "repo-explorer-branch-main")[1];
-            let release = keyed_rect(&history, "repo-explorer-branch-release/7.2")[1];
-            let login = keyed_rect(&history, "repo-explorer-branch-feature/login-redirect")[1];
+            let main = keyed_rect(&history, "repo-commits-branch-main")[1];
+            let release = keyed_rect(&history, "repo-commits-branch-release/7.2")[1];
+            let login = keyed_rect(&history, "repo-commits-branch-feature/login-redirect")[1];
             assert!(
                 main < release && release < login,
                 "history picker protected rows lead at {size:?}"
             );
+            assert!(text_in_keyed_row(
+                &history,
+                "default",
+                "repo-commits-branch-main"
+            ));
+            assert!(text_in_keyed_row(
+                &history,
+                "protected",
+                "repo-commits-branch-release/7.2"
+            ));
+            assert!(!text_in_keyed_row(
+                &history,
+                "protected",
+                "repo-commits-branch-feature/login-redirect"
+            ));
 
             // New PR source and target comboboxes.
             let mut create = render_sized(fixtures::repository_files, size);
@@ -27926,6 +27989,44 @@ mod tests {
                 main < release && release < login && login < proj,
                 "new-PR target picker orders protected rows first at {size:?}"
             );
+
+            // New branch source picker ordering and policy marks.
+            let mut create_branch = render_sized(fixtures::repo_create_branch, size);
+            click(
+                &mut create_branch,
+                "repo-create-source-picker-value-trigger",
+            );
+            settle(&mut create_branch);
+            assert!(
+                has_text(&create_branch, "default branch, protected"),
+                "create-branch source picker marks the protected default branch at {size:?}"
+            );
+            let main = keyed_rect(
+                &create_branch,
+                "repo-create-source-picker-option-branch|main",
+            )[1];
+            let release = keyed_rect(
+                &create_branch,
+                "repo-create-source-picker-option-branch|release/2.4",
+            )[1];
+            let feature = keyed_rect(
+                &create_branch,
+                "repo-create-source-picker-option-branch|feature/catalog-cache",
+            )[1];
+            assert!(
+                main < release && release < feature,
+                "create-branch source picker orders protected rows first at {size:?}"
+            );
+            assert!(text_in_keyed_row(
+                &create_branch,
+                "protected",
+                "repo-create-source-picker-option-branch|release/2.4"
+            ));
+            assert!(!text_in_keyed_row(
+                &create_branch,
+                "protected",
+                "repo-create-source-picker-option-branch|feature/catalog-cache"
+            ));
 
             // Change target branch combobox excludes the current target and source branch.
             let mut change = render_sized(fixtures::pr_change_target, size);
@@ -28030,6 +28131,112 @@ mod tests {
                 "protection arriving reorders suggestions at {size:?}"
             );
         }
+    }
+    #[test]
+    fn shared_ref_picker_renders_identical_content_for_browse_and_history() {
+        let mut browse = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        scramble_catalog_branches(&mut browse);
+        click(&mut browse, "repo-explorer-ref-toggle");
+
+        let mut history = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        scramble_catalog_branches(&mut history);
+        click(&mut history, "repo-commits-ref-toggle");
+
+        let picker_keys = |runtime: &Runtime<State>, prefix: &str| -> Vec<String> {
+            let elements = runtime.elements();
+            let root = format!("{prefix}-ref-picker");
+            let filter = format!("{prefix}-ref-filter");
+            let branch_prefix = format!("{prefix}-branch-");
+            let tag_prefix = format!("{prefix}-tag-");
+            let strip = format!("{prefix}-");
+            elements
+                .iter()
+                .filter_map(|element| {
+                    if element.exiting {
+                        return None;
+                    }
+                    let key = element.key.as_deref()?;
+                    (key == root
+                        || key == filter
+                        || key.starts_with(&branch_prefix)
+                        || key.starts_with(&tag_prefix))
+                    .then(|| key.strip_prefix(&strip).unwrap_or(key).to_string())
+                })
+                .collect()
+        };
+        let picker_rows = |runtime: &Runtime<State>, prefix: &str| -> Vec<(String, Vec<String>)> {
+            let elements = runtime.elements();
+            let branch_prefix = format!("{prefix}-branch-");
+            let tag_prefix = format!("{prefix}-tag-");
+            let strip = format!("{prefix}-");
+            elements
+                .iter()
+                .filter_map(|row| {
+                    if row.exiting {
+                        return None;
+                    }
+                    let key = row.key.as_deref()?;
+                    if !(key.starts_with(&branch_prefix) || key.starts_with(&tag_prefix)) {
+                        return None;
+                    }
+                    let suffix = key.strip_prefix(&strip)?.to_string();
+                    let name = suffix
+                        .strip_prefix("branch-")
+                        .or_else(|| suffix.strip_prefix("tag-"))?;
+                    let [x, y, w, h] = row.rect;
+                    let mut texts: Vec<String> = elements
+                        .iter()
+                        .filter_map(|element| {
+                            let value = element.text.as_deref()?;
+                            if value != name && value != "default" && value != "protected" {
+                                return None;
+                            }
+                            let cx = element.rect[0] + element.rect[2] / 2.0;
+                            let cy = element.rect[1] + element.rect[3] / 2.0;
+                            (cx >= x && cx <= x + w && cy >= y && cy <= y + h)
+                                .then(|| value.to_string())
+                        })
+                        .collect();
+                    texts.sort();
+                    Some((suffix, texts))
+                })
+                .collect()
+        };
+
+        let browse_keys = picker_keys(&browse, "repo-explorer");
+        let history_keys = picker_keys(&history, "repo-commits");
+        assert_eq!(
+            browse_keys, history_keys,
+            "Browse and History share the same picker keys modulo the prefix"
+        );
+        let browse_rows = picker_rows(&browse, "repo-explorer");
+        let history_rows = picker_rows(&history, "repo-commits");
+        assert!(!browse_rows.is_empty(), "the shared picker renders rows");
+        assert_eq!(
+            browse_rows, history_rows,
+            "Browse and History render identical rows and marks modulo the prefix"
+        );
+        assert!(
+            browse_rows
+                .iter()
+                .any(|(key, texts)| key == "branch-main" && texts.iter().any(|t| t == "protected")),
+            "the shared picker marks policy branches: {browse_rows:?}"
+        );
+
+        click(&mut browse, "repo-explorer-ref-filter");
+        type_text(&mut browse, "feature");
+        click(&mut history, "repo-commits-ref-filter");
+        type_text(&mut history, "feature");
+        assert_eq!(
+            picker_keys(&browse, "repo-explorer"),
+            picker_keys(&history, "repo-commits"),
+            "filtering leaves identical keys modulo prefix"
+        );
+        assert_eq!(
+            picker_rows(&browse, "repo-explorer"),
+            picker_rows(&history, "repo-commits"),
+            "filtering leaves identical rows modulo prefix"
+        );
     }
     #[test]
     fn pr_action_menu_lists_all_actions_and_opens_management_forms() {
