@@ -391,8 +391,8 @@ pub(super) fn adjacent_run_row_key(s: &State, current: &str, delta: isize) -> Op
     (next != index).then(|| rows[next].key())
 }
 
-/// Tree rows use one pass over the cached runs so the project/folder counts and worst status do
-/// not rescan every project's run history for each pipeline.
+/// Tree rows use one pass over the cached runs so the project/folder counts and per-pipeline
+/// activity do not rescan every project's run history for each pipeline.
 fn tree_rows<'a>(
     s: &State,
     pipelines: &[&'a Pipeline],
@@ -1046,6 +1046,7 @@ fn pipeline_pin_button(k: &Kit, pipeline: &Pipeline, favourite: bool, key: &str)
 // Folder tree
 
 /// A folder in the pipeline tree. `path` is canonical (`Services/API`); the root group is empty.
+#[derive(Default)]
 struct FolderNode {
     name: String,
     path: String,
@@ -1054,28 +1055,8 @@ struct FolderNode {
     count: usize,
     active: usize,
     failed: usize,
-    worst: Tone,
     direct_active: usize,
     direct_failed: usize,
-    direct_worst: Tone,
-}
-
-impl Default for FolderNode {
-    fn default() -> Self {
-        FolderNode {
-            name: String::new(),
-            path: String::new(),
-            pipelines: Vec::new(),
-            children: Vec::new(),
-            count: 0,
-            active: 0,
-            failed: 0,
-            worst: Tone::Muted,
-            direct_active: 0,
-            direct_failed: 0,
-            direct_worst: Tone::Muted,
-        }
-    }
 }
 
 impl FolderNode {
@@ -1116,7 +1097,6 @@ fn folder_tree(rows: &[PipelineRow<'_>]) -> FolderNode {
         root.count += 1;
         root.active += usize::from(row.running());
         root.failed += usize::from(row.failed);
-        root.worst = worse(root.worst, row_worst(row));
         let normalized = normalize_pipeline_folder(&row.pipeline.folder);
         let mut node = &mut root;
         let mut path = String::new();
@@ -1129,44 +1109,13 @@ fn folder_tree(rows: &[PipelineRow<'_>]) -> FolderNode {
             node.count += 1;
             node.active += usize::from(row.running());
             node.failed += usize::from(row.failed);
-            node.worst = worse(node.worst, row_worst(row));
         }
         node.pipelines.push(index);
         node.direct_active += usize::from(row.running());
         node.direct_failed += usize::from(row.failed);
-        node.direct_worst = worse(node.direct_worst, row_worst(row));
     }
     root.sort_by_name();
     root
-}
-
-fn row_worst(row: &PipelineRow<'_>) -> Tone {
-    if row.failed {
-        Tone::Danger
-    } else if row.running() {
-        Tone::Info
-    } else if row.latest.is_some_and(PipelineRun::succeeded) {
-        Tone::Success
-    } else {
-        Tone::Muted
-    }
-}
-
-/// Order tones from calm to needing attention so a parent folder can show its worst child.
-fn worse(current: Tone, next: Tone) -> Tone {
-    let rank = |tone: Tone| match tone {
-        Tone::Danger => 0,
-        Tone::Warning => 1,
-        Tone::Info => 2,
-        Tone::Success => 3,
-        Tone::Accent => 4,
-        Tone::Muted => 5,
-    };
-    if rank(next) < rank(current) {
-        next
-    } else {
-        current
-    }
 }
 
 fn folder_label(folder: &str) -> String {
@@ -1275,8 +1224,6 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                 ),
         );
         for pipeline in pinned {
-            let latest = s.pipeline_latest_run(pipeline);
-            let tone = latest.map(run_tone).unwrap_or(Tone::Muted);
             let select = pipeline.clone();
             section = section.child(
                 k.interactive(
@@ -1288,7 +1235,6 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                         .gap(6.0)
                         .center_y()
                         .hover(k.c.layer_02)
-                        .child(dot(k, tone, 6.0))
                         .child(
                             text(pipeline.name.clone())
                                 .font(k.ty.small_medium)
@@ -1397,7 +1343,7 @@ const TREE_ICON_SLOT: f32 = 18.0;
 const TREE_GUTTER_GAP: f32 = 4.0;
 
 /// One leading-gutter template shared by project, folder and pipeline rows: `base + depth`
-/// padding, a fixed chevron slot (empty for leaves), a fixed folder/dot slot, then the label.
+/// padding, a fixed chevron slot (empty for leaves), a fixed folder slot, then the label.
 fn tree_row_inset(depth: usize) -> f32 {
     TREE_BASE_INSET + depth as f32 * TREE_INDENT_STEP
 }
@@ -1410,16 +1356,12 @@ fn tree_chevron_slot(chevron: Option<El>) -> El {
     }
 }
 
-fn tree_icon_slot(marker: El) -> El {
-    row().w(TREE_ICON_SLOT).shrink().center_y().child(marker)
-}
-
-fn tree_folder_marker(k: &Kit, tone: Tone) -> El {
-    row()
-        .gap(2.0)
-        .center_y()
-        .child(icon(&FOLDER_ICON, 11.0).color(k.c.icon_faint))
-        .child(dot(k, tone, 5.0))
+fn tree_icon_slot(marker: Option<El>) -> El {
+    let slot = row().w(TREE_ICON_SLOT).shrink().center_y();
+    match marker {
+        Some(marker) => slot.child(marker),
+        None => slot,
+    }
 }
 
 fn tree_project_header(
@@ -1436,10 +1378,6 @@ fn tree_project_header(
     let count = rows.len();
     let active = rows.iter().filter(|row| row.running()).count();
     let failed = rows.iter().filter(|row| row.failed).count();
-    let worst = rows
-        .iter()
-        .map(|row| row_worst(row))
-        .fold(Tone::Muted, worse);
     let summary = group_summary(count, failed, active);
     let summary_help = summary.clone();
     k.interactive(
@@ -1476,7 +1414,7 @@ fn tree_project_header(
                 )
                 .key(format!("pipeline-project-toggle-{project_key}")),
             )))
-            .child(tree_icon_slot(dot(k, worst, 6.0)))
+            .child(tree_icon_slot(None))
             .child(
                 col()
                     .grow(1.0)
@@ -1563,7 +1501,6 @@ fn tree_folder_groups(
 
 fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
     let pipeline = data.pipeline;
-    let tone = row_worst(data);
     let select = pipeline.clone();
     let paused = pipeline.paused;
     let disabled = pipeline.disabled || paused;
@@ -1577,7 +1514,7 @@ fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
             .center_y()
             .hover(k.c.layer_02)
             .child(tree_chevron_slot(None))
-            .child(tree_icon_slot(dot(k, tone, 5.0)))
+            .child(tree_icon_slot(None))
             .child(
                 text(pipeline.name.clone())
                     .key(format!("pipeline-tree-leaf-label-{}", pipeline.key()))
@@ -1643,11 +1580,6 @@ fn tree_folder_header(
     } else {
         node.failed
     };
-    let worst = if is_root {
-        node.direct_worst
-    } else {
-        node.worst
-    };
     let summary = group_summary(count, failed, active);
     let summary_help = summary.clone();
     let toggle = (!node.children.is_empty()).then(|| {
@@ -1683,7 +1615,9 @@ fn tree_folder_header(
         })
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(tree_chevron_slot(toggle))
-        .child(tree_icon_slot(tree_folder_marker(k, worst)));
+        .child(tree_icon_slot(Some(
+            icon(&FOLDER_ICON, 11.0).color(k.c.icon_faint),
+        )));
     k.interactive(
         header.child(
             col()
@@ -3274,14 +3208,6 @@ mod tests {
         assert_eq!(folder_label("\\"), "Root");
         assert_eq!(folder_label("\\Services\\API\\"), "Services / API");
         assert_eq!(folder_label("/Services/API/"), "Services / API");
-    }
-
-    #[test]
-    fn worst_status_prefers_failures_then_running() {
-        assert_eq!(worse(Tone::Muted, Tone::Success), Tone::Success);
-        assert_eq!(worse(Tone::Success, Tone::Info), Tone::Info);
-        assert_eq!(worse(Tone::Info, Tone::Danger), Tone::Danger);
-        assert_eq!(worse(Tone::Danger, Tone::Muted), Tone::Danger);
     }
 
     #[test]
