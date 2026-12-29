@@ -40,6 +40,9 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
     if s.confirm_cancel.is_some() {
         out.push(cancel_modal(s, k));
     }
+    if s.pipeline_queue_confirm.is_some() {
+        out.push(pipeline_queue_modal(s, k));
+    }
     if s.confirm_run_approval.is_some() {
         out.push(run_approval_modal(s, k));
     }
@@ -903,6 +906,78 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
     modal_frame(k, "cancel-modal", 440.0, content, |s: &mut State| {
         s.confirm_cancel = None
     })
+}
+
+fn pipeline_queue_modal(s: &State, k: &Kit) -> El {
+    let Some((key, enabled)) = &s.pipeline_queue_confirm else {
+        return el();
+    };
+    let pipeline_name = s
+        .all_pipelines()
+        .into_iter()
+        .find(|pipeline| pipeline.key() == *key)
+        .map(|pipeline| pipeline.name.clone())
+        .unwrap_or_else(|| "this pipeline".into());
+    let title = if *enabled {
+        format!("Enable {pipeline_name}?")
+    } else {
+        format!("Disable {pipeline_name}?")
+    };
+    let body = if *enabled {
+        "New runs can be queued again. Existing runs are not affected."
+    } else {
+        "New runs won't be queued while this pipeline is disabled. Existing runs are not affected."
+    };
+    let busy = s.pipeline_queue_busy;
+    let confirm_label = if *enabled {
+        "Enable pipeline"
+    } else {
+        "Disable pipeline"
+    };
+    let content = col()
+        .w_full()
+        .gap(6.0)
+        .child(modal_header(
+            k,
+            &title,
+            "",
+            "pipeline-queue-modal-close",
+            |s: &mut State| s.cancel_pipeline_queue_status(),
+        ))
+        .child(text(body).font(k.ty.ui).color(k.c.text_muted).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .pt(8.0)
+                .child(
+                    Button::new(confirm_label)
+                        .variant(if *enabled {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Danger
+                        })
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.confirm_pipeline_queue_status())
+                        .build(k)
+                        .key("pipeline-queue-confirm"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .disabled(busy)
+                        .on_press(|s: &mut State| s.cancel_pipeline_queue_status())
+                        .build(k)
+                        .key("pipeline-queue-cancel"),
+                ),
+        );
+    modal_frame(
+        k,
+        "pipeline-queue-modal",
+        440.0,
+        content,
+        |s: &mut State| s.cancel_pipeline_queue_status(),
+    )
 }
 
 fn run_approval_modal(s: &State, k: &Kit) -> El {

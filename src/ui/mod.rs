@@ -714,6 +714,7 @@ enum CrumbAction {
     RepoPullRequests,
     CloseRelease,
     PipelineDefinition { key: String },
+    PipelinesOverview,
 }
 
 struct Crumb {
@@ -936,7 +937,15 @@ fn topbar_crumbs(s: &State) -> Vec<Crumb> {
                         .find(|pipeline| pipeline.key() == key)
                 })
             {
-                return vec![Crumb::current(pipeline.name.clone(), "crumb-pipeline")];
+                return vec![
+                    Crumb::link(
+                        "Pipelines",
+                        "crumb-pipelines",
+                        CrumbAction::PipelinesOverview,
+                        "Open the pipelines overview",
+                    ),
+                    Crumb::current(pipeline.name.clone(), "crumb-pipeline"),
+                ];
             }
             cross_project_crumbs("crumb-scope", None)
         }
@@ -971,6 +980,7 @@ fn apply_crumb_action(s: &mut State, action: CrumbAction) {
         CrumbAction::RepoPullRequests => s.open_repo_pr_queue(),
         CrumbAction::CloseRelease => s.close_release(),
         CrumbAction::PipelineDefinition { key } => s.open_pipeline_by_key(&key),
+        CrumbAction::PipelinesOverview => s.show_pipelines_overview(),
     }
 }
 
@@ -2044,10 +2054,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    if s.trigger.is_some() || s.confirm_cancel.is_some() || s.org_form.open {
+    if s.trigger.is_some()
+        || s.confirm_cancel.is_some()
+        || s.pipeline_queue_confirm.is_some()
+        || s.org_form.open
+    {
         if ev.key == rune::Key::Escape {
             s.close_trigger();
             s.confirm_cancel = None;
+            s.cancel_pipeline_queue_status();
             s.close_org_form();
             return true;
         }

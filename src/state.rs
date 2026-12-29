@@ -5120,6 +5120,23 @@ pub struct RunApprovalModal {
     pub request: u64,
 }
 
+/// The resolved pull-request identity for a PR-triggered pipeline run, with its title when
+/// already cached or fetched in the background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineRunPrInfo {
+    pub id: i64,
+    pub title: Option<String>,
+}
+
+/// One bounded on-demand title read for a PR-triggered pipeline run. The request id guards
+/// against a stale reply overwriting a newer entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineRunPrTitleState {
+    Loading { request: u64 },
+    Loaded(String),
+    Failed,
+}
+
 /// The run detail's Timeline / Evidence / Log switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunDetailTab {
@@ -5265,6 +5282,16 @@ pub enum Msg {
     Cancelled {
         key: String,
         result: Result<(), String>,
+    },
+    PipelineQueueStatusUpdated {
+        key: String,
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    PipelineRunPrTitle {
+        key: String,
+        request: u64,
+        result: Result<String, String>,
     },
     RunDetail {
         key: String,
@@ -6091,8 +6118,19 @@ pub struct State {
     /// cached so reopening the dialog keeps retrying.
     pub pipeline_params_cache: HashMap<String, (Instant, Result<String, String>)>,
     pub confirm_cancel: Option<PipelineRun>,
+    /// Pending explicit enable/disable confirmation for a pipeline definition, as the pipeline
+    /// key and whether the action enables it. A write only starts after confirmation.
+    pub pipeline_queue_confirm: Option<(String, bool)>,
+    pub pipeline_queue_busy: bool,
     pub confirm_run_approval: Option<RunApprovalModal>,
     run_approval_seq: u64,
+    /// Bounded on-demand PR titles for PR-triggered pipeline runs, keyed by
+    /// `org_url|project|pr_id`. Memory only; cached snapshot PR titles always win.
+    pub pipeline_run_pr_titles: HashMap<String, PipelineRunPrTitleState>,
+    pipeline_run_pr_title_seq: u64,
+    /// PR-associated runs drawn on the latest Pipelines render. Poll starts missing title reads
+    /// only for these rows, so render never triggers network work and off-screen runs stay cold.
+    pipeline_visible_run_prs: RefCell<HashMap<String, PipelineRun>>,
     pub org_form: OrgForm,
     pub setup_step: SetupStep,
     pub setup_repos: Vec<SetupRepoGroup>,
@@ -7024,8 +7062,13 @@ impl State {
             trigger: None,
             pipeline_params_cache: HashMap::new(),
             confirm_cancel: None,
+            pipeline_queue_confirm: None,
+            pipeline_queue_busy: false,
             confirm_run_approval: None,
             run_approval_seq: 0,
+            pipeline_run_pr_titles: HashMap::new(),
+            pipeline_run_pr_title_seq: 0,
+            pipeline_visible_run_prs: RefCell::new(HashMap::new()),
             org_form: OrgForm::reset(),
             setup_step: SetupStep::SignIn,
             setup_repos: Vec::new(),
@@ -7885,6 +7928,8 @@ impl State {
         self.pipeline_compact_tree_open = false;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.pipeline_queue_confirm = None;
+        self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
         self.reset_jira_interaction();
         self.reset_pipeline_inspector_disclosures();
@@ -11100,6 +11145,8 @@ impl State {
             s.run_failed_scroll_pending = None;
             s.next_run_refresh = None;
             s.confirm_cancel = None;
+            s.pipeline_queue_confirm = None;
+            s.pipeline_queue_busy = false;
             s.confirm_run_approval = None;
             s.auto_select_log();
             if needs_load {
@@ -12742,6 +12789,8 @@ impl State {
         self.next_run_refresh = None;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.pipeline_queue_confirm = None;
+        self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
@@ -12915,6 +12964,7 @@ impl State {
             || self.confirm_remove_org.is_some()
             || self.trigger.is_some()
             || self.confirm_cancel.is_some()
+            || self.pipeline_queue_confirm.is_some()
             || self.confirm_run_approval.is_some()
             || self.org_form.open
             || self.confirm_reject.is_some()
@@ -20564,6 +20614,8 @@ impl State {
         self.next_run_refresh = None;
         self.trigger = None;
         self.confirm_cancel = None;
+        self.pipeline_queue_confirm = None;
+        self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
         self.diff_view = None;
         self.pr_comments = None;
@@ -26400,17 +26452,99 @@ impl State {
         });
     }
 
+    /// Match a run without a reported `pr_id` to a cached open PR on the same source branch.
+    fn pipeline_run_matching_open_pr(&self, run: &PipelineRun) -> Option<PullRequest> {
+        let source = strip_ref(run.source_branch.trim());
+        if source.is_empty() {
+            return None;
+        }
+        let repo = run.repo.trim();
+        if repo.is_empty() {
+            return None;
+        }
+        self.all_open_prs()
+            .into_iter()
+            .find(|pr| {
+                pr.org_url == run.org_url
+                    && pr.project == run.project
+                    && pr.repo.eq_ignore_ascii_case(repo)
+                    && strip_ref(pr.source.trim()) == source
+            })
+            .cloned()
+    }
+
+    /// Resolve the pull-request identity and title for a PR-triggered pipeline run. A cached PR
+    /// wins; otherwise a fetched title is used once available, and the row shows only `PR #id`
+    /// while the title is loading or unavailable.
+    pub fn pipeline_run_pr_info(&self, run: &PipelineRun) -> Option<PipelineRunPrInfo> {
+        if let Some(id) = run.pull_request_id() {
+            let key = format!("{}|{}|{id}", run.org_url, run.project);
+            let cached = self.pr_by_key(&key);
+            let title = cached
+                .as_ref()
+                .map(|pr| pr.title.trim())
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+                .or_else(|| match self.pipeline_run_pr_titles.get(&key) {
+                    Some(PipelineRunPrTitleState::Loaded(title)) if !title.trim().is_empty() => {
+                        Some(title.clone())
+                    }
+                    _ => None,
+                });
+            return Some(PipelineRunPrInfo { id, title });
+        }
+        let pr = self.pipeline_run_matching_open_pr(run)?;
+        let title = (!pr.title.trim().is_empty()).then(|| pr.title.clone());
+        Some(PipelineRunPrInfo { id: pr.id, title })
+    }
+
+    /// The label a run row shows as its primary subject: `PR #123 Title` for PR builds, or the
+    /// source branch for ordinary branch builds.
+    pub fn pipeline_run_subject(&self, run: &PipelineRun) -> String {
+        match self.pipeline_run_pr_info(run) {
+            Some(info) => match info.title {
+                Some(title) => format!("PR #{} {title}", info.id),
+                None => format!("PR #{}", info.id),
+            },
+            None => run.source_branch.clone(),
+        }
+    }
+
     /// Resolve the pull request behind a PR-triggered pipeline run to an id and repository.
-    /// Cached PRs are authoritative for the repository; otherwise the run's own repository is
-    /// used. Returns `None` when the run has no PR association or no repository can be resolved.
+    /// Cached PRs are authoritative for the repository; a branch-matched open PR supplies both
+    /// id and repository; otherwise the run's own repository is used. Returns `None` when the
+    /// run has no PR association or no repository can be resolved.
     pub fn pipeline_run_pr_target(&self, run: &PipelineRun) -> Option<(i64, String)> {
-        let id = run.pull_request_id()?;
+        if let Some(id) = run.pull_request_id() {
+            let key = format!("{}|{}|{id}", run.org_url, run.project);
+            let repo = self.pr_by_key(&key).map(|pr| pr.repo).or_else(|| {
+                let repo = run.repo.trim();
+                (!repo.is_empty()).then(|| repo.to_string())
+            })?;
+            return Some((id, repo));
+        }
+        let pr = self.pipeline_run_matching_open_pr(run)?;
+        Some((pr.id, pr.repo))
+    }
+
+    /// Clear the per-frame set of PR-associated runs drawn on the Pipelines screen. Render calls
+    /// this, then each row notes its run; poll consumes the set to start bounded title reads.
+    pub fn begin_pipeline_run_pr_visibility(&self) {
+        self.pipeline_visible_run_prs.borrow_mut().clear();
+    }
+
+    /// Note a rendered run so poll starts at most one bounded PR title read for it.
+    pub fn note_pipeline_run_pr_visible(&self, run: &PipelineRun) {
+        let Some(id) = run.pull_request_id() else {
+            return;
+        };
         let key = format!("{}|{}|{id}", run.org_url, run.project);
-        let repo = self.pr_by_key(&key).map(|pr| pr.repo).or_else(|| {
-            let repo = run.repo.trim();
-            (!repo.is_empty()).then(|| repo.to_string())
-        })?;
-        Some((id, repo))
+        if self.pr_by_key(&key).is_some() || self.pipeline_run_pr_titles.contains_key(&key) {
+            return;
+        }
+        self.pipeline_visible_run_prs
+            .borrow_mut()
+            .insert(run.key(), run.clone());
     }
 
     /// Navigate from a PR-triggered run to its pull request using the same cached-or-fetch deep
@@ -27455,6 +27589,8 @@ impl State {
         self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
         self.confirm_cancel = None;
+        self.pipeline_queue_confirm = None;
+        self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
         self.auto_select_log();
         if let Some(tab) = tab {
@@ -27548,6 +27684,8 @@ impl State {
         self.next_run_refresh = None;
         self.run_failed_scroll_pending = None;
         self.run_log_scroll_pending = false;
+        self.pipeline_queue_confirm = None;
+        self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
     }
 
@@ -28110,6 +28248,70 @@ impl State {
         self.confirm_cancel = Some(run.clone());
         self.pipeline_run_menu = None;
         self.clear_pending_focus();
+    }
+
+    /// Open the explicit enable/disable confirmation for a pipeline definition. This only reads
+    /// local state and never starts a write; the definition PATCH starts from confirm.
+    pub fn request_pipeline_queue_status(&mut self, pipeline: &Pipeline, enable: bool) {
+        self.pipeline_queue_confirm = Some((pipeline.key(), enable));
+        self.pipeline_queue_busy = false;
+        self.pipeline_run_menu = None;
+        self.clear_pending_focus();
+    }
+
+    pub fn cancel_pipeline_queue_status(&mut self) {
+        if self.pipeline_queue_busy {
+            return;
+        }
+        self.pipeline_queue_confirm = None;
+    }
+
+    /// Send the confirmed enable/disable PATCH on a worker thread. Concurrent confirms are
+    /// refused, and only a matching reply can update the cached definition.
+    pub fn confirm_pipeline_queue_status(&mut self) {
+        if self.pipeline_queue_busy {
+            return;
+        }
+        let Some((key, enabled)) = self.pipeline_queue_confirm.clone() else {
+            return;
+        };
+        let Some(pipeline) = self
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.pipelines.iter())
+            .find(|pipeline| pipeline.key() == key)
+            .cloned()
+        else {
+            self.pipeline_queue_confirm = None;
+            self.toast("This pipeline definition is no longer available.", true);
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            self.pipeline_queue_confirm = None;
+            self.pipeline_queue_busy = false;
+            self.toast("No Azure DevOps provider is available.", true);
+            return;
+        };
+        self.pipeline_queue_busy = true;
+        let shared = Arc::clone(&self.shared);
+        let worker_key = key;
+        let (org_url, project, id) = (pipeline.org_url, pipeline.project, pipeline.id);
+        let spawned = thread::Builder::new()
+            .name("devbridge-pipeline-queue-status".into())
+            .spawn(move || {
+                let result = backend
+                    .set_definition_queue_status(&org_url, &project, id, enabled)
+                    .map_err(|err| err.message());
+                shared.post(Msg::PipelineQueueStatusUpdated {
+                    key: worker_key,
+                    enabled,
+                    result,
+                });
+            });
+        if spawned.is_err() {
+            self.pipeline_queue_busy = false;
+            self.toast("Could not start the pipeline update worker.", true);
+        }
     }
 
     pub fn confirm_cancel_run(&mut self) {
@@ -28831,6 +29033,77 @@ impl State {
                         .insert(cache_key, (Instant::now(), result.clone()));
                 }
                 self.apply_pipeline_parameters_result(&org_url, &project, pipeline_id, result)
+            }
+            Msg::PipelineQueueStatusUpdated {
+                key,
+                enabled,
+                result,
+            } => {
+                let current = self.pipeline_queue_confirm.as_ref().is_some_and(
+                    |(pending_key, pending_enabled)| {
+                        pending_key == &key && *pending_enabled == enabled
+                    },
+                );
+                if !current {
+                    return true;
+                }
+                self.pipeline_queue_busy = false;
+                self.pipeline_queue_confirm = None;
+                match result {
+                    Ok(()) => {
+                        let mut project = None;
+                        for snapshot in self.snapshots.values_mut() {
+                            if let Some(pipeline) = snapshot
+                                .pipelines
+                                .iter_mut()
+                                .find(|pipeline| pipeline.key() == key)
+                            {
+                                pipeline.disabled = !enabled;
+                                let _ = self.db.save_snapshot(snapshot);
+                                project =
+                                    Some((snapshot.org_url.clone(), snapshot.project.clone()));
+                            }
+                        }
+                        self.toast(
+                            if enabled {
+                                "Pipeline enabled"
+                            } else {
+                                "Pipeline disabled"
+                            },
+                            false,
+                        );
+                        if let Some((org_url, project)) = project {
+                            self.refresh_project(&org_url, &project);
+                        }
+                    }
+                    Err(err) => self.toast(err, true),
+                }
+                true
+            }
+            Msg::PipelineRunPrTitle {
+                key,
+                request,
+                result,
+            } => {
+                let current = matches!(
+                    self.pipeline_run_pr_titles.get(&key),
+                    Some(PipelineRunPrTitleState::Loading { request: pending })
+                        if *pending == request
+                );
+                if !current {
+                    return true;
+                }
+                match result {
+                    Ok(title) if !title.trim().is_empty() => {
+                        self.pipeline_run_pr_titles
+                            .insert(key, PipelineRunPrTitleState::Loaded(title));
+                    }
+                    _ => {
+                        self.pipeline_run_pr_titles
+                            .insert(key, PipelineRunPrTitleState::Failed);
+                    }
+                }
+                true
             }
             Msg::Cancelled { key, result } => {
                 match result {
@@ -31835,6 +32108,88 @@ impl State {
         }
     }
 
+    /// Start bounded PR title reads for PR-triggered runs currently drawn on the Pipelines
+    /// screen. Single-flight per `org|project|pr_id`; replies are matched by request id.
+    fn poll_pipeline_run_pr_titles(&mut self) -> bool {
+        const MAX_RUN_PR_TITLE_LOADS_PER_POLL: usize = 24;
+        const MAX_RUN_PR_TITLES: usize = 256;
+        if self.screen != Screen::Pipelines {
+            return false;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return false;
+        };
+        let visible: Vec<PipelineRun> = self
+            .pipeline_visible_run_prs
+            .borrow()
+            .values()
+            .cloned()
+            .collect();
+        if visible.is_empty() {
+            return false;
+        }
+        let mut started = 0usize;
+        for run in visible {
+            if started >= MAX_RUN_PR_TITLE_LOADS_PER_POLL {
+                break;
+            }
+            let Some(id) = run.pull_request_id() else {
+                continue;
+            };
+            let key = format!("{}|{}|{id}", run.org_url, run.project);
+            if self.pr_by_key(&key).is_some() || self.pipeline_run_pr_titles.contains_key(&key) {
+                continue;
+            }
+            let repository = run.repo.trim();
+            if repository.is_empty() {
+                continue;
+            }
+            if self.pipeline_run_pr_titles.len() >= MAX_RUN_PR_TITLES {
+                let evictable = self
+                    .pipeline_run_pr_titles
+                    .iter()
+                    .find(|(_, state)| !matches!(state, PipelineRunPrTitleState::Loading { .. }))
+                    .map(|(key, _)| key.clone());
+                let Some(evictable) = evictable else {
+                    continue;
+                };
+                self.pipeline_run_pr_titles.remove(&evictable);
+            }
+            self.pipeline_run_pr_title_seq = self.pipeline_run_pr_title_seq.wrapping_add(1).max(1);
+            let request = self.pipeline_run_pr_title_seq;
+            self.pipeline_run_pr_titles
+                .insert(key.clone(), PipelineRunPrTitleState::Loading { request });
+            let (org_url, project, repository) = (
+                run.org_url.clone(),
+                run.project.clone(),
+                repository.to_string(),
+            );
+            let worker_key = key.clone();
+            let worker_backend = backend.clone();
+            let shared = Arc::clone(&self.shared);
+            let spawned = thread::Builder::new()
+                .name("devbridge-run-pr-title".into())
+                .spawn(move || {
+                    let result = worker_backend
+                        .pull_request(&org_url, &project, &repository, id)
+                        .map(|pr| pr.title)
+                        .map_err(|err| err.message());
+                    shared.post(Msg::PipelineRunPrTitle {
+                        key: worker_key,
+                        request,
+                        result,
+                    });
+                });
+            if spawned.is_err() {
+                self.pipeline_run_pr_titles
+                    .insert(key, PipelineRunPrTitleState::Failed);
+                continue;
+            }
+            started += 1;
+        }
+        started > 0
+    }
+
     /// Start at most one missing preview detail or failed-task log read for the current cursor.
     /// The request generation on `RunPreview` lets stale replies be ignored; render only reads
     /// the preview and never starts worker work.
@@ -32109,6 +32464,7 @@ impl State {
             changed |= self.apply(msg);
         }
         changed |= self.poll_open_pr_background();
+        changed |= self.poll_pipeline_run_pr_titles();
         changed |= self.poll_pr_inline_images();
         changed |= self.poll_reviewer_groups(now);
         if let Some(next) = self
@@ -48539,6 +48895,240 @@ stages:
         assert!(state.shared.drain().is_empty());
         assert!(state.toast.is_none());
         state.confirm_run_approval = None;
+    }
+    #[test]
+    fn pipeline_queue_status_confirmation_patches_definition_and_updates_snapshot() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_detail(&mut state);
+        state.backend = None;
+        let pipeline = state
+            .all_pipelines()
+            .into_iter()
+            .find(|pipeline| pipeline.id == 101)
+            .cloned()
+            .expect("fixture pipeline");
+        let key = pipeline.key();
+        assert!(!pipeline.disabled);
+
+        // Opening the confirmation never writes or starts a worker.
+        state.request_pipeline_queue_status(&pipeline, false);
+        assert_eq!(state.pipeline_queue_confirm, Some((key.clone(), false)));
+        assert!(!state.pipeline_queue_busy);
+        assert!(state.shared.drain().is_empty());
+        assert!(state.toast.is_none());
+
+        // Without a provider the confirm action clears the modal and reports the error.
+        state.confirm_pipeline_queue_status();
+        assert!(state.pipeline_queue_confirm.is_none());
+        assert!(state.toast.as_ref().is_some_and(|toast| toast.error));
+        assert!(state.shared.drain().is_empty());
+
+        // A stale reply for the wrong pending action is ignored.
+        state.request_pipeline_queue_status(&pipeline, false);
+        assert!(state.apply(Msg::PipelineQueueStatusUpdated {
+            key: key.clone(),
+            enabled: true,
+            result: Ok(()),
+        }));
+        assert_eq!(state.pipeline_queue_confirm, Some((key.clone(), false)));
+        assert!(
+            !state
+                .all_pipelines()
+                .iter()
+                .find(|pipeline| pipeline.id == 101)
+                .expect("pipeline")
+                .disabled
+        );
+
+        let requests: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |method, url, body, _accept, _limit| {
+                seen.lock().expect("request log").push((
+                    method.to_string(),
+                    url.to_string(),
+                    body.map(|body| body.to_string()).unwrap_or_default(),
+                ));
+                if method == "GET" {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "id": 101,
+                        "name": "Catalog CI",
+                        "path": "\\",
+                        "queueStatus": "enabled"
+                    })))
+                } else if method == "PATCH" {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({})))
+                } else {
+                    panic!("unexpected {method} {url}")
+                }
+            });
+        state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+        state.pipeline_queue_confirm = None;
+        state.pipeline_queue_busy = false;
+        state.request_pipeline_queue_status(&pipeline, false);
+        state.confirm_pipeline_queue_status();
+        assert!(state.pipeline_queue_busy);
+        assert_eq!(state.pipeline_queue_confirm, Some((key.clone(), false)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.pipeline_queue_confirm.is_some() {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if state.pipeline_queue_confirm.is_some() {
+                assert!(Instant::now() < deadline, "queue status worker timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(!state.pipeline_queue_busy);
+        assert!(
+            state
+                .all_pipelines()
+                .iter()
+                .find(|pipeline| pipeline.id == 101)
+                .expect("pipeline")
+                .disabled,
+            "the response flips the cached definition"
+        );
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Pipeline disabled")
+        );
+        {
+            let log = requests.lock().expect("request log");
+            assert_eq!(log.len(), 2, "one GET then one PATCH: {log:?}");
+            let (get_method, get_url, get_body) = &log[0];
+            let (patch_method, patch_url, patch_body) = &log[1];
+            assert_eq!(get_method, "GET");
+            assert_eq!(patch_method, "PATCH");
+            assert!(get_body.is_empty());
+            assert_eq!(get_url, patch_url);
+            assert!(get_url.contains("build/definitions/101?api-version=7.1"));
+            let body: serde_json::Value =
+                serde_json::from_str(patch_body).expect("definition PATCH body");
+            assert_eq!(body["queueStatus"], "disabled");
+            assert_eq!(body["id"], 101);
+            assert_eq!(body["name"], "Catalog CI");
+        }
+        let stored = state
+            .db
+            .load_snapshots()
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.project == "Platform")
+            .expect("Platform snapshot");
+        assert!(
+            stored
+                .pipelines
+                .iter()
+                .find(|pipeline| pipeline.id == 101)
+                .expect("stored pipeline")
+                .disabled,
+            "the disabled flag is persisted with the snapshot"
+        );
+
+        // A failed write reports an error and clears the pending confirmation.
+        state.request_pipeline_queue_status(&pipeline, true);
+        assert!(state.apply(Msg::PipelineQueueStatusUpdated {
+            key: key.clone(),
+            enabled: true,
+            result: Err("denied".into()),
+        }));
+        assert!(state.pipeline_queue_confirm.is_none());
+        assert!(!state.pipeline_queue_busy);
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text == "denied")
+        );
+    }
+    #[test]
+    fn pipeline_run_pr_title_reads_are_bounded_guarded_and_applied() {
+        let mut state = State::init();
+        crate::fixtures::pipelines_detail(&mut state);
+        let key = Snapshot::key("https://dev.azure.com/contoso", "Platform");
+        let run = {
+            let snapshot = state.snapshots.get_mut(&key).expect("snapshot");
+            let run = snapshot
+                .runs
+                .iter_mut()
+                .find(|run| run.id == 8842)
+                .expect("run");
+            run.pr_id = Some(99_001);
+            run.repo = "Catalog".into();
+            run.clone()
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |method, url, _body, _accept, _limit| {
+                seen.lock().expect("request log").push(url.to_string());
+                assert_eq!(method, "GET");
+                assert!(url.contains("pullRequests/99001"), "{url}");
+                Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                    "pullRequestId": 99001,
+                    "title": "Fresh server PR title",
+                    "status": "active",
+                    "repository": { "name": "Catalog" }
+                })))
+            });
+        state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+        state.begin_pipeline_run_pr_visibility();
+        state.note_pipeline_run_pr_visible(&run);
+        let mut tx = rune::Tx::default();
+        assert!(state.poll(0.1, &mut tx));
+        let title_key = format!("{}|{}|99001", run.org_url, run.project);
+        assert!(matches!(
+            state.pipeline_run_pr_titles.get(&title_key),
+            Some(PipelineRunPrTitleState::Loading { .. })
+        ));
+        assert_eq!(
+            state.pipeline_run_subject(&run),
+            "PR #99001",
+            "the row falls back to the PR number while the title loads"
+        );
+        // A reply for another request id cannot overwrite the loading entry.
+        assert!(state.apply(Msg::PipelineRunPrTitle {
+            key: title_key.clone(),
+            request: 99_999,
+            result: Ok("Wrong title".into()),
+        }));
+        assert!(
+            state
+                .pipeline_run_pr_info(&run)
+                .and_then(|info| info.title)
+                .is_none()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            state.pipeline_run_pr_titles.get(&title_key),
+            Some(PipelineRunPrTitleState::Loaded(title)) if title == "Fresh server PR title"
+        ) {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if !matches!(
+                state.pipeline_run_pr_titles.get(&title_key),
+                Some(PipelineRunPrTitleState::Loaded(_))
+            ) {
+                assert!(Instant::now() < deadline, "PR title worker timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            state.pipeline_run_subject(&run),
+            "PR #99001 Fresh server PR title"
+        );
+        assert_eq!(requests.lock().expect("request log").len(), 1);
+
+        // A second poll for the same visible run does not re-fetch a settled title.
+        state.begin_pipeline_run_pr_visibility();
+        state.note_pipeline_run_pr_visible(&run);
+        // note() skips keys already present in the title map.
+        assert!(!state.poll(0.2, &mut tx));
+        assert_eq!(requests.lock().expect("request log").len(), 1);
     }
     #[test]
     fn full_log_save_reply_is_guarded_then_written_through_the_dialog_callback() {

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, rich, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
 
 use super::components::*;
@@ -13,6 +13,108 @@ use crate::model::{
     RunParameter, TestSummary, TimelineRecord, normalize_pipeline_folder, relative_time,
 };
 use crate::state::{PipelineStatusFilter, State, first_error_line};
+
+/// The primary "what is this run building" label for a run row. PR builds show
+/// `PR #123 Title` (or `PR #123` while the title loads) as a clickable link to the PR; ordinary
+/// branch builds keep the branch name.
+pub(super) fn run_subject_el(
+    s: &State,
+    k: &Kit,
+    run: &PipelineRun,
+    key: String,
+    font: TextStyle,
+    grow: bool,
+    with_icon: bool,
+) -> El {
+    s.note_pipeline_run_pr_visible(run);
+    if let Some(info) = s.pipeline_run_pr_info(run) {
+        let prefix = format!("PR #{}", info.id);
+        let label = match info
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            Some(title) => format!("{prefix} {title}"),
+            None => prefix.clone(),
+        };
+        let mut spans = vec![Span::new(0, prefix.len()).color(k.c.text_accent).bold()];
+        if label.len() > prefix.len() {
+            spans.push(Span::new(prefix.len(), label.len()).color(k.c.text_muted));
+        }
+        let mut text_el = rich(label.clone(), spans)
+            .font(font)
+            .color(k.c.text_muted)
+            .truncate()
+            .help(label);
+        if grow {
+            text_el = text_el.grow(1.0).min_w(0.0);
+        }
+        let target = s.pipeline_run_pr_target(run).is_some();
+        let label_el = if target {
+            let run_for_press = run.clone();
+            let run_for_key = run.clone();
+            k.interactive(text_el)
+                .key(key)
+                .role("link")
+                .focusable(false)
+                .help(format!("Open pull request #{} in DevBridge", info.id))
+                .on_press(move |s: &mut State| {
+                    s.open_pipeline_run_pr(&run_for_press);
+                })
+                .on_key(
+                    move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if ev.key == rune::Key::Enter
+                            || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                        {
+                            s.open_pipeline_run_pr(&run_for_key);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+        } else {
+            text_el.key(key)
+        };
+        if with_icon {
+            let mut row_el = row()
+                .gap(3.0)
+                .center_y()
+                .child(icon(&icons::PULL_REQUEST, 9.0).color(k.c.icon_accent))
+                .child(label_el);
+            if grow {
+                row_el = row_el.grow(1.0).min_w(0.0);
+            }
+            row_el
+        } else {
+            label_el
+        }
+    } else {
+        let branch = run.source_branch.clone();
+        let mut text_el = text(branch.clone())
+            .font(font)
+            .color(k.c.text_muted)
+            .truncate()
+            .help(branch)
+            .key(key);
+        if grow {
+            text_el = text_el.grow(1.0).min_w(0.0);
+        }
+        if with_icon {
+            let mut row_el = row()
+                .gap(3.0)
+                .center_y()
+                .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
+                .child(text_el);
+            if grow {
+                row_el = row_el.grow(1.0).min_w(0.0);
+            }
+            row_el
+        } else {
+            text_el
+        }
+    }
+}
 
 fn run_list_loading(s: &State, k: &Kit) -> El {
     let mut rows = col()
@@ -1774,19 +1876,15 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(
-                    row()
-                        .gap(3.0)
-                        .center_y()
-                        .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
-                        .child(
-                            text(run.source_branch.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        )
-                        .help(run.source_branch.clone()),
-                )
+                .child(run_subject_el(
+                    s,
+                    k,
+                    run,
+                    format!("pipeline-list-subject-{}", run.id),
+                    k.ty.small,
+                    true,
+                    true,
+                ))
                 .child(
                     text(format!("{} / {}", run.project, data.folder()))
                         .font(k.ty.small)
@@ -2145,16 +2243,16 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
                                         .color(k.c.text_muted),
                                 )
                                 .child(
-                                    row()
-                                        .gap(3.0)
-                                        .center_y()
-                                        .child(icon(&icons::BRANCH, 9.0).color(k.c.icon_faint))
-                                        .child(
-                                            text(run.source_branch.clone())
-                                                .font(k.ty.small)
-                                                .color(k.c.text_muted),
-                                        )
-                                        .help(run.source_branch.clone()),
+                                    run_subject_el(
+                                        s,
+                                        k,
+                                        run,
+                                        format!("pipeline-inspector-subject-{}", run.id),
+                                        k.ty.small,
+                                        false,
+                                        true,
+                                    )
+                                    .max_w(260.0),
                                 ),
                         ),
                 ),
@@ -2905,6 +3003,23 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                 .build(k)
                 .key("pipeline-open-run"),
         )
+        .child({
+            let toggle_pipeline = pipeline.clone();
+            let enable = pipeline.disabled;
+            Button::new(if enable { "Enable" } else { "Disable" })
+                .variant(ButtonVariant::Outline)
+                .icon(if enable { &icons::PLAY } else { &icons::STOP })
+                .help(if enable {
+                    "Enable this pipeline in Azure DevOps"
+                } else {
+                    "Disable this pipeline in Azure DevOps"
+                })
+                .on_press(move |s: &mut State| {
+                    s.request_pipeline_queue_status(&toggle_pipeline, enable)
+                })
+                .build(k)
+                .key("pipeline-detail-toggle")
+        })
         .child(
             Button::new("Open in Azure DevOps")
                 .variant(ButtonVariant::GhostMuted)
@@ -3016,13 +3131,19 @@ fn definition_run_row(s: &State, k: &Kit, run: &PipelineRun) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(
-                            text(format!("#{}  {}", run.build_number, run.source_branch))
+                            text(format!("#{}", run.build_number))
                                 .font(k.ty.small_medium)
-                                .color(k.c.text_muted)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
+                                .color(k.c.text_muted),
                         )
+                        .child(run_subject_el(
+                            s,
+                            k,
+                            run,
+                            format!("pipeline-definition-subject-{}", run.id),
+                            k.ty.small_medium,
+                            true,
+                            false,
+                        ))
                         .child(run_status_marker(k, run)),
                 )
                 .child(
