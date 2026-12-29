@@ -1331,11 +1331,11 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
 
 const TREE_ROW_HEIGHT: f32 = 32.0;
 const TREE_ROW_PAD_RIGHT: f32 = 8.0;
-const TREE_INDENT_STEP: f32 = 16.0;
-const TREE_BASE_INSET: f32 = 6.0;
-const TREE_CHEVRON_SLOT: f32 = INLINE_TARGET;
-const TREE_ICON_SLOT: f32 = 18.0;
-const TREE_GUTTER_GAP: f32 = 4.0;
+const TREE_INDENT_STEP: f32 = 12.0;
+const TREE_BASE_INSET: f32 = 3.0;
+const TREE_CHEVRON_SLOT: f32 = 14.0;
+const TREE_ICON_SLOT: f32 = 14.0;
+const TREE_GUTTER_GAP: f32 = 2.0;
 
 /// One leading-gutter template shared by every tree row: `base + depth` padding, a fixed
 /// chevron slot (empty for leaves and pinned rows), a fixed folder/icon slot, then the label.

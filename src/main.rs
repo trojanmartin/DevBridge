@@ -43203,13 +43203,40 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                         "depth-2 labels share one x at {theme:?} {size:?}: {depth_two:?}"
                     );
                 }
+                let project_row_key = format!("pipeline-tree-project-{platform}");
+                let row_x = |key: &str| keyed_rect(&runtime, key)[0];
+                // Base inset 3 + chevron slot 14 + gap 2 + icon slot 14 + gap 2 = 35 to the
+                // depth-0 label, then 12 per depth step.
+                let offsets = [
+                    (
+                        "top-level labels",
+                        project_x - row_x(&project_row_key),
+                        35.0,
+                    ),
+                    (
+                        "depth-1 labels",
+                        depth_one[0] - row_x(&format!("pipeline-tree-folder-{libraries}")),
+                        47.0,
+                    ),
+                    (
+                        "depth-2 labels",
+                        depth_two[0] - row_x(&format!("pipeline-tree-folder-{api}")),
+                        59.0,
+                    ),
+                ];
+                for (name, offset, expected) in offsets {
+                    assert!(
+                        (offset - expected).abs() <= 0.5,
+                        "{name} sit {expected} points from the row edge at {theme:?} {size:?}: {offset}"
+                    );
+                }
                 assert!(
-                    project_x + 10.0 <= depth_one[0],
-                    "depth-1 rows indent past the project header at {theme:?} {size:?}: {project_x} -> {depth_one:?}"
+                    (depth_one[0] - project_x - 12.0).abs() <= 0.5,
+                    "depth-1 rows indent 12 points from depth 0 at {theme:?} {size:?}: {project_x} -> {depth_one:?}"
                 );
                 assert!(
-                    depth_one[0] + 10.0 <= depth_two[0],
-                    "depth-2 rows indent past depth-1 at {theme:?} {size:?}: {depth_one:?} -> {depth_two:?}"
+                    (depth_two[0] - depth_one[0] - 12.0).abs() <= 0.5,
+                    "depth-2 rows indent 12 points from depth 1 at {theme:?} {size:?}: {depth_one:?} -> {depth_two:?}"
                 );
                 let root_leaf_row = format!(
                     "pipeline-tree-pipeline-{}",
