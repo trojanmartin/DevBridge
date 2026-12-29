@@ -1740,9 +1740,9 @@ fn tree_folder_header(
 // Middle run list
 
 fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compact: bool) -> El {
-    // Every pane uses the base card surface; the selected run paints its own selection tint and
-    // rows keep the base fill, avoiding the recessed gray trough that read as a shadow in light
-    // themes.
+    // Every pane uses the base card surface; rows keep the base fill, avoiding the recessed gray
+    // trough that read as a shadow in light themes. Selection lives in the inspector and detail
+    // panes rather than on the row itself.
     let mut list = focus_list(card(k), "Pipeline runs").key("pipeline-runs");
     if stretch {
         list = list.h_full().min_h(0.0);
@@ -1839,14 +1839,7 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-        .fill(if selected {
-            selection_fill(k)
-        } else {
-            k.c.bg_base
-        });
-    if selected {
-        content = content.child(el().size(0.0, 0.0).key("pipeline-run-selected"));
-    }
+        .fill(k.c.bg_base);
     content = content.child(
         el().w(12.0)
             .center()
@@ -3127,15 +3120,7 @@ fn definition_run_row(s: &State, k: &Kit, run: &PipelineRun) -> El {
         .px(8.0)
         .gap(7.0)
         .center_y()
-        .radius(k.radius.sm)
-        .fill(if selected {
-            selection_fill(k)
-        } else {
-            Color::TRANSPARENT
-        });
-    if selected {
-        node = node.child(el().size(0.0, 0.0).key("pipeline-definition-selected-run"));
-    }
+        .radius(k.radius.sm);
     node = node
         .child(dot(k, tone, 5.0))
         .child(

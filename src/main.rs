@@ -12083,9 +12083,10 @@ mod tests {
         assert!(runtime.find("screen-pipeline-inspector").is_some());
         click(&mut runtime, "nav-back");
         assert!(runtime.find("pipeline-runs").is_some());
-        assert!(
-            runtime.find("pipeline-run-selected").is_some(),
-            "returning from a run keeps its selected highlight"
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some(catalog.as_str()),
+            "returning from a run keeps focus on its selected run row"
         );
         click(&mut runtime, "pipeline-compact-tree-toggle");
         for _ in 0..30 {
@@ -12117,7 +12118,7 @@ mod tests {
         assert!(wide.find("pipeline-tree").is_some());
         assert!(wide.find("pipeline-runs").is_some());
         assert!(wide.find("pipeline-inspector").is_some());
-        assert!(wide.find("pipeline-run-selected").is_some());
+        assert!(wide.find("pipeline-inspector-run").is_some());
         click(&mut wide, "pipeline-open-run");
         assert!(
             wide.state
@@ -12128,7 +12129,7 @@ mod tests {
         );
         click(&mut wide, "nav-back");
         assert!(wide.find("pipeline-inspector").is_some());
-        assert!(wide.find("pipeline-run-selected").is_some());
+        assert!(wide.find("pipeline-inspector-run").is_some());
 
         let gateway_leaf = format!(
             "pipeline-tree-pipeline-{}",
@@ -12220,7 +12221,7 @@ mod tests {
         assert!(runtime.find("screen-run").is_some());
     }
     #[test]
-    fn definition_shows_five_recent_runs_and_highlights_the_clicked_run() {
+    fn definition_shows_five_recent_runs_and_opens_the_selected_run() {
         let mut runtime = render(fixtures::pipelines_overview);
         runtime.update(|state, _| {
             let key = crate::model::Snapshot::key("https://dev.azure.com/contoso", "Platform");
@@ -12261,9 +12262,14 @@ mod tests {
                 .is_some(),
             "the clicked run is among the five recent runs"
         );
+        click(&mut runtime, "pipeline-open-run");
         assert!(
-            runtime.find("pipeline-definition-selected-run").is_some(),
-            "the clicked run is highlighted in the definition"
+            runtime
+                .state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.key.ends_with("|8842")),
+            "the definition opens the selected run"
         );
     }
     #[test]
@@ -13451,13 +13457,14 @@ mod tests {
         let mut short = render_sized(fixtures::pipelines_overview, (1360.0, 500.0));
         let list = keyed_rect(&short, "pipeline-runs");
         let (x, y) = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
-        let before = keyed_rect(&short, "pipeline-run-selected")[1];
+        let selected_row = run_in_list_key(&short.state, "Platform", 3120);
+        let before = keyed_rect(&short, &selected_row)[1];
         short.pointer_move(x, y);
         short.wheel(x, y, -220.0);
         for _ in 0..30 {
             short.frame(1.0 / 60.0);
         }
-        let after = keyed_rect(&short, "pipeline-run-selected")[1];
+        let after = keyed_rect(&short, &selected_row)[1];
         assert!(
             after < before - 20.0,
             "the run list should scroll inside the full-height pane: {before} -> {after}"
@@ -14007,7 +14014,7 @@ mod tests {
                 .as_str()
             )
         );
-        assert!(runtime.find("pipeline-run-selected").is_some());
+        assert!(runtime.find("pipeline-inspector-run").is_some());
         assert!(runtime.find("pipeline-project-filter-active").is_some());
     }
     #[test]
