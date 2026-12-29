@@ -2711,6 +2711,27 @@ impl BranchState {
     }
 }
 
+/// One branch as every branch-picker surface presents it: ordered with policy-protected
+/// branches first, carrying the default/protected marks and the cached tip commit when available.
+/// Built by [`State::branch_picker_entries`] so pickers, comboboxes and suggestions stay aligned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchEntry {
+    pub name: String,
+    pub is_default: bool,
+    pub is_protected: bool,
+    pub commit: Option<String>,
+}
+
+/// Secondary detail text for one branch option in a picker or combobox.
+pub fn branch_status_detail(is_default: bool, is_protected: bool) -> String {
+    match (is_default, is_protected) {
+        (true, true) => "default branch, protected".into(),
+        (true, false) => "default branch".into(),
+        (false, true) => "protected".into(),
+        (false, false) => String::new(),
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BranchCache {
     fetched_at: String,
@@ -22586,6 +22607,43 @@ impl State {
             .is_some_and(|state| state.protection_loaded && state.protected.contains(branch.trim()))
     }
 
+    /// The canonical branch-picker list for one repository. Policy-protected branches lead
+    /// (default branch first when it is protected), each entry carries its default/protected
+    /// marks, and the cached tip commit is attached when present. When policy protection has not
+    /// loaded yet the cached order is kept and every entry reports `is_protected = false`.
+    pub fn branch_picker_entries(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+    ) -> Vec<BranchEntry> {
+        let Some(state) = self.branch_state(org_url, project, repository) else {
+            return Vec::new();
+        };
+        let default_branch = self.snapshot_repo_default_branch(org_url, project, repository);
+        let default_branch = default_branch.trim();
+        state
+            .ordered_branches(default_branch)
+            .into_iter()
+            .map(|name| {
+                let trimmed = name.trim();
+                let is_default = !default_branch.is_empty() && trimmed == default_branch;
+                let is_protected = state.is_protected(trimmed);
+                let commit = state
+                    .commits
+                    .get(trimmed)
+                    .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
+                    .cloned();
+                BranchEntry {
+                    name,
+                    is_default,
+                    is_protected,
+                    commit,
+                }
+            })
+            .collect()
+    }
+
     /// Protected source branches must use a merge commit and never delete the source branch.
     /// When the policy list has not loaded (or failed), stay conservative so a protected branch
     /// cannot accidentally receive squash/delete options.
@@ -25577,38 +25635,24 @@ impl State {
     }
 
     /// Cached branches and tags that can seed a create form, each with its real full commit id.
+    /// Branches use the canonical picker order and marks so protection is visible here too.
     pub fn repo_create_sources(&self, repo: &crate::model::Repo) -> Vec<RepoSourceOption> {
         let mut out = Vec::new();
-        if let Some(state) = self.branch_state(&repo.org_url, &repo.project, &repo.name) {
-            let default = repo.default_branch.trim();
-            let mut ordered = state.ordered_branches(default);
-            if let Some(index) = ordered
-                .iter()
-                .position(|branch| branch.trim() == default && !default.is_empty())
-            {
-                let branch = ordered.remove(index);
-                ordered.insert(0, branch);
-            }
-            for branch in ordered {
-                let Some(commit) = state
-                    .commits
-                    .get(branch.trim())
-                    .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
-                else {
-                    continue;
-                };
-                let is_default = !default.is_empty() && branch.trim() == default;
-                out.push(RepoSourceOption {
-                    value: format!("branch|{}", branch.trim()),
-                    label: branch.trim().to_string(),
-                    detail: if is_default {
-                        "Default branch".into()
-                    } else {
-                        "Branch".into()
-                    },
-                    commit: commit.clone(),
-                });
-            }
+        for entry in self.branch_picker_entries(&repo.org_url, &repo.project, &repo.name) {
+            let Some(commit) = entry.commit else {
+                continue;
+            };
+            let detail = branch_status_detail(entry.is_default, entry.is_protected);
+            out.push(RepoSourceOption {
+                value: format!("branch|{}", entry.name.trim()),
+                label: entry.name.trim().to_string(),
+                detail: if detail.is_empty() {
+                    "Branch".into()
+                } else {
+                    detail
+                },
+                commit,
+            });
         }
         if let Some(tags) = self.repo_tags.get(&repo.key()) {
             for tag in &tags.tags {
@@ -27804,8 +27848,95 @@ impl State {
             .get(&branch_key(org_url, project, repository))
     }
 
+    /// Cached branch suggestions with picker marks for the pipeline branch field in the form.
+    pub fn branch_suggestion_entries(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        query: &str,
+    ) -> Vec<BranchEntry> {
+        let current = self
+            .trigger
+            .as_ref()
+            .map(|form| form.branch.text.as_str())
+            .unwrap_or_default();
+        self.branch_suggestion_entries_for(org_url, project, repository, query, current)
+    }
+
+    /// Cached branch suggestions for any branch field. Protected branches come first (default
+    /// branch leading them), then the branch being typed when it matches and is not already
+    /// listed, then the remaining cached branches filtered by `query`. Each suggestion carries
+    /// the canonical default/protected marks from [`Self::branch_picker_entries`]. When
+    /// protection is not loaded the previous current-first order is kept.
+    pub fn branch_suggestion_entries_for(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        query: &str,
+        current: &str,
+    ) -> Vec<BranchEntry> {
+        const LIMIT: usize = 12;
+        let Some(state) = self.branch_state(org_url, project, repository) else {
+            return Vec::new();
+        };
+        let query = query.trim().to_ascii_lowercase();
+        let current = current.trim();
+        let default_branch = self.snapshot_repo_default_branch(org_url, project, repository);
+        let entries = self.branch_picker_entries(org_url, project, repository);
+        let protected_count = entries
+            .iter()
+            .take_while(|entry| entry.is_protected)
+            .count();
+        let current_entry = (!current.is_empty()).then(|| {
+            entries
+                .iter()
+                .find(|entry| entry.name == current)
+                .cloned()
+                .unwrap_or_else(|| BranchEntry {
+                    name: current.to_string(),
+                    is_default: !default_branch.trim().is_empty()
+                        && current == default_branch.trim(),
+                    is_protected: state.is_protected(current),
+                    commit: state
+                        .commits
+                        .get(current)
+                        .filter(|commit| crate::az_rest::validate_git_object_id(commit).is_ok())
+                        .cloned(),
+                })
+        });
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let consider =
+            |entry: BranchEntry, out: &mut Vec<BranchEntry>, seen: &mut HashSet<String>| {
+                if out.len() >= LIMIT {
+                    return;
+                }
+                let lower = entry.name.to_ascii_lowercase();
+                if !lower.contains(&query) || !seen.insert(lower) {
+                    return;
+                }
+                out.push(entry);
+            };
+        for entry in entries.iter().take(protected_count) {
+            consider(entry.clone(), &mut out, &mut seen);
+        }
+        for entry in current_entry
+            .into_iter()
+            .chain(entries.iter().skip(protected_count).cloned())
+        {
+            if out.len() >= LIMIT {
+                break;
+            }
+            consider(entry, &mut out, &mut seen);
+        }
+        out
+    }
+
     /// Cached branch suggestions for the pipeline branch picker. The branch already in the form
     /// is listed first when it matches, then the rest of the repository's cached branches.
+    #[cfg(test)]
     pub fn branch_suggestions(
         &self,
         org_url: &str,
@@ -27821,10 +27952,9 @@ impl State {
         self.branch_suggestions_for(org_url, project, repository, query, current)
     }
 
-    /// Cached branch suggestions for any branch field. Protected branches come first (default
-    /// branch leading them), then the branch being typed when it matches and is not already
-    /// listed, then the remaining cached branches filtered by `query`. When protection is not
-    /// loaded the previous current-first order is kept.
+    /// Cached branch suggestion names for any branch field, ordered identically to
+    /// [`Self::branch_suggestion_entries_for`].
+    #[cfg(test)]
     pub fn branch_suggestions_for(
         &self,
         org_url: &str,
@@ -27833,50 +27963,10 @@ impl State {
         query: &str,
         current: &str,
     ) -> Vec<String> {
-        const LIMIT: usize = 12;
-        let Some(state) = self
-            .repo_branches
-            .get(&branch_key(org_url, project, repository))
-        else {
-            return Vec::new();
-        };
-        let query = query.trim().to_ascii_lowercase();
-        let current = current.trim();
-        let default_branch = self.snapshot_repo_default_branch(org_url, project, repository);
-        let ordered = state.ordered_branches(&default_branch);
-        let protected_count = if state.protection_loaded {
-            ordered
-                .iter()
-                .take_while(|branch| state.is_protected(branch))
-                .count()
-        } else {
-            0
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let consider = |branch: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
-            if out.len() >= LIMIT {
-                return;
-            }
-            let lower = branch.to_ascii_lowercase();
-            if !lower.contains(&query) || !seen.insert(lower) {
-                return;
-            }
-            out.push(branch.to_string());
-        };
-        for branch in ordered.iter().take(protected_count) {
-            consider(branch, &mut out, &mut seen);
-        }
-        for branch in std::iter::once(current)
-            .filter(|branch| !branch.is_empty())
-            .chain(ordered.iter().skip(protected_count).map(String::as_str))
-        {
-            if out.len() >= LIMIT {
-                break;
-            }
-            consider(branch, &mut out, &mut seen);
-        }
-        out
+        self.branch_suggestion_entries_for(org_url, project, repository, query, current)
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
     }
 
     pub fn submit_trigger(&mut self) {
@@ -48580,7 +48670,7 @@ stages:
         );
         let sources = state.repo_create_sources(&repo);
         assert_eq!(sources[0].label, "main");
-        assert_eq!(sources[0].detail, "Default branch");
+        assert_eq!(sources[0].detail, "default branch, protected");
         assert!(sources.iter().any(|source| source.value == "tag|v2.4.0"));
         assert!(sources.iter().all(|source| source.commit.len() == 40));
 

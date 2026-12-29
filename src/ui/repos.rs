@@ -12,6 +12,7 @@ use rune_kit::{
 use super::components::*;
 use super::find as find_ui;
 use super::prs::activity_tone;
+use super::ref_picker::{RefPickerMode, ref_picker};
 use crate::diff::{self, FileContent};
 use crate::explorer::{
     CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_CODE_SEARCH_RESULTS,
@@ -161,13 +162,26 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
         compact,
     ));
     if explorer.picker_open {
-        body = body.child(repo_ref_picker(
+        let repo_key = repo.key();
+        let choose_repo = repo.clone();
+        body = body.child(ref_picker(
             s,
             k,
             repo,
             &explorer.picker_filter,
             explorer.reference.as_ref(),
-            RefPickTarget::Explorer,
+            "repo-explorer",
+            RefPickerMode::BranchesAndTags,
+            move |s: &mut State| {
+                &mut s
+                    .repo_explorer
+                    .entry(repo_key.clone())
+                    .or_default()
+                    .picker_filter
+            },
+            move |s: &mut State, kind: RepoRefKind, name: &str| {
+                s.select_repo_explorer_ref(&choose_repo, kind, name);
+            },
         ));
     }
 
@@ -402,12 +416,6 @@ fn repo_search_scope_button(k: &Kit, code_mode: bool, compact: bool, open: bool)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RefPickTarget {
-    Explorer,
-    Commits,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RefTriggerStyle {
     compact: bool,
     grouped: bool,
@@ -497,8 +505,8 @@ fn repo_ref_trigger(
                     .truncate(),
             ),
     };
-    if let Some(meta) = branch_meta(k, is_default, is_protected) {
-        trigger = trigger.child(meta);
+    if is_default || is_protected {
+        trigger = trigger.child(branch_badges(k, is_default, is_protected));
     }
     trigger = trigger.child(
         icon(
@@ -598,335 +606,12 @@ fn commits_ref_trigger(
         "repo-commits-ref-toggle",
         move |s: &mut State, tx: &mut rune::Tx| {
             if s.toggle_repo_commits_picker(&toggle_repo) {
-                tx.focus("repo-explorer-ref-filter", false);
+                tx.focus("repo-commits-ref-filter", false);
             } else {
                 tx.blur();
             }
         },
     )
-}
-
-fn repo_ref_picker(
-    s: &State,
-    k: &Kit,
-    repo: &Repo,
-    filter: &rune::TextEdit,
-    active: Option<&RepoRef>,
-    target: RefPickTarget,
-) -> El {
-    const REF_ROW_CAP: usize = 60;
-    let query = filter.text.trim().to_ascii_lowercase();
-    let branches = s.repo_branches.get(&crate::state::branch_key(
-        &repo.org_url,
-        &repo.project,
-        &repo.name,
-    ));
-    let tags = s.repo_tags.get(&repo.key());
-    let mut body = col().w_full().gap(2.0);
-    let mut any = false;
-
-    if branches.is_some_and(|state| state.loading && state.branches.is_empty()) {
-        body = body.child(
-            row()
-                .w_full()
-                .h(24.0)
-                .px(6.0)
-                .gap(6.0)
-                .center_y()
-                .child(Spinner::new().size(11.0).build(k))
-                .child(
-                    text("Loading branches…")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                ),
-        );
-    } else if let Some(error) = branches.and_then(|state| state.error.as_deref()) {
-        body = body.child(
-            text(format!("Branches unavailable: {error}"))
-                .font(k.ty.small)
-                .color(k.c.warning.fg)
-                .padding(6.0),
-        );
-    } else if let Some(branches) = branches {
-        // Protected branches lead the picker; protection from a later reply reorders the rows.
-        let ordered = branches.ordered_branches(&repo.default_branch);
-        let mut matches = ordered
-            .iter()
-            .filter(|branch| query.is_empty() || branch.to_ascii_lowercase().contains(&query));
-        let mut rows = Vec::new();
-        for branch in matches.by_ref().take(REF_ROW_CAP) {
-            rows.push(branch.clone());
-        }
-        let remaining = ordered
-            .iter()
-            .filter(|branch| query.is_empty() || branch.to_ascii_lowercase().contains(&query))
-            .count()
-            .saturating_sub(rows.len());
-        if !rows.is_empty() {
-            any = true;
-            body = body.child(ref_group_header(k, "Branches"));
-            for branch in rows {
-                let is_default = branch == repo.default_branch;
-                let is_protected =
-                    s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, &branch);
-                body = body.child(explorer_ref_row(
-                    k,
-                    repo,
-                    RepoRefKind::Branch,
-                    &branch,
-                    active,
-                    is_default,
-                    is_protected,
-                    target,
-                ));
-            }
-            if remaining > 0 {
-                body = body.child(
-                    text(format!("{remaining} more. Keep typing to narrow."))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .padding(6.0),
-                );
-            }
-        }
-    }
-
-    if tags.is_some_and(|state| state.loading && state.tags.is_empty()) {
-        body = body.child(
-            row()
-                .w_full()
-                .h(24.0)
-                .px(6.0)
-                .gap(6.0)
-                .center_y()
-                .child(Spinner::new().size(11.0).build(k))
-                .child(text("Loading tags…").font(k.ty.small).color(k.c.text_faint)),
-        );
-    } else if let Some(error) = tags.and_then(|state| state.error.as_deref()) {
-        body = body.child(
-            text(format!("Tags unavailable: {error}"))
-                .font(k.ty.small)
-                .color(k.c.warning.fg)
-                .padding(6.0),
-        );
-    } else if let Some(tags) = tags {
-        let mut rows = Vec::new();
-        for tag in tags
-            .tags
-            .iter()
-            .filter(|tag| query.is_empty() || tag.name.to_ascii_lowercase().contains(&query))
-            .take(REF_ROW_CAP)
-        {
-            rows.push(tag.name.clone());
-        }
-        let remaining = tags
-            .tags
-            .iter()
-            .filter(|tag| query.is_empty() || tag.name.to_ascii_lowercase().contains(&query))
-            .count()
-            .saturating_sub(rows.len());
-        if !rows.is_empty() {
-            any = true;
-            body = body.child(ref_group_header(k, "Tags"));
-            for tag in rows {
-                body = body.child(explorer_ref_row(
-                    k,
-                    repo,
-                    RepoRefKind::Tag,
-                    &tag,
-                    active,
-                    false,
-                    false,
-                    target,
-                ));
-            }
-            if remaining > 0 {
-                body = body.child(
-                    text(format!("{remaining} more. Keep typing to narrow."))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .padding(6.0),
-                );
-            }
-        }
-    }
-
-    if !any
-        && !branches.is_some_and(|state| state.loading)
-        && !tags.is_some_and(|state| state.loading)
-    {
-        body = body.child(
-            text(if query.is_empty() {
-                "No branches or tags found."
-            } else {
-                "No branches or tags match this filter."
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .padding(6.0),
-        );
-    }
-
-    let body = highlight_filter_matches(body, k, &[filter.text.as_str()], "filter-hit-repo-refs");
-    let repo_key = repo.key();
-    col()
-        .key("repo-explorer-ref-picker")
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            TextInput::new(filter)
-                .label("Find a branch or tag")
-                .placeholder("Filter branches and tags…")
-                .leading_icon(&icons::SEARCH)
-                .clear_button()
-                .width(None)
-                .height(30.0)
-                .on_edit(move |s: &mut State| match target {
-                    RefPickTarget::Explorer => {
-                        &mut s
-                            .repo_explorer
-                            .entry(repo_key.clone())
-                            .or_default()
-                            .picker_filter
-                    }
-                    RefPickTarget::Commits => {
-                        &mut s
-                            .repo_commits
-                            .entry(repo_key.clone())
-                            .or_default()
-                            .picker_filter
-                    }
-                })
-                .build(k)
-                .key("repo-explorer-ref-filter"),
-        )
-        .child(
-            col()
-                .w_full()
-                .max_h(214.0)
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(10.0)
-                .child(body)
-                .scroll_bar(k),
-        )
-}
-
-fn ref_group_header(k: &Kit, label: &str) -> El {
-    row()
-        .w_full()
-        .h(22.0)
-        .px(6.0)
-        .center_y()
-        .child(section_label(k, label))
-}
-
-/// Quiet plain-text branch state labels: default and protected branches stay readable without
-/// turning metadata into filled badges.
-fn branch_meta(k: &Kit, is_default: bool, is_protected: bool) -> Option<El> {
-    if !is_default && !is_protected {
-        return None;
-    }
-    let mut meta = row().gap(10.0).center_y();
-    if is_default {
-        let mut label = text("default").font(k.ty.small).color(k.c.text_faint);
-        label = if is_protected {
-            label.help("Default branch, protected by branch policies")
-        } else {
-            label.help("Repository default branch")
-        };
-        meta = meta.child(label);
-    }
-    if is_protected {
-        meta = meta.child(
-            text("protected")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .help("Protected by enabled Azure DevOps branch policies"),
-        );
-    }
-    Some(meta)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn explorer_ref_row(
-    k: &Kit,
-    repo: &Repo,
-    kind: RepoRefKind,
-    name: &str,
-    active: Option<&crate::explorer::RepoRef>,
-    is_default: bool,
-    is_protected: bool,
-    target: RefPickTarget,
-) -> El {
-    let selected = active.is_some_and(|reference| reference.kind == kind && reference.name == name);
-    let repo = repo.clone();
-    let chosen = name.to_string();
-    let key = format!(
-        "repo-explorer-{}-{name}",
-        if kind == RepoRefKind::Branch {
-            "branch"
-        } else {
-            "tag"
-        }
-    );
-    k.interactive(
-        row()
-            .w_full()
-            .h(28.0)
-            .px(7.0)
-            .gap(7.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(if selected {
-                selection_fill(k)
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(
-                icon(
-                    if kind == RepoRefKind::Branch {
-                        &icons::BRANCH
-                    } else {
-                        &icons::TAG
-                    },
-                    12.0,
-                )
-                .color(if selected {
-                    k.c.icon_accent
-                } else {
-                    k.c.icon_faint
-                }),
-            )
-            .child(
-                text(name.to_string())
-                    .font(k.ty.ui)
-                    .color(if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    })
-                    .grow(1.0)
-                    .truncate(),
-            )
-            .child(branch_meta(k, is_default, is_protected).unwrap_or_else(el)),
-    )
-    .key(key)
-    .help(format!(
-        "Browse {} {}",
-        kind.label().to_ascii_lowercase(),
-        name
-    ))
-    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-        match target {
-            RefPickTarget::Explorer => s.select_repo_explorer_ref(&repo, kind, &chosen),
-            RefPickTarget::Commits => s.select_repo_commits_ref(&repo, kind, &chosen),
-        }
-        tx.blur();
-    })
 }
 
 fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
@@ -2587,13 +2272,26 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
     };
     body = body.child(repo_commits_toolbar(s, k, repo, state, compact));
     if state.picker_open {
-        body = body.child(repo_ref_picker(
+        let repo_key = repo.key();
+        let choose_repo = repo.clone();
+        body = body.child(ref_picker(
             s,
             k,
             repo,
             &state.picker_filter,
             state.reference.as_ref(),
-            RefPickTarget::Commits,
+            "repo-commits",
+            RefPickerMode::BranchesAndTags,
+            move |s: &mut State| {
+                &mut s
+                    .repo_commits
+                    .entry(repo_key.clone())
+                    .or_default()
+                    .picker_filter
+            },
+            move |s: &mut State, kind: RepoRefKind, name: &str| {
+                s.select_repo_commits_ref(&choose_repo, kind, name);
+            },
         ));
     }
     let height = repo_history_height(viewport_height);
@@ -3849,9 +3547,21 @@ fn branches_body(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState) -> 
                 )
                 .key("repo-branches-filter-empty");
             }
+            let entries = s.branch_picker_entries(&repo.org_url, &repo.project, &repo.name);
+            let by_name: std::collections::HashMap<&str, &crate::state::BranchEntry> = entries
+                .iter()
+                .map(|entry| (entry.name.trim(), entry))
+                .collect();
             let mut list = focus_list(col().w_full().gap(1.0), "Branches");
             for name in rows {
-                list = list.child(branch_row(s, k, repo, state, name));
+                list = list.child(branch_row(
+                    s,
+                    k,
+                    repo,
+                    state,
+                    name,
+                    by_name.get(name.trim()).copied(),
+                ));
             }
             let mut body = col()
                 .w_full()
@@ -3910,12 +3620,19 @@ fn branch_retry(k: &Kit, repo: &Repo) -> El {
         .key("repo-branches-retry")
 }
 
-fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) -> El {
+fn branch_row(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    state: &RepoBranchesState,
+    name: &String,
+    entry: Option<&crate::state::BranchEntry>,
+) -> El {
     let stats = state.stats.get(name);
     let failed = state.stats_failed.contains(name);
     let is_default =
         name == &repo.default_branch || stats.is_some_and(|stats| stats.is_base_version);
-    let is_protected = s.branch_is_protected(&repo.org_url, &repo.project, &repo.name, name);
+    let is_protected = entry.is_some_and(|entry| entry.is_protected);
     let author = stats
         .map(|stats| stats.author.clone())
         .filter(|author| !author.trim().is_empty());
@@ -3989,8 +3706,8 @@ fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: 
                 .truncate()
                 .help(name.clone()),
         ));
-    if let Some(meta) = branch_meta(k, is_default, is_protected) {
-        title = title.child(meta);
+    if is_default || is_protected {
+        title = title.child(branch_badges(k, is_default, is_protected));
     }
     let content = row()
         .w_full()

@@ -354,12 +354,7 @@ pub fn branch_badges(k: &Kit, is_default: bool, is_protected: bool) -> El {
 
 /// Secondary detail text for one branch option in a combobox.
 pub fn branch_status_detail(is_default: bool, is_protected: bool) -> String {
-    match (is_default, is_protected) {
-        (true, true) => "default branch, protected".into(),
-        (true, false) => "default branch".into(),
-        (false, true) => "protected".into(),
-        (false, false) => String::new(),
-    }
+    crate::state::branch_status_detail(is_default, is_protected)
 }
 
 pub fn avatar(k: &Kit, initials: impl AsRef<str>, size: f32, tone: Tone) -> El {
