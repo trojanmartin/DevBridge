@@ -75,6 +75,7 @@ fn log_loading(k: &Kit) -> El {
 }
 
 pub fn view(s: &State, k: &Kit, compact: bool) -> El {
+    s.begin_pipeline_run_pr_visibility();
     if s.run_view.is_some() {
         run_detail(s, k, compact)
     } else {
@@ -129,12 +130,15 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
         );
     }
 
+    if let Some(run) = run {
+        s.note_pipeline_run_pr_visible(run);
+    }
     let context = run.map(|run| {
         format!(
             "{} / {} / {} / queued {}",
             run.org_name,
             run.project,
-            run.source_branch,
+            s.pipeline_run_subject(run),
             relative_time(&run.queue_time)
         )
     });
@@ -254,7 +258,8 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 None,
             ));
         }
-        page = page.child(meta_strip(k, s.show_system_run_parameters, &detail.run).key("run-meta"));
+        page =
+            page.child(meta_strip(s, k, s.show_system_run_parameters, &detail.run).key("run-meta"));
     }
 
     let (attention, attention_help) = evidence_attention(detail);
@@ -423,7 +428,14 @@ fn live_indicator(k: &Kit) -> El {
         .child(text("Auto-refreshing").font(k.ty.small).color(k.c.info.fg))
 }
 
-fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
+fn meta_strip(s: &State, k: &Kit, show_system: bool, run: &PipelineRun) -> El {
+    s.note_pipeline_run_pr_visible(run);
+    let subject = s.pipeline_run_subject(run);
+    let subject_label = if s.pipeline_run_pr_info(run).is_some() {
+        "Pull request"
+    } else {
+        "Branch"
+    };
     let item = |label: &str, value: String| {
         col()
             .grow(1.0)
@@ -447,7 +459,7 @@ fn meta_strip(k: &Kit, show_system: bool, run: &PipelineRun) -> El {
                 .gap(14.0)
                 .wrap()
                 .child(item("Duration", run.duration()))
-                .child(item("Branch", run.source_branch.clone()))
+                .child(item(subject_label, subject))
                 .child(item("Requested by", run.requested_by.clone()))
                 .child(item("Queued", relative_time(&run.queue_time)))
                 .child(item("Run ID", run.id.to_string())),

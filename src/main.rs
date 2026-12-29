@@ -10913,6 +10913,239 @@ mod tests {
         assert!(runtime.state.trigger.is_none());
     }
     #[test]
+    fn pipeline_definition_toggle_confirms_and_reflects_live_state() {
+        let mut runtime = render(fixtures::pipelines_detail);
+        let key = runtime
+            .state
+            .selected_pipeline
+            .clone()
+            .expect("selected pipeline");
+        assert!(runtime.find("pipeline-detail-toggle").is_some());
+        assert!(has_text(&runtime, "Disable"));
+        assert!(!disabled(&runtime, "pipeline-run"));
+
+        click(&mut runtime, "pipeline-detail-toggle");
+        assert_eq!(
+            runtime.state.pipeline_queue_confirm,
+            Some((key.clone(), false))
+        );
+        assert!(runtime.find("pipeline-queue-modal").is_some());
+        assert!(has_text(&runtime, "Disable Catalog CI?"));
+        assert!(has_text_containing(&runtime, "won't be queued"));
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.pipeline_queue_confirm.is_none());
+        assert!(runtime.find("pipeline-queue-modal").is_none());
+
+        // No provider: confirm clears the modal and reports an error without mutating.
+        click(&mut runtime, "pipeline-detail-toggle");
+        click(&mut runtime, "pipeline-queue-confirm");
+        assert!(runtime.state.pipeline_queue_confirm.is_none());
+        assert!(runtime.find("pipeline-queue-modal").is_none());
+        assert!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.error && toast.text.contains("No Azure DevOps"))
+        );
+        assert!(
+            !runtime
+                .state
+                .all_pipelines()
+                .iter()
+                .find(|pipeline| pipeline.id == 101)
+                .expect("pipeline")
+                .disabled
+        );
+
+        // With a provider, confirm disables through the worker and updates the header, button
+        // and Run action from the mutated snapshot.
+        runtime.update(|state, _| {
+            let rest = crate::az_rest::AzRest::test_with_mock(
+                move |method, url, _body, _accept, _limit| {
+                    assert!(url.contains("build/definitions/101?api-version=7.1"));
+                    if method == "GET" {
+                        Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                            "id": 101,
+                            "name": "Catalog CI",
+                            "queueStatus": "enabled"
+                        })))
+                    } else if method == "PATCH" {
+                        Ok(crate::az_rest::MockReply::json(serde_json::json!({})))
+                    } else {
+                        panic!("unexpected pipeline write {method} {url}")
+                    }
+                },
+            );
+            state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+            state.toast = None;
+        });
+        click(&mut runtime, "pipeline-detail-toggle");
+        assert!(runtime.find("pipeline-queue-modal").is_some());
+        click(&mut runtime, "pipeline-queue-confirm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while runtime
+            .state
+            .all_pipelines()
+            .iter()
+            .find(|pipeline| pipeline.id == 101)
+            .is_none_or(|pipeline| !pipeline.disabled)
+        {
+            runtime.update(|state, tx| {
+                state.poll(0.1, tx);
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pipeline queue status worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.pipeline_queue_confirm.is_none());
+        assert!(runtime.find("pipeline-queue-modal").is_none());
+        assert!(has_text(&runtime, "Disabled"));
+        assert!(has_text(&runtime, "Enable"));
+        assert!(disabled(&runtime, "pipeline-run"));
+        assert_eq!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .map(|toast| toast.text.as_str()),
+            Some("Pipeline disabled")
+        );
+
+        // Reopening shows the Enable confirmation instead.
+        click(&mut runtime, "pipeline-detail-toggle");
+        assert_eq!(runtime.state.pipeline_queue_confirm, Some((key, true)));
+        assert!(has_text(&runtime, "Enable Catalog CI?"));
+        click(&mut runtime, "pipeline-queue-cancel");
+        assert!(runtime.state.pipeline_queue_confirm.is_none());
+    }
+    #[test]
+    fn pipeline_runs_show_pr_identity_instead_of_source_branch() {
+        let runtime = render(fixtures::pipelines_overview);
+        assert!(
+            has_text(
+                &runtime,
+                "PR #31931 fix: PROJ-41053 retry gateway timeouts with jitter"
+            ),
+            "a PR build row shows the PR number and title"
+        );
+        assert!(
+            !has_text(&runtime, "refs/pull/31931/merge"),
+            "the raw PR ref is not shown as the run subject"
+        );
+        assert_eq!(
+            element_text(&runtime, "pipeline-list-subject-8842").as_deref(),
+            Some("main"),
+            "a non-PR run keeps its branch name"
+        );
+        assert!(
+            has_text(
+                &runtime,
+                "PR #1207 feat: PROJ-42007 offline sync queue for field technicians"
+            ),
+            "a run without pr_id still resolves a cached open PR by source branch"
+        );
+        assert!(!has_text(&runtime, "feat/PROJ-42007-offline-sync"));
+
+        let detail = render(fixtures::pipelines_detail);
+        assert!(
+            has_text(
+                &detail,
+                "PR #31915 feat: PROJ-41851 expose catalog pagination in the public API"
+            ),
+            "recent runs in the definition show PR identity too"
+        );
+        assert!(!has_text(&detail, "refs/pull/31915/merge"));
+
+        let run = render(fixtures::pipelines);
+        assert!(
+            has_text_containing(
+                &run,
+                "PR #31931 fix: PROJ-41053 retry gateway timeouts with jitter"
+            ),
+            "run detail context and meta strip show the PR"
+        );
+        assert!(has_text(&run, "Pull request"));
+    }
+    #[test]
+    fn pipeline_run_pr_link_opens_the_pull_request() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        click(&mut runtime, "pipeline-list-subject-3120");
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        assert_eq!(runtime.state.selected_pr_ref().map(|pr| pr.id), Some(31931));
+        assert!(runtime.find("pr-detail").is_some());
+
+        let mut detail = render(fixtures::pipelines_detail);
+        click(&mut detail, "pipeline-definition-subject-8841");
+        assert_eq!(detail.state.screen, Screen::Repositories);
+        assert_eq!(detail.state.selected_pr_ref().map(|pr| pr.id), Some(31915));
+        assert!(detail.find("pr-detail").is_some());
+    }
+    #[test]
+    fn pipeline_run_pr_title_fetches_on_demand_and_updates_rows() {
+        let mut runtime = render(fixtures::pipelines_detail);
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
+        runtime.update(|state, _| {
+            let snapshot_key =
+                crate::model::Snapshot::key("https://dev.azure.com/contoso", "Platform");
+            if let Some(snapshot) = state.snapshots.get_mut(&snapshot_key)
+                && let Some(run) = snapshot.runs.iter_mut().find(|run| run.id == 8842)
+            {
+                run.pr_id = Some(99_002);
+                run.repo = "Catalog".into();
+            }
+            let rest = crate::az_rest::AzRest::test_with_mock(
+                move |_method, url, _body, _accept, _limit| {
+                    seen.lock().expect("request log").push(url.to_string());
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "pullRequestId": 99002,
+                        "title": "Fetched PR title for the run row",
+                        "status": "active",
+                        "repository": { "name": "Catalog" }
+                    })))
+                },
+            );
+            state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+        });
+        let title_key = "https://dev.azure.com/contoso|Platform|99002".to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        runtime.frame(0.0);
+        while !matches!(
+            runtime.state.pipeline_run_pr_titles.get(&title_key),
+            Some(crate::state::PipelineRunPrTitleState::Loaded(title))
+                if title == "Fetched PR title for the run row"
+        ) {
+            runtime.update(|state, tx| {
+                state.poll(0.1, tx);
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run PR title worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        runtime.frame(0.0);
+        assert!(has_text(
+            &runtime,
+            "PR #99002 Fetched PR title for the run row"
+        ));
+        assert!(
+            !has_text(&runtime, "PR #99002"),
+            "the row replaces the loading label once the title arrives"
+        );
+        let requested = requests.lock().expect("request log").clone();
+        assert_eq!(
+            requested.len(),
+            1,
+            "only the uncached rendered run fetched: {requested:?}"
+        );
+        assert!(requested[0].contains("pullRequests/99002"));
+    }
+    #[test]
     fn pipeline_folder_headers_collapse_and_persist() {
         let mut runtime = render(fixtures::pipelines_overview);
         let services = folder_collapse_key(&runtime.state, "Platform", "Services");
@@ -32732,7 +32965,14 @@ mod tests {
             assert!(runtime.find("search").is_some());
 
             let runtime = render_sized(fixtures::pipelines_detail, size);
-            assert_topbar(&runtime, "Pipelines", &[("crumb-pipeline", "Catalog CI")]);
+            assert_topbar(
+                &runtime,
+                "Pipelines",
+                &[
+                    ("crumb-pipelines", "Pipelines"),
+                    ("crumb-pipeline", "Catalog CI"),
+                ],
+            );
             assert!(runtime.find("pipeline-detail").is_some());
             assert!(runtime.find("pipeline-detail-back").is_none());
             assert!(runtime.find("search").is_none());
@@ -40967,6 +41207,16 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         // Definition title returns to the overview.
         let mut runtime = render(fixtures::pipelines_detail);
         click(&mut runtime, "topbar-title");
+        assert!(runtime.state.run_view.is_none());
+        assert!(!runtime.state.pipeline_detail_open);
+        assert!(runtime.find("pipeline-runs").is_some());
+        click(&mut runtime, "nav-back");
+        assert!(runtime.state.pipeline_detail_open);
+        assert!(runtime.find("pipeline-detail").is_some());
+
+        // The Pipelines breadcrumb leaves the definition and Back restores it.
+        let mut runtime = render(fixtures::pipelines_detail);
+        click(&mut runtime, "crumb-pipelines");
         assert!(runtime.state.run_view.is_none());
         assert!(!runtime.state.pipeline_detail_open);
         assert!(runtime.find("pipeline-runs").is_some());

@@ -2784,6 +2784,35 @@ impl AzRest {
         parse_pipeline_yaml_response(&response.body, &response.content_type, &url)
     }
 
+    /// Enable or disable a pipeline definition through the Build API. Reads the current
+    /// definition first so the PATCH sends the whole definition back with only `queueStatus`
+    /// changed. Mutating; only used from explicit user actions.
+    pub fn set_definition_queue_status(
+        &self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+        enabled: bool,
+    ) -> Result<(), AzRestError> {
+        let url = project_api(
+            org_url,
+            project,
+            &format!("build/definitions/{pipeline_id}?api-version=7.1"),
+        );
+        let mut definition = self.request(Method::GET, &url, None)?;
+        let Some(object) = definition.as_object_mut() else {
+            return Err(AzRestError::Malformed(format!(
+                "the pipeline definition at {url} was not a JSON object"
+            )));
+        };
+        object.insert(
+            "queueStatus".into(),
+            json!(if enabled { "enabled" } else { "disabled" }),
+        );
+        self.request(Method::PATCH, &url, Some(&definition))?;
+        Ok(())
+    }
+
     /// Cancel a run through the Build API. Mutating; only used from explicit user actions.
     pub fn cancel_run(
         &self,

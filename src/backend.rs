@@ -1074,4 +1074,17 @@ impl Backend {
     ) -> Result<(), AzRestError> {
         self.rest.cancel_run(org_url, project, build_id)
     }
+
+    /// Enable or disable a pipeline definition through the Build API. Mutating; only reached
+    /// from the explicit definition confirmation modal.
+    pub fn set_definition_queue_status(
+        &self,
+        org_url: &str,
+        project: &str,
+        pipeline_id: i64,
+        enabled: bool,
+    ) -> Result<(), AzRestError> {
+        self.rest
+            .set_definition_queue_status(org_url, project, pipeline_id, enabled)
+    }
 }

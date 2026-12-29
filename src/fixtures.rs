@@ -515,7 +515,7 @@ fn run(
         repo: repo.into(),
         web_url: crate::model::run_web_url(org_url, project, id),
         parameters,
-        pr_id: None,
+        pr_id: crate::model::pull_request_id_from_ref(branch),
         build_uri: format!("vstfs:///Build/Build/{id}"),
     }
 }
@@ -546,7 +546,7 @@ fn runs() -> Vec<PipelineRun> {
             "failed",
             22,
             Some(3),
-            "main",
+            "refs/pull/31931/merge",
             "GatewayApi",
             "Kenji Sato",
         ),
@@ -574,7 +574,7 @@ fn runs() -> Vec<PipelineRun> {
             "succeeded",
             35,
             Some(4),
-            "main",
+            "refs/pull/812/merge",
             "Storefront",
             "Elena Rossi",
         ),
@@ -630,7 +630,7 @@ fn runs() -> Vec<PipelineRun> {
             "succeeded",
             240,
             Some(7),
-            "main",
+            "refs/pull/31915/merge",
             "Catalog",
             "CI",
         ),
@@ -658,7 +658,7 @@ fn runs() -> Vec<PipelineRun> {
             "succeeded",
             1_500,
             Some(9),
-            "develop",
+            "feat/PROJ-42007-offline-sync",
             "MobileApp",
             "CI",
         ),
@@ -1056,6 +1056,8 @@ fn install(s: &mut State) {
     s.run_view = None;
     s.trigger = None;
     s.confirm_cancel = None;
+    s.pipeline_queue_confirm = None;
+    s.pipeline_queue_busy = false;
     s.org_form = OrgForm::reset();
     s.confirm_remove_org = None;
     s.shortcuts_open = false;
