@@ -91,6 +91,7 @@
 </div>
 <ul class="notes">
   <li>Menu holds <b>Disable</b>/<b>Enable</b> and <b>Pause</b>/<b>Resume</b>; a paused pipeline gets its own <span style="color:#d29922">Paused</span> badge and also blocks “Run pipeline”.</li>
+  <li>“Open in Azure DevOps” is icon-only everywhere now — the external-link icon with a tooltip; the same conversion applies to run detail, conflicts, releases and commit fallback buttons.</li>
   <li>Writes go through <code>GET build/definitions/{id}</code> → set <code>queueStatus</code> → <code>PATCH</code>, only from an explicit user action, then the snapshot and badges update live.</li>
 </ul>
 
