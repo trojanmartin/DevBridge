@@ -12,7 +12,7 @@ use rune_kit::{
 use super::components::*;
 use super::find as find_ui;
 use super::prs::activity_tone;
-use super::ref_picker::{RefPickerMode, ref_picker};
+use super::ref_picker::ref_picker;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
     CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_CODE_SEARCH_RESULTS,
@@ -171,7 +171,7 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
             &explorer.picker_filter,
             explorer.reference.as_ref(),
             "repo-explorer",
-            RefPickerMode::BranchesAndTags,
+            true,
             move |s: &mut State| {
                 &mut s
                     .repo_explorer
@@ -2281,7 +2281,7 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
             &state.picker_filter,
             state.reference.as_ref(),
             "repo-commits",
-            RefPickerMode::BranchesAndTags,
+            true,
             move |s: &mut State| {
                 &mut s
                     .repo_commits

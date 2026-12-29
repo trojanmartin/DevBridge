@@ -16,19 +16,6 @@ const REF_ROW_CAP: usize = 60;
 
 type ChooseRef = dyn Fn(&mut State, RepoRefKind, &str);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RefPickerMode {
-    BranchesAndTags,
-    #[allow(dead_code)]
-    BranchesOnly,
-}
-
-impl RefPickerMode {
-    fn includes_tags(self) -> bool {
-        matches!(self, Self::BranchesAndTags)
-    }
-}
-
 /// A branch picker popover with a filter field and scroll-faded row list.
 ///
 /// Rows come from [`State::branch_picker_entries`], so policy-protected branches lead and carry
@@ -43,15 +30,14 @@ pub(crate) fn ref_picker(
     filter: &rune::TextEdit,
     current: Option<&RepoRef>,
     key_prefix: &str,
-    mode: RefPickerMode,
+    include_tags: bool,
     on_filter_edit: impl Fn(&mut State) -> &mut rune::TextEdit + 'static,
     on_choose: impl Fn(&mut State, RepoRefKind, &str) + 'static,
 ) -> El {
     let query = filter.text.trim().to_ascii_lowercase();
     let branches = s.branch_state(&repo.org_url, &repo.project, &repo.name);
     let entries = s.branch_picker_entries(&repo.org_url, &repo.project, &repo.name);
-    let tags = mode
-        .includes_tags()
+    let tags = (include_tags)
         .then(|| s.repo_tags.get(&repo.key()))
         .flatten();
     let on_choose: Rc<ChooseRef> = Rc::new(on_choose);
@@ -117,7 +103,7 @@ pub(crate) fn ref_picker(
         }
     }
 
-    if mode.includes_tags() {
+    if include_tags {
         if tags.is_some_and(|state| state.loading && state.tags.is_empty()) {
             body = body.child(
                 row()
@@ -179,7 +165,7 @@ pub(crate) fn ref_picker(
     let loading =
         branches.is_some_and(|state| state.loading) || tags.is_some_and(|state| state.loading);
     if !any && !loading {
-        let empty = match (mode.includes_tags(), query.is_empty()) {
+        let empty = match (include_tags, query.is_empty()) {
             (true, true) => "No branches or tags found.",
             (true, false) => "No branches or tags match this filter.",
             (false, true) => "No branches found.",
@@ -199,9 +185,10 @@ pub(crate) fn ref_picker(
         &[filter.text.as_str()],
         &format!("filter-hit-{key_prefix}-refs"),
     );
-    let (filter_label, filter_placeholder) = match mode {
-        RefPickerMode::BranchesAndTags => ("Find a branch or tag", "Filter branches and tags…"),
-        RefPickerMode::BranchesOnly => ("Find a branch", "Filter branches…"),
+    let (filter_label, filter_placeholder) = if include_tags {
+        ("Find a branch or tag", "Filter branches and tags…")
+    } else {
+        ("Find a branch", "Filter branches…")
     };
     col()
         .key(format!("{key_prefix}-ref-picker"))
