@@ -35,12 +35,12 @@ use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, ConflictBlobState, ConflictDraft, DashboardChecks,
     DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode,
     DiffStats, DiffView, FocusTarget, MergeForm, OrgForm, PipelineParameter, PrComments,
-    PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInlineImageState,
-    PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState, ReleaseJiraGapState,
-    ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack,
-    RepoReadmeState, RepoTagState, ReviewerGroupEntry, RunLog, RunView, Screen, SettingsCategory,
-    SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter,
-    UpdatePhase, WelcomeState, group_members_key,
+    PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInboxAbandoned,
+    PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
+    ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory,
+    RepoPrHistoryTrack, RepoReadmeState, RepoTagState, ReviewerGroupEntry, RunLog, RunView, Screen,
+    SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice, TriggerForm,
+    TriggerParameter, UpdatePhase, WelcomeState, group_members_key,
 };
 use crate::updater;
 
@@ -416,9 +416,14 @@ fn pipeline_data() -> Vec<Pipeline> {
         pipeline("Mobile", "MobileApp CI", 301, ""),
         pipeline("Mobile", "MobileKit", 302, "Libraries"),
     ];
-    // A deterministic paused definition for the Disabled filter and status label.
+    // One deterministic disabled definition and one paused definition so both badges and the
+    // inclusive Disabled filter render in scenes.
     if let Some(design) = rows.iter_mut().find(|pipeline| pipeline.id == 202) {
         design.disabled = true;
+    }
+    if let Some(identity) = rows.iter_mut().find(|pipeline| pipeline.id == 105) {
+        identity.disabled = true;
+        identity.paused = true;
     }
     rows
 }
@@ -438,6 +443,7 @@ fn pipeline(project: &str, name: &str, id: i64, folder: &str) -> Pipeline {
         folder: folder.into(),
         web_url: crate::model::pipeline_web_url(org_url, project, id),
         disabled: false,
+        paused: false,
     }
 }
 
@@ -3522,6 +3528,37 @@ pub fn pull_requests_inbox(s: &mut State) {
         };
         s.pr_checks.insert(pr.key(), policies);
     }
+    let mut abandoned = abandoned_prs();
+    if let Some(mut second) = abandoned.first().cloned() {
+        second.id = 30_855;
+        second.title = "fix: PROJ-41330 stop the retired pricing preview".into();
+        second.author = "Jonas Berg".into();
+        second.author_unique = "jonas.berg@contoso.com".into();
+        second.source = "fix/PROJ-41330-retired-pricing".into();
+        second.repo = "GatewayApi".into();
+        second.web_url = crate::model::pr_web_url(
+            "https://dev.azure.com/contoso",
+            "Platform",
+            "GatewayApi",
+            30_855,
+        );
+        abandoned.push(second);
+    }
+    s.pr_inbox_abandoned = PrInboxAbandoned {
+        rows: abandoned,
+        scope: "fixture".into(),
+        loading: false,
+        error: None,
+        exhausted: true,
+        page: 1,
+    };
+}
+
+/// The inbox with the consolidated Filters popover open, so all filter dimensions and the
+/// Clear all action render without any network work.
+pub fn pull_requests_filters(s: &mut State) {
+    pull_requests_inbox(s);
+    s.pr_filters_open = true;
 }
 
 /// The inbox with a handful of saved views held in memory. The third preset exactly matches the
@@ -3832,6 +3869,20 @@ pub fn pipelines_detail(s: &mut State) {
         s.selected_pipeline = Some(pipeline.key());
     }
     s.pipeline_detail_open = true;
+}
+
+/// Pipeline detail with the definition more-options menu open, showing enable/disable,
+/// pause/resume, and their confirmation affordances.
+pub fn pipelines_detail_menu(s: &mut State) {
+    pipelines_detail(s);
+    if let Some(pipeline) = s
+        .all_pipelines()
+        .into_iter()
+        .find(|pipeline| pipeline.id == 101)
+        .cloned()
+    {
+        s.open_pipeline_detail_menu(&pipeline);
+    }
 }
 
 /// Folder grouping across projects, with a wider tree for checking shared folder rows.

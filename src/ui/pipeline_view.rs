@@ -309,7 +309,9 @@ fn run_matches_status_filter(row: &RunRow<'_>, status: PipelineStatusFilter) -> 
         PipelineStatusFilter::Succeeded => outcome == RunOutcome::Succeeded,
         PipelineStatusFilter::Canceled => outcome == RunOutcome::Canceled,
         PipelineStatusFilter::Completed => outcome == RunOutcome::Completed,
-        PipelineStatusFilter::Disabled => row.pipeline.is_some_and(|pipeline| pipeline.disabled),
+        PipelineStatusFilter::Disabled => row
+            .pipeline
+            .is_some_and(|pipeline| pipeline.disabled || pipeline.paused),
     }
 }
 
@@ -1563,7 +1565,8 @@ fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
     let pipeline = data.pipeline;
     let tone = row_worst(data);
     let select = pipeline.clone();
-    let disabled = pipeline.disabled;
+    let paused = pipeline.paused;
+    let disabled = pipeline.disabled || paused;
     k.interactive(
         row()
             .w_full()
@@ -1589,7 +1592,9 @@ fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
                     .truncate()
                     .help(pipeline.name.clone()),
             )
-            .child(if disabled {
+            .child(if paused {
+                text("Paused").font(k.ty.small).color(k.c.text_faint)
+            } else if disabled {
                 text("Disabled").font(k.ty.small).color(k.c.text_faint)
             } else {
                 el()
@@ -2693,7 +2698,7 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
             .child(icon_el(
                 &icons::PIPELINE,
                 12.0,
-                if pipeline.disabled {
+                if pipeline.disabled || pipeline.paused {
                     k.c.icon_faint
                 } else {
                     k.c.icon_muted
@@ -2708,7 +2713,9 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
                     .truncate()
                     .help(pipeline.name.clone()),
             );
-        if pipeline.disabled {
+        if pipeline.paused {
+            footer = footer.child(text("Paused").font(k.ty.small).color(k.c.text_faint));
+        } else if pipeline.disabled {
             footer = footer.child(text("Disabled").font(k.ty.small).color(k.c.text_faint));
         }
         footer = footer.child(pipeline_pin_button(
@@ -2721,7 +2728,7 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
             Button::new("Run pipeline")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .disabled(!s.ready() || pipeline.disabled)
+                .disabled(!s.ready() || pipeline.disabled || pipeline.paused)
                 .on_press(move |s: &mut State| s.begin_trigger(&run_pipeline))
                 .build(k)
                 .key("pipeline-run"),
@@ -2945,7 +2952,9 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                 } else {
                     text("No runs").font(k.ty.small).color(k.c.text_muted)
                 })
-                .child(if pipeline.disabled {
+                .child(if pipeline.paused {
+                    badge(k, "Paused", Tone::Warning)
+                } else if pipeline.disabled {
                     badge(k, "Disabled", Tone::Muted)
                 } else {
                     el()
@@ -2981,7 +2990,7 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
             Button::new("Run pipeline")
                 .variant(ButtonVariant::Submit)
                 .icon(&icons::PLAY)
-                .disabled(!s.ready() || pipeline.disabled)
+                .disabled(!s.ready() || pipeline.disabled || pipeline.paused)
                 .on_press(move |s: &mut State| s.begin_trigger(&pipeline_for_run))
                 .build(k)
                 .key("pipeline-run"),
@@ -3004,21 +3013,29 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                 .key("pipeline-open-run"),
         )
         .child({
-            let toggle_pipeline = pipeline.clone();
-            let enable = pipeline.disabled;
-            Button::new(if enable { "Enable" } else { "Disable" })
-                .variant(ButtonVariant::Outline)
-                .icon(if enable { &icons::PLAY } else { &icons::STOP })
-                .help(if enable {
-                    "Enable this pipeline in Azure DevOps"
-                } else {
-                    "Disable this pipeline in Azure DevOps"
-                })
-                .on_press(move |s: &mut State| {
-                    s.request_pipeline_queue_status(&toggle_pipeline, enable)
+            let menu_pipeline = pipeline.clone();
+            let first_menu_key = if pipeline.paused {
+                "pipeline-detail-resume"
+            } else {
+                "pipeline-detail-toggle"
+            }
+            .to_string();
+            let menu_open = s
+                .pipeline_detail_menu
+                .as_ref()
+                .is_some_and(|menu| menu.key() == pipeline.key());
+            IconButton::new(&icons::MORE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .expanded(menu_open)
+                .help("Disable, enable, pause or resume this pipeline")
+                .label("Pipeline actions")
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.open_pipeline_detail_menu(&menu_pipeline);
+                    tx.focus_when_shown(&first_menu_key, true);
                 })
                 .build(k)
-                .key("pipeline-detail-toggle")
+                .key("pipeline-detail-more")
         })
         .child(
             Button::new("Open in Azure DevOps")

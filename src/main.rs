@@ -145,6 +145,7 @@ fn main() {
                 "repository-branch-picker",
                 fixtures::repository_branch_picker,
             ),
+            ("pull-requests-filters", fixtures::pull_requests_filters),
             ("repo-file-edit", fixtures::repo_file_edit),
             ("repo-file-edit-readme", fixtures::repo_file_edit_readme),
             ("repo-file-commit", fixtures::repo_file_commit),
@@ -247,6 +248,7 @@ fn main() {
             ),
             ("pipelines-filters-open", fixtures::pipelines_filters_open),
             ("pipelines-detail", fixtures::pipelines_detail),
+            ("pipelines-detail-menu", fixtures::pipelines_detail_menu),
             ("pipelines-folders", fixtures::pipelines_folders),
             ("pipelines-evidence", fixtures::pipelines_evidence),
             (
@@ -632,7 +634,7 @@ mod tests {
     /// The key surfaces, each rendered at both supported window sizes by the text-scale and
     /// increased-contrast layout tests.
     type Scene = fn(&mut State);
-    const A11Y_SCENES: [(&str, Scene); 17] = [
+    const A11Y_SCENES: [(&str, Scene); 18] = [
         ("dashboard", fixtures::dashboard),
         ("pull-requests-inbox", fixtures::pull_requests_inbox),
         ("pull-requests", fixtures::pull_requests),
@@ -643,6 +645,7 @@ mod tests {
             "repository-branch-picker",
             fixtures::repository_branch_picker,
         ),
+        ("pull-requests-filters", fixtures::pull_requests_filters),
         ("repo-file-edit", fixtures::repo_file_edit),
         ("repo-file-commit", fixtures::repo_file_commit),
         ("repo-file-edit-discard", fixtures::repo_file_edit_discard),
@@ -2584,6 +2587,7 @@ mod tests {
                 "repository-branch-picker",
                 fixtures::repository_branch_picker,
             ),
+            ("pull-requests-filters", fixtures::pull_requests_filters),
             ("repo-file-edit", fixtures::repo_file_edit),
             ("repo-file-edit-readme", fixtures::repo_file_edit_readme),
             ("repo-file-commit", fixtures::repo_file_commit),
@@ -2686,6 +2690,7 @@ mod tests {
             ),
             ("pipelines-filters-open", fixtures::pipelines_filters_open),
             ("pipelines-detail", fixtures::pipelines_detail),
+            ("pipelines-detail-menu", fixtures::pipelines_detail_menu),
             ("pipelines-folders", fixtures::pipelines_folders),
             ("pipelines-evidence", fixtures::pipelines_evidence),
             (
@@ -5608,6 +5613,12 @@ mod tests {
             });
             runtime.frame(1.0 / 60.0);
 
+            assert!(runtime.find("pr-filters-count").is_some(), "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-filters-button").as_deref(),
+                Some("Filters, 3 active"),
+                "{size:?} the Filters button shows the active filter count"
+            );
             assert_eq!(
                 element_label(&runtime, "pr-filter-chip-project").as_deref(),
                 Some("Project: Platform"),
@@ -5623,19 +5634,31 @@ mod tests {
                     .is_some_and(|label| label.starts_with("Author: ")),
                 "{size:?}"
             );
+            assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
+            click(&mut runtime, "pr-filters-button");
+            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
             assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
             click(&mut runtime, "pr-filter-chip-repo");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(runtime.find("pr-filter-chip-repo").is_none(), "{size:?}");
             assert!(runtime.find("pr-filter-chip-project").is_some(), "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-filters-button").as_deref(),
+                Some("Filters, 2 active"),
+                "{size:?} removing a chip updates the count"
+            );
 
+            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-filter-clear-all");
             assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
             assert!(runtime.find("pr-filter-chip-project").is_none(), "{size:?}");
             assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
+            assert!(runtime.find("pr-filters-count").is_none(), "{size:?}");
             assert!(runtime.find("pr-filters").is_some(), "{size:?}");
         }
     }
@@ -6012,6 +6035,7 @@ mod tests {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             for (view, key) in [
                 (state::PrView::Merged, rune::Key::Text(" ".into())),
+                (state::PrView::Abandoned, rune::Key::Enter),
                 (state::PrView::Open, rune::Key::Enter),
             ] {
                 let tab = format!("tab-{}", view.label());
@@ -6030,6 +6054,71 @@ mod tests {
             assert_eq!(
                 runtime.state.pr_view, before,
                 "{size:?} Escape does not change the view"
+            );
+        }
+    }
+    #[test]
+    fn abandoned_tab_lists_fixture_rows_and_footer_shows_end_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            assert_eq!(
+                element_text(&runtime, "tab-Abandoned-count").as_deref(),
+                Some("2"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_label(&runtime, "tab-Abandoned").as_deref(),
+                Some("Abandoned, 2"),
+                "{size:?}"
+            );
+            click(&mut runtime, "tab-Abandoned");
+            assert_eq!(runtime.state.pr_view, state::PrView::Abandoned);
+            assert!(
+                runtime.find("pr-inbox-abandoned-footer").is_some(),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-inbox-abandoned-end").as_deref(),
+                Some("End of abandoned history"),
+                "{size:?}"
+            );
+            for id in [31_842, 30_855] {
+                let key = format!("pr-https://dev.azure.com/contoso-Platform-{id}");
+                assert!(runtime.find(&key).is_some(), "{size:?} {key}");
+            }
+            assert_eq!(ui::prs::visible_prs(&runtime.state).len(), 2, "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+
+            runtime.update(|s, _| {
+                s.pr_inbox_abandoned.loading = true;
+                s.pr_inbox_abandoned.exhausted = false;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&runtime, "pr-inbox-abandoned-loading").as_deref(),
+                Some("Loading more abandoned pull requests…"),
+                "{size:?}"
+            );
+            runtime.update(|s, _| {
+                s.pr_inbox_abandoned.loading = false;
+                s.pr_inbox_abandoned.error = Some("abandoned page failed".into());
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-inbox-abandoned-error").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-inbox-abandoned-retry").is_some(),
+                "{size:?}"
+            );
+            runtime.state.backend = None;
+            runtime.state.shared.drain();
+            runtime.update(|s, _| s.retry_inbox_abandoned());
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} retry with no provider starts no worker"
             );
         }
     }
@@ -6563,6 +6652,18 @@ mod tests {
             assert!(
                 runtime
                     .find("pr-source-branch-filter-value-trigger")
+                    .is_none()
+            );
+            assert!(
+                runtime
+                    .find("pr-target-branch-filter-value-trigger")
+                    .is_none()
+            );
+            click(&mut runtime, "pr-filters-button");
+            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .find("pr-source-branch-filter-value-trigger")
                     .is_some()
             );
             assert!(
@@ -6601,6 +6702,8 @@ mod tests {
             let visible = ui::prs::visible_prs(&runtime.state);
             assert_eq!(visible.len(), 1, "{size:?}");
             assert_eq!(visible[0].id, 31915, "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
             click(&mut runtime, "pr-filter-chip-source-branch");
             assert!(runtime.state.pr_source_branch.is_empty(), "{size:?}");
@@ -9221,6 +9324,7 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.pr_view, state::PrView::Merged);
 
+        click(&mut runtime, "pr-filters-button");
         let (x, y) = runtime
             .find("pr-author-filter-value-trigger")
             .expect("author filter");
@@ -9274,6 +9378,7 @@ mod tests {
             );
         }
 
+        click(&mut runtime, "pr-filters-button");
         let (x, y) = runtime
             .find("pr-project-filter-value-trigger")
             .expect("project filter");
@@ -9324,9 +9429,8 @@ mod tests {
             assert!(runtime.state.selected_pr.is_some(), "{size:?}");
             assert!(runtime.find("pr-filters").is_none(), "{size:?}");
             assert!(
-                runtime.find("pr-project-filter-value-trigger").is_none()
-                    && runtime.find("pr-repo-filter-value-trigger").is_none()
-                    && runtime.find("pr-author-filter-value-trigger").is_none()
+                runtime.find("pr-filters-button").is_none()
+                    && runtime.find("pr-filters-popover").is_none()
                     && runtime.find("pr-sort-select-value-trigger").is_none()
                     && runtime.find("pr-group-select-value-trigger").is_none()
                     && runtime.find("pr-filter-summary").is_none()
@@ -9338,11 +9442,20 @@ mod tests {
             runtime.frame(1.0 / 60.0);
             assert!(runtime.find("pr-filters").is_some(), "{size:?}");
             for key in [
+                "pr-filters-button",
+                "pr-sort-select-value-trigger",
+                "pr-group-select-value-trigger",
+            ] {
+                assert!(runtime.find(key).is_some(), "{size:?} {key}");
+            }
+            click(&mut runtime, "pr-filters-button");
+            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
+            for key in [
                 "pr-project-filter-value-trigger",
                 "pr-repo-filter-value-trigger",
                 "pr-author-filter-value-trigger",
-                "pr-sort-select-value-trigger",
-                "pr-group-select-value-trigger",
+                "pr-source-branch-filter-value-trigger",
+                "pr-target-branch-filter-value-trigger",
             ] {
                 assert!(runtime.find(key).is_some(), "{size:?} {key}");
             }
@@ -9360,22 +9473,37 @@ mod tests {
             );
             let in_flight = runtime.state.sync.in_flight;
 
-            // The three filters share one row inside the page at both supported sizes.
+            // Filters, Sort and Group by share the single compact row inside the page.
             let shell = keyed_rect(&runtime, "shell");
+            let filters_button = keyed_rect(&runtime, "pr-filters-button");
+            let sort = keyed_rect(&runtime, "pr-sort-select-value-trigger");
+            let group = keyed_rect(&runtime, "pr-group-select-value-trigger");
+            assert!(
+                (filters_button[1] + filters_button[3] / 2.0 - (sort[1] + sort[3] / 2.0)).abs()
+                    < 12.0
+                    && (sort[1] - group[1]).abs() < 0.5,
+                "filter row controls share one row at {size:?}: {filters_button:?} {sort:?} {group:?}"
+            );
+            assert!(
+                filters_button[0] < sort[0] && sort[0] < group[0],
+                "filter row keeps Filters, Sort, Group by order at {size:?}"
+            );
+            assert!(
+                group[0] + group[2] <= shell[0] + shell[2] - 20.0,
+                "the filter row does not overflow at {size:?}"
+            );
+            click(&mut runtime, "pr-filters-button");
+            let popover = keyed_rect(&runtime, "pr-filters-popover");
+            assert!(
+                popover[0] >= shell[0] && popover[0] + popover[2] <= shell[0] + shell[2] + 0.5,
+                "the filter panel stays inside the window at {size:?}: {popover:?} {shell:?}"
+            );
             let project = keyed_rect(&runtime, "pr-project-filter-value-trigger");
             let repo = keyed_rect(&runtime, "pr-repo-filter-value-trigger");
             let author = keyed_rect(&runtime, "pr-author-filter-value-trigger");
             assert!(
-                (project[1] - repo[1]).abs() < 0.5 && (repo[1] - author[1]).abs() < 0.5,
-                "filters share a row at {size:?}: {project:?} {repo:?} {author:?}"
-            );
-            assert!(
-                project[0] < repo[0] && repo[0] < author[0],
-                "filters keep Project, Repository, Author order at {size:?}"
-            );
-            assert!(
-                author[0] + author[2] <= shell[0] + shell[2] - 20.0,
-                "the filter row does not overflow at {size:?}"
+                project[1] < repo[1] && repo[1] < author[1],
+                "the panel stacks Project, Repository, Author at {size:?}"
             );
 
             let platform_project = project_key(&runtime.state, "Platform");
@@ -9480,7 +9608,6 @@ mod tests {
                 "re-selecting the current repository removes it at {size:?}, now {:?}",
                 runtime.state.pr_repos
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
 
             click(&mut runtime, "pr-author-filter-value-trigger");
             type_text(&mut runtime, "alex");
@@ -9567,6 +9694,7 @@ mod tests {
             runtime.state.shared.drain();
 
             // Two projects: OR inside the dimension, no Mobile row.
+            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(
                 &mut runtime,
@@ -9734,11 +9862,14 @@ mod tests {
             );
 
             // Removing an active-filter chip updates its dimension.
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
             click(&mut runtime, "pr-filter-chip-repo-1");
             assert_eq!(runtime.state.pr_repos, vec!["Catalog"]);
             assert!(runtime.find("pr-filter-chip-repo-1").is_none(), "{size:?}");
 
             // The All row clears only that dimension.
+            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-repo-filter-value-trigger");
             click(&mut runtime, "pr-repo-filter-option-__all__");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
@@ -9771,6 +9902,8 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         let web_project = project_key(&runtime.state, "Web");
 
+        click(&mut runtime, "pr-filters-button");
+        assert!(runtime.find("pr-filters-popover").is_some());
         runtime.update(|_, tx| tx.focus("pr-project-filter-value-trigger", false));
         runtime.frame(1.0 / 60.0);
         press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
@@ -9807,6 +9940,11 @@ mod tests {
         assert!(
             runtime.state.shared.drain().is_empty(),
             "keyboard filtering starts no worker work"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(
+            !runtime.state.pr_filters_open,
+            "Escape closes the filter panel when no combobox is open"
         );
     }
     #[test]
@@ -11138,21 +11276,27 @@ mod tests {
         assert!(runtime.state.trigger.is_none());
     }
     #[test]
-    fn pipeline_definition_toggle_confirms_and_reflects_live_state() {
+    fn pipeline_definition_menu_confirms_disable_enable_pause_and_resume() {
         let mut runtime = render(fixtures::pipelines_detail);
         let key = runtime
             .state
             .selected_pipeline
             .clone()
             .expect("selected pipeline");
-        assert!(runtime.find("pipeline-detail-toggle").is_some());
-        assert!(has_text(&runtime, "Disable"));
+        assert!(runtime.find("pipeline-detail-more").is_some());
+        assert!(runtime.find("pipeline-detail-pause").is_none());
         assert!(!disabled(&runtime, "pipeline-run"));
+
+        click(&mut runtime, "pipeline-detail-more");
+        assert!(runtime.find("pipeline-detail-more-menu").is_some());
+        assert!(runtime.find("pipeline-detail-toggle").is_some());
+        assert!(runtime.find("pipeline-detail-pause").is_some());
+        assert!(runtime.find("pipeline-detail-resume").is_none());
 
         click(&mut runtime, "pipeline-detail-toggle");
         assert_eq!(
             runtime.state.pipeline_queue_confirm,
-            Some((key.clone(), false))
+            Some((key.clone(), crate::model::PipelineQueueStatus::Disabled))
         );
         assert!(runtime.find("pipeline-queue-modal").is_some());
         assert!(has_text(&runtime, "Disable Catalog CI?"));
@@ -11162,6 +11306,7 @@ mod tests {
         assert!(runtime.find("pipeline-queue-modal").is_none());
 
         // No provider: confirm clears the modal and reports an error without mutating.
+        click(&mut runtime, "pipeline-detail-more");
         click(&mut runtime, "pipeline-detail-toggle");
         click(&mut runtime, "pipeline-queue-confirm");
         assert!(runtime.state.pipeline_queue_confirm.is_none());
@@ -11183,8 +11328,8 @@ mod tests {
                 .disabled
         );
 
-        // With a provider, confirm disables through the worker and updates the header, button
-        // and Run action from the mutated snapshot.
+        // With a provider, confirm disables through the worker and updates the header and Run
+        // action from the mutated snapshot.
         runtime.update(|state, _| {
             let rest = crate::az_rest::AzRest::test_with_mock(
                 move |method, url, _body, _accept, _limit| {
@@ -11205,6 +11350,7 @@ mod tests {
             state.backend = Some(crate::backend::Backend::test_with_rest(rest));
             state.toast = None;
         });
+        click(&mut runtime, "pipeline-detail-more");
         click(&mut runtime, "pipeline-detail-toggle");
         assert!(runtime.find("pipeline-queue-modal").is_some());
         click(&mut runtime, "pipeline-queue-confirm");
@@ -11229,7 +11375,6 @@ mod tests {
         assert!(runtime.state.pipeline_queue_confirm.is_none());
         assert!(runtime.find("pipeline-queue-modal").is_none());
         assert!(has_text(&runtime, "Disabled"));
-        assert!(has_text(&runtime, "Enable"));
         assert!(disabled(&runtime, "pipeline-run"));
         assert_eq!(
             runtime
@@ -11240,12 +11385,111 @@ mod tests {
             Some("Pipeline disabled")
         );
 
-        // Reopening shows the Enable confirmation instead.
+        // Reopening shows Enable instead of Disable/Pause.
+        click(&mut runtime, "pipeline-detail-more");
+        assert!(runtime.find("pipeline-detail-toggle").is_some());
+        assert!(!has_text(&runtime, "Disable"));
+        assert!(runtime.find("pipeline-detail-pause").is_none());
         click(&mut runtime, "pipeline-detail-toggle");
-        assert_eq!(runtime.state.pipeline_queue_confirm, Some((key, true)));
+        assert_eq!(
+            runtime.state.pipeline_queue_confirm,
+            Some((key.clone(), crate::model::PipelineQueueStatus::Enabled))
+        );
         assert!(has_text(&runtime, "Enable Catalog CI?"));
         click(&mut runtime, "pipeline-queue-cancel");
         assert!(runtime.state.pipeline_queue_confirm.is_none());
+
+        // Enabling through the worker restores the run action and the Pause option.
+        click(&mut runtime, "pipeline-detail-more");
+        click(&mut runtime, "pipeline-detail-toggle");
+        click(&mut runtime, "pipeline-queue-confirm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while runtime
+            .state
+            .all_pipelines()
+            .iter()
+            .find(|pipeline| pipeline.id == 101)
+            .is_none_or(|pipeline| pipeline.disabled)
+        {
+            runtime.update(|state, tx| {
+                state.poll(0.1, tx);
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pipeline enable worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        runtime.frame(1.0 / 60.0);
+        assert!(!disabled(&runtime, "pipeline-run"));
+
+        // Pausing marks the definition paused and reopen offers Resume.
+        click(&mut runtime, "pipeline-detail-more");
+        click(&mut runtime, "pipeline-detail-pause");
+        assert!(has_text(&runtime, "Pause Catalog CI?"));
+        assert!(has_text_containing(&runtime, "until you resume"));
+        click(&mut runtime, "pipeline-queue-confirm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while runtime
+            .state
+            .all_pipelines()
+            .iter()
+            .find(|pipeline| pipeline.id == 101)
+            .is_none_or(|pipeline| !pipeline.paused)
+        {
+            runtime.update(|state, tx| {
+                state.poll(0.1, tx);
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pipeline pause worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        runtime.frame(1.0 / 60.0);
+        assert!(has_text(&runtime, "Paused"));
+        assert!(disabled(&runtime, "pipeline-run"));
+        assert_eq!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .map(|toast| toast.text.as_str()),
+            Some("Pipeline paused")
+        );
+        click(&mut runtime, "pipeline-detail-more");
+        assert!(runtime.find("pipeline-detail-resume").is_some());
+        assert!(runtime.find("pipeline-detail-toggle").is_none());
+        click(&mut runtime, "pipeline-detail-resume");
+        assert!(has_text(&runtime, "Resume Catalog CI?"));
+        click(&mut runtime, "pipeline-queue-confirm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while runtime
+            .state
+            .all_pipelines()
+            .iter()
+            .find(|pipeline| pipeline.id == 101)
+            .is_none_or(|pipeline| pipeline.disabled || pipeline.paused)
+        {
+            runtime.update(|state, tx| {
+                state.poll(0.1, tx);
+            });
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pipeline resume worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        runtime.frame(1.0 / 60.0);
+        assert!(!disabled(&runtime, "pipeline-run"));
+        assert!(
+            runtime
+                .state
+                .all_pipelines()
+                .iter()
+                .find(|pipeline| pipeline.id == 101)
+                .is_some_and(|pipeline| !pipeline.disabled && !pipeline.paused)
+        );
     }
     #[test]
     fn pipeline_runs_show_pr_identity_instead_of_source_branch() {
@@ -11571,6 +11815,10 @@ mod tests {
     #[test]
     fn pipeline_status_facets_and_only_problems_filter_runs() {
         let mut runtime = render(fixtures::pipelines_overview);
+        assert!(
+            has_text(&runtime, "Paused") && has_text(&runtime, "Disabled"),
+            "the overview fixture shows both paused and disabled definition states"
+        );
         let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
         let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
         let design = run_in_list_key(&runtime.state, "Web", 88);
@@ -38020,8 +38268,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .expect("fixture pull request");
             let marker = format!("pr-followed-marker-{}", pr.id);
             assert!(
-                runtime.find("pr-filter-chip-following").is_some(),
-                "{size:?}"
+                runtime.find("pr-filter-chip-following").is_none(),
+                "{size:?} inactive following is not shown"
             );
             assert!(runtime.find(&marker).is_none(), "{size:?}");
 
@@ -38035,8 +38283,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
 
-            click(&mut runtime, "pr-filter-chip-following");
+            click(&mut runtime, "pr-filters-button");
+            assert!(runtime.find("pr-following-filter").is_some(), "{size:?}");
+            click(&mut runtime, "pr-following-filter");
             assert!(runtime.state.pr_followed_only, "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
             let visible = ui::prs::visible_prs(&runtime.state);
             assert!(!visible.is_empty(), "{size:?}");
             assert!(
@@ -38046,6 +38297,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(
                 runtime.state.shared.drain().is_empty(),
                 "{size:?} following filters locally"
+            );
+            assert!(
+                runtime.find("pr-filter-chip-following").is_some(),
+                "{size:?}"
             );
 
             runtime.update(|s, _| s.pr_authors = vec!["nobody@example.com".into()]);
@@ -38059,15 +38314,17 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.find("pr-followed-empty-clear").is_some(),
                 "{size:?}"
             );
-            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
 
+            click(&mut runtime, "pr-filters-button");
+            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
             click(&mut runtime, "pr-filter-clear-all");
             assert!(!runtime.state.pr_followed_only, "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
             assert!(
-                runtime.find("pr-filter-chip-following").is_some(),
+                runtime.find("pr-filter-chip-following").is_none(),
                 "{size:?}"
             );
+            assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
             assert!(!ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
         }
 

@@ -37,10 +37,10 @@ use crate::explorer::{
 use crate::model::{
     ApprovalDecision, ApprovalIdentity, ApprovalStep, BranchPolicyScope, BuildArtifact,
     GroupMember, IdentityRef, MergeStrategy, NewPullRequest, Org, Pipeline, PipelineApproval,
-    PipelineRun, Policy, PrAutoComplete, Project, PullRequest, Repo, RepoReadme, RepoTag, Reviewer,
-    RunDetail, RunParameter, Snapshot, SnapshotSections, TestSummary, TimelineRecord,
-    approvals_for_run, encode_component, now_iso, order_timeline, pipeline_web_url, pr_web_url,
-    repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
+    PipelineQueueStatus, PipelineRun, Policy, PrAutoComplete, Project, PullRequest, Repo,
+    RepoReadme, RepoTag, Reviewer, RunDetail, RunParameter, Snapshot, SnapshotSections,
+    TestSummary, TimelineRecord, approvals_for_run, encode_component, now_iso, order_timeline,
+    pipeline_web_url, pr_web_url, repo_web_url, run_web_url, sort_tags_newest_first, strip_ref,
 };
 
 /// Azure DevOps' well-known resource id, used when asking the CLI for a token.
@@ -2784,7 +2784,7 @@ impl AzRest {
         parse_pipeline_yaml_response(&response.body, &response.content_type, &url)
     }
 
-    /// Enable or disable a pipeline definition through the Build API. Reads the current
+    /// Set a pipeline definition's queue state through the Build API. Reads the current
     /// definition first so the PATCH sends the whole definition back with only `queueStatus`
     /// changed. Mutating; only used from explicit user actions.
     pub fn set_definition_queue_status(
@@ -2792,7 +2792,7 @@ impl AzRest {
         org_url: &str,
         project: &str,
         pipeline_id: i64,
-        enabled: bool,
+        status: PipelineQueueStatus,
     ) -> Result<(), AzRestError> {
         let url = project_api(
             org_url,
@@ -2805,10 +2805,7 @@ impl AzRest {
                 "the pipeline definition at {url} was not a JSON object"
             )));
         };
-        object.insert(
-            "queueStatus".into(),
-            json!(if enabled { "enabled" } else { "disabled" }),
-        );
+        object.insert("queueStatus".into(), json!(status.api_value()));
         self.request(Method::PATCH, &url, Some(&definition))?;
         Ok(())
     }
@@ -5511,7 +5508,12 @@ fn parse_pipelines(value: &Value, org_url: &str, project: &str) -> Vec<Pipeline>
             continue;
         }
         let folder = s(item, "path");
-        let queue_status = s(item, "queueStatus");
+        let queue_status = PipelineQueueStatus::from_api(&s(item, "queueStatus"));
+        let paused = queue_status == Some(PipelineQueueStatus::Paused);
+        let disabled = matches!(
+            queue_status,
+            Some(PipelineQueueStatus::Paused | PipelineQueueStatus::Disabled)
+        );
         out.push(Pipeline {
             org_url: org_url.to_string(),
             org_name: org_name.clone(),
@@ -5520,8 +5522,8 @@ fn parse_pipelines(value: &Value, org_url: &str, project: &str) -> Vec<Pipeline>
             name,
             folder: folder.trim_start_matches('\\').to_string(),
             web_url: pipeline_web_url(org_url, project, id),
-            disabled: queue_status.eq_ignore_ascii_case("disabled")
-                || queue_status.eq_ignore_ascii_case("paused"),
+            disabled,
+            paused,
         });
     }
     out.sort_by_key(|pipeline| pipeline.name.to_ascii_lowercase());
@@ -7716,9 +7718,9 @@ mod tests {
         );
     }
     #[test]
-    fn parses_pipeline_queue_status_as_disabled() {
+    fn parses_pipeline_queue_status_as_disabled_or_paused() {
         let value = json!({
-            "count": 2,
+            "count": 3,
             "value": [
                 {
                     "id": 101,
@@ -7731,14 +7733,36 @@ mod tests {
                     "name": "Design tokens",
                     "path": "\\Frontend\\Design",
                     "queueStatus": "disabled"
+                },
+                {
+                    "id": 203,
+                    "name": "Billing worker",
+                    "path": "\\Services",
+                    "queueStatus": "paused"
                 }
             ]
         });
         let pipelines = parse_pipelines(&value, "https://dev.azure.com/contoso", "Platform");
-        assert_eq!(pipelines.len(), 2);
-        assert!(!pipelines[0].disabled);
-        assert!(pipelines[1].disabled);
-        assert_eq!(pipelines[1].folder, "Frontend\\Design");
+        assert_eq!(pipelines.len(), 3);
+        let catalog = pipelines
+            .iter()
+            .find(|pipeline| pipeline.id == 101)
+            .expect("Catalog CI");
+        let design = pipelines
+            .iter()
+            .find(|pipeline| pipeline.id == 202)
+            .expect("Design tokens");
+        let billing = pipelines
+            .iter()
+            .find(|pipeline| pipeline.id == 203)
+            .expect("Billing worker");
+        assert!(!catalog.disabled);
+        assert!(!catalog.paused);
+        assert!(design.disabled);
+        assert!(!design.paused);
+        assert_eq!(design.folder, "Frontend\\Design");
+        assert!(billing.disabled);
+        assert!(billing.paused);
     }
     #[test]
     fn parses_run_parameters_from_json_string_and_template_parameters() {

@@ -49,11 +49,11 @@ use crate::jira::{
 };
 use crate::model::{
     ApprovalDecision, Environment, Favorite, GroupMember, IdentityRef, Me, MergeStrategy,
-    NewPullRequest, Org, Pipeline, PipelineApproval, PipelineRun, Policy, PrAutoComplete, PrSeen,
-    Project, PullRequest, Recent, Repo, RepoReadme, RepoTag, Reviewer, RunDetail, Snapshot,
-    SnapshotSections, TimelineRecord, age_secs, branch_matches_search, favorite_key, log_text,
-    normalize_pipeline_folder, now_iso, protected_branches, relative_time, sort_tags_newest_first,
-    strip_ref, suggested_log_file_name,
+    NewPullRequest, Org, Pipeline, PipelineApproval, PipelineQueueStatus, PipelineRun, Policy,
+    PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme, RepoTag, Reviewer,
+    RunDetail, Snapshot, SnapshotSections, TimelineRecord, age_secs, branch_matches_search,
+    favorite_key, log_text, normalize_pipeline_folder, now_iso, protected_branches, relative_time,
+    sort_tags_newest_first, strip_ref, suggested_log_file_name,
 };
 use crate::notifications::{self, AppNotification, NotificationTarget};
 use crate::release_tracker::{
@@ -417,6 +417,7 @@ pub enum PrView {
     #[default]
     Open,
     Merged,
+    Abandoned,
 }
 
 impl<'de> serde::Deserialize<'de> for PrView {
@@ -429,18 +430,20 @@ impl<'de> serde::Deserialize<'de> for PrView {
         let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
         Ok(match value.as_str() {
             Some("merged") => PrView::Merged,
+            Some("abandoned") => PrView::Abandoned,
             _ => PrView::Open,
         })
     }
 }
 
 impl PrView {
-    pub const ALL: [PrView; 2] = [PrView::Open, PrView::Merged];
+    pub const ALL: [PrView; 3] = [PrView::Open, PrView::Merged, PrView::Abandoned];
 
     pub fn label(self) -> &'static str {
         match self {
             PrView::Open => "Open",
             PrView::Merged => "Merged",
+            PrView::Abandoned => "Abandoned",
         }
     }
 
@@ -448,6 +451,7 @@ impl PrView {
         match self {
             PrView::Open => "Open",
             PrView::Merged => "Merged",
+            PrView::Abandoned => "Abandoned",
         }
     }
 
@@ -455,6 +459,18 @@ impl PrView {
         match self {
             PrView::Open => 0,
             PrView::Merged => 1,
+            PrView::Abandoned => 2,
+        }
+    }
+
+    /// The inbox view that lists a pull request by its state.
+    pub fn for_pr(pr: &PullRequest) -> Self {
+        if pr.is_merged() {
+            PrView::Merged
+        } else if pr.is_abandoned() {
+            PrView::Abandoned
+        } else {
+            PrView::Open
         }
     }
 }
@@ -2951,6 +2967,26 @@ pub struct PrInboxOpenPage {
     pub has_more: bool,
 }
 
+/// Lazy abandoned-PR history for the inbox. Abandoned rows are never part of the bounded
+/// snapshot, so this track starts at page zero like [`PrInboxHistory`].
+#[derive(Clone, Debug, Default)]
+pub struct PrInboxAbandoned {
+    pub rows: Vec<PullRequest>,
+    pub scope: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub exhausted: bool,
+    /// The next page index to request, starting at zero.
+    pub page: usize,
+}
+
+/// The worker's answer for one abandoned-PR page.
+#[derive(Clone, Debug, Default)]
+pub struct PrInboxAbandonedPage {
+    pub rows: Vec<PullRequest>,
+    pub has_more: bool,
+}
+
 /// One status track of the selected repository's lazy open/merged/abandoned history. Rows are
 /// memory only and reset when the repository changes.
 #[derive(Clone, Debug, Default)]
@@ -5285,7 +5321,7 @@ pub enum Msg {
     },
     PipelineQueueStatusUpdated {
         key: String,
-        enabled: bool,
+        status: PipelineQueueStatus,
         result: Result<(), String>,
     },
     PipelineRunPrTitle {
@@ -5342,6 +5378,11 @@ pub enum Msg {
         scope: String,
         page: usize,
         result: Result<PrInboxOpenPage, String>,
+    },
+    PrInboxAbandonedPage {
+        scope: String,
+        page: usize,
+        result: Result<PrInboxAbandonedPage, String>,
     },
     RepoPrHistoryPage {
         scope: String,
@@ -5936,6 +5977,8 @@ pub struct State {
     pub pr_presets: Vec<PrFilterPreset>,
     /// The inline saved-views popover. Transient.
     pub pr_presets_open: bool,
+    /// The Filters popover above the inbox list. Transient.
+    pub pr_filters_open: bool,
     /// Draft name for the next saved view. Transient.
     pub pr_preset_name: TextEdit,
     /// The row the list cursor is on. It highlights and receives focus; `selected_pr` is the PR
@@ -5963,6 +6006,8 @@ pub struct State {
     pub pr_inbox_history: PrInboxHistory,
     /// Active PRs beyond the cached snapshot page, loaded lazily while the inbox is scrolled.
     pub pr_inbox_open: PrInboxOpen,
+    /// Abandoned PRs loaded lazily for the Abandoned view. Memory only.
+    pub pr_inbox_abandoned: PrInboxAbandoned,
     /// A small recent cache of PRs opened from lazy history. It keeps Back/Forward able to
     /// restore a detail even after a project/repository scope reset drops the page rows.
     pub recent_lazy_prs: Vec<PullRequest>,
@@ -6097,6 +6142,8 @@ pub struct State {
     pub pipeline_filters_open: bool,
     pub pipeline_tree_menu: bool,
     pub pipeline_run_menu: Option<PipelineRun>,
+    /// The pipeline definition whose more-options menu is open, if any. Transient.
+    pub pipeline_detail_menu: Option<Pipeline>,
     /// Compact layout's collapsible Projects drawer.
     pub pipeline_compact_tree_open: bool,
     /// Wide overview inspector preview, populated from focus/selection and poll reads only.
@@ -6118,9 +6165,9 @@ pub struct State {
     /// cached so reopening the dialog keeps retrying.
     pub pipeline_params_cache: HashMap<String, (Instant, Result<String, String>)>,
     pub confirm_cancel: Option<PipelineRun>,
-    /// Pending explicit enable/disable confirmation for a pipeline definition, as the pipeline
-    /// key and whether the action enables it. A write only starts after confirmation.
-    pub pipeline_queue_confirm: Option<(String, bool)>,
+    /// Pending explicit queue-status confirmation for a pipeline definition, as the pipeline key
+    /// and target queue state. A write only starts after confirmation.
+    pub pipeline_queue_confirm: Option<(String, PipelineQueueStatus)>,
     pub pipeline_queue_busy: bool,
     pub confirm_run_approval: Option<RunApprovalModal>,
     run_approval_seq: u64,
@@ -6627,6 +6674,25 @@ fn load_completed_pr_page(
     Ok(PrInboxHistoryPage { rows, has_more })
 }
 
+/// One abandoned-PR page for lazy inbox history, mirroring the completed track.
+fn load_abandoned_pr_page(
+    backend: &Backend,
+    targets: &[PrHistoryTarget],
+    page: usize,
+) -> Result<PrInboxAbandonedPage, String> {
+    let (rows, has_more) = load_inbox_pr_page(
+        targets,
+        PR_HISTORY_PAGE_SIZE,
+        page,
+        |org, project, top, skip| {
+            backend
+                .abandoned_pull_requests(org, project, top, skip)
+                .map_err(|error| error.message())
+        },
+    )?;
+    Ok(PrInboxAbandonedPage { rows, has_more })
+}
+
 /// One active-PR page beyond the snapshot page for lazy inbox loading.
 fn load_active_pr_page(
     backend: &Backend,
@@ -6965,6 +7031,7 @@ impl State {
             pr_group_filter: ComboboxState::default(),
             pr_presets,
             pr_presets_open: false,
+            pr_filters_open: false,
             pr_preset_name: TextEdit::default(),
             pr_cursor: None,
             pr_row_menu: None,
@@ -6978,6 +7045,7 @@ impl State {
             followed_prs,
             pr_inbox_history: PrInboxHistory::default(),
             pr_inbox_open: PrInboxOpen::default(),
+            pr_inbox_abandoned: PrInboxAbandoned::default(),
             recent_lazy_prs: Vec::new(),
             pr_inbox_scrolled: false,
             dashboard_checks: HashMap::new(),
@@ -7049,6 +7117,7 @@ impl State {
             pipeline_filters_open: false,
             pipeline_tree_menu: false,
             pipeline_run_menu: None,
+            pipeline_detail_menu: None,
             pipeline_compact_tree_open: false,
             pipeline_preview: None,
             pipeline_preview_seq: 0,
@@ -7903,6 +7972,7 @@ impl State {
         self.repo_pr_sort_direction = location.repo_pr_sort_direction;
 
         // Reset transient surfaces that are never part of a history entry.
+        self.pr_filters_open = false;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = None;
@@ -7925,6 +7995,7 @@ impl State {
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.pipeline_compact_tree_open = false;
         self.trigger = None;
         self.confirm_cancel = None;
@@ -8541,11 +8612,7 @@ impl State {
                         .cloned()
                 });
                 if let Some(pr) = cached {
-                    s.pr_view = if pr.is_merged() {
-                        PrView::Merged
-                    } else {
-                        PrView::Open
-                    };
+                    s.pr_view = PrView::for_pr(&pr);
                     s.set_screen(Screen::PullRequests);
                     s.activate_pr(&pr);
                     return true;
@@ -9558,6 +9625,7 @@ impl State {
         self.pipeline_inspector_open = false;
         self.reset_pipeline_inspector_disclosures();
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.pipeline_tree_menu = false;
         self.pipeline_preview = None;
         self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
@@ -9611,6 +9679,7 @@ impl State {
         self.pipeline_preview = None;
         self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.request_focus(FocusTarget::PipelineList);
@@ -9620,6 +9689,7 @@ impl State {
         self.pipeline_filters_open = true;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
     }
 
     pub fn close_pipeline_filters(&mut self) {
@@ -9630,6 +9700,7 @@ impl State {
         self.pipeline_tree_menu = !self.pipeline_tree_menu;
         self.pipeline_filters_open = false;
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
     }
 
     pub fn close_pipeline_tree_menu(&mut self) {
@@ -9648,6 +9719,18 @@ impl State {
 
     pub fn close_pipeline_run_menu(&mut self) {
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
+    }
+
+    pub fn open_pipeline_detail_menu(&mut self, pipeline: &Pipeline) {
+        self.pipeline_detail_menu = Some(pipeline.clone());
+        self.pipeline_run_menu = None;
+        self.pipeline_filters_open = false;
+        self.pipeline_tree_menu = false;
+    }
+
+    pub fn close_pipeline_detail_menu(&mut self) {
+        self.pipeline_detail_menu = None;
     }
 
     /// The latest run for a pipeline, matching the repo sync selection.
@@ -9809,7 +9892,7 @@ impl State {
                 .is_some_and(|run| matches!(run.outcome(), crate::model::RunOutcome::Canceled)),
             PipelineStatusFilter::Completed => latest
                 .is_some_and(|run| matches!(run.outcome(), crate::model::RunOutcome::Completed)),
-            PipelineStatusFilter::Disabled => pipeline.disabled,
+            PipelineStatusFilter::Disabled => pipeline.disabled || pipeline.paused,
         }
     }
 
@@ -9917,6 +10000,7 @@ impl State {
         let mut prs: Vec<&PullRequest> = match self.pr_view {
             PrView::Open => open.to_vec(),
             PrView::Merged => merged.to_vec(),
+            PrView::Abandoned => self.pr_inbox_abandoned_rows_for_view(),
         };
         // Older completed rows loaded while scrolling join the Merged view. Active rows loaded
         // beyond the snapshot join the Open view. Both reads already drop cached duplicates, so
@@ -11129,6 +11213,7 @@ impl State {
             s.pipeline_filters_open = false;
             s.pipeline_tree_menu = false;
             s.pipeline_run_menu = None;
+            s.pipeline_detail_menu = None;
             s.reset_pipeline_inspector_disclosures();
             s.run_view = Some(RunView {
                 key: key.clone(),
@@ -11274,6 +11359,7 @@ impl State {
 
     /// Clear the global pull-request inbox filters and close their combobox popovers.
     fn reset_pr_filters(&mut self) {
+        self.pr_filters_open = false;
         self.pr_projects.clear();
         self.pr_repos.clear();
         self.pr_authors.clear();
@@ -11397,11 +11483,53 @@ impl State {
         self.request_focus(FocusTarget::PrList);
     }
 
-    /// Toggle the inbox's **Following** chip. This is a local filter over cached rows.
+    /// Toggle the inbox's **Following** filter. This is a local filter over cached rows.
     pub fn toggle_pr_followed_filter(&mut self) {
         self.pr_followed_only = !self.pr_followed_only;
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
+    }
+
+    /// Remove the Following filter from its active chip.
+    pub fn clear_pr_followed_filter(&mut self) {
+        if !self.pr_followed_only {
+            return;
+        }
+        self.pr_followed_only = false;
+        self.disarm_pr_inbox_auto_load();
+        self.maybe_auto_load_inbox_pages();
+    }
+
+    /// Number of active filter values shown on the Filters button badge.
+    pub fn pr_inbox_active_filter_count(&self) -> usize {
+        self.pr_projects.len()
+            + self.pr_repos.len()
+            + self.pr_authors.len()
+            + usize::from(!self.pr_source_branch.trim().is_empty())
+            + usize::from(!self.pr_target_branch.trim().is_empty())
+            + usize::from(self.pr_followed_only)
+    }
+
+    pub fn open_pr_filters(&mut self) {
+        self.pr_filters_open = true;
+        self.pr_presets_open = false;
+    }
+
+    pub fn close_pr_filters(&mut self) {
+        self.pr_filters_open = false;
+        self.pr_project_filter.close();
+        self.pr_repo_filter.close();
+        self.pr_author_filter.close();
+        self.pr_source_branch_filter.close();
+        self.pr_target_branch_filter.close();
+    }
+
+    pub fn toggle_pr_filters(&mut self) {
+        if self.pr_filters_open {
+            self.close_pr_filters();
+        } else {
+            self.open_pr_filters();
+        }
     }
 
     /// Whether this pull request carries an app-local follow marker.
@@ -11435,6 +11563,7 @@ impl State {
     pub fn open_pr_presets(&mut self) {
         self.pr_preset_name = TextEdit::default();
         self.pr_presets_open = true;
+        self.pr_filters_open = false;
     }
 
     pub fn close_pr_presets(&mut self) {
@@ -11671,6 +11800,11 @@ impl State {
                     self.load_older_inbox_prs_inner();
                 }
             }
+            PrView::Abandoned => {
+                if self.pr_inbox_abandoned.error.is_none() {
+                    self.load_older_inbox_abandoned_prs_inner();
+                }
+            }
         }
     }
 
@@ -11829,6 +11963,77 @@ impl State {
         }
     }
 
+    /// Explicitly load the next abandoned-PR page. This is the footer's action and the retry
+    /// path; rendering never calls it.
+    pub fn load_older_inbox_abandoned_prs(&mut self) {
+        self.load_older_inbox_abandoned_prs_inner();
+    }
+
+    /// Called by the Abandoned view footer's visible callback. It only loads after the user has
+    /// scrolled the inbox, matching the merged footer's rule.
+    pub fn maybe_load_older_inbox_abandoned_prs(&mut self) {
+        if self.pr_inbox_scrolled && self.pr_inbox_abandoned.error.is_none() {
+            self.load_older_inbox_abandoned_prs_inner();
+        }
+    }
+
+    /// Retry a failed abandoned-PR page from the same cursor.
+    pub fn retry_inbox_abandoned(&mut self) {
+        self.pr_inbox_abandoned.error = None;
+        self.load_older_inbox_abandoned_prs_inner();
+    }
+
+    fn load_older_inbox_abandoned_prs_inner(&mut self) {
+        if self.screen != Screen::PullRequests
+            || self.selected_pr.is_some()
+            || self.pr_view != PrView::Abandoned
+        {
+            return;
+        }
+        let targets = self.pr_inbox_history_targets();
+        if targets.is_empty() {
+            self.pr_inbox_abandoned.loading = false;
+            self.pr_inbox_abandoned.error = None;
+            self.pr_inbox_abandoned.exhausted = true;
+            return;
+        }
+        let scope = Self::pr_inbox_history_scope(&targets);
+        if self.pr_inbox_abandoned.scope != scope {
+            self.pr_inbox_abandoned = PrInboxAbandoned {
+                scope: scope.clone(),
+                page: 0,
+                ..PrInboxAbandoned::default()
+            };
+        }
+        if self.pr_inbox_abandoned.loading || self.pr_inbox_abandoned.exhausted {
+            return;
+        }
+        let page = self.pr_inbox_abandoned.page;
+        self.pr_inbox_abandoned.loading = true;
+        self.pr_inbox_abandoned.error = None;
+        let Some(backend) = self.backend.clone() else {
+            self.pr_inbox_abandoned.loading = false;
+            self.pr_inbox_abandoned.error = Some("No Azure DevOps provider is available.".into());
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name("devbridge-pr-inbox-abandoned".into())
+            .spawn(move || {
+                let result = load_abandoned_pr_page(&backend, &targets, page);
+                shared.post(Msg::PrInboxAbandonedPage {
+                    scope,
+                    page,
+                    result,
+                });
+            });
+        if spawned.is_err() {
+            self.pr_inbox_abandoned.loading = false;
+            self.pr_inbox_abandoned.error =
+                Some("Could not start the abandoned-pull-request worker.".into());
+        }
+    }
+
     /// Drop lazily loaded inbox pages when the project/repository scope changes. In-flight
     /// replies for the old scope are rejected by the message's scope check.
     pub fn reset_pr_inbox_open_history(&mut self) {
@@ -11872,6 +12077,25 @@ impl State {
         rows
     }
 
+    /// Abandoned rows loaded for the Abandoned view, narrowed to selected projects and synced
+    /// repositories. Cached rows and repeated page rows are dropped so the view never
+    /// double-counts.
+    pub fn pr_inbox_abandoned_rows_for_view(&self) -> Vec<&PullRequest> {
+        let mut rows: Vec<&PullRequest> = Vec::new();
+        for pr in &self.pr_inbox_abandoned.rows {
+            if !pr.is_abandoned()
+                || self.selected_project(&pr.org_url, &pr.project).is_none()
+                || !self.repo_allowed(&pr.org_url, &pr.project, &pr.repo)
+                || self.pr_is_cached(pr)
+                || rows.iter().any(|existing| existing.key() == pr.key())
+            {
+                continue;
+            }
+            rows.push(pr);
+        }
+        rows
+    }
+
     fn pr_is_cached(&self, pr: &PullRequest) -> bool {
         self.snapshots.values().any(|snapshot| {
             snapshot
@@ -11890,6 +12114,7 @@ impl State {
                 .pr_inbox_history
                 .rows
                 .iter()
+                .chain(self.pr_inbox_abandoned.rows.iter())
                 .any(|row| row.key() == pr.key())
     }
 
@@ -11897,11 +12122,7 @@ impl State {
     /// matching Open/Merged/Abandoned queue view, then the normal detail/policy/Jira selection.
     fn show_linked_pr(&mut self, link: &ResolvedAdoLink, pr: &PullRequest) {
         self.navigation_batch(|s| {
-            s.pr_view = if pr.is_merged() {
-                PrView::Merged
-            } else {
-                PrView::Open
-            };
+            s.pr_view = PrView::for_pr(pr);
             s.reset_pr_filters();
             s.repo_pr_search = TextEdit::default();
 
@@ -11967,6 +12188,7 @@ impl State {
             .rows
             .iter_mut()
             .chain(self.pr_inbox_history.rows.iter_mut())
+            .chain(self.pr_inbox_abandoned.rows.iter_mut())
             .chain(self.recent_lazy_prs.iter_mut())
         {
             if row.key() == key {
@@ -12053,7 +12275,11 @@ impl State {
                 || s.snapshots
                     .values()
                     .any(|snapshot| snapshot.prs_merged.iter().any(|row| row.key() == pr.key()));
-            s.pr_view = if merged { PrView::Merged } else { PrView::Open };
+            s.pr_view = if merged {
+                PrView::Merged
+            } else {
+                PrView::for_pr(pr)
+            };
             s.activate_pr(pr);
         });
     }
@@ -12795,6 +13021,7 @@ impl State {
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.pipeline_detail_open = false;
         self.pipeline_inspector_open = false;
         self.reset_pipeline_inspector_disclosures();
@@ -12992,6 +13219,7 @@ impl State {
             || self.pipeline_filters_open
             || self.pipeline_tree_menu
             || self.pipeline_run_menu.is_some()
+            || self.pipeline_detail_menu.is_some()
             || self.diff_view.as_ref().is_some_and(DiffView::menu_open)
     }
 
@@ -13753,6 +13981,14 @@ impl State {
             .values()
             .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
             .find(|pr| pr.key() == key)
+            .or_else(|| {
+                self.pr_inbox_open
+                    .rows
+                    .iter()
+                    .chain(self.pr_inbox_history.rows.iter())
+                    .chain(self.pr_inbox_abandoned.rows.iter())
+                    .find(|pr| pr.key() == key)
+            })
             .or_else(|| self.repo_pr_history.find_row(key))
             .or_else(|| {
                 self.pr_comments
@@ -13838,6 +14074,13 @@ impl State {
             })
             .or_else(|| {
                 self.pr_inbox_history
+                    .rows
+                    .iter()
+                    .find(|pr| pr.key() == key)
+                    .cloned()
+            })
+            .or_else(|| {
+                self.pr_inbox_abandoned
                     .rows
                     .iter()
                     .find(|pr| pr.key() == key)
@@ -20592,6 +20835,7 @@ impl State {
         self.inbox_checks.clear();
         self.pr_inbox_history = PrInboxHistory::default();
         self.pr_inbox_open = PrInboxOpen::default();
+        self.pr_inbox_abandoned = PrInboxAbandoned::default();
         self.recent_lazy_prs.clear();
         self.pr_inbox_scrolled = false;
         self.pr_row_menu = None;
@@ -21587,6 +21831,11 @@ impl State {
             Screen::PullRequests => match view {
                 PrView::Merged => merged.into_iter().cloned().collect(),
                 PrView::Open => open.into_iter().cloned().collect(),
+                PrView::Abandoned => self
+                    .pr_inbox_abandoned_rows_for_view()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
             },
             Screen::Repositories => open.into_iter().chain(merged).cloned().collect(),
             _ => return,
@@ -26368,6 +26617,7 @@ impl State {
             s.pipeline_filters_open = false;
             s.pipeline_tree_menu = false;
             s.pipeline_run_menu = None;
+            s.pipeline_detail_menu = None;
             s.request_focus(FocusTarget::PipelineList);
         });
     }
@@ -26386,6 +26636,7 @@ impl State {
             s.pipeline_filters_open = false;
             s.pipeline_tree_menu = false;
             s.pipeline_run_menu = None;
+            s.pipeline_detail_menu = None;
             s.touch_recent(
                 "pipeline",
                 &pipeline.org_url,
@@ -26554,6 +26805,7 @@ impl State {
             return false;
         };
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         let url = crate::model::pr_web_url(&run.org_url, &run.project, &repo, id);
         self.open_pull_request_link(&url);
         true
@@ -27550,6 +27802,7 @@ impl State {
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.touch_recent(
             "pipeline",
             &run.org_url,
@@ -28247,15 +28500,21 @@ impl State {
     pub fn request_cancel(&mut self, run: &PipelineRun) {
         self.confirm_cancel = Some(run.clone());
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.clear_pending_focus();
     }
 
-    /// Open the explicit enable/disable confirmation for a pipeline definition. This only reads
+    /// Open the explicit queue-status confirmation for a pipeline definition. This only reads
     /// local state and never starts a write; the definition PATCH starts from confirm.
-    pub fn request_pipeline_queue_status(&mut self, pipeline: &Pipeline, enable: bool) {
-        self.pipeline_queue_confirm = Some((pipeline.key(), enable));
+    pub fn request_pipeline_queue_status(
+        &mut self,
+        pipeline: &Pipeline,
+        status: PipelineQueueStatus,
+    ) {
+        self.pipeline_queue_confirm = Some((pipeline.key(), status));
         self.pipeline_queue_busy = false;
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.clear_pending_focus();
     }
 
@@ -28266,13 +28525,13 @@ impl State {
         self.pipeline_queue_confirm = None;
     }
 
-    /// Send the confirmed enable/disable PATCH on a worker thread. Concurrent confirms are
+    /// Send the confirmed queue-status PATCH on a worker thread. Concurrent confirms are
     /// refused, and only a matching reply can update the cached definition.
     pub fn confirm_pipeline_queue_status(&mut self) {
         if self.pipeline_queue_busy {
             return;
         }
-        let Some((key, enabled)) = self.pipeline_queue_confirm.clone() else {
+        let Some((key, status)) = self.pipeline_queue_confirm.clone() else {
             return;
         };
         let Some(pipeline) = self
@@ -28300,11 +28559,11 @@ impl State {
             .name("devbridge-pipeline-queue-status".into())
             .spawn(move || {
                 let result = backend
-                    .set_definition_queue_status(&org_url, &project, id, enabled)
+                    .set_definition_queue_status(&org_url, &project, id, status)
                     .map_err(|err| err.message());
                 shared.post(Msg::PipelineQueueStatusUpdated {
                     key: worker_key,
-                    enabled,
+                    status,
                     result,
                 });
             });
@@ -28379,6 +28638,7 @@ impl State {
             request: 0,
         });
         self.pipeline_run_menu = None;
+        self.pipeline_detail_menu = None;
         self.clear_pending_focus();
     }
 
@@ -29036,12 +29296,12 @@ impl State {
             }
             Msg::PipelineQueueStatusUpdated {
                 key,
-                enabled,
+                status,
                 result,
             } => {
                 let current = self.pipeline_queue_confirm.as_ref().is_some_and(
-                    |(pending_key, pending_enabled)| {
-                        pending_key == &key && *pending_enabled == enabled
+                    |(pending_key, pending_status)| {
+                        pending_key == &key && *pending_status == status
                     },
                 );
                 if !current {
@@ -29058,17 +29318,18 @@ impl State {
                                 .iter_mut()
                                 .find(|pipeline| pipeline.key() == key)
                             {
-                                pipeline.disabled = !enabled;
+                                pipeline.disabled = status != PipelineQueueStatus::Enabled;
+                                pipeline.paused = status == PipelineQueueStatus::Paused;
                                 let _ = self.db.save_snapshot(snapshot);
                                 project =
                                     Some((snapshot.org_url.clone(), snapshot.project.clone()));
                             }
                         }
                         self.toast(
-                            if enabled {
-                                "Pipeline enabled"
-                            } else {
-                                "Pipeline disabled"
+                            match status {
+                                PipelineQueueStatus::Enabled => "Pipeline enabled",
+                                PipelineQueueStatus::Paused => "Pipeline paused",
+                                PipelineQueueStatus::Disabled => "Pipeline disabled",
                             },
                             false,
                         );
@@ -29504,6 +29765,46 @@ impl State {
                     }
                     Err(error) => {
                         self.pr_inbox_open.error = Some(error);
+                    }
+                }
+                self.maybe_auto_load_inbox_pages();
+                true
+            }
+            Msg::PrInboxAbandonedPage {
+                scope,
+                page,
+                result,
+            } => {
+                if self.pr_inbox_abandoned.scope != scope
+                    || self.pr_inbox_abandoned.page != page
+                    || !self.pr_inbox_abandoned.loading
+                {
+                    return false;
+                }
+                self.pr_inbox_abandoned.loading = false;
+                match result {
+                    Ok(next) => {
+                        self.pr_inbox_abandoned.error = None;
+                        self.pr_inbox_abandoned.page = page + 1;
+                        self.pr_inbox_abandoned.exhausted = !next.has_more;
+                        for pr in next.rows {
+                            if !pr.is_abandoned()
+                                || self.selected_project(&pr.org_url, &pr.project).is_none()
+                                || !self.repo_allowed(&pr.org_url, &pr.project, &pr.repo)
+                                || self.pr_is_cached(&pr)
+                                || self
+                                    .pr_inbox_abandoned
+                                    .rows
+                                    .iter()
+                                    .any(|row| row.key() == pr.key())
+                            {
+                                continue;
+                            }
+                            self.pr_inbox_abandoned.rows.push(pr);
+                        }
+                    }
+                    Err(error) => {
+                        self.pr_inbox_abandoned.error = Some(error);
                     }
                 }
                 self.maybe_auto_load_inbox_pages();
@@ -38907,6 +39208,113 @@ mod tests {
         );
     }
     #[test]
+    fn abandoned_inbox_pages_dedupe_chain_and_guard_stale_replies() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        state.screen = Screen::PullRequests;
+        state.pr_view = PrView::Abandoned;
+        assert_eq!(state.visible_prs().len(), 2);
+        assert_eq!(state.pr_inbox_abandoned_rows_for_view().len(), 2);
+
+        let cached_open = state.all_open_prs()[0].clone();
+        let mut cached_as_abandoned = cached_open;
+        cached_as_abandoned.status = "abandoned".into();
+        let first = history_pr(24_600, "abandoned", "abandoned page row one", 2_000);
+        let second = history_pr(24_601, "abandoned", "abandoned page row two", 1_500);
+
+        state.pr_inbox_abandoned = PrInboxAbandoned::default();
+        assert!(state.visible_prs().is_empty());
+        state.backend = None;
+        state.load_older_inbox_abandoned_prs();
+        let scope = state.pr_inbox_abandoned.scope.clone();
+        assert!(!scope.is_empty());
+        assert_eq!(state.pr_inbox_abandoned.page, 0);
+        assert!(state.pr_inbox_abandoned.error.is_some());
+        assert!(!state.pr_inbox_abandoned.loading);
+        assert!(state.shared.drain().is_empty());
+
+        state.pr_inbox_abandoned = PrInboxAbandoned {
+            scope: scope.clone(),
+            loading: true,
+            page: 0,
+            ..PrInboxAbandoned::default()
+        };
+        assert!(!state.apply(Msg::PrInboxAbandonedPage {
+            scope: "other".into(),
+            page: 0,
+            result: Ok(PrInboxAbandonedPage {
+                rows: vec![first.clone()],
+                has_more: true,
+            }),
+        }));
+        assert!(state.pr_inbox_abandoned.rows.is_empty());
+        assert!(state.pr_inbox_abandoned.loading);
+
+        let not_abandoned = history_pr(24_602, "active", "not abandoned", 2_000);
+        assert!(state.apply(Msg::PrInboxAbandonedPage {
+            scope: scope.clone(),
+            page: 0,
+            result: Ok(PrInboxAbandonedPage {
+                rows: vec![
+                    first.clone(),
+                    first.clone(),
+                    cached_as_abandoned,
+                    not_abandoned,
+                ],
+                has_more: true,
+            }),
+        }));
+        assert_eq!(state.pr_inbox_abandoned.rows.len(), 1);
+        assert_eq!(state.pr_inbox_abandoned.page, 1);
+        assert!(!state.pr_inbox_abandoned.exhausted);
+        assert!(state.pr_inbox_abandoned.error.is_none());
+        assert_eq!(state.visible_prs().len(), 1);
+
+        state.search = TextEdit::new("page");
+        state.pr_inbox_abandoned.loading = true;
+        assert!(state.apply(Msg::PrInboxAbandonedPage {
+            scope: scope.clone(),
+            page: 1,
+            result: Ok(PrInboxAbandonedPage {
+                rows: vec![second],
+                has_more: true,
+            }),
+        }));
+        assert_eq!(state.pr_inbox_abandoned.rows.len(), 2);
+        assert_eq!(state.pr_inbox_abandoned.page, 2);
+        assert!(
+            state.pr_inbox_abandoned.error.is_some(),
+            "an active search chains the next abandoned page"
+        );
+
+        state.search = TextEdit::default();
+        state.pr_inbox_abandoned = PrInboxAbandoned {
+            scope: scope.clone(),
+            rows: vec![first],
+            page: 2,
+            exhausted: true,
+            ..PrInboxAbandoned::default()
+        };
+        state.backend = None;
+        state.load_older_inbox_abandoned_prs();
+        assert!(!state.pr_inbox_abandoned.loading);
+        assert_eq!(state.pr_inbox_abandoned.page, 2);
+        assert!(state.pr_inbox_abandoned.error.is_none());
+
+        state.pr_inbox_abandoned = PrInboxAbandoned {
+            scope,
+            page: 1,
+            ..PrInboxAbandoned::default()
+        };
+        state.pr_inbox_scrolled = false;
+        state.maybe_load_older_inbox_abandoned_prs();
+        assert!(!state.pr_inbox_abandoned.loading);
+        state.pr_inbox_scrolled = true;
+        state.maybe_load_older_inbox_abandoned_prs();
+        assert!(state.pr_inbox_abandoned.error.is_some());
+    }
+
+    #[test]
     fn repository_open_pages_show_rows_missed_by_the_project_snapshot() {
         let (mut state, repo) = history_state();
         state.repo_pr_filter = RepoPrFilter::Open;
@@ -40676,7 +41084,7 @@ stages:
         assert!(running.contains(&"MobileApp CI".into()));
 
         state.set_pipeline_status_filter(PipelineStatusFilter::Disabled);
-        assert_eq!(names(&state), ["Design tokens"]);
+        assert_eq!(names(&state), ["Identity API", "Design tokens"]);
 
         state.clear_pipeline_filters();
         state.set_pipeline_problems_only(true);
@@ -47006,16 +47414,33 @@ stages:
         assert_eq!(migrated[0].repos, vec!["GatewayApi"]);
         assert_eq!(migrated[0].authors, vec!["alex@contoso.com"]);
 
-        // Removed saved-view views still load and fall back to Open; Merged stays Merged.
+        // Removed saved-view views still load and fall back to Open; Merged and Abandoned stay.
         let old_views = parse_pr_filter_presets(
-            r#"[{"name":"Review queue","view":"review"},{"name":"Updated feed","view":"updated"},{"name":"Mine","view":"mine"},{"name":"Merged work","view":"merged"},{"name":"Unknown","view":"galaxy"}]"#,
+            r#"[{"name":"Review queue","view":"review"},{"name":"Updated feed","view":"updated"},{"name":"Mine","view":"mine"},{"name":"Merged work","view":"merged"},{"name":"Abandoned work","view":"abandoned"},{"name":"Unknown","view":"galaxy"}]"#,
         );
-        assert_eq!(old_views.len(), 5);
+        assert_eq!(old_views.len(), 6);
         assert_eq!(old_views[0].view, PrView::Open);
         assert_eq!(old_views[1].view, PrView::Open);
         assert_eq!(old_views[2].view, PrView::Open);
         assert_eq!(old_views[3].view, PrView::Merged);
-        assert_eq!(old_views[4].view, PrView::Open);
+        assert_eq!(old_views[4].view, PrView::Abandoned);
+        assert_eq!(old_views[5].view, PrView::Open);
+
+        let mut abandoned_state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut abandoned_state);
+        abandoned_state.pr_view = PrView::Abandoned;
+        abandoned_state.pr_preset_name = TextEdit::new("Abandoned view");
+        abandoned_state.save_pr_preset();
+        let payload = abandoned_state
+            .db
+            .pref(PR_FILTER_PRESETS_PREF)
+            .unwrap()
+            .expect("abandoned preset");
+        assert!(payload.contains(r#""view":"abandoned""#), "{payload}");
+        assert_eq!(parse_pr_filter_presets(&payload)[0].view, PrView::Abandoned);
+        abandoned_state.pr_view = PrView::Open;
+        abandoned_state.apply_pr_preset(0);
+        assert_eq!(abandoned_state.pr_view, PrView::Abandoned);
 
         let mut state = State::init();
         crate::fixtures::pull_requests_inbox(&mut state);
@@ -48909,10 +49334,14 @@ stages:
             .expect("fixture pipeline");
         let key = pipeline.key();
         assert!(!pipeline.disabled);
+        assert!(!pipeline.paused);
 
         // Opening the confirmation never writes or starts a worker.
-        state.request_pipeline_queue_status(&pipeline, false);
-        assert_eq!(state.pipeline_queue_confirm, Some((key.clone(), false)));
+        state.request_pipeline_queue_status(&pipeline, PipelineQueueStatus::Disabled);
+        assert_eq!(
+            state.pipeline_queue_confirm,
+            Some((key.clone(), PipelineQueueStatus::Disabled))
+        );
         assert!(!state.pipeline_queue_busy);
         assert!(state.shared.drain().is_empty());
         assert!(state.toast.is_none());
@@ -48924,13 +49353,16 @@ stages:
         assert!(state.shared.drain().is_empty());
 
         // A stale reply for the wrong pending action is ignored.
-        state.request_pipeline_queue_status(&pipeline, false);
+        state.request_pipeline_queue_status(&pipeline, PipelineQueueStatus::Disabled);
         assert!(state.apply(Msg::PipelineQueueStatusUpdated {
             key: key.clone(),
-            enabled: true,
+            status: PipelineQueueStatus::Paused,
             result: Ok(()),
         }));
-        assert_eq!(state.pipeline_queue_confirm, Some((key.clone(), false)));
+        assert_eq!(
+            state.pipeline_queue_confirm,
+            Some((key.clone(), PipelineQueueStatus::Disabled))
+        );
         assert!(
             !state
                 .all_pipelines()
@@ -48965,10 +49397,13 @@ stages:
         state.backend = Some(crate::backend::Backend::test_with_rest(rest));
         state.pipeline_queue_confirm = None;
         state.pipeline_queue_busy = false;
-        state.request_pipeline_queue_status(&pipeline, false);
+        state.request_pipeline_queue_status(&pipeline, PipelineQueueStatus::Disabled);
         state.confirm_pipeline_queue_status();
         assert!(state.pipeline_queue_busy);
-        assert_eq!(state.pipeline_queue_confirm, Some((key.clone(), false)));
+        assert_eq!(
+            state.pipeline_queue_confirm,
+            Some((key.clone(), PipelineQueueStatus::Disabled))
+        );
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while state.pipeline_queue_confirm.is_some() {
@@ -48981,15 +49416,14 @@ stages:
             }
         }
         assert!(!state.pipeline_queue_busy);
-        assert!(
-            state
-                .all_pipelines()
-                .iter()
-                .find(|pipeline| pipeline.id == 101)
-                .expect("pipeline")
-                .disabled,
-            "the response flips the cached definition"
-        );
+        let updated = state
+            .all_pipelines()
+            .into_iter()
+            .find(|pipeline| pipeline.id == 101)
+            .cloned()
+            .expect("pipeline");
+        assert!(updated.disabled, "the response flips the cached definition");
+        assert!(!updated.paused);
         assert_eq!(
             state.toast.as_ref().map(|toast| toast.text.as_str()),
             Some("Pipeline disabled")
@@ -49027,11 +49461,44 @@ stages:
             "the disabled flag is persisted with the snapshot"
         );
 
+        // Pausing PATCHes the paused queue status and marks the cached definition paused.
+        requests.lock().expect("request log").clear();
+        state.request_pipeline_queue_status(&pipeline, PipelineQueueStatus::Paused);
+        state.confirm_pipeline_queue_status();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.pipeline_queue_confirm.is_some() {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if state.pipeline_queue_confirm.is_some() {
+                assert!(Instant::now() < deadline, "pause worker timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let paused = state
+            .all_pipelines()
+            .into_iter()
+            .find(|pipeline| pipeline.id == 101)
+            .cloned()
+            .expect("pipeline");
+        assert!(paused.disabled);
+        assert!(paused.paused);
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some("Pipeline paused")
+        );
+        let log = requests.lock().expect("request log");
+        let patch_body = log.last().expect("patch").2.clone();
+        let body: serde_json::Value =
+            serde_json::from_str(&patch_body).expect("definition PATCH body");
+        assert_eq!(body["queueStatus"], "paused");
+        drop(log);
+
         // A failed write reports an error and clears the pending confirmation.
-        state.request_pipeline_queue_status(&pipeline, true);
+        state.request_pipeline_queue_status(&paused, PipelineQueueStatus::Enabled);
         assert!(state.apply(Msg::PipelineQueueStatusUpdated {
             key: key.clone(),
-            enabled: true,
+            status: PipelineQueueStatus::Enabled,
             result: Err("denied".into()),
         }));
         assert!(state.pipeline_queue_confirm.is_none());

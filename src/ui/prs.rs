@@ -1,4 +1,4 @@
-//! Unified pull-request inbox with Open and Merged views.
+//! Unified pull-request inbox with Open, Merged and Abandoned views.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -644,8 +644,8 @@ fn pr_filter_chip(
     k.interactive(
         row()
             .h(26.0)
-            .px(9.0)
-            .gap(6.0)
+            .px(6.0)
+            .gap(4.0)
             .center()
             .radius(13.0)
             .border(1.0, k.c.border_active)
@@ -656,9 +656,10 @@ fn pr_filter_chip(
                     .color(k.c.text_accent)
                     .truncate()
                     .max_w(180.0)
-                    .key(text_key),
+                    .key(text_key)
+                    .help_when_truncated(accessible.clone()),
             )
-            .child(icon(&icons::CLOSE, 10.0).color(k.c.text_muted)),
+            .child(icon(&icons::CLOSE, 9.0).color(k.c.text_muted)),
     )
     .help(help)
     .key(key)
@@ -666,46 +667,110 @@ fn pr_filter_chip(
     .on_press(clear)
 }
 
-/// The always-available **Following** chip. It is a local filter over followed pull requests and
-/// stays visible when nothing matches so the filter can always be cleared.
-fn pr_following_chip(s: &State, k: &Kit) -> El {
+/// The single **Filters** trigger in the inbox filter row. The button carries the active-filter
+/// count when any filter is applied and opens the compact filter panel in place.
+fn pr_filters_button(s: &State, k: &Kit) -> El {
+    let active = s.pr_filters_open;
+    let count = s.pr_inbox_active_filter_count();
+    let mut button = row()
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .border(
+            1.0,
+            if active {
+                k.c.border_active
+            } else {
+                k.c.border_base
+            },
+        )
+        .fill(if active {
+            k.c.bg_accent.alpha(0.16)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(
+            text("Filters")
+                .font(k.ty.small_medium)
+                .color(if active {
+                    k.c.text_accent
+                } else {
+                    k.c.text_muted
+                })
+                .key("pr-filters-button-label"),
+        );
+    if count > 0 {
+        button = button.child(badge(k, count.to_string(), Tone::Info).key("pr-filters-count"));
+    }
+    k.interactive(button)
+        .key("pr-filters-button")
+        .label(if count > 0 {
+            format!("Filters, {count} active")
+        } else {
+            "Filters".into()
+        })
+        .role("button")
+        .expanded(active)
+        .help("Filter pull requests by project, repository, author, branch or following")
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+        .on_press(|s: &mut State| s.toggle_pr_filters())
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                s.toggle_pr_filters();
+                true
+            } else {
+                false
+            }
+        })
+}
+
+/// The Following filter toggle inside the Filters panel. It is local-only and never fetches.
+fn pr_following_filter_toggle(s: &State, k: &Kit) -> El {
     let active = s.pr_followed_only;
-    let fg = if active {
-        k.c.text_accent
-    } else {
-        k.c.text_muted
-    };
     k.interactive(
         row()
-            .h(26.0)
-            .px(9.0)
-            .gap(6.0)
-            .center()
-            .radius(13.0)
-            .border(
-                1.0,
-                if active {
-                    k.c.border_active
-                } else {
-                    k.c.border_base
-                },
-            )
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(7.0)
+            .center_y()
+            .radius(k.radius.sm)
             .fill(if active {
-                k.c.bg_accent.alpha(0.16)
+                k.c.bg_accent.alpha(0.12)
             } else {
                 Color::TRANSPARENT
             })
-            .child(icon(&icons::BELL, 11.0).color(fg))
+            .child(icon(&icons::BELL, 12.0).color(if active {
+                k.c.text_accent
+            } else {
+                k.c.icon_muted
+            }))
             .child(
                 text("Following")
-                    .font(k.ty.small_medium)
-                    .color(fg)
-                    .key("pr-filter-chip-following-label"),
-            ),
+                    .font(k.ty.ui)
+                    .color(if active {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .grow(1.0)
+                    .key("pr-following-filter-label"),
+            )
+            .child(if active {
+                icon(&icons::CHECK, 12.0).color(k.c.text_accent)
+            } else {
+                el()
+            }),
     )
-    .key("pr-filter-chip-following")
+    .key("pr-following-filter")
     .label("Following")
-    .role("button")
+    .role("checkbox")
+    .checked(active)
     .help(if active {
         "Show every pull request again"
     } else {
@@ -1021,7 +1086,7 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
 
 /// The inbox's page-level view tabs. The strip spans the content grid, the active tab is marked
 /// by a bottom rule, and the full labels stay the stable keys at every window size.
-fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 2]) -> El {
+fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3]) -> El {
     let mut tabs = page_tab_strip(k)
         .key("pr-view-tabs")
         .role("tablist")
@@ -1171,20 +1236,86 @@ fn pr_inbox_open_footer(s: &State, k: &Kit) -> El {
     footer
 }
 
+/// The lazy abandoned-PR footer under the Abandoned view. Like merged history, its visible
+/// callback only loads after the inbox has been scrolled; the explicit button works at any time.
+fn pr_inbox_abandoned_footer(s: &State, k: &Kit) -> El {
+    let abandoned = &s.pr_inbox_abandoned;
+    let mut footer = row()
+        .key("pr-inbox-abandoned-footer")
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .on_visible(|s: &mut State, on, _| {
+            if on {
+                s.maybe_load_older_inbox_abandoned_prs();
+            }
+        });
+    if abandoned.loading {
+        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
+            text("Loading more abandoned pull requests…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("pr-inbox-abandoned-loading"),
+        );
+    } else if let Some(error) = &abandoned.error {
+        footer = footer
+            .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+            .child(
+                text("Couldn't load more abandoned pull requests.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("pr-inbox-abandoned-error")
+                    .help(error.clone()),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.retry_inbox_abandoned())
+                    .build(k)
+                    .key("pr-inbox-abandoned-retry"),
+            );
+    } else if abandoned.exhausted {
+        footer = footer.child(
+            text("End of abandoned history")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key("pr-inbox-abandoned-end"),
+        );
+    } else {
+        footer = footer.child(
+            Button::new("Load more abandoned pull requests")
+                .variant(ButtonVariant::GhostMuted)
+                .icon(&icons::CLOCK)
+                .control_size(ControlSize::Small)
+                .help("Load the next page of abandoned pull requests")
+                .on_press(|s: &mut State| s.load_older_inbox_abandoned_prs())
+                .build(k)
+                .key("pr-inbox-abandoned-load"),
+        );
+    }
+    footer
+}
+
 pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let query = s.search.text.trim();
     let (open, merged) = s.all_prs();
     let open_history = s.pr_inbox_open_rows_for_view();
     let history_only = s.pr_inbox_history_rows_for_view();
+    let abandoned = s.pr_inbox_abandoned_rows_for_view();
     let loaded_rows: Vec<&PullRequest> = open_history
         .iter()
         .chain(history_only.iter())
+        .chain(abandoned.iter())
         .copied()
         .collect();
 
     let counts = [
         open.len() + open_history.len(),
         merged.len() + history_only.len(),
+        abandoned.len(),
     ];
 
     let prs = s.visible_prs();
@@ -1195,7 +1326,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .copied();
     let (unread_new, unread_updated) = s.pr_activity_counts();
 
-    let total = open.len() + merged.len() + history_only.len() + open_history.len();
+    let total =
+        open.len() + merged.len() + history_only.len() + open_history.len() + abandoned.len();
     let has_prs = total > 0;
     // Building the filter options scans every PR. Do it only when a filter is applied or its
     // combobox is open; the trigger itself only needs the "All" row.
@@ -1290,8 +1422,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 "Filter pull requests…",
                 search_help,
             ))
-            .child(pr_views_trigger(s, k))
-            .child(pr_following_chip(s, k));
+            .child(pr_views_trigger(s, k));
         let mut header = col()
             .w_full()
             .gaps(6.0, 8.0)
@@ -1313,7 +1444,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .chain(loaded_rows.iter())
         .any(|pr| !pr.author_unique.is_empty());
     if selected.is_none() && has_prs {
-        let width = if compact { 224.0 } else { 232.0 };
         let gap = if compact { 10.0 } else { 12.0 };
         let selected_project_labels: Vec<String> = s
             .pr_projects
@@ -1331,127 +1461,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     .map_or_else(|| unique.clone(), |option| option.label.clone())
             })
             .collect();
-        let mut filters = row()
-            .key("pr-filters")
-            .w_full()
-            .gaps(6.0, gap)
-            .items_start()
-            .flex_wrap();
-        filters = filters.child(pr_filter_select(
-            k,
-            PrFilterSelectOptions {
-                key: "pr-project-filter",
-                label: "Project",
-                all_label: "All projects",
-                all_detail: pr_count_label(total),
-                search_placeholder: "Search projects…",
-                empty_message: "No matching projects",
-                options: project_options,
-                selected: &s.pr_projects,
-                selected_labels: selected_project_labels.clone(),
-                width,
-            },
-            &s.pr_project_filter,
-            pr_project_filter_state,
-            |s: &mut State, values| {
-                if values.is_empty() {
-                    s.clear_pr_project_filter();
-                } else {
-                    s.set_pr_project_selection(values);
-                }
-            },
-            layers,
-        ));
-        filters = filters.child(pr_filter_select(
-            k,
-            PrFilterSelectOptions {
-                key: "pr-repo-filter",
-                label: "Repository",
-                all_label: "All repositories",
-                all_detail: pr_count_label(total),
-                search_placeholder: "Search repositories…",
-                empty_message: "No matching repositories",
-                options: repo_options,
-                selected: &s.pr_repos,
-                selected_labels: selected_repo_labels.clone(),
-                width,
-            },
-            &s.pr_repo_filter,
-            pr_repo_filter_state,
-            |s: &mut State, values| {
-                if values.is_empty() {
-                    s.clear_pr_repo_filter();
-                } else {
-                    s.set_pr_repo_selection(values);
-                }
-            },
-            layers,
-        ));
-        if has_authors || !s.pr_authors.is_empty() || s.pr_author_filter.is_open() {
-            filters = filters.child(pr_filter_select(
-                k,
-                PrFilterSelectOptions {
-                    key: "pr-author-filter",
-                    label: "Author",
-                    all_label: "Anyone",
-                    all_detail: pr_count_label(total),
-                    search_placeholder: "Search authors…",
-                    empty_message: "No matching authors",
-                    options: author_options,
-                    selected: &s.pr_authors,
-                    selected_labels: selected_author_labels.clone(),
-                    width,
-                },
-                &s.pr_author_filter,
-                pr_author_filter_state,
-                |s: &mut State, values| {
-                    if values.is_empty() {
-                        s.clear_pr_author_filter();
-                    } else {
-                        s.set_pr_author_selection(values);
-                    }
-                },
-                layers,
-            ));
-        }
-        filters = filters.child(pr_branch_filter_select(
-            k,
-            "pr-source-branch-filter",
-            "Source branch",
-            "All source branches",
-            width,
-            source_branch_options,
-            s.pr_source_branch.trim(),
-            &s.pr_source_branch_filter,
-            pr_source_branch_filter_state,
-            |s: &mut State, branch| {
-                if branch.is_empty() {
-                    s.clear_pr_source_branch_filter();
-                } else {
-                    s.set_pr_source_branch_filter(branch);
-                }
-            },
-            layers,
-        ));
-        filters = filters.child(pr_branch_filter_select(
-            k,
-            "pr-target-branch-filter",
-            "Target branch",
-            "All target branches",
-            width,
-            target_branch_options,
-            s.pr_target_branch.trim(),
-            &s.pr_target_branch_filter,
-            pr_target_branch_filter_state,
-            |s: &mut State, branch| {
-                if branch.is_empty() {
-                    s.clear_pr_target_branch_filter();
-                } else {
-                    s.set_pr_target_branch_filter(branch);
-                }
-            },
-            layers,
-        ));
+
+        let mut filters = row().key("pr-filters").w_full().gap(gap).center_y();
+        filters = filters.child(pr_filters_button(s, k));
 
         let sort_options = PrSort::ALL
             .into_iter()
@@ -1504,17 +1516,17 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             },
             layers,
         ));
-        let mut trailing: Vec<El> = Vec::new();
-        let mut active = s.pr_followed_only;
-        // One removable chip per selected value. The first chip keeps the historical key so
-        // existing automation still finds a single-selection filter; later values add their index.
+        page = page.child(filters);
+
+        // Active filters are the only always-visible filter feedback: one dismissible chip per
+        // active value in a single row.
+        let mut chips: Vec<El> = Vec::new();
         for (index, (value, label)) in s
             .pr_projects
             .iter()
             .zip(selected_project_labels.iter())
             .enumerate()
         {
-            active = true;
             let remaining: Vec<String> = s
                 .pr_projects
                 .iter()
@@ -1523,7 +1535,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 .map(|(_, value)| value.clone())
                 .collect();
             let value = value.clone();
-            trailing.push(pr_filter_chip(
+            chips.push(pr_filter_chip(
                 k,
                 pr_filter_chip_key("pr-filter-chip-project", index),
                 format!("Project: {label}"),
@@ -1537,7 +1549,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .zip(selected_repo_labels.iter())
             .enumerate()
         {
-            active = true;
             let remaining: Vec<String> = s
                 .pr_repos
                 .iter()
@@ -1546,7 +1557,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 .map(|(_, value)| value.clone())
                 .collect();
             let value = value.clone();
-            trailing.push(pr_filter_chip(
+            chips.push(pr_filter_chip(
                 k,
                 pr_filter_chip_key("pr-filter-chip-repo", index),
                 format!("Repository: {label}"),
@@ -1560,7 +1571,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .zip(selected_author_labels.iter())
             .enumerate()
         {
-            active = true;
             let remaining: Vec<String> = s
                 .pr_authors
                 .iter()
@@ -1569,7 +1579,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 .map(|(_, value)| value.clone())
                 .collect();
             let value = value.clone();
-            trailing.push(pr_filter_chip(
+            chips.push(pr_filter_chip(
                 k,
                 pr_filter_chip_key("pr-filter-chip-author", index),
                 format!("Author: {label}"),
@@ -1579,9 +1589,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         }
         let source_branch = s.pr_source_branch.trim();
         if !source_branch.is_empty() {
-            active = true;
             let value = source_branch.to_string();
-            trailing.push(pr_filter_chip(
+            chips.push(pr_filter_chip(
                 k,
                 "pr-filter-chip-source-branch".into(),
                 format!("Source: {value}"),
@@ -1591,9 +1600,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         }
         let target_branch = s.pr_target_branch.trim();
         if !target_branch.is_empty() {
-            active = true;
             let value = target_branch.to_string();
-            trailing.push(pr_filter_chip(
+            chips.push(pr_filter_chip(
                 k,
                 "pr-filter-chip-target-branch".into(),
                 format!("Target: {value}"),
@@ -1601,44 +1609,180 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 move |s: &mut State| s.clear_pr_target_branch_filter(),
             ));
         }
-        if active {
-            trailing.push(
-                text_action(k, "Clear all", k.c.text_accent, |s: &mut State| {
-                    s.clear_pr_inbox_filters();
-                })
-                .key("pr-filter-clear-all")
-                .help("Clear the project, repository, author, source branch, target branch and Following filters"),
+        if s.pr_followed_only {
+            chips.push(pr_filter_chip(
+                k,
+                "pr-filter-chip-following".into(),
+                "Following".into(),
+                "Remove following filter".into(),
+                |s: &mut State| s.clear_pr_followed_filter(),
+            ));
+        }
+        if !chips.is_empty() {
+            let mut chip_row = row().gap(4.0).center_y();
+            for chip in chips {
+                chip_row = chip_row.child(chip);
+            }
+            page = page.child(
+                el().key("pr-filter-summary")
+                    .w_full()
+                    .min_w(0.0)
+                    .scroll_x()
+                    .scroll_edge_fade(16.0)
+                    .child(chip_row),
             );
         }
 
-        let has_saved_views = !s.pr_presets.is_empty();
-        if compact {
-            // At the minimum width the filter controls need two rows anyway, so chips join the
-            // trailing filters instead of taking a row of their own.
-            for chip in trailing {
-                filters = filters.child(chip.mt(22.0));
+        if !s.pr_presets.is_empty() {
+            page = page.child(pr_saved_views_strip(s, k));
+        }
+
+        if s.pr_filters_open {
+            let mut combo_layers: Vec<El> = Vec::new();
+            let field_width = 284.0;
+            let mut panel = col()
+                .key("pr-filters-popover")
+                .w(300.0)
+                .padding(8.0)
+                .gap(8.0)
+                .role("dialog")
+                .label("Pull request filters");
+            panel = panel.child(pr_filter_select(
+                k,
+                PrFilterSelectOptions {
+                    key: "pr-project-filter",
+                    label: "Project",
+                    all_label: "All projects",
+                    all_detail: pr_count_label(total),
+                    search_placeholder: "Search projects…",
+                    empty_message: "No matching projects",
+                    options: project_options,
+                    selected: &s.pr_projects,
+                    selected_labels: selected_project_labels.clone(),
+                    width: field_width,
+                },
+                &s.pr_project_filter,
+                pr_project_filter_state,
+                |s: &mut State, values| {
+                    if values.is_empty() {
+                        s.clear_pr_project_filter();
+                    } else {
+                        s.set_pr_project_selection(values);
+                    }
+                },
+                &mut combo_layers,
+            ));
+            panel = panel.child(pr_filter_select(
+                k,
+                PrFilterSelectOptions {
+                    key: "pr-repo-filter",
+                    label: "Repository",
+                    all_label: "All repositories",
+                    all_detail: pr_count_label(total),
+                    search_placeholder: "Search repositories…",
+                    empty_message: "No matching repositories",
+                    options: repo_options,
+                    selected: &s.pr_repos,
+                    selected_labels: selected_repo_labels.clone(),
+                    width: field_width,
+                },
+                &s.pr_repo_filter,
+                pr_repo_filter_state,
+                |s: &mut State, values| {
+                    if values.is_empty() {
+                        s.clear_pr_repo_filter();
+                    } else {
+                        s.set_pr_repo_selection(values);
+                    }
+                },
+                &mut combo_layers,
+            ));
+            if has_authors || !s.pr_authors.is_empty() || s.pr_author_filter.is_open() {
+                panel = panel.child(pr_filter_select(
+                    k,
+                    PrFilterSelectOptions {
+                        key: "pr-author-filter",
+                        label: "Author",
+                        all_label: "Anyone",
+                        all_detail: pr_count_label(total),
+                        search_placeholder: "Search authors…",
+                        empty_message: "No matching authors",
+                        options: author_options,
+                        selected: &s.pr_authors,
+                        selected_labels: selected_author_labels.clone(),
+                        width: field_width,
+                    },
+                    &s.pr_author_filter,
+                    pr_author_filter_state,
+                    |s: &mut State, values| {
+                        if values.is_empty() {
+                            s.clear_pr_author_filter();
+                        } else {
+                            s.set_pr_author_selection(values);
+                        }
+                    },
+                    &mut combo_layers,
+                ));
             }
-            page = page.child(filters);
-            if has_saved_views {
-                page = page.child(pr_saved_views_strip(s, k));
+            panel = panel.child(pr_branch_filter_select(
+                k,
+                "pr-source-branch-filter",
+                "Source branch",
+                "All source branches",
+                field_width,
+                source_branch_options,
+                s.pr_source_branch.trim(),
+                &s.pr_source_branch_filter,
+                pr_source_branch_filter_state,
+                |s: &mut State, branch| {
+                    if branch.is_empty() {
+                        s.clear_pr_source_branch_filter();
+                    } else {
+                        s.set_pr_source_branch_filter(branch);
+                    }
+                },
+                &mut combo_layers,
+            ));
+            panel = panel.child(pr_branch_filter_select(
+                k,
+                "pr-target-branch-filter",
+                "Target branch",
+                "All target branches",
+                field_width,
+                target_branch_options,
+                s.pr_target_branch.trim(),
+                &s.pr_target_branch_filter,
+                pr_target_branch_filter_state,
+                |s: &mut State, branch| {
+                    if branch.is_empty() {
+                        s.clear_pr_target_branch_filter();
+                    } else {
+                        s.set_pr_target_branch_filter(branch);
+                    }
+                },
+                &mut combo_layers,
+            ));
+            panel = panel.child(pr_following_filter_toggle(s, k));
+            if s.pr_inbox_active_filter_count() > 0 {
+                panel = panel.child(
+                    row().w_full().justify_end().child(
+                        text_action(k, "Clear all", k.c.text_accent, |s: &mut State| {
+                            s.clear_pr_inbox_filters();
+                        })
+                        .key("pr-filter-clear-all")
+                        .help("Clear every pull request filter"),
+                    ),
+                );
             }
-        } else {
-            page = page.child(filters);
-            if has_saved_views {
-                page = page.child(pr_saved_views_strip(s, k));
-            }
-            let mut chip_row = row()
-                .key("pr-filter-summary")
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .flex_wrap();
-            for chip in trailing {
-                chip_row = chip_row.child(chip);
-            }
-            if active {
-                page = page.child(chip_row);
-            }
+            layers.push(popover::anchored(
+                k,
+                popover::raised(k, panel, k.radius.md)
+                    .modal(true, |s: &mut State| s.close_pr_filters()),
+                "pr-filters-button",
+                Placement::BottomStart,
+                6.0,
+            ));
+            layers.extend(combo_layers);
         }
     }
 
@@ -1681,6 +1825,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 match s.pr_view {
                     PrView::Open => "No open pull requests",
                     PrView::Merged => "No merged pull requests",
+                    PrView::Abandoned => "No abandoned pull requests",
                 }
             };
             page = page.child(padded_card(k).child(empty_state(
@@ -1696,6 +1841,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         }
         if s.pr_view == PrView::Open {
             page = page.child(pr_inbox_open_footer(s, k));
+        }
+        if s.pr_view == PrView::Abandoned {
+            page = page.child(pr_inbox_abandoned_footer(s, k));
         }
         return page;
     }
@@ -1766,6 +1914,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     }
     if selected.is_none() && s.pr_view == PrView::Open {
         list = list.child(pr_inbox_open_footer(s, k));
+    }
+    if selected.is_none() && s.pr_view == PrView::Abandoned {
+        list = list.child(pr_inbox_abandoned_footer(s, k));
     }
     let list = highlight_filter_matches(list, k, &[s.search.text.as_str()], "filter-hit-pr-inbox");
 
@@ -2298,7 +2449,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
                 .key(format!("pr-history-badge-{}", pr.id))
-                .help("Loaded from older completed pull requests"),
+                .help("Loaded from older pull requests"),
         );
     }
     if s.is_pr_followed(pr) {

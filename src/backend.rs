@@ -16,7 +16,8 @@ use crate::explorer::{
 };
 use crate::model::{
     ApprovalDecision, BranchPolicyScope, GroupMember, IdentityRef, MergeStrategy, NewPullRequest,
-    Org, PipelineRun, Policy, Project, PullRequest, Repo, RepoTag, Reviewer, RunDetail, Snapshot,
+    Org, PipelineQueueStatus, PipelineRun, Policy, Project, PullRequest, Repo, RepoTag, Reviewer,
+    RunDetail, Snapshot,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -196,6 +197,19 @@ impl Backend {
     ) -> Result<Vec<crate::model::PullRequest>, AzRestError> {
         self.rest
             .pull_requests_page(org_url, project, "completed", top, skip)
+    }
+
+    /// One bounded page of abandoned pull requests for lazy inbox history. Only the abandoned
+    /// loader calls this; rendering and refresh never do.
+    pub fn abandoned_pull_requests(
+        &self,
+        org_url: &str,
+        project: &str,
+        top: u32,
+        skip: u32,
+    ) -> Result<Vec<crate::model::PullRequest>, AzRestError> {
+        self.rest
+            .pull_requests_page(org_url, project, "abandoned", top, skip)
     }
 
     /// Create a pull request from the repository's explicit creation form.
@@ -1075,16 +1089,16 @@ impl Backend {
         self.rest.cancel_run(org_url, project, build_id)
     }
 
-    /// Enable or disable a pipeline definition through the Build API. Mutating; only reached
+    /// Set a pipeline definition's queue state through the Build API. Mutating; only reached
     /// from the explicit definition confirmation modal.
     pub fn set_definition_queue_status(
         &self,
         org_url: &str,
         project: &str,
         pipeline_id: i64,
-        enabled: bool,
+        status: PipelineQueueStatus,
     ) -> Result<(), AzRestError> {
         self.rest
-            .set_definition_queue_status(org_url, project, pipeline_id, enabled)
+            .set_definition_queue_status(org_url, project, pipeline_id, status)
     }
 }

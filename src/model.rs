@@ -774,6 +774,37 @@ impl FollowedPr {
     }
 }
 
+/// The definition queue state Azure DevOps stores as `queueStatus`. Paused and disabled both
+/// stop new runs; paused is the reversible queue pause while disabled is the fuller stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineQueueStatus {
+    Enabled,
+    Paused,
+    Disabled,
+}
+
+impl PipelineQueueStatus {
+    pub fn api_value(self) -> &'static str {
+        match self {
+            PipelineQueueStatus::Enabled => "enabled",
+            PipelineQueueStatus::Paused => "paused",
+            PipelineQueueStatus::Disabled => "disabled",
+        }
+    }
+
+    pub fn from_api(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("enabled") {
+            Some(PipelineQueueStatus::Enabled)
+        } else if value.eq_ignore_ascii_case("paused") {
+            Some(PipelineQueueStatus::Paused)
+        } else if value.eq_ignore_ascii_case("disabled") {
+            Some(PipelineQueueStatus::Disabled)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Pipeline {
     pub org_url: String,
@@ -786,6 +817,9 @@ pub struct Pipeline {
     /// The definition is paused/disabled in Azure DevOps. Defaults keep old snapshots readable.
     #[serde(default)]
     pub disabled: bool,
+    /// The definition is paused (`queueStatus: paused`), a distinct state from disabled.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Pipeline {

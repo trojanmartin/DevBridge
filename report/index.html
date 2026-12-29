@@ -8,7 +8,6 @@
   :root {
     --bg: #0d1117; --panel: #161b22; --border: #2a313c;
     --text: #e6edf3; --muted: #9aa7b4; --accent: #58a6ff;
-    --good: #3fb950; --warn: #d29922;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -26,13 +25,14 @@
   figcaption { display: flex; align-items: center; gap: 8px; padding: 10px 14px;
     font-weight: 600; border-bottom: 1px solid var(--border); }
   .tag { font-size: 11px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase;
-    padding: 2px 8px; border-radius: 20px; }
+    padding: 2px 8px; border-radius: 20px; flex: none; }
   .before .tag { background: #3d2226; color: #ff9ba7; }
   .after  .tag { background: #12351c; color: #56d364; }
   figure img { display: block; width: 100%; height: auto; }
+  .stack { display: grid; gap: 1px; }
   .notes { margin: 14px 0 0; padding-left: 20px; color: var(--muted); }
   .notes li { margin: 4px 0; }
-  .notes b, .sub b { color: var(--text); font-weight: 600; }
+  .notes b { color: var(--text); font-weight: 600; }
   .notes code, .sub code { background: #1c2129; border: 1px solid var(--border);
     border-radius: 4px; padding: 1px 5px; font-size: 13px; color: var(--accent); }
   table.meta { border-collapse: collapse; margin-top: 10px; font-size: 14px; }
@@ -45,59 +45,72 @@
 
 <header>
   <h1>DevBridge — pull requests, pipelines &amp; branch selection</h1>
-  <p>Before/after of four UX changes, rendered from the app fixtures at 1360×860 (snapshots at 2×).</p>
+  <p>Before/after of the UI changes, rendered from the app fixtures at 1360×860 (snapshots at 2×). “Before” shows the 0.9.0 release unless noted.</p>
   <table class="meta">
     <tr><td>Scope</td><td>PR inbox, pipeline detail &amp; runs, repo branch selectors</td></tr>
-    <tr><td>Verification</td><td><code>cargo fmt</code>, <code>cargo clippy --all-targets -D warnings</code>, full <code>cargo test --locked</code> — 1419 passed, 0 failed</td></tr>
+    <tr><td>Verification</td><td><code>cargo fmt</code>, <code>cargo clippy --all-targets -D warnings</code>, full <code>cargo test --locked</code> — 1420 passed, 0 failed</td></tr>
   </table>
 </header>
 
 <!-- 1 -->
-<h2>1 · Pull request inbox: two tabs, branch filters, infinite history</h2>
-<p class="sub">The tab strip was reduced from five tabs to <b>Open</b> and <b>Merged</b>. New <b>Source branch</b> and <b>Target branch</b> filters were added next to the existing project/repository/author filters, and search + every filter now keep paging into the whole PR history in the background until exhausted.</p>
+<h2>1 · Pull request inbox: three tabs, consolidated filters, infinite history</h2>
+<p class="sub">The tab strip went from five tabs to <b>Open</b>, <b>Merged</b> and <b>Abandoned</b>. All filters moved behind a single <b>Filters</b> button with active-filter chips, and search + every filter keep paging into the whole PR history in the background until exhausted.</p>
 <div class="compare">
-  <figure class="before"><figcaption><span class="tag">before</span> five tabs, no branch filters</figcaption>
+  <figure class="before"><figcaption><span class="tag">before</span> five tabs, six always-visible filter controls</figcaption>
     <img src="before/pull-requests-inbox.png" alt="PR inbox before"></figure>
-  <figure class="after"><figcaption><span class="tag">after</span> Open / Merged + source &amp; target branch filters</figcaption>
-    <img src="after/pull-requests-inbox.png" alt="PR inbox after"></figure>
+  <figure class="after"><figcaption><span class="tag">after</span> Open / Merged / Abandoned + one Filters button</figcaption>
+    <img src="round2/after/pull-requests-inbox.png" alt="PR inbox after"></figure>
 </div>
 <ul class="notes">
-  <li>“Created by me” lives on as the existing <b>Author</b> filter (dashboard “View all” uses it); “Awaiting my review” / “Recently updated” tabs are gone.</li>
+  <li>“Created by me” lives on as the Author filter inside the popover; “Awaiting my review” / “Recently updated” tabs are gone.</li>
+  <li>With a search or filter active, pages load one-at-a-time in the background to exhaustion — search reaches infinite history; choosing a filter or leaving the search field kicks it off, typing never starts a request.</li>
   <li>Old saved views/sessions with removed tabs load safely and map to <b>Open</b> (tested with legacy JSON).</li>
-  <li>With a search or filter active, pages load one-at-a-time in the background to exhaustion — search reaches infinite history; leaving the search field or choosing a filter kicks it off, typing never starts a request.</li>
 </ul>
 
 <!-- 2 -->
-<h2>2 · Pipeline detail: back to the list, enable / disable</h2>
-<p class="sub">The detail view gained a clickable <b>Pipelines</b> breadcrumb back to the overview (the topbar back button already handled history; no duplicate in-page back button was added). A new <b>Disable</b>/<b>Enable</b> action with an explicit confirmation modal updates the definition’s <code>queueStatus</code> in Azure DevOps.</p>
+<h2>2 · Filters in one popover, active filters as chips</h2>
+<p class="sub">The intermediate step had added source/target branch filters as two more always-visible dropdowns (left). They now live in the <b>Filters</b> popover together with Project, Repository, Author and Following; active filters show as dismissible chips in a single row above the list.</p>
+<div class="compare">
+  <figure class="before"><figcaption><span class="tag">before</span> filter row wrapping to two rows</figcaption>
+    <img src="round2/before/pull-requests-inbox.png" alt="Filter row before consolidation"></figure>
+  <figure class="after"><figcaption><span class="tag">after</span> Filters popover with all dimensions</figcaption>
+    <img src="round2/after/pull-requests-filters.png" alt="Filters popover after"></figure>
+</div>
+
+<!-- 3 -->
+<h2>3 · Pipeline detail: back to the list, actions behind “…”</h2>
+<p class="sub">The detail view gained a clickable <b>Pipelines</b> breadcrumb back to the overview. The Enable/Disable/Pause actions moved behind a more-options <b>…</b> button (left after-step had a permanent Disable button); each action still asks for confirmation before writing <code>queueStatus</code> to Azure DevOps.</p>
 <div class="compare">
   <figure class="before"><figcaption><span class="tag">before</span> no way back, no definition actions</figcaption>
     <img src="before/pipelines-detail.png" alt="Pipeline detail before"></figure>
-  <figure class="after"><figcaption><span class="tag">after</span> “Pipelines” breadcrumb + Disable action</figcaption>
-    <img src="after/pipelines-detail.png" alt="Pipeline detail after"></figure>
+  <figure class="after"><figcaption><span class="tag">after</span> breadcrumb + “…” menu with Disable / Pause</figcaption>
+    <div class="stack">
+      <img src="round2/after/pipelines-detail-menu.png" alt="Pipeline detail after, menu open">
+      <img src="round2/after/pipelines-detail.png" alt="Pipeline detail after, closed">
+    </div></figure>
 </div>
 <ul class="notes">
-  <li>Disable → <code>GET build/definitions/{id}</code>, set <code>queueStatus: disabled</code>, <code>PATCH</code> back — only from an explicit user action, then the cached snapshot and the <span style="color:#ff9ba7">Disabled</span> badge update live.</li>
-  <li>“Run pipeline” stays disabled for disabled definitions, consistent with the overview’s Disabled facet.</li>
+  <li>Menu holds <b>Disable</b>/<b>Enable</b> and <b>Pause</b>/<b>Resume</b>; a paused pipeline gets its own <span style="color:#d29922">Paused</span> badge and also blocks “Run pipeline”.</li>
+  <li>Writes go through <code>GET build/definitions/{id}</code> → set <code>queueStatus</code> → <code>PATCH</code>, only from an explicit user action, then the snapshot and badges update live.</li>
 </ul>
 
-<!-- 3 -->
-<h2>3 · Pipeline runs show the pull request they build</h2>
-<p class="sub">Runs triggered by a PR (via <code>triggerInfo</code> or <code>refs/pull/{id}/merge</code>) now show <b>PR&nbsp;#id title</b> instead of the merge/source branch — in the runs list, the inspector, the recent-runs list in pipeline detail, and the run detail header. Titles come from the cached PR list or a bounded on-demand fetch; the PR label is a link into the pull request.</p>
+<!-- 4 -->
+<h2>4 · Pipeline runs show the pull request they build</h2>
+<p class="sub">Runs triggered by a PR (<code>triggerInfo</code> or <code>refs/pull/{id}/merge</code>) now show <b>PR&nbsp;#id title</b> instead of the merge/source branch — in the runs list, the inspector, the recent-runs list in pipeline detail, and the run detail header. The PR label is a link into the pull request.</p>
 <div class="compare">
   <figure class="before"><figcaption><span class="tag">before</span> opaque branch names everywhere</figcaption>
     <img src="before/pipelines-overview.png" alt="Runs list before"></figure>
   <figure class="after"><figcaption><span class="tag">after</span> “PR #31931 …” rows, PR link in inspector</figcaption>
-    <img src="after/pipelines-overview.png" alt="Runs list after"></figure>
+    <img src="round2/after/pipelines-overview.png" alt="Runs list after"></figure>
 </div>
 <ul class="notes">
-  <li>Fixture runs now include PR-merge builds (<code>refs/pull/…/merge</code>) so the rows above exercise the PR path; non-PR runs keep their branch label.</li>
+  <li>Fixture runs include PR-merge builds so the rows above exercise the PR path; non-PR runs keep their branch label.</li>
   <li>Title resolution: cached PR → cached open PR matched by source branch/repo → on-demand fetch (single-flight per PR, staleness-guarded, started from <code>poll</code>, never from render).</li>
 </ul>
 
-<!-- 4 -->
-<h2>4 · Branch selectors mark policy branches and lead with them</h2>
-<p class="sub">The repo-detail branch picker is now one shared component (<code>src/ui/ref_picker.rs</code>) that puts branches with policies at the top and marks them with <b>default</b> / <b>protected</b> badges. Every other branch-picking surface (PR create source/target, change target, new branch/tag source, pipeline trigger suggestions, the Refs tab) draws from the same ordered, policy-marked data.</p>
+<!-- 5 -->
+<h2>5 · Branch selectors mark policy branches and lead with them</h2>
+<p class="sub">The repo-detail branch picker is one shared component (<code>src/ui/ref_picker.rs</code>) that puts branches with policies at the top and marks them with <b>default</b> / <b>protected</b> badges. Every other branch-picking surface (PR create source/target, change target, new branch/tag source, pipeline trigger suggestions, the Refs tab) draws from the same ordered, policy-marked data.</p>
 <div class="compare">
   <figure class="before"><figcaption><span class="tag">before</span> picker closed, policy ordering invisible</figcaption>
     <img src="before/repos-detail.png" alt="Repo detail before"></figure>
@@ -105,9 +118,9 @@
     <img src="after/repository-branch-picker.png" alt="Repo detail branch picker after"></figure>
 </div>
 <ul class="notes">
-  <li>Policy data was already fetched once per repository together with branch refs — no new REST calls; the picker simply reuses <code>branch_picker_entries()</code>.</li>
+  <li>Policy data is fetched once per repository together with branch refs — no new REST calls; the picker reuses <code>branch_picker_entries()</code>.</li>
   <li>The create-branch source picker no longer hides policy info: its options carry the same protected/default details.</li>
-  <li>Picker coverage is asserted by extended tests for Browse/History parity, PR create, change target, trigger suggestions, and the Refs tab.</li>
+  <li>Picker coverage is asserted by tests for Browse/History parity, PR create, change target, trigger suggestions, and the Refs tab.</li>
 </ul>
 
 </div>

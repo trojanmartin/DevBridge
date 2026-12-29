@@ -13,7 +13,8 @@ use super::shortcut_label;
 use crate::icons;
 use crate::jira::JiraFollowupTarget;
 use crate::model::{
-    MergeStrategy, PipelineRun, browser_web_url, canonical_web_url, project_web_url,
+    MergeStrategy, PipelineQueueStatus, PipelineRun, browser_web_url, canonical_web_url,
+    project_web_url,
 };
 use crate::state::{
     JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoCommitMenu, RepoFileCommitMode,
@@ -122,6 +123,12 @@ pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<E
         && s.run_view.is_none()
     {
         out.push(pipeline_run_menu(s, k, run));
+    }
+    if let Some(pipeline) = &s.pipeline_detail_menu
+        && s.screen == Screen::Pipelines
+        && s.run_view.is_none()
+    {
+        out.push(pipeline_detail_menu(s, k, pipeline));
     }
     if s.workspace_menu {
         out.push(super::sidebar::workspace_popover(s, k));
@@ -909,31 +916,47 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
 }
 
 fn pipeline_queue_modal(s: &State, k: &Kit) -> El {
-    let Some((key, enabled)) = &s.pipeline_queue_confirm else {
+    let Some((key, status)) = &s.pipeline_queue_confirm else {
         return el();
     };
-    let pipeline_name = s
+    let pipeline = s
         .all_pipelines()
         .into_iter()
         .find(|pipeline| pipeline.key() == *key)
+        .cloned();
+    let pipeline_name = pipeline
+        .as_ref()
         .map(|pipeline| pipeline.name.clone())
         .unwrap_or_else(|| "this pipeline".into());
-    let title = if *enabled {
-        format!("Enable {pipeline_name}?")
-    } else {
-        format!("Disable {pipeline_name}?")
-    };
-    let body = if *enabled {
-        "New runs can be queued again. Existing runs are not affected."
-    } else {
-        "New runs won't be queued while this pipeline is disabled. Existing runs are not affected."
+    let resuming = *status == PipelineQueueStatus::Enabled
+        && pipeline.as_ref().is_some_and(|pipeline| pipeline.paused);
+    let (title, body, confirm_label, danger) = match status {
+        PipelineQueueStatus::Enabled if resuming => (
+            format!("Resume {pipeline_name}?"),
+            "New runs can be queued again.",
+            "Resume pipeline",
+            false,
+        ),
+        PipelineQueueStatus::Enabled => (
+            format!("Enable {pipeline_name}?"),
+            "New runs can be queued again.",
+            "Enable pipeline",
+            false,
+        ),
+        PipelineQueueStatus::Paused => (
+            format!("Pause {pipeline_name}?"),
+            "New runs won't be queued until you resume this pipeline.",
+            "Pause pipeline",
+            false,
+        ),
+        PipelineQueueStatus::Disabled => (
+            format!("Disable {pipeline_name}?"),
+            "New runs won't be queued until you enable this pipeline.",
+            "Disable pipeline",
+            true,
+        ),
     };
     let busy = s.pipeline_queue_busy;
-    let confirm_label = if *enabled {
-        "Enable pipeline"
-    } else {
-        "Disable pipeline"
-    };
     let content = col()
         .w_full()
         .gap(6.0)
@@ -952,10 +975,10 @@ fn pipeline_queue_modal(s: &State, k: &Kit) -> El {
                 .pt(8.0)
                 .child(
                     Button::new(confirm_label)
-                        .variant(if *enabled {
-                            ButtonVariant::Outline
-                        } else {
+                        .variant(if danger {
                             ButtonVariant::Danger
+                        } else {
+                            ButtonVariant::Outline
                         })
                         .disabled(busy)
                         .on_press(|s: &mut State| s.confirm_pipeline_queue_status())
@@ -1471,6 +1494,98 @@ fn pipeline_filters_popover(s: &State, k: &Kit) -> El {
             .modal(true, |s: &mut State| s.close_pipeline_filters()),
         "pipeline-filters-toggle",
         Placement::BottomStart,
+        6.0,
+    )
+}
+
+/// The definition header's more-options menu: enable, disable, pause or resume the pipeline
+/// through the existing confirmation flow.
+fn pipeline_detail_menu(s: &State, k: &Kit, pipeline: &crate::model::Pipeline) -> El {
+    let mut rows = col().gap(2.0).w_full();
+    let request = |status: PipelineQueueStatus| {
+        let pipeline = pipeline.clone();
+        move |s: &mut State| {
+            s.close_pipeline_detail_menu();
+            s.request_pipeline_queue_status(&pipeline, status);
+        }
+    };
+    if pipeline.paused {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::PLAY,
+            "Resume",
+            "",
+            false,
+            false,
+            false,
+            "pipeline-detail-resume",
+            "Resume new runs for this pipeline",
+            request(PipelineQueueStatus::Enabled),
+        ));
+    } else if pipeline.disabled {
+        rows = rows.child(action_menu_item(
+            k,
+            &icons::PLAY,
+            "Enable",
+            "",
+            false,
+            false,
+            false,
+            "pipeline-detail-toggle",
+            "Enable this pipeline in Azure DevOps",
+            request(PipelineQueueStatus::Enabled),
+        ));
+    } else {
+        rows = rows
+            .child(action_menu_item(
+                k,
+                &icons::STOP,
+                "Disable",
+                "",
+                false,
+                false,
+                false,
+                "pipeline-detail-toggle",
+                "Disable this pipeline in Azure DevOps",
+                request(PipelineQueueStatus::Disabled),
+            ))
+            .child(action_menu_item(
+                k,
+                &icons::CLOCK,
+                "Pause",
+                "",
+                false,
+                false,
+                false,
+                "pipeline-detail-pause",
+                "Pause new runs for this pipeline",
+                request(PipelineQueueStatus::Paused),
+            ));
+    }
+    let body = col()
+        .key("pipeline-detail-more-menu")
+        .w(220.0)
+        .padding(6.0)
+        .gap(3.0)
+        .role("menu")
+        .label("Pipeline actions")
+        .child(
+            row().w_full().padding(6.0).pb(2.0).child(
+                text(pipeline.name.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+        )
+        .child(rows);
+    let _ = s;
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md)
+            .modal(true, |s: &mut State| s.close_pipeline_detail_menu()),
+        "pipeline-detail-more",
+        Placement::BottomEnd,
         6.0,
     )
 }
