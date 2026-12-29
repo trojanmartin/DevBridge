@@ -1438,13 +1438,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
     }
 
-    let has_authors = open
-        .iter()
-        .chain(merged.iter())
-        .chain(loaded_rows.iter())
-        .any(|pr| !pr.author_unique.is_empty());
     if selected.is_none() && has_prs {
         let gap = if compact { 10.0 } else { 12.0 };
+        let toolbar_field_width = if compact { 172.0 } else { 188.0 };
         let selected_project_labels: Vec<String> = s
             .pr_projects
             .iter()
@@ -1464,6 +1460,56 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
 
         let mut filters = row().key("pr-filters").w_full().gap(gap).center_y();
         filters = filters.child(pr_filters_button(s, k));
+        filters = filters.child(pr_filter_select(
+            k,
+            PrFilterSelectOptions {
+                key: "pr-repo-filter",
+                label: "Repository",
+                all_label: "All repositories",
+                all_detail: pr_count_label(total),
+                search_placeholder: "Search repositories…",
+                empty_message: "No matching repositories",
+                options: repo_options,
+                selected: &s.pr_repos,
+                selected_labels: selected_repo_labels.clone(),
+                width: toolbar_field_width,
+            },
+            &s.pr_repo_filter,
+            pr_repo_filter_state,
+            |s: &mut State, values| {
+                if values.is_empty() {
+                    s.clear_pr_repo_filter();
+                } else {
+                    s.set_pr_repo_selection(values);
+                }
+            },
+            layers,
+        ));
+        filters = filters.child(pr_filter_select(
+            k,
+            PrFilterSelectOptions {
+                key: "pr-author-filter",
+                label: "Author",
+                all_label: "Anyone",
+                all_detail: pr_count_label(total),
+                search_placeholder: "Search authors…",
+                empty_message: "No matching authors",
+                options: author_options,
+                selected: &s.pr_authors,
+                selected_labels: selected_author_labels.clone(),
+                width: toolbar_field_width,
+            },
+            &s.pr_author_filter,
+            pr_author_filter_state,
+            |s: &mut State, values| {
+                if values.is_empty() {
+                    s.clear_pr_author_filter();
+                } else {
+                    s.set_pr_author_selection(values);
+                }
+            },
+            layers,
+        ));
 
         let sort_options = PrSort::ALL
             .into_iter()
@@ -1672,58 +1718,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 },
                 &mut combo_layers,
             ));
-            panel = panel.child(pr_filter_select(
-                k,
-                PrFilterSelectOptions {
-                    key: "pr-repo-filter",
-                    label: "Repository",
-                    all_label: "All repositories",
-                    all_detail: pr_count_label(total),
-                    search_placeholder: "Search repositories…",
-                    empty_message: "No matching repositories",
-                    options: repo_options,
-                    selected: &s.pr_repos,
-                    selected_labels: selected_repo_labels.clone(),
-                    width: field_width,
-                },
-                &s.pr_repo_filter,
-                pr_repo_filter_state,
-                |s: &mut State, values| {
-                    if values.is_empty() {
-                        s.clear_pr_repo_filter();
-                    } else {
-                        s.set_pr_repo_selection(values);
-                    }
-                },
-                &mut combo_layers,
-            ));
-            if has_authors || !s.pr_authors.is_empty() || s.pr_author_filter.is_open() {
-                panel = panel.child(pr_filter_select(
-                    k,
-                    PrFilterSelectOptions {
-                        key: "pr-author-filter",
-                        label: "Author",
-                        all_label: "Anyone",
-                        all_detail: pr_count_label(total),
-                        search_placeholder: "Search authors…",
-                        empty_message: "No matching authors",
-                        options: author_options,
-                        selected: &s.pr_authors,
-                        selected_labels: selected_author_labels.clone(),
-                        width: field_width,
-                    },
-                    &s.pr_author_filter,
-                    pr_author_filter_state,
-                    |s: &mut State, values| {
-                        if values.is_empty() {
-                            s.clear_pr_author_filter();
-                        } else {
-                            s.set_pr_author_selection(values);
-                        }
-                    },
-                    &mut combo_layers,
-                ));
-            }
             panel = panel.child(pr_branch_filter_select(
                 k,
                 "pr-source-branch-filter",

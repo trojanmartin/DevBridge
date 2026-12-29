@@ -4244,6 +4244,15 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
     }
+    /// Click a combobox trigger near its trailing chevron so an existing selection chip is not
+    /// hit instead of opening the list.
+    fn click_trigger(runtime: &mut Runtime<State>, key: &str) {
+        let rect = keyed_rect(runtime, key);
+        let (x, y) = (rect[0] + rect[2] - 10.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+    }
     /// The diff composer's current target, if a draft is open.
     fn diff_composer_target(runtime: &Runtime<State>) -> Option<crate::comments::ThreadTarget> {
         runtime
@@ -9324,13 +9333,18 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.pr_view, state::PrView::Merged);
 
-        click(&mut runtime, "pr-filters-button");
+        assert_eq!(
+            element_text(&runtime, "pr-author-filter-label").as_deref(),
+            Some("Author"),
+            "the Author combobox is labelled in the toolbar"
+        );
         let (x, y) = runtime
             .find("pr-author-filter-value-trigger")
-            .expect("author filter");
+            .expect("author filter in the toolbar");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("pr-filters-popover").is_none());
         assert!(runtime.state.pr_author_filter.is_open());
         let (x, y) = runtime
             .find("pr-author-filter-option-alex@contoso.com")
@@ -9431,6 +9445,8 @@ mod tests {
             assert!(
                 runtime.find("pr-filters-button").is_none()
                     && runtime.find("pr-filters-popover").is_none()
+                    && runtime.find("pr-repo-filter-value-trigger").is_none()
+                    && runtime.find("pr-author-filter-value-trigger").is_none()
                     && runtime.find("pr-sort-select-value-trigger").is_none()
                     && runtime.find("pr-group-select-value-trigger").is_none()
                     && runtime.find("pr-filter-summary").is_none()
@@ -9443,6 +9459,8 @@ mod tests {
             assert!(runtime.find("pr-filters").is_some(), "{size:?}");
             for key in [
                 "pr-filters-button",
+                "pr-repo-filter-value-trigger",
+                "pr-author-filter-value-trigger",
                 "pr-sort-select-value-trigger",
                 "pr-group-select-value-trigger",
             ] {
@@ -9452,12 +9470,21 @@ mod tests {
             assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
             for key in [
                 "pr-project-filter-value-trigger",
-                "pr-repo-filter-value-trigger",
-                "pr-author-filter-value-trigger",
                 "pr-source-branch-filter-value-trigger",
                 "pr-target-branch-filter-value-trigger",
             ] {
                 assert!(runtime.find(key).is_some(), "{size:?} {key}");
+            }
+            for key in [
+                "pr-repo-filter-value-trigger",
+                "pr-author-filter-value-trigger",
+            ] {
+                let count = runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| !element.exiting && element.key.as_deref() == Some(key))
+                    .count();
+                assert_eq!(count, 1, "{size:?} {key} is not duplicated in the popover");
             }
         }
     }
@@ -9473,20 +9500,37 @@ mod tests {
             );
             let in_flight = runtime.state.sync.in_flight;
 
-            // Filters, Sort and Group by share the single compact row inside the page.
+            // Filters, Repository, Author, Sort and Group by share the single compact row.
             let shell = keyed_rect(&runtime, "shell");
             let filters_button = keyed_rect(&runtime, "pr-filters-button");
+            let repo = keyed_rect(&runtime, "pr-repo-filter-value-trigger");
+            let author = keyed_rect(&runtime, "pr-author-filter-value-trigger");
             let sort = keyed_rect(&runtime, "pr-sort-select-value-trigger");
             let group = keyed_rect(&runtime, "pr-group-select-value-trigger");
+            let centers =
+                [filters_button, repo, author, sort, group].map(|rect| rect[1] + rect[3] / 2.0);
             assert!(
-                (filters_button[1] + filters_button[3] / 2.0 - (sort[1] + sort[3] / 2.0)).abs()
-                    < 12.0
-                    && (sort[1] - group[1]).abs() < 0.5,
-                "filter row controls share one row at {size:?}: {filters_button:?} {sort:?} {group:?}"
+                centers
+                    .iter()
+                    .all(|center| (center - centers[3]).abs() < 12.0),
+                "filter row controls share one row at {size:?}: {centers:?}"
             );
             assert!(
-                filters_button[0] < sort[0] && sort[0] < group[0],
-                "filter row keeps Filters, Sort, Group by order at {size:?}"
+                filters_button[0] < repo[0]
+                    && repo[0] < author[0]
+                    && author[0] < sort[0]
+                    && sort[0] < group[0],
+                "filter row keeps Filters, Repository, Author, Sort, Group by order at {size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-repo-filter-label").as_deref(),
+                Some("Repository"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-author-filter-label").as_deref(),
+                Some("Author"),
+                "{size:?}"
             );
             assert!(
                 group[0] + group[2] <= shell[0] + shell[2] - 20.0,
@@ -9499,12 +9543,23 @@ mod tests {
                 "the filter panel stays inside the window at {size:?}: {popover:?} {shell:?}"
             );
             let project = keyed_rect(&runtime, "pr-project-filter-value-trigger");
-            let repo = keyed_rect(&runtime, "pr-repo-filter-value-trigger");
-            let author = keyed_rect(&runtime, "pr-author-filter-value-trigger");
+            let source = keyed_rect(&runtime, "pr-source-branch-filter-value-trigger");
+            let target = keyed_rect(&runtime, "pr-target-branch-filter-value-trigger");
             assert!(
-                project[1] < repo[1] && repo[1] < author[1],
-                "the panel stacks Project, Repository, Author at {size:?}"
+                project[1] < source[1] && source[1] < target[1],
+                "the panel stacks Project, Source branch, Target branch at {size:?}"
             );
+            for key in [
+                "pr-repo-filter-value-trigger",
+                "pr-author-filter-value-trigger",
+            ] {
+                let count = runtime
+                    .elements()
+                    .into_iter()
+                    .filter(|element| !element.exiting && element.key.as_deref() == Some(key))
+                    .count();
+                assert_eq!(count, 1, "{size:?} {key} is not duplicated in the popover");
+            }
 
             let platform_project = project_key(&runtime.state, "Platform");
             let mobile_project = project_key(&runtime.state, "Mobile");
@@ -9567,6 +9622,8 @@ mod tests {
                 !runtime.state.pr_project_filter.is_open(),
                 "{size:?} All projects clears and closes"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
             click(&mut runtime, "pr-repo-filter-value-trigger");
             type_text(&mut runtime, "mobile");
@@ -9591,7 +9648,7 @@ mod tests {
                 "{size:?}"
             );
             press(&mut runtime, plain_key(rune::Key::Escape));
-            click(&mut runtime, "pr-repo-filter-value-trigger");
+            click_trigger(&mut runtime, "pr-repo-filter-value-trigger");
             settle(&mut runtime);
             assert!(
                 runtime.state.pr_repo_filter.is_open(),
@@ -9646,6 +9703,7 @@ mod tests {
             );
 
             // Clearing one filter keeps the others exactly as they were.
+            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(
                 &mut runtime,
@@ -9670,7 +9728,9 @@ mod tests {
                 Some("alex@contoso.com"),
                 "clearing the project filter keeps the author filter at {size:?}"
             );
-            click(&mut runtime, "pr-author-filter-value-trigger");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
+            click_trigger(&mut runtime, "pr-author-filter-value-trigger");
             click(&mut runtime, "pr-author-filter-option-__all__");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
 
@@ -9724,6 +9784,8 @@ mod tests {
                 projects.contains(&"Platform") && projects.contains(&"Web"),
                 "{size:?} both project values contribute rows"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
             // Repository values add to the same OR, combined with AND across dimensions.
             click(&mut runtime, "pr-repo-filter-value-trigger");
@@ -9763,6 +9825,8 @@ mod tests {
                 "{size:?} the matching author pair keeps both rows"
             );
 
+            click(&mut runtime, "pr-filters-button");
+            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
             // One chip per selected value, with stable index keys.
             for (key, label) in [
                 ("pr-filter-chip-project", "Project: Platform"),
@@ -9869,14 +9933,14 @@ mod tests {
             assert!(runtime.find("pr-filter-chip-repo-1").is_none(), "{size:?}");
 
             // The All row clears only that dimension.
-            click(&mut runtime, "pr-filters-button");
-            click(&mut runtime, "pr-repo-filter-value-trigger");
+            click_trigger(&mut runtime, "pr-repo-filter-value-trigger");
             click(&mut runtime, "pr-repo-filter-option-__all__");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(!runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(!runtime.state.pr_authors.is_empty(), "{size:?}");
 
             // Clear all clears the three dimensions together.
+            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-filter-clear-all");
             assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
