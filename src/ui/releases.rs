@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
 use super::components::*;
 use crate::icons;
@@ -830,10 +830,10 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
             format!("Open {manifest_path} in Azure DevOps in the default browser")
         };
         links = links.child(
-            Button::new("Open manifest")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::EXTERNAL)
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
+                .label("Open manifest")
                 .help(help)
                 .on_press(move |_: &mut State, tx: &mut Tx| {
                     open_external(tx, &url);
@@ -845,10 +845,10 @@ fn detail(s: &State, k: &Kit, compact: bool) -> El {
     if !commit_url.is_empty() && commit_url != manifest_url {
         let url = commit_url.clone();
         links = links.child(
-            Button::new("Open commit")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::EXTERNAL)
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
+                .label("Open commit")
                 .help("Open the release commit in Azure DevOps in the default browser")
                 .on_press(move |_: &mut State, tx: &mut Tx| {
                     open_external(tx, &url);

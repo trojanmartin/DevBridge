@@ -2502,10 +2502,10 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
     let mut secondary_actions = row().w_full().gap(6.0).center_y().flex_wrap();
     let open_url = run.web_url.clone();
     secondary_actions = secondary_actions.child(
-        Button::new("Open in Azure DevOps")
-            .variant(ButtonVariant::GhostMuted)
-            .icon(&icons::EXTERNAL)
+        IconButton::new(&icons::EXTERNAL)
+            .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .label("Open in Azure DevOps")
             .help("Open this run in Azure DevOps in the default browser")
             .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                 open_external(tx, &open_url);
@@ -3038,9 +3038,10 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                 .key("pipeline-detail-more")
         })
         .child(
-            Button::new("Open in Azure DevOps")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::EXTERNAL)
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Open in Azure DevOps")
                 .help("Open this pipeline in Azure DevOps")
                 .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&open_url);

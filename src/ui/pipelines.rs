@@ -197,10 +197,10 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
             );
         }
         actions = actions.child(
-            Button::new("Open in Azure DevOps")
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::EXTERNAL)
+            IconButton::new(&icons::EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
+                .label("Open in Azure DevOps")
                 .help("Open this run in Azure DevOps in the default browser")
                 .on_press({
                     let url = run.web_url.clone();

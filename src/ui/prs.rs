@@ -3472,6 +3472,7 @@ fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
     IconButton::new(&icons::EXTERNAL)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
+        .label("Open in Azure DevOps")
         .help("Open this pull request in Azure DevOps in the default browser")
         .disabled(pr.web_url.is_empty())
         .on_press({

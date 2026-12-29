@@ -11350,6 +11350,16 @@ mod tests {
         assert!(runtime.find("pipeline-detail-more").is_some());
         assert!(runtime.find("pipeline-detail-pause").is_none());
         assert!(!disabled(&runtime, "pipeline-run"));
+        let open = element_info(&runtime, "pipeline-detail-open");
+        assert_eq!(open.label.as_deref(), Some("Open in Azure DevOps"));
+        assert_eq!(
+            open.help.as_deref(),
+            Some("Open this pipeline in Azure DevOps")
+        );
+        assert!(
+            !has_text(&runtime, "Open in Azure DevOps"),
+            "the definition header action is icon-only"
+        );
 
         click(&mut runtime, "pipeline-detail-more");
         assert!(runtime.find("pipeline-detail-more-menu").is_some());
@@ -12720,7 +12730,16 @@ mod tests {
         assert!(has_text(&runtime, "Build FAILED."));
         assert!(runtime.find("pipeline-open-run").is_some());
         assert!(runtime.find("pipeline-inspector-rerun").is_some());
-        assert!(runtime.find("pipeline-inspector-open-ado").is_some());
+        let open = element_info(&runtime, "pipeline-inspector-open-ado");
+        assert_eq!(open.label.as_deref(), Some("Open in Azure DevOps"));
+        assert_eq!(
+            open.help.as_deref(),
+            Some("Open this run in Azure DevOps in the default browser")
+        );
+        assert!(
+            !has_text(&runtime, "Open in Azure DevOps"),
+            "the inspector open action is icon-only"
+        );
         assert!(runtime.find("pipeline-inspector-cancel").is_none());
         assert!(runtime.find("pipeline-run").is_some());
         assert!(runtime.find("pipeline-inspector-view-pipeline").is_some());
@@ -21515,6 +21534,16 @@ mod tests {
     #[test]
     fn open_in_azure_devops_forces_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::pr_detail);
+        let open = element_info(&runtime, "pr-open-ado");
+        assert_eq!(open.label.as_deref(), Some("Open in Azure DevOps"));
+        assert_eq!(
+            open.help.as_deref(),
+            Some("Open this pull request in Azure DevOps in the default browser")
+        );
+        assert!(
+            !has_text(&runtime, "Open in Azure DevOps"),
+            "the PR header open action is icon-only"
+        );
         let (x, y) = runtime.find("pr-open-ado").expect("open in Azure DevOps");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -21593,6 +21622,16 @@ mod tests {
     #[test]
     fn pipeline_run_link_opens_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::pipelines);
+        let open = element_info(&runtime, "run-open-ado");
+        assert_eq!(open.label.as_deref(), Some("Open in Azure DevOps"));
+        assert_eq!(
+            open.help.as_deref(),
+            Some("Open this run in Azure DevOps in the default browser")
+        );
+        assert!(
+            !has_text(&runtime, "Open in Azure DevOps"),
+            "the run header action is icon-only"
+        );
         assert_eq!(
             click_and_take_urls(&mut runtime, "run-open-ado"),
             vec![
@@ -21604,6 +21643,24 @@ mod tests {
     #[test]
     fn release_manifest_and_commit_links_open_the_browser_with_the_web_override() {
         let mut runtime = render(fixtures::releases_detail);
+        for (key, label) in [
+            ("release-manifest", "Open manifest"),
+            ("release-commit", "Open commit"),
+        ] {
+            let button = element_info(&runtime, key);
+            assert_eq!(button.label.as_deref(), Some(label));
+            assert!(
+                button
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("in Azure DevOps")),
+                "{key} keeps its tooltip"
+            );
+            assert!(
+                !has_text(&runtime, label),
+                "{key} is an icon-only button, not a text label"
+            );
+        }
         assert_eq!(
             click_and_take_urls(&mut runtime, "release-manifest"),
             vec![
@@ -31181,9 +31238,20 @@ mod tests {
                 "{size:?}"
             );
             assert!(has_text(&binary, "Image file"), "{size:?}");
-            assert!(
-                binary.find("repo-commit-file-fallback-open").is_some(),
+            let fallback_open = element_info(&binary, "repo-commit-file-fallback-open");
+            assert_eq!(
+                fallback_open.label.as_deref(),
+                Some("Open in Azure DevOps"),
                 "{size:?}"
+            );
+            assert_eq!(
+                fallback_open.help.as_deref(),
+                Some("Open this file in Azure DevOps in the default browser"),
+                "{size:?}"
+            );
+            assert!(
+                !has_text(&binary, "Open in Azure DevOps"),
+                "{size:?} the fallback open action is icon-only"
             );
             assert!(binary.find("repo-commit-diff-lines").is_none(), "{size:?}");
 
@@ -39570,7 +39638,16 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         });
         settle(&mut runtime);
         assert!(runtime.find("conflict-unsupported-104").is_some());
-        assert!(runtime.find("conflict-open-ado-104").is_some());
+        let open = element_info(&runtime, "conflict-open-ado-104");
+        assert_eq!(open.label.as_deref(), Some("Open in Azure DevOps"));
+        assert_eq!(
+            open.help.as_deref(),
+            Some("Open this pull request in the browser to resolve complex conflicts")
+        );
+        assert!(
+            !has_text(&runtime, "Open in Azure DevOps"),
+            "the unsupported conflict open action is icon-only"
+        );
         assert!(runtime.find("conflict-use-target-104").is_none());
         assert!(runtime.find("conflict-use-source-104").is_none());
         assert!(runtime.find("conflict-apply-104").is_none());

@@ -3302,10 +3302,11 @@ fn commit_file_preview(
 
 fn commit_diff_fallback(k: &Kit, url: &str, title: &str, body: &str) -> El {
     let open_url = url.to_string();
-    let action = Button::new("Open in Azure DevOps")
-        .variant(ButtonVariant::Outline)
-        .icon(&icons::EXTERNAL)
+    let action = IconButton::new(&icons::EXTERNAL)
+        .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
+        .label("Open in Azure DevOps")
+        .help("Open this file in Azure DevOps in the default browser")
         .on_press(move |_: &mut State, tx: &mut rune::Tx| {
             open_external(tx, &open_url);
         })
