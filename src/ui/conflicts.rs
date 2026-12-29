@@ -92,17 +92,17 @@ fn blob_ui(state: &PrConflictsState, conflict: &PrConflict, side: ConflictSide) 
 fn open_ado_button(k: &Kit, pr: &PullRequest, key: &str) -> El {
     let url = pr.web_url.clone();
     let disabled = url.trim().is_empty();
-    Button::new("Open in Azure DevOps")
-        .variant(ButtonVariant::Outline)
-        .icon(&icons::EXTERNAL)
+    IconButton::new(&icons::EXTERNAL)
+        .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
+        .label("Open in Azure DevOps")
+        .help("Open this pull request in the browser to resolve complex conflicts")
         .disabled(disabled)
         .on_press(move |_: &mut State, tx: &mut rune::Tx| {
             open_external(tx, &url);
         })
         .build(k)
         .key(key)
-        .help("Open this pull request in the browser to resolve complex conflicts")
 }
 
 fn toolbar(k: &Kit, state: &PrConflictsState, pr: &PullRequest, compact: bool) -> El {
