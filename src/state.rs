@@ -135,6 +135,11 @@ const REPO_README_TTL: Duration = Duration::from_secs(300);
 const REPO_README_CACHE: usize = 24;
 /// ReleaseTracker list rows are cheap but not free; refresh them in the background after this.
 const RELEASE_LIST_TTL_SECS: i64 = 120;
+/// A release-list request that never answers must not leave the loading skeleton up forever;
+/// the poll path clears it after the HTTP timeout window and offers Retry.
+const RELEASE_LIST_LOAD_TIMEOUT_SECS: f64 = 40.0;
+/// Retry delay after a failed or timed-out release-list load.
+const RELEASE_LIST_RETRY_SECS: f64 = 30.0;
 /// Release detail gathers delivery evidence on the server, so keep it longer.
 const RELEASE_DETAIL_TTL_SECS: i64 = 300;
 /// Jira release-item references change infrequently.
@@ -5710,7 +5715,10 @@ pub enum Msg {
         request: u64,
         result: Result<crate::az_rest::RepoFilePushOutcome, crate::az_rest::RepoFilePushError>,
     },
-    Releases(Result<Vec<ReleaseManifest>, String>),
+    Releases {
+        request: u64,
+        result: Result<Vec<ReleaseManifest>, String>,
+    },
     ReleaseTrackerChecked(Result<usize, String>),
     ReleaseDetail {
         version: String,
@@ -6382,6 +6390,10 @@ pub struct State {
     /// release detail is not dominated by cards with no evidence.
     pub expanded_release_services: HashSet<String>,
     pub next_release_refresh: Option<f64>,
+    /// Poll timestamp after which an in-flight release-list read is treated as timed out.
+    pub release_list_deadline: Option<f64>,
+    /// Monotonic request id so a late release-list reply cannot clear a newer load or retry.
+    release_list_request: u64,
     pub toast: Option<Toast>,
     /// Transient inline copy confirmations keyed by the copy control's stable key. The state
     /// machine only switches to "Copied" after the clipboard write completes; expiry is driven
@@ -7276,6 +7288,8 @@ impl State {
             collapsed_release_services: HashSet::new(),
             expanded_release_services: HashSet::new(),
             next_release_refresh: None,
+            release_list_deadline: None,
+            release_list_request: 0,
             toast: None,
             copy_feedback: HashMap::new(),
             last_panic: None,
@@ -12351,6 +12365,28 @@ impl State {
         }
     }
 
+    /// Whether a ReleaseTracker base URL is configured. An unconfigured optional connection
+    /// hides Dashboard release content and skips release-list polling.
+    pub fn release_tracker_configured(&self) -> bool {
+        !self.release_tracker_base.trim().is_empty()
+    }
+
+    /// One first-sync loading gate shared by every Dashboard section. While no snapshot has
+    /// arrived yet, the PR, pinned and release sections agree on whether data is still coming.
+    pub fn dashboard_first_sync_loading(&self) -> bool {
+        self.all_snapshots().is_empty() && self.sync.in_flight > 0
+    }
+
+    /// The Dashboard release section shows its skeleton for a first load, not for an empty list
+    /// that already settled while the PR sync is still running.
+    pub fn dashboard_releases_loading(&self) -> bool {
+        self.release_tracker_configured()
+            && self.releases.releases.is_empty()
+            && self.releases.error.is_none()
+            && (self.releases.loading
+                || (self.releases.fetched_at.is_none() && self.sync.in_flight > 0))
+    }
+
     /// Open the release explorer's list, loading cached rows immediately and revalidating stale
     /// data in the background. Safe to call from navigation and polling.
     pub fn ensure_releases_loaded(&mut self) {
@@ -12422,6 +12458,11 @@ impl State {
         if self.releases.loading {
             return;
         }
+        if !self.release_tracker_configured() {
+            self.releases.loading = false;
+            self.release_list_deadline = None;
+            return;
+        }
         if self.releases.releases.is_empty() {
             let cache_key = self.release_list_cache_key();
             if let Ok(Some(payload)) = self.db.cache_get(&cache_key)
@@ -12449,26 +12490,38 @@ impl State {
         }
         if !release_network_enabled() {
             self.releases.loading = false;
+            self.release_list_deadline = None;
             return;
         }
         let client = match self.release_tracker_client() {
             Ok(client) => client,
             Err(error) => {
                 self.releases.error = Some(error);
-                self.next_release_refresh = Some(self.last_poll + 30.0);
+                self.releases.loading = false;
+                self.release_list_deadline = None;
+                self.next_release_refresh = Some(self.last_poll + RELEASE_LIST_RETRY_SECS);
                 return;
             }
         };
         self.releases.loading = true;
         self.releases.error = None;
+        self.release_list_request = self.release_list_request.wrapping_add(1);
+        let request = self.release_list_request;
+        self.release_list_deadline = Some(self.last_poll + RELEASE_LIST_LOAD_TIMEOUT_SECS);
         let shared = Arc::clone(&self.shared);
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("devbridge-releases".into())
             .spawn(move || {
                 let result = client.releases().map_err(|err| err.message());
-                shared.post(Msg::Releases(result));
-            })
-            .ok();
+                shared.post(Msg::Releases { request, result });
+            });
+        if spawned.is_err() {
+            self.releases.loading = false;
+            self.release_list_deadline = None;
+            self.release_list_request = self.release_list_request.wrapping_add(1);
+            self.releases.error = Some("Could not start the ReleaseTracker worker.".into());
+            self.next_release_refresh = Some(self.last_poll + RELEASE_LIST_RETRY_SECS);
+        }
     }
 
     /// Batch Jira release-item references for the visible list rows. Cached per version.
@@ -12916,6 +12969,8 @@ impl State {
                     self.selected_release = None;
                     self.reset_release_filters();
                     self.next_release_refresh = None;
+                    self.release_list_deadline = None;
+                    self.release_list_request = self.release_list_request.wrapping_add(1);
                 }
                 if self.screen == Screen::Releases {
                     self.ensure_releases_loaded();
@@ -20882,6 +20937,8 @@ impl State {
         self.releases = ReleaseListState::default();
         self.release_detail = None;
         self.next_release_refresh = None;
+        self.release_list_deadline = None;
+        self.release_list_request = self.release_list_request.wrapping_add(1);
         self.toast(format!("Cleared {cleared} cached response(s)"), false);
         if self.screen == Screen::Releases {
             self.ensure_releases_loaded();
@@ -23809,31 +23866,6 @@ impl State {
             s.select_project(repo.org_url.clone(), repo.project.clone());
             s.select_repo(&repo);
             s.browse_repo_branch(&repo, &branch);
-        });
-        true
-    }
-
-    /// Open a pull request in its repository workspace. Returns `false` without changing the
-    /// current location when the repository is missing from the cache, so a stale Dashboard row
-    /// can never fall back to the global pull-request inbox.
-    pub fn open_pr_in_repository(&mut self, pr: &PullRequest) -> bool {
-        let Some(repo) = self.repo_for_pr(pr).cloned() else {
-            return false;
-        };
-        {
-            let action_pr = pr.clone();
-            if self.guard_repo_edit(move |s| {
-                s.open_pr_in_repository(&action_pr);
-            }) {
-                return true;
-            }
-        }
-        self.navigation_batch(|s| {
-            s.set_screen(Screen::Repositories);
-            s.select_project(pr.org_url.clone(), pr.project.clone());
-            s.select_repo(&repo);
-            s.show_repo_pull_requests();
-            s.open_repo_pr(pr);
         });
         true
     }
@@ -32179,8 +32211,12 @@ impl State {
                 self.apply_jira_followup_results(request, &pr_key, results);
                 true
             }
-            Msg::Releases(result) => {
+            Msg::Releases { request, result } => {
+                if request != self.release_list_request {
+                    return false;
+                }
                 self.releases.loading = false;
+                self.release_list_deadline = None;
                 match result {
                     Ok(mut releases) => {
                         releases.retain(|release| {
@@ -32203,7 +32239,7 @@ impl State {
                     }
                     Err(error) => {
                         self.releases.error = Some(error);
-                        self.next_release_refresh = Some(self.last_poll + 30.0);
+                        self.next_release_refresh = Some(self.last_poll + RELEASE_LIST_RETRY_SECS);
                     }
                 }
                 true
@@ -32933,7 +32969,29 @@ impl State {
             self.next_running_runs_refresh = None;
         }
 
-        if matches!(self.screen, Screen::Releases | Screen::Dashboard) {
+        if self.releases.loading
+            && let Some(deadline) = self.release_list_deadline
+        {
+            if now >= deadline {
+                self.releases.loading = false;
+                self.release_list_deadline = None;
+                self.release_list_request = self.release_list_request.wrapping_add(1);
+                self.releases.error = Some(
+                    "ReleaseTracker took too long to respond. Check the URL and network connection."
+                        .into(),
+                );
+                self.next_release_refresh = Some(now + RELEASE_LIST_RETRY_SECS);
+                changed = true;
+            } else {
+                tx.wake_at(deadline);
+            }
+        } else if !self.releases.loading {
+            self.release_list_deadline = None;
+        }
+
+        if matches!(self.screen, Screen::Releases | Screen::Dashboard)
+            && self.release_tracker_configured()
+        {
             let next = *self.next_release_refresh.get_or_insert(now);
             if now >= next && !self.releases.loading {
                 self.next_release_refresh = Some(now + RELEASE_LIST_TTL_SECS as f64);
@@ -35342,62 +35400,6 @@ mod tests {
             state.dashboard_attention_prs().is_empty(),
             "without a signed-in user there is no attention queue"
         );
-    }
-    #[test]
-    fn dashboard_my_pr_navigates_to_its_cached_repository_and_back() {
-        let mut state = State::init();
-        crate::fixtures::dashboard(&mut state);
-        let pr = state.dashboard_my_pull_requests()[0].clone();
-        let repo = state
-            .repo_for_pr(&pr)
-            .cloned()
-            .expect("cached repository for my PR");
-        let repo_key = repo.key();
-        let pr_key = pr.key();
-
-        state.repo_pr_filter = RepoPrFilter::Merged;
-        assert!(state.open_pr_in_repository(&pr));
-        assert_eq!(state.screen, Screen::Repositories);
-        assert_eq!(state.scope_org.as_deref(), Some(pr.org_url.as_str()));
-        assert_eq!(state.scope_project.as_deref(), Some(pr.project.as_str()));
-        assert_eq!(state.selected_repo.as_deref(), Some(repo_key.as_str()));
-        assert_eq!(
-            state.repo_mode,
-            RepoMode::PullRequests,
-            "the repository PR mode is active"
-        );
-        assert_eq!(state.selected_pr.as_deref(), Some(pr_key.as_str()));
-        assert_eq!(
-            state.repo_pr_filter,
-            RepoPrFilter::All,
-            "a merged-only queue is widened for the open PR"
-        );
-
-        state.go_back();
-        assert_eq!(state.screen, Screen::Dashboard);
-        assert!(state.selected_pr.is_none());
-        assert_eq!(state.repo_mode, RepoMode::Files);
-
-        let mut missing = State::init();
-        crate::fixtures::dashboard(&mut missing);
-        let pr = missing.dashboard_my_pull_requests()[0].clone();
-        let repo = missing
-            .repo_for_pr(&pr)
-            .cloned()
-            .expect("cached repository for my PR");
-        missing
-            .snapshots
-            .get_mut(&Snapshot::key(&pr.org_url, &pr.project))
-            .expect("fixture snapshot")
-            .repos
-            .retain(|candidate| candidate.key() != repo.key());
-        assert!(
-            !missing.open_pr_in_repository(&pr),
-            "a missing cached repository returns false"
-        );
-        assert_eq!(missing.screen, Screen::Dashboard);
-        assert!(missing.selected_repo.is_none());
-        assert!(missing.selected_pr.is_none());
     }
     #[test]
     fn dashboard_active_release_candidates_exclude_superseded_versions() {
@@ -40587,6 +40589,61 @@ mod tests {
             state.next_release_refresh.is_some_and(|next| next > 10.0),
             "an empty failed list must re-arm instead of waiting for a manual retry"
         );
+    }
+    #[test]
+    fn release_list_load_times_out_clears_loading_and_arms_retry() {
+        let mut state = State::init();
+        state.screen = Screen::Dashboard;
+        state.releases.releases.clear();
+        state.releases.loading = true;
+        state.releases.error = None;
+        state.release_list_deadline = Some(30.0);
+        let mut tx = Tx::default();
+
+        state.poll(40.0, &mut tx);
+
+        assert!(!state.releases.loading);
+        assert!(state.release_list_deadline.is_none());
+        assert!(
+            state
+                .releases
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("took too long")),
+            "timeout surfaces a Retryable error: {:?}",
+            state.releases.error
+        );
+        assert!(
+            state.next_release_refresh.is_some_and(|next| next > 40.0),
+            "a timed-out load schedules a background retry"
+        );
+
+        // A late reply from the timed-out request cannot replace the retry state.
+        let stale = state.apply(Msg::Releases {
+            request: 0,
+            result: Ok(Vec::new()),
+        });
+        assert!(!stale);
+        assert!(state.releases.error.is_some());
+    }
+    #[test]
+    fn dashboard_hides_release_loading_when_release_tracker_is_unconfigured() {
+        let mut state = State::init();
+        state.release_tracker_base.clear();
+        state.releases.loading = true;
+        assert!(!state.release_tracker_configured());
+        assert!(!state.dashboard_releases_loading());
+        state.snapshots.clear();
+        state.sync.in_flight = 1;
+        assert!(state.dashboard_first_sync_loading());
+        assert!(!state.dashboard_releases_loading());
+
+        // The Releases screen poll must not arm release work without a URL.
+        state.screen = Screen::Releases;
+        state.next_release_refresh = None;
+        let mut tx = Tx::default();
+        state.poll(10.0, &mut tx);
+        assert!(state.next_release_refresh.is_none());
     }
     #[test]
     fn sidebar_project_order_persists_and_new_projects_append_alphabetically() {

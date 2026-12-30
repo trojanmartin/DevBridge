@@ -66,12 +66,13 @@ const DIFF_COLUMNS_SPLIT_STEP: f32 = 0.02;
 const DIFF_COLUMNS_SPLIT_COARSE_STEP: f32 = 0.10;
 
 /// The change map sits inside rune-kit's 14-point scroll-bar strip, beside the thumb rather than
-/// over it. The 2-point edge inset and 7-point hover thumb leave the strip's inner 5 points free
-/// (right offsets 9..14); the thumb keeps its colours, hover widening and drag target.
-const CHANGE_MAP_RIGHT: f32 = 9.0;
+/// over it. The map-bearing scroll bars draw a 4-point thumb (5 points under the pointer) 2 points
+/// from the edge, leaving the inner 7 points free (right offsets 7..14); the thumb keeps its
+/// colours, hover widening and 14-point drag target.
+const CHANGE_MAP_RIGHT: f32 = 7.0;
 const CHANGE_MAP_INSET: f32 = 2.0;
-const CHANGE_MAP_WIDTH: f32 = 5.0;
-const CHANGE_MAP_COLUMN_WIDTH: f32 = 2.0;
+const CHANGE_MAP_WIDTH: f32 = 6.0;
+const CHANGE_MAP_COLUMN_WIDTH: f32 = 2.5;
 const CHANGE_MAP_GAP: f32 = 1.0;
 /// A one-line change would otherwise round away on a long file. Cap the marker count separately
 /// in [`crate::diff::MAX_CHANGE_MAP_MARKERS`] so these minima stay bounded.
@@ -2064,8 +2065,8 @@ fn file_panel(
                 .child(lines);
             let style = rune_kit::ScrollBarStyle::from_kit(k)
                 .always_visible()
-                .width(5.0)
-                .hover_width(7.0)
+                .width(4.0)
+                .hover_width(5.0)
                 .thumb(k.c.border_strong)
                 .thumb_hover(k.c.text_muted)
                 .track(k.c.layer_02);
@@ -2531,6 +2532,7 @@ fn change_map(k: &Kit, diff: &FileDiff, lines: &[DiffLine]) -> Option<El> {
             )
             .w(CHANGE_MAP_WIDTH)
             .gap(CHANGE_MAP_GAP)
+            .help("Added and removed lines in this file")
             .child(change_map_column(&added, "added", k.c.success.fg))
             .child(change_map_column(&removed, "removed", k.c.danger.fg)),
     )
@@ -2606,14 +2608,22 @@ fn file_viewed_control(k: &Kit, view: &DiffView, change: &PrChange) -> El {
     } else {
         format!("Mark this file viewed ({})", super::shortcut_label("v"))
     };
-    k.interactive(checkbox(k, viewed))
-        .key("diff-file-viewed")
-        .label(label)
-        .help(help)
-        .focusable(true)
-        .role("checkbox")
-        .checked(viewed)
-        .on_press(move |s: &mut State| s.toggle_diff_viewed(&path))
+    k.interactive(
+        row().gap(4.0).center_y().child(checkbox(k, viewed)).child(
+            text("Viewed")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .single_line()
+                .shrink(),
+        ),
+    )
+    .key("diff-file-viewed")
+    .label(label)
+    .help(help)
+    .focusable(true)
+    .role("checkbox")
+    .checked(viewed)
+    .on_press(move |s: &mut State| s.toggle_diff_viewed(&path))
 }
 
 /// The file header's one overflow menu. Reload stays an explicit user action; the row keeps no
@@ -3231,8 +3241,8 @@ fn whole_file_unified_body(
                     .child(lines.key("diff-whole-file-text"));
                 let style = rune_kit::ScrollBarStyle::from_kit(k)
                     .always_visible()
-                    .width(5.0)
-                    .hover_width(7.0)
+                    .width(4.0)
+                    .hover_width(5.0)
                     .thumb(k.c.border_strong)
                     .thumb_hover(k.c.text_muted)
                     .track(k.c.layer_02);
@@ -3555,8 +3565,8 @@ fn whole_file_split_body(
         .child(content);
     let style = rune_kit::ScrollBarStyle::from_kit(k)
         .always_visible()
-        .width(5.0)
-        .hover_width(7.0)
+        .width(4.0)
+        .hover_width(5.0)
         .thumb(k.c.border_strong)
         .thumb_hover(k.c.text_muted)
         .track(k.c.layer_02);
@@ -4372,8 +4382,8 @@ fn whole_file_split_panes(
 
     let style = rune_kit::ScrollBarStyle::from_kit(k)
         .always_visible()
-        .width(5.0)
-        .hover_width(7.0)
+        .width(4.0)
+        .hover_width(5.0)
         .thumb(k.c.border_strong)
         .thumb_hover(k.c.text_muted)
         .track(k.c.layer_02);
@@ -4723,8 +4733,8 @@ fn source_panel(
                     .scroll_bar_styled(
                         rune_kit::ScrollBarStyle::from_kit(k)
                             .always_visible()
-                            .width(5.0)
-                            .hover_width(7.0)
+                            .width(4.0)
+                            .hover_width(5.0)
                             .thumb(k.c.border_strong)
                             .thumb_hover(k.c.text_muted)
                             .track(k.c.layer_02),
@@ -4806,7 +4816,7 @@ fn diff_columns(k: &Kit) -> El {
         .child(el().w(14.0))
         .child(el().w(26.0))
         .child(
-            text("Unified")
+            text("Code")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .grow(1.0),
@@ -6414,8 +6424,8 @@ fn split_panes(
 
     let style = rune_kit::ScrollBarStyle::from_kit(k)
         .always_visible()
-        .width(5.0)
-        .hover_width(7.0)
+        .width(4.0)
+        .hover_width(5.0)
         .thumb(k.c.border_strong)
         .thumb_hover(k.c.text_muted)
         .track(k.c.layer_02);
@@ -7018,8 +7028,8 @@ pub(crate) fn commit_diff_body(
     }
     let style = rune_kit::ScrollBarStyle::from_kit(k)
         .always_visible()
-        .width(5.0)
-        .hover_width(7.0)
+        .width(4.0)
+        .hover_width(5.0)
         .thumb(k.c.border_strong)
         .thumb_hover(k.c.text_muted)
         .track(k.c.layer_02);

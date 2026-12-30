@@ -6,6 +6,7 @@ use rune_kit::{
     IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface, ScrollBar, Spinner,
     TextArea, TextInput, popover,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 
 use super::components::*;
@@ -20,7 +21,33 @@ use crate::state::{
     JiraFollowupDraft, JiraFollowupSurface, PrActionKind, RepoCommitMenu, RepoFileCommitMode,
     RepoWriteKind, Screen, SidebarMenu, State, TriggerForm, UpdatePhase, validate_pr_target_change,
 };
-pub fn collect(s: &State, k: &Kit, out: &mut Vec<El>, popover_layers: &mut Vec<El>) {
+const MODAL_MAX_HEIGHT: f32 = 720.0;
+const MODAL_VIEWPORT_MARGIN: f32 = 16.0;
+/// Approximate height reserved for a modal's header, footer, gaps and padding when the middle
+/// body is capped relative to the viewport.
+const MODAL_CHROME_HEIGHT: f32 = 150.0;
+
+thread_local! {
+    static MODAL_VIEWPORT_HEIGHT: Cell<f32> = const { Cell::new(860.0) };
+}
+
+fn modal_max_height() -> f32 {
+    let viewport = MODAL_VIEWPORT_HEIGHT.with(|height| height.get());
+    (viewport - MODAL_VIEWPORT_MARGIN * 2.0).clamp(240.0, MODAL_MAX_HEIGHT)
+}
+
+fn modal_body_max_height(preferred: f32) -> f32 {
+    preferred.min((modal_max_height() - MODAL_CHROME_HEIGHT).max(120.0))
+}
+
+pub fn collect(
+    s: &State,
+    k: &Kit,
+    viewport_height: f32,
+    out: &mut Vec<El>,
+    popover_layers: &mut Vec<El>,
+) {
+    MODAL_VIEWPORT_HEIGHT.with(|height| height.set(viewport_height));
     if s.shortcuts_open {
         out.push(shortcuts_modal(k));
     }
@@ -196,7 +223,7 @@ pub(super) fn modal_frame<S: 'static>(
         .child(
             col()
                 .w(width)
-                .max_h(720.0)
+                .max_h(modal_max_height())
                 .padding(20.0)
                 .gap(14.0)
                 .radius(k.radius.xl)
@@ -3579,7 +3606,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         .child(el().grow(1.0))
         .child(pr_action_writes(k, wants_jira));
     let body = content
-        .max_h(500.0)
+        .max_h(modal_body_max_height(500.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0);
     let content = col()
@@ -4050,7 +4077,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 .help("Draft pull requests cannot be completed until published."),
         );
     fields = fields
-        .max_h(470.0)
+        .max_h(modal_body_max_height(470.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0)
         .key("pr-create-fields");
@@ -4640,14 +4667,15 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
         return el();
     };
     let busy = form.lookup_busy || form.action_busy.is_some();
-    let mut content = col().w_full().gap(12.0).child(modal_header(
+    let header = modal_header(
         k,
         "Manage reviewers",
         "Add or remove reviewers. Existing votes are kept.",
         "pr-reviewers-modal-close",
         |s: &mut State| s.close_pr_reviewers(),
-    ));
-    content = content.child(
+    );
+    let mut body = col().w_full().gap(12.0);
+    body = body.child(
         col()
             .w_full()
             .gap(3.0)
@@ -4668,19 +4696,19 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
             ),
     );
     if let Some(error) = &form.action_error {
-        content = content.child(
+        body = body.child(
             banner(k, Tone::Danger, "Could not update reviewers", error, None)
                 .key("pr-reviewers-error"),
         );
     }
     if let Some(error) = &form.lookup_error {
-        content = content.child(
+        body = body.child(
             banner(k, Tone::Warning, "Could not search reviewers", error, None)
                 .key("pr-reviewers-lookup-error"),
         );
     }
     if let Some(pending) = &form.pending_remove {
-        content = content.child(
+        body = body.child(
             row()
                 .w_full()
                 .gap(8.0)
@@ -4824,9 +4852,9 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                 }),
         );
     }
-    content = content.child(current);
-    content = content.child(divider(k));
-    content = content.child(
+    body = body.child(current);
+    body = body.child(divider(k));
+    body = body.child(
         col()
             .w_full()
             .gap(6.0)
@@ -4870,7 +4898,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
             ),
     );
     if form.lookup_busy {
-        content = content.child(
+        body = body.child(
             row()
                 .gap(8.0)
                 .center_y()
@@ -4952,35 +4980,39 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                     }),
             );
         }
-        content = content.child(results);
+        body = body.child(results);
     } else if !form.query.text.trim().is_empty() && !form.lookup_busy {
-        content = content.child(
+        body = body.child(
             text("No matching people.")
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .key("pr-reviewers-empty"),
         );
     }
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(el().grow(1.0))
-            .child(
-                Button::new("Close")
-                    .variant(ButtonVariant::GhostMuted)
-                    .disabled(busy)
-                    .on_press(|s: &mut State| s.close_pr_reviewers())
-                    .build(k)
-                    .key("pr-reviewers-close"),
-            ),
-    );
-    let body = content
-        .max_h(600.0)
+    let body = body
+        .h(modal_body_max_height(420.0))
         .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0);
-    let content = col().w_full().gap(12.0).child(body);
+        .scroll_edge_fade(12.0)
+        .key("pr-reviewers-body");
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(busy)
+                .on_press(|s: &mut State| s.close_pr_reviewers())
+                .build(k)
+                .key("pr-reviewers-close"),
+        );
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .child(header)
+        .child(body)
+        .child(footer);
     modal_frame(k, "pr-reviewers-modal", 620.0, content, |s: &mut State| {
         s.close_pr_reviewers()
     })
@@ -5637,7 +5669,7 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         .child(pr_action_writes(k, form.jira_followup.wants_jira()));
 
     let body = content
-        .max_h(500.0)
+        .max_h(modal_body_max_height(500.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0);
     let content = col()
@@ -5652,6 +5684,18 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
     })
 }
 
+fn shortcut_group(k: &Kit, group: &super::ShortcutGroup) -> El {
+    let mut rows = col().w_full().gap(1.0);
+    for (chord, label) in group.shortcuts {
+        rows = rows.child(shortcut_row(k, chord, label));
+    }
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(section_label(k, group.title))
+        .child(rows)
+}
+
 fn shortcuts_modal(k: &Kit) -> El {
     let header = modal_header(
         k,
@@ -5661,23 +5705,25 @@ fn shortcuts_modal(k: &Kit) -> El {
         |s: &mut State| s.shortcuts_open = false,
     );
 
-    let mut groups = col().w_full().gap(14.0);
-    for group in super::SHORTCUT_GROUPS {
-        let mut rows = col().w_full().gap(1.0);
-        for (chord, label) in group.shortcuts {
-            rows = rows.child(shortcut_row(k, chord, label));
+    let mut left = col().w(0.0).grow(1.0).min_w(0.0).gap(14.0);
+    let mut right = col().w(0.0).grow(1.0).min_w(0.0).gap(14.0);
+    for (index, group) in super::SHORTCUT_GROUPS.iter().enumerate() {
+        let group = shortcut_group(k, group);
+        if matches!(index, 0 | 3) {
+            left = left.child(group);
+        } else {
+            right = right.child(group);
         }
-        groups = groups.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(section_label(k, group.title))
-                .child(rows),
-        );
     }
+    let groups = row()
+        .w_full()
+        .items_start()
+        .gap(20.0)
+        .child(left)
+        .child(right);
 
     let body = groups
-        .max_h(440.0)
+        .max_h(modal_body_max_height(440.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(16.0)
         .scroll_bar_styled(
@@ -5715,7 +5761,7 @@ fn shortcuts_modal(k: &Kit) -> El {
         .child(header)
         .child(body)
         .child(hint);
-    modal_frame(k, "shortcuts-modal", 560.0, content, |s: &mut State| {
+    modal_frame(k, "shortcuts-modal", 720.0, content, |s: &mut State| {
         s.shortcuts_open = false
     })
 }
@@ -6052,7 +6098,7 @@ fn toast_card(k: &Kit, message: String, error: bool) -> El {
         .w_full()
         .h_full()
         .inert()
-        .justify_center()
+        .justify_end()
         .items_end()
         .padding(24.0)
         .child(

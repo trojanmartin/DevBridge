@@ -545,16 +545,16 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(10.0)
-                .child(tree_panel(s, k, &tree_rows).w(224.0).h_full().min_h(0.0))
+                .child(tree_panel(s, k, &tree_rows).w(216.0).h_full().min_h(0.0))
                 .child(
                     run_list_panel(s, k, &visible, true, false)
                         .grow(1.0)
-                        .min_w(300.0)
+                        .min_w(360.0)
                         .min_h(0.0),
                 )
                 .child(
                     run_inspector(s, k, &pipelines, selected)
-                        .w(360.0)
+                        .w(340.0)
                         .h_full()
                         .min_h(0.0),
                 ),
@@ -582,6 +582,8 @@ fn inspector_surface<'a>(_s: &State, k: &Kit, pipelines: &[&Pipeline], selected:
         )
 }
 
+const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
+
 fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
     let mut bar = row().w_full().gap(8.0).center_y().wrap();
     if compact {
@@ -589,7 +591,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
         bar = bar.child(
             Button::new(label)
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .icon(&icons::PIPELINE)
                 .help("Show or hide the Projects and folders tree")
                 .on_press(|s: &mut State| s.toggle_pipeline_compact_tree())
@@ -608,10 +610,14 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
         240.0,
         "Filter runs, projects or folders…",
         search_help,
-    );
+    )
+    .h(TOOLBAR_CONTROL_HEIGHT);
     bar = bar.child(row().key("pipeline-filter").child(search));
 
-    let mut segments = segmented_compact(k).key("pipeline-status-filter");
+    let mut segments = segmented_compact(k)
+        .padding(0.0)
+        .h(TOOLBAR_CONTROL_HEIGHT)
+        .key("pipeline-status-filter");
     for status in [
         PipelineStatusFilter::All,
         PipelineStatusFilter::Failed,
@@ -631,6 +637,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
                     s.set_pipeline_status_filter(status);
                 },
             )
+            .h(TOOLBAR_CONTROL_HEIGHT)
             .help(match status {
                 PipelineStatusFilter::All => "Show every run in this scope".to_string(),
                 PipelineStatusFilter::Running => {
@@ -656,7 +663,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
             } else {
                 ButtonVariant::GhostMuted
             })
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Large)
             .expanded(filters_open)
             .icon(&icons::DIFF)
             .help("Canceled, Completed, Disabled, Only problems, My pipelines and Has recent run")
@@ -677,6 +684,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
             text_action(k, "Reset", k.c.text_accent, |s: &mut State| {
                 s.clear_pipeline_filters()
             })
+            .h(TOOLBAR_CONTROL_HEIGHT)
             .key("pipeline-filters-clear")
             .help("Clear the page search and every pipeline filter"),
         );
@@ -1699,9 +1707,8 @@ fn tree_folder_header(
 // Middle run list
 
 fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compact: bool) -> El {
-    // Every pane uses the base card surface; rows keep the base fill, avoiding the recessed gray
-    // trough that read as a shadow in light themes. Selection lives in the inspector and detail
-    // panes rather than on the row itself.
+    // Every pane uses the base card surface; hover, keyboard focus and the previewed run carry
+    // their own cues on the row rather than recessing the list around them.
     let mut list = focus_list(card(k), "Pipeline runs").key("pipeline-runs");
     if stretch {
         list = list.h_full().min_h(0.0);
@@ -1756,8 +1763,19 @@ fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compac
     )
 }
 
+const RUN_ROW_CANCEL_SLOT: f32 = 50.0;
+const RUN_ROW_MORE_SLOT: f32 = 20.0;
+const RUN_ROW_TIMING_SLOT: f32 = 44.0;
+const RUN_ROW_STATUS_SLOT: f32 = 72.0;
+const RUN_ROW_CHEVRON_SLOT: f32 = 12.0;
+
 fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
     let run = data.run;
+    let ui_scale = k.text_scale().max(1.0);
+    let cancel_slot_w = RUN_ROW_CANCEL_SLOT * ui_scale;
+    let more_slot_w = RUN_ROW_MORE_SLOT * ui_scale;
+    let timing_slot_w = RUN_ROW_TIMING_SLOT * ui_scale;
+    let status_slot_w = RUN_ROW_STATUS_SLOT * ui_scale;
     let tone = run_tone(run);
     let selected = s.selected_pipeline_run.as_deref() == Some(run.key().as_str());
     let age = run
@@ -1773,13 +1791,13 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
                 .map(|(task, error)| {
                     (
                         task,
-                        error.unwrap_or_else(|| "Open the run to inspect the failure".into()),
+                        error.unwrap_or_else(|| "Select the run to inspect the failure".into()),
                     )
                 })
                 .unwrap_or_else(|| {
                     (
                         "Run failed".to_string(),
-                        "Open the run to inspect the failure".to_string(),
+                        "Select the run to inspect the failure".to_string(),
                     )
                 }),
         )
@@ -1788,19 +1806,23 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
     };
     let running_hint: Option<String> = running.then(|| {
         running_progress(s, &run.key())
-            .unwrap_or_else(|| "Open the run for live progress".to_string())
+            .unwrap_or_else(|| "Select the run for live progress".to_string())
     });
     let mut content = row()
         .w_full()
         .min_h(58.0)
         .py(7.0)
-        .px(10.0)
-        .gap(8.0)
+        .px(6.0)
+        .gap(5.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-        .fill(k.c.bg_base);
+        .fill(if selected {
+            selection_fill(k)
+        } else {
+            k.c.bg_base
+        });
     content = content.child(
-        el().w(12.0)
+        el().w(8.0)
             .center()
             .child(dot(k, tone, 8.0))
             .help(run_label(run)),
@@ -1889,19 +1911,22 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
         );
     }
     content = content.child(info);
+    let mut cancel_slot = row().w(cancel_slot_w).justify_end().center_y();
     if running {
         let cancel_run = run.clone();
-        content = content.child(
-            IconButton::new(&icons::STOP)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Cancel this running run")
-                .label("Cancel run")
-                .on_press(move |s: &mut State| s.request_cancel(&cancel_run))
-                .build(k)
-                .key(format!("pipeline-run-cancel-{}", run.id)),
+        let danger = k.c.danger.fg;
+        cancel_slot = cancel_slot.child(
+            text_action(k, "Cancel", danger, move |s: &mut State| {
+                s.request_cancel(&cancel_run)
+            })
+            .help("Cancel this running run")
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, -1.0, k.c.border_focus)
+            .key(format!("pipeline-run-cancel-{}", run.id)),
         );
     }
+    content = content.child(cancel_slot);
     let run_for_menu = run.clone();
     let first_menu_key = format!("pipeline-run-menu-open-{}", run.id);
     let run_menu_open = s
@@ -1909,37 +1934,54 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
         .as_ref()
         .is_some_and(|menu| menu.id == run.id);
     content = content.child(
-        IconButton::new(&icons::MORE)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .expanded(run_menu_open)
-            .help("Run actions: open, run again, Azure DevOps, pipeline details or cancel")
-            .label("Run actions")
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                s.open_pipeline_run_menu(&run_for_menu);
-                tx.focus_when_shown(&first_menu_key, true);
-            })
-            .build(k)
-            .focusable(false)
-            .preserve_focus_on_press(true)
-            .key(format!("pipeline-run-more-{}", run.id)),
+        row().w(more_slot_w).justify_end().center_y().child(
+            IconButton::new(&icons::MORE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .expanded(run_menu_open)
+                .help("Run actions: open, run again, Azure DevOps, pipeline details or cancel")
+                .label("Run actions")
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.open_pipeline_run_menu(&run_for_menu);
+                    tx.focus_when_shown(&first_menu_key, true);
+                })
+                .build(k)
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .key(format!("pipeline-run-more-{}", run.id)),
+        ),
     );
     content =
         content
             .child(
-                col()
-                    .gap(0.0)
-                    .items_end()
-                    .key(format!("pipeline-run-timing-{}", run.key()))
-                    .child(text(age).font(k.ty.small).color(k.c.text_faint))
-                    .child(text(run.duration()).font(k.ty.small).color(k.c.text_muted)),
+                row().w(timing_slot_w).justify_end().center_y().child(
+                    col()
+                        .gap(0.0)
+                        .items_end()
+                        .key(format!("pipeline-run-timing-{}", run.key()))
+                        .child(text(age).font(k.ty.small).color(k.c.text_faint))
+                        .child(text(run.duration()).font(k.ty.small).color(k.c.text_muted)),
+                ),
             )
-            .child(row().w(84.0).justify_end().center_y().child(
-                run_status_marker(k, run).key(format!("pipeline-run-status-{}", run.key())),
-            ));
+            .child(
+                row().w(status_slot_w).justify_end().center_y().child(
+                    run_status_marker(k, run).key(format!("pipeline-run-status-{}", run.key())),
+                ),
+            )
+            .child(
+                row()
+                    .w(RUN_ROW_CHEVRON_SLOT)
+                    .justify_end()
+                    .center_y()
+                    .child(
+                        icon(&icons::CHEVRON_RIGHT, 12.0)
+                            .color(k.c.icon_faint)
+                            .key(format!("pipeline-run-chevron-{}", run.id)),
+                    ),
+            );
     let run_for_press = run.clone();
     let run_for_focus = run.clone();
-    content
+    content = content
         .hover(k.c.layer_02)
         .press(k.c.layer_03)
         .on_press(move |s: &mut State| s.open_pipeline_inspector(&run_for_press, compact))
@@ -1962,8 +2004,12 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
             }
         })
         .focus_fill(k.c.layer_02)
-        .no_focus_ring()
-        .help("Show this run in the inspector")
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .help("Show this run in the inspector");
+    if selected {
+        content = content.outline(1.0, -1.0, k.c.text_accent.alpha(0.45));
+    }
+    content
 }
 
 // ---------------------------------------------------------------------------------------------

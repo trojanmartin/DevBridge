@@ -1407,7 +1407,7 @@ fn log_search(k: &Kit, log: &RunLog) -> El {
             .leading_icon(&icons::SEARCH)
             .clear_button()
             .width(None)
-            .height(30.0)
+            .height(28.0)
             .on_edit(|s: &mut State| {
                 &mut s
                     .run_view
@@ -1439,7 +1439,7 @@ fn log_search(k: &Kit, log: &RunLog) -> El {
             .child(
                 IconButton::new(&icons::ARROW_UP)
                     .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Large)
                     .help("Previous match")
                     .disabled(!has_matches)
                     .on_press(|s: &mut State| s.move_run_log_match(-1))
@@ -1449,7 +1449,7 @@ fn log_search(k: &Kit, log: &RunLog) -> El {
             .child(
                 IconButton::new(&icons::ARROW_DOWN)
                     .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Large)
                     .help("Next match")
                     .disabled(!has_matches)
                     .on_press(|s: &mut State| s.move_run_log_match(1))

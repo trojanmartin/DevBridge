@@ -79,11 +79,7 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
 }
 
 fn section_heading(k: &Kit, label: &str, key: &str) -> El {
-    row().w_full().px(8.0).key(key).child(
-        text(label)
-            .font(k.text(ts(15.0, 600.0, 20.0)))
-            .color(k.c.text_base),
-    )
+    row().w_full().px(8.0).key(key).child(card_title(k, label))
 }
 
 fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
@@ -120,6 +116,7 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
         })
         .collect();
     let any_attention_match = !filtered_attention.is_empty();
+    let first_sync_loading = s.dashboard_first_sync_loading();
 
     let mut section = col()
         .w_full()
@@ -130,16 +127,57 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
             "Needs attention",
             "dashboard-needs-attention-heading",
         ));
+    if first_sync_loading && filtered_attention.is_empty() {
+        section = section.child(section_loading_row(
+            k,
+            "Loading pull requests that need attention…",
+            "dashboard-attention-loading",
+            28.0,
+            8.0,
+            44.0,
+            Some(84.0),
+        ));
+    }
     for (pr, reason) in filtered_attention.iter().take(DASHBOARD_PR_LIMIT) {
-        section = section.child(attention_pull_request_row(s, k, pr, *reason));
+        section = section.child(attention_pull_request_row(k, pr, *reason));
+    }
+
+    // ReleaseTracker is optional. An unconfigured install keeps the Dashboard focused on Azure
+    // DevOps pull requests and pinned items instead of showing an empty or unreachable releases
+    // section.
+    if !s.release_tracker_configured() {
+        if !first_sync_loading && filtered_attention.is_empty() {
+            section = section.child(if query.is_empty() {
+                section_empty(
+                    k,
+                    &icons::CHECK,
+                    "Nothing needs attention",
+                    "Pull requests with failing checks or conflicts will appear here.",
+                    "dashboard-attention-empty",
+                )
+            } else {
+                section_empty(
+                    k,
+                    &icons::SEARCH,
+                    "No attention items match this filter",
+                    "Clear the page filter to see pull requests that need attention.",
+                    "dashboard-attention-no-match",
+                )
+            });
+        }
+        return section;
     }
 
     let mut releases = col().w_full().gap(2.0).key("dashboard-active-releases");
-    if s.releases.loading && s.releases.releases.is_empty() {
-        releases = releases.child(section_loading(
+    if s.dashboard_releases_loading() {
+        releases = releases.child(section_loading_row(
             k,
             "Loading active releases…",
             "dashboard-releases-loading",
+            28.0,
+            8.0,
+            44.0,
+            Some(13.0),
         ));
     } else if s.releases.releases.is_empty()
         && let Some(error) = &s.releases.error
@@ -217,8 +255,7 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
     section.child(releases)
 }
 
-fn attention_pull_request_row(s: &State, k: &Kit, pr: &PullRequest, reason: PrAttention) -> El {
-    let repo_available = s.repo_for_pr(pr).is_some();
+fn attention_pull_request_row(k: &Kit, pr: &PullRequest, reason: PrAttention) -> El {
     let tone = match reason {
         PrAttention::Conflicts => Tone::Warning,
         PrAttention::BuildFailed
@@ -232,6 +269,12 @@ fn attention_pull_request_row(s: &State, k: &Kit, pr: &PullRequest, reason: PrAt
         .min_w(0.0)
         .gap(12.0)
         .center_y()
+        .child(
+            text(format!("#{}", pr.id))
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent)
+                .key(format!("dashboard-attention-pr-number-{}", pr.id)),
+        )
         .child(
             text(pr.project.clone())
                 .font(k.ty.small)
@@ -248,7 +291,7 @@ fn attention_pull_request_row(s: &State, k: &Kit, pr: &PullRequest, reason: PrAt
         .key(format!("dashboard-attention-pr-reason-{}", pr.key()))
         .help(reason.help());
 
-    let mut body = row()
+    let body = row()
         .w_full()
         .padding(8.0)
         .gap(10.0)
@@ -268,34 +311,23 @@ fn attention_pull_request_row(s: &State, k: &Kit, pr: &PullRequest, reason: PrAt
                 )
                 .child(meta),
         )
-        .child(reason_badge);
-    if repo_available {
-        body = body.child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
-    }
+        .child(reason_badge)
+        .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
 
-    let mut node = body
-        .key(format!("dashboard-attention-pr-{}", pr.key()))
-        .help(if repo_available {
-            format!("Open {} in the repository. {}", pr.title, reason.help())
-        } else {
-            format!(
-                "{} is not available in the cached repository data. {}",
+    let target = pr.clone();
+    k.interactive(
+        body.key(format!("dashboard-attention-pr-{}", pr.key()))
+            .help(format!(
+                "Open #{} {} in Pull requests. {}",
+                pr.id,
                 pr.title,
                 reason.help()
-            )
-        });
-    if repo_available {
-        let target = pr.clone();
-        node = k
-            .interactive(node)
-            .on_press(move |s: &mut State| {
-                s.open_pr_in_repository(&target);
-            })
-            .focusable(true)
-            .focus_fill(k.c.hover)
-            .no_focus_ring();
-    }
-    node
+            )),
+    )
+    .on_press(move |s: &mut State| s.open_pr(&target))
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
 }
 
 fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
@@ -422,11 +454,15 @@ fn your_work_section(s: &State, k: &Kit, query: &str) -> El {
         ));
     let mut body = col().w_full().gap(2.0).key("dashboard-my-prs");
 
-    if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
-        return section.child(body.child(section_loading(
+    if s.dashboard_first_sync_loading() {
+        return section.child(body.child(section_loading_row(
             k,
             "Loading pull requests…",
             "dashboard-my-prs-loading",
+            28.0,
+            8.0,
+            44.0,
+            Some(76.0),
         )));
     }
 
@@ -502,11 +538,15 @@ fn favourites_section(s: &State, k: &Kit, query: &str) -> El {
         .child(section_heading(k, "Pinned", "dashboard-favourites-heading"));
     let mut body = col().w_full().gap(2.0);
 
-    if s.all_snapshots().is_empty() && s.sync.in_flight > 0 {
-        return section.child(body.child(section_loading(
+    if s.dashboard_first_sync_loading() {
+        return section.child(body.child(section_loading_row(
             k,
             "Loading pinned items…",
             "dashboard-favourites-loading",
+            24.0,
+            6.0,
+            44.0,
+            Some(13.0),
         )));
     }
 
@@ -677,7 +717,6 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
     let checks = s.dashboard_checks.get(&pr.key());
     let build = build_checks_status(checks);
     let checks_help = checks.and_then(|checks| checks.error.clone());
-    let repo_available = s.repo_for_pr(pr).is_some();
 
     let mut checks_status = row().gap(4.0).center_y();
     if build.loading {
@@ -740,7 +779,7 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 .key(format!("dashboard-my-pr-updated-{}", pr.key())),
         );
 
-    let mut body = row()
+    let body = row()
         .w_full()
         .padding(8.0)
         .gap(10.0)
@@ -764,6 +803,12 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
                         .gap(10.0)
                         .center_y()
                         .child(
+                            text(format!("#{}", pr.id))
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_accent)
+                                .key(format!("dashboard-my-pr-number-{}", pr.id)),
+                        )
+                        .child(
                             text(pr.title.clone())
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base)
@@ -775,46 +820,41 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
                 )
                 .child(meta),
         )
-        .child(checks_status);
-    if repo_available {
-        body = body.child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
-    }
+        .child(checks_status)
+        .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_faint));
 
-    let mut node = body
-        .key(format!("dashboard-my-pr-{}", pr.key()))
-        .help(if repo_available {
-            format!("Open {} in the repository", pr.title)
-        } else {
-            format!(
-                "{} is not available in the cached repository data",
-                pr.title
-            )
-        });
-    if repo_available {
-        let target = pr.clone();
-        node = k
-            .interactive(node)
-            .on_press(move |s: &mut State| {
-                s.open_pr_in_repository(&target);
-            })
-            .focusable(true)
-            .focus_fill(k.c.hover)
-            .no_focus_ring();
-    }
-    node
+    let target = pr.clone();
+    k.interactive(
+        body.key(format!("dashboard-my-pr-{}", pr.key()))
+            .help(format!("Open #{} {} in Pull requests", pr.id, pr.title)),
+    )
+    .on_press(move |s: &mut State| s.open_pr(&target))
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .no_focus_ring()
 }
 
-fn section_loading(k: &Kit, label: &str, key: &str) -> El {
-    row()
+/// One skeleton row whose leading tile, padding, height and trailing slot mirror the final row
+/// for its section so loading and loaded layouts keep the same rhythm.
+fn section_loading_row(
+    k: &Kit,
+    label: &str,
+    key: &str,
+    tile: f32,
+    padding: f32,
+    height: f32,
+    trailing: Option<f32>,
+) -> El {
+    let mut node = row()
         .w_full()
-        .h(44.0)
-        .padding(8.0)
+        .h(height)
+        .padding(padding)
         .gap(10.0)
         .center_y()
         .key(key)
         .label(label)
         .help(label)
-        .child(el().size(28.0, 28.0).radius(k.radius.md).fill(k.c.layer_02))
+        .child(el().size(tile, tile).radius(k.radius.md).fill(k.c.layer_02))
         .child(
             col()
                 .grow(1.0)
@@ -844,7 +884,16 @@ fn section_loading(k: &Kit, label: &str, key: &str) -> El {
                         )
                         .child(el().w(0.0).grow(70.0)),
                 ),
-        )
+        );
+    if let Some(width) = trailing {
+        node = node.child(
+            el().w(width)
+                .h(if width > 20.0 { 20.0 } else { 13.0 })
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02),
+        );
+    }
+    node
 }
 
 fn section_empty(k: &Kit, i: &'static rune::Icon, title: &str, hint: &str, key: &str) -> El {

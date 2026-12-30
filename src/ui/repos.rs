@@ -4071,9 +4071,10 @@ fn repo_pr_queue_rail(s: &State, k: &Kit, compact: bool) -> El {
             .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
             .child(icon(&icons::SIDEBAR, 15.0).color(k.c.icon_muted))
             .child(
-                text(count.to_string())
+                text(format!("{count} PR"))
                     .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .single_line(),
             ),
     )
     .key("repo-pr-queue-rail")

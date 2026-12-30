@@ -880,16 +880,14 @@ pub fn nav_row<S: 'static>(
             },
         ))
         .child(text(label).font(k.ty.ui_medium).color(fg).grow(1.0));
-    if let Some(shortcut) = shortcut {
-        row = row.child(text(shortcut).font(k.ty.small).color(k.c.text_faint));
-    }
     if let Some(trailing) = trailing {
         row = row.child(trailing);
     }
     let press = Rc::new(on_press);
     let pointer = press.clone();
     let key_press = press.clone();
-    k.interactive(row)
+    let mut link = k
+        .interactive(row)
         .focusable(true)
         .role("link")
         .on_press(move |s: &mut S| pointer(s))
@@ -901,7 +899,11 @@ pub fn nav_row<S: 'static>(
             } else {
                 false
             }
-        })
+        });
+    if let Some(shortcut) = shortcut {
+        link = link.help(format!("{} ({})", label, super::shortcut_label(shortcut)));
+    }
+    link
 }
 
 pub fn empty_state(
@@ -1864,13 +1866,42 @@ fn banner_with(
     node
 }
 
+/// Strip the banner's own title from an offline error so the reason is not repeated in the body.
+fn offline_reason(error: &str) -> String {
+    const REPEATED: &str = "showing cached data";
+    let mut reason = error.trim().to_string();
+    loop {
+        let lower = reason.to_ascii_lowercase();
+        let Some(start) = lower.find(REPEATED) else {
+            break;
+        };
+        let end = start + REPEATED.len();
+        let before = reason[..start].trim_end();
+        let after = reason[end..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':'))
+            .trim();
+        reason = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after.to_string(),
+            (false, true) => before.to_string(),
+            (false, false) => format!("{before} {after}"),
+        };
+    }
+    if reason.is_empty() {
+        "The last sync failed.".into()
+    } else {
+        reason
+    }
+}
+
 /// The banner shown above stale content when the last sync failed.
 pub fn offline_banner<S: 'static>(k: &Kit, error: &str, retry: impl Fn(&mut S) + 'static) -> El {
+    let reason = offline_reason(error);
     banner(
         k,
         Tone::Warning,
         "Showing cached data",
-        error,
+        &reason,
         Some(
             Button::new("Retry")
                 .variant(ButtonVariant::Outline)

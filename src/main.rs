@@ -3228,16 +3228,10 @@ mod tests {
         );
     }
     #[test]
-    fn dashboard_my_pr_opens_repository_pr_detail_at_both_window_sizes() {
+    fn dashboard_my_pr_opens_global_pr_detail_at_both_window_sizes() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::dashboard, size);
             let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
-            let repo = runtime
-                .state
-                .repo_for_pr(&pr)
-                .cloned()
-                .expect("cached repository for my PR");
-            let repo_key = repo.key();
             let pr_key = pr.key();
             let row = format!("dashboard-my-pr-{pr_key}");
 
@@ -3248,72 +3242,32 @@ mod tests {
             click(&mut runtime, &row);
             assert_eq!(
                 runtime.state.screen,
-                Screen::Repositories,
-                "a dashboard PR opens the repository workspace at {size:?}"
+                Screen::PullRequests,
+                "a dashboard PR opens the global PR detail at {size:?}"
             );
             assert_eq!(
                 runtime.state.scope_org.as_deref(),
                 Some(pr.org_url.as_str()),
-                "the repository's organization is selected at {size:?}"
+                "the PR's organization is selected at {size:?}"
             );
             assert_eq!(
                 runtime.state.scope_project.as_deref(),
                 Some(pr.project.as_str()),
-                "the repository's project is selected at {size:?}"
-            );
-            assert_eq!(
-                runtime.state.selected_repo.as_deref(),
-                Some(repo_key.as_str()),
-                "the repository is selected at {size:?}"
-            );
-            assert_eq!(
-                runtime.state.repo_mode,
-                state::RepoMode::PullRequests,
-                "the repository pull-request mode is active at {size:?}"
+                "the PR's project is selected at {size:?}"
             );
             assert_eq!(
                 runtime.state.selected_pr.as_deref(),
                 Some(pr_key.as_str()),
                 "the pull request is selected at {size:?}"
             );
-            assert_eq!(
-                runtime.state.repo_pr_filter,
-                state::RepoPrFilter::All,
-                "the queue is widened so the open row stays visible at {size:?}"
+            assert!(
+                runtime.state.selected_repo.is_none(),
+                "the global PR detail does not enter the repository workspace at {size:?}"
             );
             for key in ["pr-detail", "pr-tabs"] {
                 assert!(
                     runtime.find(key).is_some(),
-                    "{key} should be visible in the repository PR detail at {size:?}"
-                );
-            }
-            assert!(
-                runtime.find("repo-detail-tabs").is_none(),
-                "the removed repository tab row never returns while a PR is open at {size:?}"
-            );
-            assert!(
-                runtime.find("repo-mode-switch").is_none(),
-                "the PR shell replaces the repository mode switch at {size:?}"
-            );
-            assert!(
-                runtime.find("repo-pr-back-to-list").is_none()
-                    && runtime.find("repo-pr-queue-toggle").is_none(),
-                "the topbar no longer carries PR queue controls at {size:?}"
-            );
-            if size.0 <= 1040.0 {
-                assert!(
-                    runtime.find("repo-pr-queue-rail").is_some(),
-                    "the compact PR detail keeps a left-edge queue rail at {size:?}"
-                );
-                assert!(runtime.find("repo-pr-list").is_none(), "{size:?}");
-            } else {
-                assert!(
-                    runtime.find("repo-pr-list").is_some(),
-                    "the wide PR detail starts with the queue visible at {size:?}"
-                );
-                assert!(
-                    runtime.find("repo-pr-queue-rail").is_none(),
-                    "the rail only appears when the queue is closed at {size:?}"
+                    "{key} should be visible in the global PR detail at {size:?}"
                 );
             }
 
@@ -3333,7 +3287,7 @@ mod tests {
         }
     }
     #[test]
-    fn dashboard_my_pr_without_a_cached_repository_does_not_navigate() {
+    fn dashboard_my_pr_without_a_cached_repository_opens_global_detail() {
         let mut runtime = render(fixtures::dashboard);
         let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
         let repo = runtime
@@ -3360,13 +3314,16 @@ mod tests {
         click(&mut runtime, &row);
         assert_eq!(
             runtime.state.screen,
-            Screen::Dashboard,
-            "an unresolved dashboard PR must not fall back to the global inbox"
+            Screen::PullRequests,
+            "a dashboard PR still opens the global PR detail without cached repository data"
+        );
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some(pr.key().as_str())
         );
         assert!(runtime.state.selected_repo.is_none());
-        assert!(runtime.state.selected_pr.is_none());
         assert_eq!(runtime.state.repo_mode, state::RepoMode::Files);
-        assert!(runtime.find("screen-dashboard").is_some());
+        assert!(runtime.find("pr-detail").is_some());
     }
     #[test]
     fn dashboard_stacks_sections_in_action_order_at_both_sizes() {
@@ -3591,7 +3548,6 @@ mod tests {
             let mut runtime = render(fixtures::dashboard);
             let pr = runtime.state.dashboard_my_pull_requests()[0].clone();
             let row_key = format!("dashboard-attention-pr-{}", pr.key());
-            let repo = runtime.state.repo_for_pr(&pr).cloned().expect("repo");
             runtime.update(|state, _| {
                 state.dashboard_checks.insert(
                     pr.key(),
@@ -3627,15 +3583,12 @@ mod tests {
                     runtime.frame(1.0 / 60.0);
                 }
                 click(&mut runtime, &row_key);
-                assert_eq!(runtime.state.screen, Screen::Repositories);
+                assert_eq!(runtime.state.screen, Screen::PullRequests);
                 assert_eq!(
                     runtime.state.selected_pr.as_deref(),
                     Some(pr.key().as_str())
                 );
-                assert_eq!(
-                    runtime.state.selected_repo.as_deref(),
-                    Some(repo.key().as_str())
-                );
+                assert!(runtime.state.selected_repo.is_none());
             }
         }
 
@@ -13781,14 +13734,14 @@ mod tests {
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref()
-                    == Some("Run failed: Open the run to inspect the failure")),
-            "a failed run without loaded detail offers the open-run hint"
+                    == Some("Run failed: Select the run to inspect the failure")),
+            "a failed run without loaded detail offers the select-run hint"
         );
         assert!(
             runtime
                 .elements()
                 .iter()
-                .any(|element| element.text.as_deref() == Some("Open the run for live progress")),
+                .any(|element| element.text.as_deref() == Some("Select the run for live progress")),
             "a running run without loaded detail shows its progress hint"
         );
         assert!(runtime.find("pipeline-run-cancel-8842").is_some());
@@ -16423,8 +16376,8 @@ mod tests {
             "Increase Contrast lifts the topbar border"
         );
         assert_ne!(
-            element_info(&base, "crumb-dashboard").text_color,
-            element_info(&high, "crumb-dashboard").text_color,
+            element_info(&base, "sidebar-repositories-label").text_color,
+            element_info(&high, "sidebar-repositories-label").text_color,
             "Increase Contrast lifts faint secondary text"
         );
 
@@ -30167,7 +30120,12 @@ mod tests {
                 );
                 assert_eq!(
                     element_text(&runtime, "pr-shell-branches").as_deref(),
-                    Some("feat/PROJ-41851-catalog-pagination → release/7.2"),
+                    Some("feat/PROJ-41851-catalog-pagination"),
+                    "{label} {size:?}"
+                );
+                assert_eq!(
+                    element_text(&runtime, "pr-shell-target-branch").as_deref(),
+                    Some("into release/7.2"),
                     "{label} {size:?}"
                 );
                 assert!(

@@ -265,12 +265,12 @@ struct ReleaseColumns {
 impl ReleaseColumns {
     fn for_layout(compact: bool) -> Self {
         Self {
-            release: 150.0,
-            status: 84.0,
-            warning: 13.0,
-            jira: if compact { 130.0 } else { 240.0 },
-            changed: 64.0,
-            committed: 76.0,
+            release: if compact { 140.0 } else { 150.0 },
+            status: if compact { 76.0 } else { 84.0 },
+            warning: if compact { 160.0 } else { 200.0 },
+            jira: if compact { 110.0 } else { 240.0 },
+            changed: if compact { 54.0 } else { 64.0 },
+            committed: if compact { 64.0 } else { 76.0 },
             chevron: 13.0,
         }
     }
@@ -389,6 +389,20 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                         .build(k),
                 ),
             ));
+        } else if !s.release_tracker_configured() {
+            page = page.child(empty_state(
+                k,
+                &icons::TAG,
+                "Connect ReleaseTracker",
+                "Set the ReleaseTracker URL in Settings to see platform releases and service evidence.",
+                Some(
+                    Button::new("Open settings")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::SETTINGS)
+                        .on_press(|s: &mut State| s.open_settings())
+                        .build(k),
+                ),
+            ));
         } else if s.releases.error.is_none() {
             page = page.child(empty_state(
                 k,
@@ -445,7 +459,13 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                     .key("release-col-status")
                     .child(text("Status").font(k.ty.small).color(k.c.text_faint)),
             )
-            .child(row().w(columns.warning).key("release-col-warning"))
+            .child(
+                row()
+                    .w(columns.warning)
+                    .min_w(0.0)
+                    .key("release-col-warning")
+                    .child(text("Warning").font(k.ty.small).color(k.c.text_faint)),
+            )
             .child(el().grow(1.0))
             .child(
                 row()
@@ -522,15 +542,36 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
             .child(
                 row()
                     .w(columns.warning)
+                    .min_w(0.0)
+                    .gap(5.0)
                     .center_y()
                     .key(format!("release-warning-slot-{}", release.version))
                     .child(if let Some(warning) = warning {
-                        icon(&icons::WARNING, 13.0)
-                            .color(k.c.warning.fg)
-                            .help(warning)
-                            .key(format!("release-warning-{}", release.version))
+                        row()
+                            .gap(5.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .child(
+                                icon(&icons::WARNING, 13.0)
+                                    .color(k.c.warning.fg)
+                                    .help(warning.clone())
+                                    .key(format!("release-warning-{}", release.version)),
+                            )
+                            .child(
+                                text(warning.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.warning.fg)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help(warning)
+                                    .key(format!("release-warning-text-{}", release.version)),
+                            )
                     } else {
-                        el()
+                        text("—")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .key(format!("release-warning-none-{}", release.version))
                     }),
             )
             .child(el().grow(1.0));

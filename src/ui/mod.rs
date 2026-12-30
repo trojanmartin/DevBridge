@@ -153,7 +153,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = theme_kit(s, cx);
     cx.caption_color(k.c.text_muted);
     let shell_rect = cx.layout("shell");
-    let compact = shell_rect.is_some_and(|rect| rect[2] < 1180.0);
+    let compact_min_width = if s.screen == Screen::Pipelines {
+        1340.0
+    } else {
+        1180.0
+    };
+    let compact = shell_rect.is_some_and(|rect| rect[2] < compact_min_width);
     let viewport_height = shell_rect.map_or(860.0, |rect| rect[3]);
     let mut overlays = Vec::new();
     let mut layers = Vec::new();
@@ -165,7 +170,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         shell(s, cx, &k, compact, viewport_height, &mut layers)
     };
 
-    overlays::collect(s, &k, &mut overlays, &mut popover_layers);
+    overlays::collect(
+        s,
+        &k,
+        cx.window_height(),
+        &mut overlays,
+        &mut popover_layers,
+    );
 
     let mut root = el()
         .key("shell")
@@ -987,7 +998,17 @@ fn apply_crumb_action(s: &mut State, action: CrumbAction) {
 fn breadcrumb_link(k: &Kit, label: String, key: String, help: String, action: CrumbAction) -> El {
     let press_action = action.clone();
     let key_action = action;
-    k.interactive(text(label).key(key).font(k.ty.small).color(k.c.text_muted))
+    let wrap_key = format!("{key}-wrap");
+    let label_wrap_key = format!("{key}-label-wrap");
+    let underline_key = format!("{key}-underline");
+    let link = k
+        .interactive(
+            text(label)
+                .key(key)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .group_color(k.c.text_base),
+        )
         .focusable(true)
         .role("link")
         .help(help)
@@ -1000,8 +1021,19 @@ fn breadcrumb_link(k: &Kit, label: String, key: String, help: String, action: Cr
                 false
             }
         })
-        .focus_fill(k.c.hover)
-        .no_focus_ring()
+        .focus_fill(k.c.hover);
+    let font = k.ty.small;
+    let underline_bottom = ((font.line_height - font.size) * 0.5 - 1.0).max(0.0);
+    row().key(wrap_key).hover_group().child(
+        el().key(label_wrap_key).child(link).child(
+            el().key(underline_key)
+                .pin(Some(0.0), None, Some(0.0), Some(underline_bottom))
+                .h(1.0)
+                .fill(k.c.text_base)
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden(),
+        ),
+    )
 }
 
 fn topbar_breadcrumb(s: &State, k: &Kit, selectable_pr: bool) -> El {
@@ -1011,17 +1043,32 @@ fn topbar_breadcrumb(s: &State, k: &Kit, selectable_pr: bool) -> El {
         .min_w(0.0)
         .gap(4.0)
         .center_y();
-    for (index, crumb) in topbar_crumbs(s).into_iter().enumerate() {
+    let crumbs = topbar_crumbs(s);
+    let count = crumbs.len();
+    for (index, crumb) in crumbs.into_iter().enumerate() {
         if index > 0 {
-            row = row.child(icon(&icons::CHEVRON_RIGHT, 9.0).color(k.c.icon_faint.alpha(0.75)));
+            row = row.child(
+                icon(&icons::CHEVRON_RIGHT, 9.0)
+                    .key(format!("crumb-separator-{index}"))
+                    .color(k.c.icon_faint.alpha(0.75)),
+            );
         }
         let item = if let Some(action) = crumb.action {
             breadcrumb_link(k, crumb.label, crumb.key, crumb.help, action)
         } else {
+            let current = index + 1 == count;
             let label = text(crumb.label)
                 .key(crumb.key)
-                .font(k.ty.small)
-                .color(k.c.text_faint)
+                .font(if current {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if current {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
                 .help(crumb.help);
             if selectable_pr && crumb.selectable {
                 selectable_text(k, label)
@@ -1034,12 +1081,45 @@ fn topbar_breadcrumb(s: &State, k: &Kit, selectable_pr: bool) -> El {
     row
 }
 
-fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, _compact: bool) -> El {
+fn sync_error_rendered_by_banner(s: &State, compact: bool) -> bool {
+    if s.sync.error.is_none() {
+        return false;
+    }
+    match s.screen {
+        Screen::Dashboard => !s.selected_projects().is_empty(),
+        Screen::PullRequests | Screen::Repositories => {
+            !(s.diff_view_open() || s.conflicts_view_open())
+        }
+        Screen::Pipelines => {
+            if s.run_view.is_some() || (s.pipeline_detail_open && s.selected_pipeline.is_some()) {
+                return false;
+            }
+            if compact && s.pipeline_inspector_open {
+                let selected_visible = s
+                    .selected_pipeline_run
+                    .as_deref()
+                    .is_some_and(|key| s.all_runs().iter().any(|run| run.key() == key));
+                if selected_visible {
+                    return false;
+                }
+            }
+            true
+        }
+        Screen::Releases | Screen::Setup => false,
+    }
+}
+
+fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
     let trailing_inset = cx.chrome_insets().trailing;
-    // Keep the topbar quiet while a normal sync is settled; only surface actionable state such
-    // as an error, offline mode or a setup problem.
+    // Keep the topbar quiet while a normal sync is settled. Offline sync errors belong to the
+    // content banner where one is rendered, and stay in the topbar on surfaces without it.
     let sync_text = sync_label(s);
-    let show_sync_status = s.sync.error.is_some() || s.env_loading || !s.ready();
+    let banner_owns_error = sync_error_rendered_by_banner(s, compact);
+    let show_sync_status = if s.sync.error.is_some() {
+        !banner_owns_error
+    } else {
+        s.env_loading || !s.ready()
+    };
     let refresh_disabled = if s.selected_pr.is_some() {
         s.backend.is_none()
     } else if s.screen == Screen::Releases {
@@ -1253,6 +1333,7 @@ pub(crate) fn page_search_field(
     placeholder: &str,
     help: String,
 ) -> El {
+    let has_query = !s.page_search().text.is_empty();
     let field = rune::text_input(s.page_search(), k.ty.ui)
         .key("search")
         .label("Filter this page")
@@ -1269,21 +1350,42 @@ pub(crate) fn page_search_field(
             s.disarm_pr_inbox_auto_load();
             s.page_search_mut()
         });
-    row()
+    let clear = k
+        .interactive(
+            row().size(28.0, 28.0).center().radius(k.radius.md).child(
+                icon(k.glyph.clear, k.text_size(16.0))
+                    .color(k.c.icon_muted)
+                    .a11y_hidden(),
+            ),
+        )
+        .key("search-clear")
+        .role("button")
+        .label("Clear page filter")
+        .help("Clear page filter")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(|s: &mut State| s.clear_page_search());
+    let mut field_row = row()
         .w(width)
         .max_w(width)
         .h(30.0)
-        .px(9.0)
+        .pl(8.0)
+        .pr(1.0)
         .gap(6.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_base)
+        .fill(k.c.bg_base)
+        .hover(k.c.hover)
         .cursor(Cursor::Text)
         .help(help)
         .on_press(|_: &mut State, tx: &mut Tx| tx.focus("search", false))
-        .child(icon(&icons::SEARCH, 14.0).color(k.c.icon_faint))
-        .child(field)
+        .child(icon(&icons::SEARCH, 14.0).color(k.c.icon_muted))
+        .child(field);
+    if has_query {
+        field_row = field_row.child(clear);
+    }
+    k.elevate(field_row, k.elevation.input())
 }
 
 fn activate_sidebar_row(s: &mut State, key: &str) -> bool {
@@ -1327,46 +1429,6 @@ pub struct ShortcutGroup {
 /// The keyboard shortcuts advertised in the shortcuts sheet, grouped in the order the modal
 /// presents them.
 pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
-    ShortcutGroup {
-        title: "Navigate",
-        shortcuts: &[
-            ("mod+1", "Dashboard"),
-            ("mod+2", "Pull requests"),
-            ("mod+3", "Pipelines"),
-            ("mod+4", "Platform releases"),
-            ("mod+shift+f", "Repository files (Browse)"),
-            ("mod+shift+k", "Repository file history"),
-            ("mod+shift+b", "Repository branches and tags (Refs)"),
-            ("mod+shift+p", "Repository pull requests"),
-            ("mod+[", "Back"),
-            ("mod+]", "Forward"),
-            ("mod+k", "Command palette"),
-            ("mod+l", "Open Azure DevOps link"),
-            ("mod+,", "Settings"),
-        ],
-    },
-    ShortcutGroup {
-        title: "Search & general",
-        shortcuts: &[
-            (
-                "mod+f",
-                "Find in the open file, or focus the page search when no file viewer is showing",
-            ),
-            (
-                "/",
-                "Focus the page search, or the sidebar repository filter when the page has none",
-            ),
-            ("mod+r", "Refresh"),
-            ("mod+b", "Collapse or expand the sidebar"),
-            ("mod+shift+l", "Cycle theme"),
-            ("mod+shift+n", "Add organization"),
-            ("mod+shift+/", "Keyboard shortcuts"),
-            (
-                "escape",
-                "Close file find, fit a zoomed image, leave pipeline detail, close the diff file drawer, or clear search",
-            ),
-        ],
-    },
     ShortcutGroup {
         title: "Pull requests & lists",
         shortcuts: &[
@@ -1412,10 +1474,49 @@ pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         ],
     },
     ShortcutGroup {
+        title: "Navigate",
+        shortcuts: &[
+            ("mod+1", "Dashboard"),
+            ("mod+2", "Pull requests"),
+            ("mod+3", "Pipelines"),
+            ("mod+4", "Platform releases"),
+            ("mod+shift+f", "Repository files (Browse)"),
+            ("mod+shift+k", "Repository file history"),
+            ("mod+shift+b", "Repository branches and tags (Refs)"),
+            ("mod+shift+p", "Repository pull requests"),
+            ("mod+[", "Back"),
+            ("mod+]", "Forward"),
+            ("mod+k", "Command palette"),
+            ("mod+l", "Open Azure DevOps link"),
+            ("mod+,", "Settings"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Search & general",
+        shortcuts: &[
+            (
+                "mod+f",
+                "Find in the open file, or focus the page search when no file viewer is showing",
+            ),
+            (
+                "/",
+                "Focus the page search, or the sidebar repository filter when the page has none",
+            ),
+            ("mod+r", "Refresh"),
+            ("mod+b", "Collapse or expand the sidebar"),
+            ("mod+shift+l", "Cycle theme"),
+            ("mod+shift+n", "Add organization"),
+            ("mod+shift+/", "Keyboard shortcuts"),
+            (
+                "escape",
+                "Close file find, fit a zoomed image, leave pipeline detail, close the diff file drawer, or clear search",
+            ),
+        ],
+    },
+    ShortcutGroup {
         title: "Image comparison",
         shortcuts: &[
             ("1", "Pull request image comparison: side by side"),
-            ("2", "Pull request image comparison: side by side"),
             ("3", "Pull request image comparison: split wipe"),
             ("=", "Pull request image comparison: zoom in"),
             ("-", "Pull request image comparison: zoom out"),

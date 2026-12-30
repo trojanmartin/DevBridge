@@ -30,10 +30,10 @@ const PR_FILTER_ALL: &str = "__all__";
 const PR_TABLE_HEADER_H: f32 = 30.0;
 const PR_REVIEW_COLUMN_W: f32 = 104.0;
 const PR_READINESS_COLUMN_W: f32 = 164.0;
-const PR_ROW_ACTIONS_W: f32 = 180.0;
+const PR_ROW_ACTIONS_W: f32 = 188.0;
 const PR_ROW_ACTIONS_ICON_W: f32 = 112.0;
-const PR_ROW_ACTIONS_COMPACT_W: f32 = 136.0;
-const PR_ROW_PRIMARY_SLOT_W: f32 = 92.0;
+const PR_ROW_ACTIONS_COMPACT_W: f32 = 212.0;
+const PR_ROW_PRIMARY_SLOT_W: f32 = 100.0;
 const PR_ROW_ACTION_SLOT_W: f32 = 24.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
 
@@ -63,9 +63,15 @@ fn pr_detail_card_narrow(pane_width_hint: Option<f32>, wide: bool) -> bool {
 
 /// Above this text scale the wide action strip collapses to icons. Labels grow faster than the
 /// row can afford and would crush the title; the tooltip and label stay on every control, and
-/// Approve / Auto-complete keep their labels at the default scale.
+/// Approve keeps its visible label at compact widths.
 fn pr_row_actions_icon_only(k: &Kit, compact: bool) -> bool {
     compact || k.text_scale() > 1.05
+}
+
+/// Approve stays labelled in compact rows; only the wide strip at a large text scale falls back
+/// to the icon alone so it never crushes the title.
+fn pr_row_approve_icon_only(k: &Kit, compact: bool) -> bool {
+    !compact && k.text_scale() > 1.05
 }
 
 /// The action column grows with the system text scale: every visible action, its label and the
@@ -238,6 +244,8 @@ fn pr_sort_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_sort_filter
 }
 
+/// Direction toggle folded into the Sort field itself. It keeps its stable key and press
+/// behavior while sitting inside the trigger instead of floating between Sort and Group by.
 fn pr_sort_direction_button(s: &State, k: &Kit) -> El {
     let descending = s.pr_sort_direction.is_desc();
     let (glyph, next) = if descending {
@@ -256,6 +264,50 @@ fn pr_sort_direction_button(s: &State, k: &Kit) -> El {
         .on_press(|s: &mut State| s.toggle_pr_sort_direction())
         .build(k)
         .key("pr-sort-direction")
+}
+
+/// The custom field trigger for Sort: the current field, the direction toggle and the menu
+/// chevron sit in one control box. The outer trigger opens the option list; the nested direction
+/// button toggles the order without opening it.
+fn pr_sort_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
+    let open = s.pr_sort_filter.is_open();
+    let chevron: &'static rune::Icon = if open {
+        k.glyph.chevron_up
+    } else {
+        k.glyph.chevron_down
+    };
+    let field = row()
+        .key(format!("{key}-value-trigger"))
+        .w(width)
+        .h(k.text_size(28.0))
+        .pl(8.0)
+        .pr(4.0)
+        .gap(4.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .hover(k.c.hover)
+        .role("combobox")
+        .label(format!("Sort: {}", s.pr_sort.label()))
+        .has_popup(rune::HasPopup::Listbox)
+        .expanded(open)
+        .focusable(true);
+    let field = k.elevate(field, k.elevation.input());
+    field
+        .focus_within_ring(1.0, -1.0, k.c.border_focus)
+        .focus_within_ring_except("pr-sort-direction")
+        .focus_within_flat()
+        .child(
+            text(s.pr_sort.label().to_string())
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .key(format!("{key}-value-label")),
+        )
+        .child(pr_sort_direction_button(s, k))
+        .child(icon(chevron, 12.0).color(k.c.icon_muted))
 }
 
 fn pr_group_filter_state(s: &mut State) -> &mut ComboboxState {
@@ -445,35 +497,6 @@ fn pr_choice_select(
     on_choose: impl Fn(&mut State, &str) + 'static,
     layers: &mut Vec<El>,
 ) -> El {
-    pr_choice_select_with_accessory(
-        k,
-        key,
-        label,
-        width,
-        options,
-        selected_id,
-        state,
-        access,
-        on_choose,
-        None,
-        layers,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pr_choice_select_with_accessory(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    width: f32,
-    options: Vec<ComboboxOption>,
-    selected_id: &str,
-    state: &ComboboxState,
-    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
-    on_choose: impl Fn(&mut State, &str) + 'static,
-    accessory: Option<El>,
-    layers: &mut Vec<El>,
-) -> El {
     let combo = Combobox::new(key, state, &options, access)
         .label(label)
         .current(Some(selected_id))
@@ -484,16 +507,45 @@ fn pr_choice_select_with_accessory(
         .max_height(200.0)
         .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
         .build(k, layers);
-    let mut field = col()
+    col()
         .key(format!("{key}-field"))
         .gap(4.0)
-        .child(section_label(k, label).key(format!("{key}-label")));
-    if let Some(accessory) = accessory {
-        field = field.child(row().gap(4.0).center_y().child(combo).child(accessory));
-    } else {
-        field = field.child(combo);
-    }
-    field
+        .child(section_label(k, label).key(format!("{key}-label")))
+        .child(combo)
+}
+
+/// The Sort control, with its direction toggle folded into the trigger field.
+#[allow(clippy::too_many_arguments)]
+fn pr_sort_select(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    width: f32,
+    options: Vec<ComboboxOption>,
+    selected_id: &str,
+    state: &ComboboxState,
+    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
+    on_choose: impl Fn(&mut State, &str) + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let trigger = pr_sort_trigger(s, k, key, width);
+    let combo = Combobox::new(key, state, &options, access)
+        .label(label)
+        .current(Some(selected_id))
+        .placeholder(label)
+        .search_placeholder(format!("Search {label}…"))
+        .empty_message("No matching options")
+        .width(width)
+        .max_height(200.0)
+        .trigger(trigger)
+        .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
+        .build(k, layers);
+    col()
+        .key(format!("{key}-field"))
+        .gap(4.0)
+        .child(section_label(k, label).key(format!("{key}-label")))
+        .child(combo)
 }
 
 /// The human name of a selected project key (`org|name`); a key without a separator is already
@@ -673,7 +725,7 @@ fn pr_filters_button(s: &State, k: &Kit) -> El {
     let active = s.pr_filters_open;
     let count = s.pr_inbox_active_filter_count();
     let mut button = row()
-        .h(28.0)
+        .h(k.text_size(28.0))
         .px(10.0)
         .gap(6.0)
         .center_y()
@@ -1459,7 +1511,17 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .collect();
 
         let mut filters = row().key("pr-filters").w_full().gap(gap).center_y();
-        filters = filters.child(pr_filters_button(s, k));
+        filters = filters.child(
+            col()
+                .key("pr-filters-field")
+                .gap(4.0)
+                .child(
+                    el().h(k.text_size(15.0))
+                        .key("pr-filters-label")
+                        .a11y_hidden(),
+                )
+                .child(pr_filters_button(s, k)),
+        );
         filters = filters.child(pr_filter_select(
             k,
             PrFilterSelectOptions {
@@ -1520,11 +1582,12 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 disabled: false,
             })
             .collect();
-        filters = filters.child(pr_choice_select_with_accessory(
+        filters = filters.child(pr_sort_select(
+            s,
             k,
             "pr-sort-select",
             "Sort",
-            if compact { 118.0 } else { 126.0 },
+            if compact { 160.0 } else { 170.0 },
             sort_options,
             s.pr_sort.id(),
             &s.pr_sort_filter,
@@ -1534,7 +1597,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     s.set_pr_sort(sort);
                 }
             },
-            Some(pr_sort_direction_button(s, k)),
             layers,
         ));
         let group_options = PrGroup::ALL
@@ -1795,7 +1857,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     }
 
     if prs.is_empty() {
-        if s.pr_followed_only {
+        let active_filters = s.pr_inbox_active_filter_count();
+        if s.pr_followed_only && active_filters <= 1 {
             page = page.child(
                 padded_card(k).child(empty_state(
                     k,
@@ -1809,6 +1872,57 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                             .on_press(|s: &mut State| s.toggle_pr_followed_filter())
                             .build(k)
                             .key("pr-followed-empty-clear"),
+                    ),
+                )),
+            );
+        } else if active_filters > 0 {
+            let mut active_names: Vec<&str> = Vec::new();
+            if !s.pr_projects.is_empty() {
+                active_names.push("Project");
+            }
+            if !s.pr_repos.is_empty() {
+                active_names.push("Repository");
+            }
+            if !s.pr_authors.is_empty() {
+                active_names.push("Author");
+            }
+            if !s.pr_source_branch.trim().is_empty() {
+                active_names.push("Source branch");
+            }
+            if !s.pr_target_branch.trim().is_empty() {
+                active_names.push("Target branch");
+            }
+            if s.pr_followed_only {
+                active_names.push("Following");
+            }
+            if !query.is_empty() {
+                active_names.push("Search");
+            }
+            let description = format!(
+                "Active filters: {}. Clear them to see every pull request.",
+                active_names.join(", ")
+            );
+            let clear_key = if s.pr_followed_only {
+                "pr-followed-empty-clear"
+            } else {
+                "pr-empty-clear-filters"
+            };
+            page = page.child(
+                padded_card(k).child(empty_state(
+                    k,
+                    &icons::PULL_REQUEST,
+                    "No pull requests match your filters",
+                    &description,
+                    Some(
+                        Button::new("Clear filters")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| {
+                                s.clear_page_search();
+                                s.clear_pr_inbox_filters();
+                            })
+                            .build(k)
+                            .key(clear_key),
                     ),
                 )),
             );
@@ -2625,6 +2739,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
 
     let busy = s.vote_busy(pr) || s.merge_busy(pr);
     let icon_only = pr_row_actions_icon_only(k, compact);
+    let approve_icon_only = pr_row_approve_icon_only(k, compact);
     let primary = if actions.publish {
         let key = format!("pr-row-publish-{id}", id = pr.id);
         let target = pr.clone();
@@ -2640,6 +2755,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .build(k)
                 .focusable(false)
                 .preserve_focus_on_press(true)
+                .no_focus_ring()
                 .key(key)
         } else {
             Button::new("Publish")
@@ -2654,6 +2770,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 .build(k)
                 .focusable(false)
                 .preserve_focus_on_press(true)
+                .no_focus_ring()
                 .key(key)
         };
         Some(absorb_if_disabled(button, busy))
@@ -2674,6 +2791,8 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                         .child(Spinner::new().size(12.0).build(k)),
                 )
                 .preserve_focus_on_press(true)
+                .focusable(false)
+                .no_focus_ring()
                 .key(key)
                 .help(if reapprove {
                     "Reapproving pull request…"
@@ -2682,7 +2801,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 })
                 .on_press(|_: &mut State| {}),
             )
-        } else if icon_only {
+        } else if approve_icon_only {
             let pr_for_vote = pr.clone();
             Some(
                 IconButton::new(&icons::CHECK)
@@ -2693,6 +2812,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                     .build(k)
                     .focusable(false)
                     .preserve_focus_on_press(true)
+                    .no_focus_ring()
                     .key(key),
             )
         } else {
@@ -2707,6 +2827,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                     .build(k)
                     .focusable(false)
                     .preserve_focus_on_press(true)
+                    .no_focus_ring()
                     .key(key),
             )
         }
@@ -2725,6 +2846,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             .build(k)
             .focusable(false)
             .preserve_focus_on_press(true)
+            .no_focus_ring()
             .key(key);
         Some(absorb_if_disabled(button, busy))
     } else if actions.cancel_auto_complete {
@@ -2745,6 +2867,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             .build(k)
             .focusable(false)
             .preserve_focus_on_press(true)
+            .no_focus_ring()
             .key(key);
         Some(absorb_if_disabled(button, disabled))
     } else {
@@ -2768,13 +2891,17 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
             .build(k)
             .focusable(false)
             .preserve_focus_on_press(true)
+            .no_focus_ring()
             .key(format!("pr-row-more-{}", pr.id))
     });
 
     // Fixed slots keep the action strip aligned on every row: the primary button starts at the
     // same x, the auto-complete toggle, copy and overflow never move, and a missing action leaves
-    // its slot empty instead of shifting the rest of the row.
-    let primary_w = if icon_only {
+    // its slot empty instead of shifting the rest of the row. Compact rows keep a labelled
+    // Approve, so they always reserve the wider primary slot at the current text scale.
+    let primary_w = if compact {
+        PR_ROW_PRIMARY_SLOT_W * k.text_scale()
+    } else if icon_only {
         PR_ROW_ACTION_SLOT_W
     } else {
         PR_ROW_PRIMARY_SLOT_W
@@ -2856,8 +2983,7 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
                 s.set_pr_cursor(pr_for_focus.key());
             }
         })
-        .focus_fill(k.c.hover)
-        .no_focus_ring()
+        .focus_ring(2.0, -2.0, k.c.border_focus)
 }
 
 pub(crate) fn detail(s: &State, k: &Kit, pr: &PullRequest, layers: &mut Vec<El>) -> El {
@@ -2959,28 +3085,33 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
                 .help("You follow this pull request"),
         );
     }
+    let action_menu = Button::new("Actions")
+        .variant(ButtonVariant::GhostMuted)
+        .icon(&icons::MORE)
+        .control_size(ControlSize::Small)
+        .expanded(s.pr_action_menu.is_some())
+        .help(
+            "Vote suggestions, auto-complete, force complete, edit, reviewers, draft, reactivate or abandon",
+        )
+        .disabled(busy)
+        .on_press({
+            let pr = pr.clone();
+            move |s: &mut State| s.open_pr_action_menu(&pr)
+        })
+        .build(k)
+        .key("pr-action-menu");
     identity = identity
         .child(el().grow(1.0))
         .child(review_details_action(k, pr))
-        .child(copy_link_action(s, k, pr, true))
-        .child(open_ado_action(k, pr, true))
         .child(
-            IconButton::new(&icons::CHEVRON_DOWN)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .expanded(s.pr_action_menu.is_some())
-                .label("More pull request actions")
-                .help(
-                    "Vote suggestions, auto-complete, force complete, edit, reviewers, draft, reactivate or abandon",
-                )
-                .disabled(busy)
-                .on_press({
-                    let pr = pr.clone();
-                    move |s: &mut State| s.open_pr_action_menu(&pr)
-                })
-                .build(k)
-                .key("pr-action-menu"),
-        );
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(copy_link_action(s, k, pr, true))
+                .child(open_ado_action(k, pr, true)),
+        )
+        .child(el().w(1.0).h(16.0).fill(k.c.border_muted))
+        .child(action_menu);
 
     let title = row().key("pr-shell-title-row").w_full().child(copy_text(
         text(pr.title.clone())
@@ -2993,12 +3124,14 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
             .help(pr.title.clone()),
     ));
 
-    let branch_label = format!("{} → {}", pr.source, pr.target);
+    let target_label = format!("into {}", pr.target);
     let mut meta = row()
         .key("pr-shell-meta")
         .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .center_y()
+        .flex_wrap()
         .min_h(20.0);
     meta = meta
         .child(avatar(
@@ -3015,15 +3148,41 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
                 .truncate()
                 .key("pr-shell-author"),
         ))
-        .child(copy_text(
-            text(branch_label.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_muted)
-                .max_w(if compact { 190.0 } else { 420.0 })
-                .truncate()
-                .help(branch_label)
-                .key("pr-shell-branches"),
-        ))
+        .child(
+            row()
+                .key("pr-shell-branch-pair")
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(copy_text(
+                    text(pr.source.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .max_w(if compact { 150.0 } else { 320.0 })
+                        .min_w(0.0)
+                        .truncate()
+                        .help(format!("Source branch {}", pr.source))
+                        .key("pr-shell-branches"),
+                ))
+                .child(
+                    row()
+                        .h(20.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .child(copy_text(
+                            text(target_label.clone())
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .max_w(if compact { 110.0 } else { 220.0 })
+                                .min_w(0.0)
+                                .truncate()
+                                .key("pr-shell-target-branch")
+                                .help(format!("Target branch {}", pr.target)),
+                        )),
+                ),
+        )
         .child(copy_branch_action(k, pr))
         .child(el().grow(1.0))
         .child(copy_text(
@@ -3415,7 +3574,8 @@ fn row_copy_link_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
     .disabled(disabled)
     .build(k)
     .focusable(false)
-    .preserve_focus_on_press(true);
+    .preserve_focus_on_press(true)
+    .no_focus_ring();
     absorb_if_disabled(button, disabled).key(key)
 }
 
@@ -3438,6 +3598,7 @@ fn row_rerun_action(s: &State, k: &Kit, pr: &PullRequest) -> El {
         .build(k)
         .focusable(false)
         .preserve_focus_on_press(true)
+        .no_focus_ring()
         .key(key);
     absorb_if_disabled(button, busy)
 }
@@ -3486,18 +3647,18 @@ fn open_ado_action(k: &Kit, pr: &PullRequest, compact: bool) -> El {
 }
 
 fn copy_branch_action(k: &Kit, pr: &PullRequest) -> El {
-    text_action_tx(k, "Copy", k.c.text_faint, {
-        let branch = pr.source.clone();
-        move |s: &mut State, tx: &mut rune::Tx| {
+    let branch = pr.source.clone();
+    Button::new("Copy branch")
+        .variant(ButtonVariant::GhostMuted)
+        .icon(&icons::COPY)
+        .control_size(ControlSize::Small)
+        .help("Copy the source branch")
+        .press_on_return(true)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.copy_text(None, &branch, Some("Source branch copied".into()), tx);
-        }
-    })
-    .key("pr-copy-branch")
-    .help("Copy the source branch")
-    .focusable(true)
-    .press_on_return()
-    .focus_fill(k.c.hover)
-    .no_focus_ring()
+        })
+        .build(k)
+        .key("pr-copy-branch")
 }
 
 /// A compact, explicit indicator that Azure DevOps already has a pending auto-complete request.

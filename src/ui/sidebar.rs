@@ -78,11 +78,6 @@ fn header(s: &State, k: &Kit, inset: f32) -> El {
 /// One repository field shared by the expanded header and the rail jump list. Only one is
 /// mounted at a time, so the stable key and focus target stay unique.
 fn filter_field(s: &State, k: &Kit) -> El {
-    let placeholder = if s.sidebar_width < 300.0 {
-        "Filter…"
-    } else {
-        "Filter repositories…"
-    };
     let mut field = row()
         .shrink()
         .min_w(0.0)
@@ -110,18 +105,25 @@ fn filter_field(s: &State, k: &Kit) -> El {
             .shrink()
             .min_w(0.0)
             .color(k.c.text_base)
-            .placeholder(placeholder, k.c.text_faint)
+            .placeholder(
+                if s.sidebar_width < 240.0 {
+                    "Filter…"
+                } else {
+                    "Repositories…"
+                },
+                k.c.text_faint,
+            )
             .on_edit(|s: &mut State| &mut s.sidebar_filter),
     )
 }
 
 fn primary_nav(s: &State, k: &Kit) -> El {
     let mut nav = col().w_full().px(10.0).gap(2.0).pt(6.0).pb(8.0);
-    for screen in [
-        Screen::Dashboard,
-        Screen::PullRequests,
-        Screen::Pipelines,
-        Screen::Releases,
+    for (screen, chord) in [
+        (Screen::Dashboard, "mod+1"),
+        (Screen::PullRequests, "mod+2"),
+        (Screen::Pipelines, "mod+3"),
+        (Screen::Releases, "mod+4"),
     ] {
         let glyph = match screen {
             Screen::Dashboard => &icons::DASHBOARD,
@@ -135,7 +137,7 @@ fn primary_nav(s: &State, k: &Kit) -> El {
             glyph,
             screen.title(),
             s.screen == screen,
-            None,
+            Some(chord),
             None,
             move |s: &mut State| s.set_screen(screen),
         ));
