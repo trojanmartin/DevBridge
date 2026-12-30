@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::state::{
     CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView,
-    Screen, State,
+    Screen, SortDirection, State,
 };
 
 /// Option id for a filter combobox's "all" row. Filter values never use it.
@@ -244,33 +244,41 @@ fn pr_sort_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_sort_filter
 }
 
-/// Direction toggle folded into the Sort field itself. It keeps its stable key and press
-/// behavior while sitting inside the trigger instead of floating between Sort and Group by.
-fn pr_sort_direction_button(s: &State, k: &Kit) -> El {
-    let descending = s.pr_sort_direction.is_desc();
-    let (glyph, next) = if descending {
-        (&icons::ARROW_DOWN, "ascending")
-    } else {
-        (&icons::ARROW_UP, "descending")
-    };
-    IconButton::new(glyph)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .label(format!("Sort direction: {}", s.pr_sort_direction.label()))
-        .help(format!(
-            "{} order. Click to sort {next}.",
-            s.pr_sort_direction.label()
-        ))
-        .on_press(|s: &mut State| s.toggle_pr_sort_direction())
-        .build(k)
-        .key("pr-sort-direction")
+fn pr_presentation_id(sort: PrSort, direction: SortDirection, group: PrGroup) -> String {
+    let direction = if direction.is_desc() { "desc" } else { "asc" };
+    format!("{}|{}|{}", sort.id(), direction, group.id())
 }
 
-/// The custom field trigger for Sort: the current field, the direction toggle and the menu
-/// chevron sit in one control box. The outer trigger opens the option list; the nested direction
-/// button toggles the order without opening it.
-fn pr_sort_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
+fn pr_presentation_label(sort: PrSort, direction: SortDirection, group: PrGroup) -> String {
+    let arrow = if direction.is_desc() { "↓" } else { "↑" };
+    format!("{} {arrow} · {}", sort.label(), group.label())
+}
+
+fn pr_presentation_options() -> Vec<ComboboxOption> {
+    let mut options = Vec::new();
+    for sort in PrSort::ALL {
+        for direction in [SortDirection::Desc, SortDirection::Asc] {
+            for group in PrGroup::ALL {
+                options.push(ComboboxOption {
+                    id: pr_presentation_id(sort, direction, group),
+                    label: pr_presentation_label(sort, direction, group),
+                    detail: format!(
+                        "{}; {}; {}",
+                        sort.detail(),
+                        direction.label(),
+                        group.detail()
+                    ),
+                    disabled: false,
+                });
+            }
+        }
+    }
+    options
+}
+
+fn pr_presentation_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
     let open = s.pr_sort_filter.is_open();
+    let label = pr_presentation_label(s.pr_sort, s.pr_sort_direction, s.pr_group);
     let chevron: &'static rune::Icon = if open {
         k.glyph.chevron_up
     } else {
@@ -281,37 +289,72 @@ fn pr_sort_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
         .w(width)
         .h(k.text_size(28.0))
         .pl(8.0)
-        .pr(4.0)
-        .gap(4.0)
+        .pr(6.0)
+        .gap(5.0)
         .center_y()
-        .radius(k.radius.md)
+        .radius(k.radius.sm)
         .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
         .hover(k.c.hover)
         .role("combobox")
-        .label(format!("Sort: {}", s.pr_sort.label()))
+        .label(format!("Sort and grouping: {label}"))
         .has_popup(rune::HasPopup::Listbox)
         .expanded(open)
-        .focusable(true);
+        .focusable(true)
+        .help(label.clone());
     let field = k.elevate(field, k.elevation.input());
     field
         .focus_within_ring(1.0, -1.0, k.c.border_focus)
-        .focus_within_ring_except("pr-sort-direction")
         .focus_within_flat()
+        .child(icon(&icons::SWAP, 13.0).color(k.c.icon_muted))
         .child(
-            text(s.pr_sort.label().to_string())
-                .font(k.ty.ui_compact)
-                .color(k.c.text_base)
+            text(label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
                 .key(format!("{key}-value-label")),
         )
-        .child(pr_sort_direction_button(s, k))
-        .child(icon(chevron, 12.0).color(k.c.icon_muted))
+        .child(icon(chevron, 11.0).color(k.c.icon_faint))
 }
 
-fn pr_group_filter_state(s: &mut State) -> &mut ComboboxState {
-    &mut s.pr_group_filter
+/// One presentation control replacing the separate Sort and Group by fields. Direction is part of
+/// the chosen option, so the trigger reads `Updated ↓ · Project` at a glance.
+fn pr_presentation_select(s: &State, k: &Kit, width: f32, layers: &mut Vec<El>) -> El {
+    let key = "pr-presentation";
+    let options = pr_presentation_options();
+    let current = pr_presentation_id(s.pr_sort, s.pr_sort_direction, s.pr_group);
+    let trigger = pr_presentation_trigger(s, k, key, width);
+    Combobox::new(key, &s.pr_sort_filter, &options, pr_sort_filter_state)
+        .label("Sort and grouping")
+        .current(Some(current.as_str()))
+        .placeholder("Sort and grouping")
+        .search_placeholder("Search sort and grouping…")
+        .empty_message("No matching options")
+        .width(width)
+        .max_height(320.0)
+        .trigger(trigger)
+        .on_choose(|s: &mut State, id: &str, _| {
+            let mut parts = id.split('|');
+            let Some(sort) = parts.next().and_then(PrSort::from_id) else {
+                return;
+            };
+            let Some(direction) = parts.next().and_then(|value| match value {
+                "asc" => Some(SortDirection::Asc),
+                "desc" => Some(SortDirection::Desc),
+                _ => None,
+            }) else {
+                return;
+            };
+            let Some(group) = parts.next().and_then(PrGroup::from_id) else {
+                return;
+            };
+            s.pr_sort = sort;
+            s.pr_sort_direction = direction;
+            s.pr_group = group;
+        })
+        .build(k, layers)
 }
 
 /// A status label without a filled badge, so color carries the state and selection/copy still
@@ -333,6 +376,8 @@ fn pr_count_label(count: usize) -> String {
 
 /// Receives the complete next selection for one multi-select inbox filter.
 type PrFilterChange = Rc<dyn Fn(&mut State, Vec<String>)>;
+/// Receives the next branch substring for one branch filter.
+type PrBranchFilterChange = Rc<dyn Fn(&mut State, &str)>;
 
 struct PrFilterSelectOptions<'a> {
     key: &'a str,
@@ -349,10 +394,110 @@ struct PrFilterSelectOptions<'a> {
     width: f32,
 }
 
+/// A callback that clears one structured filter dimension.
+type PrFilterClear = Rc<dyn Fn(&mut State)>;
+
+/// The compact filter trigger: the dimension name and its current value live in one 28pt control
+/// instead of a separate label row. Active dimensions are highlighted and get an inline clear ×.
+#[allow(clippy::too_many_arguments)]
+fn pr_filter_trigger(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    value: &str,
+    active: bool,
+    open: bool,
+    width: f32,
+    clear_key: &str,
+    clear: Option<PrFilterClear>,
+) -> El {
+    let chevron: &'static rune::Icon = if open {
+        k.glyph.chevron_up
+    } else {
+        k.glyph.chevron_down
+    };
+    let mut trigger = row()
+        .key(format!("{key}-value-trigger"))
+        .w(width)
+        .h(k.text_size(28.0))
+        .pl(8.0)
+        .pr(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(if active {
+            k.c.bg_accent.alpha(0.12)
+        } else {
+            k.c.bg_base
+        })
+        .border(
+            1.0,
+            if active {
+                k.c.border_active
+            } else {
+                k.c.border_base
+            },
+        )
+        .hover(k.c.hover)
+        .role("combobox")
+        .label(format!("{label}: {value}"))
+        .has_popup(rune::HasPopup::Listbox)
+        .expanded(open)
+        .focusable(true)
+        .child(
+            text(label.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .key(format!("{key}-label")),
+        )
+        .child(
+            text(value.to_string())
+                .font(k.ty.small_medium)
+                .color(if active {
+                    k.c.text_accent
+                } else {
+                    k.c.text_muted
+                })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    let has_clear = clear.is_some();
+    if let Some(clear) = clear {
+        trigger = trigger.child(
+            k.interactive(
+                row()
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(4.0)
+                    .child(icon(&icons::CLOSE, 10.0).color(k.c.icon_muted)),
+            )
+            .key(clear_key)
+            .role("button")
+            .label(format!("Clear {label} filter"))
+            .help(format!("Clear {label} filter"))
+            .focusable(false)
+            .on_press(move |s: &mut State| clear(s)),
+        );
+    }
+    trigger = trigger.child(icon(chevron, 11.0).color(k.c.icon_faint));
+    let field = k.elevate(trigger, k.elevation.input());
+    if has_clear {
+        field
+            .focus_within_ring(1.0, -1.0, k.c.border_focus)
+            .focus_within_ring_except(clear_key)
+            .focus_within_flat()
+    } else {
+        field
+            .focus_within_ring(1.0, -1.0, k.c.border_focus)
+            .focus_within_flat()
+    }
+}
+
 /// A multi-select filter combobox. Choosing a row toggles that value while the popover stays
-/// open; the **All** row clears the whole dimension. Chips in the trigger are removable, and
-/// `on_change` receives the complete next selection so callers can store it in one step. This
-/// only changes local filter state — it never fetches.
+/// open; the **All** row clears the whole dimension. The compact trigger shows the dimension
+/// name, a compact value summary, active styling and an inline clear ×. This only changes local
+/// filter state — it never fetches.
 fn pr_filter_select(
     k: &Kit,
     select: PrFilterSelectOptions<'_>,
@@ -373,6 +518,42 @@ fn pr_filter_select(
         selected_labels,
         width,
     } = select;
+    let on_change: PrFilterChange = Rc::new(on_change);
+    let choose_change = on_change.clone();
+    let remove_change = on_change.clone();
+    let clear_change = on_change.clone();
+    let selected_ids: Vec<String> = selected.to_vec();
+    let toggle_ids = selected_ids.clone();
+    let remove_ids = selected_ids.clone();
+    let display_value = selected_ids.first().map(|id| {
+        selected
+            .iter()
+            .position(|value| value == id)
+            .and_then(|index| selected_labels.get(index))
+            .filter(|label| !label.is_empty())
+            .cloned()
+            .unwrap_or_else(|| id.clone())
+    });
+    let value = match (display_value, selected_ids.len()) {
+        (Some(first), 1) => first,
+        (Some(first), count) if count > 1 => format!("{first} +{}", count - 1),
+        _ => all_label.to_string(),
+    };
+    let clear: Option<PrFilterClear> = (!selected_ids.is_empty()).then(|| {
+        let change = clear_change.clone();
+        Rc::new(move |s: &mut State| change(s, Vec::new())) as PrFilterClear
+    });
+    let trigger = pr_filter_trigger(
+        k,
+        key,
+        label,
+        &value,
+        !selected_ids.is_empty(),
+        state.is_open(),
+        width,
+        &format!("{key}-clear"),
+        clear,
+    );
     let mut choices = Vec::with_capacity(options.len() + selected.len() + 1);
     choices.push(ComboboxOption {
         id: PR_FILTER_ALL.into(),
@@ -392,13 +573,7 @@ fn pr_filter_select(
         options.push(ComboboxOption::new(value.clone(), display));
     }
     choices.extend(options);
-    let selected_ids: Vec<String> = selected.to_vec();
-    let toggle_ids = selected_ids.clone();
-    let remove_ids = selected_ids.clone();
-    let on_change: PrFilterChange = Rc::new(on_change);
-    let choose_change = on_change.clone();
-    let remove_change = on_change;
-    let combo = Combobox::new(key, state, &choices, access)
+    Combobox::new(key, state, &choices, access)
         .label(label)
         .placeholder(all_label)
         .search_placeholder(search_placeholder)
@@ -408,6 +583,7 @@ fn pr_filter_select(
         .selected(selected_ids.iter().cloned())
         .width(width)
         .max_height(260.0)
+        .trigger(trigger)
         .on_choose(move |s: &mut State, id: &str, _| {
             let mut next = toggle_ids.clone();
             if id == PR_FILTER_ALL {
@@ -424,11 +600,7 @@ fn pr_filter_select(
             next.retain(|value| value != id);
             remove_change(s, next);
         })
-        .build(k, layers);
-    col()
-        .gap(4.0)
-        .child(section_label(k, label).key(format!("{key}-label")))
-        .child(combo)
+        .build(k, layers)
 }
 
 /// A single-select branch filter combobox. Branch values are suggestions from loaded rows; the
@@ -447,6 +619,29 @@ fn pr_branch_filter_select(
     on_change: impl Fn(&mut State, &str) + 'static,
     layers: &mut Vec<El>,
 ) -> El {
+    let on_change: PrBranchFilterChange = Rc::new(on_change);
+    let choose_change = on_change.clone();
+    let clear_change = on_change.clone();
+    let value = if selected.is_empty() {
+        all_label.to_string()
+    } else {
+        selected.to_string()
+    };
+    let clear: Option<PrFilterClear> = (!selected.is_empty()).then(|| {
+        let change = clear_change.clone();
+        Rc::new(move |s: &mut State| change(s, "")) as PrFilterClear
+    });
+    let trigger = pr_filter_trigger(
+        k,
+        key,
+        label,
+        &value,
+        !selected.is_empty(),
+        state.is_open(),
+        width,
+        &format!("{key}-clear"),
+        clear,
+    );
     let mut choices = Vec::with_capacity(options.len() + 1);
     choices.push(ComboboxOption {
         id: PR_FILTER_ALL.into(),
@@ -463,7 +658,7 @@ fn pr_branch_filter_select(
     } else {
         selected
     };
-    let combo = Combobox::new(key, state, &choices, access)
+    Combobox::new(key, state, &choices, access)
         .label(label)
         .current(Some(current))
         .placeholder(all_label)
@@ -471,81 +666,12 @@ fn pr_branch_filter_select(
         .empty_message("No matching branches")
         .width(width)
         .max_height(260.0)
+        .trigger(trigger)
         .on_choose(move |s: &mut State, id: &str, _| {
             let next = if id == PR_FILTER_ALL { "" } else { id };
-            on_change(s, next);
+            choose_change(s, next);
         })
-        .build(k, layers);
-    col()
-        .gap(4.0)
-        .child(section_label(k, label).key(format!("{key}-label")))
-        .child(combo)
-}
-
-/// A compact single-choice select for the inbox's Sort and Group by controls. Unlike the filter
-/// comboboxes there is no "all" row: one option is always current.
-#[allow(clippy::too_many_arguments)]
-fn pr_choice_select(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    width: f32,
-    options: Vec<ComboboxOption>,
-    selected_id: &str,
-    state: &ComboboxState,
-    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
-    on_choose: impl Fn(&mut State, &str) + 'static,
-    layers: &mut Vec<El>,
-) -> El {
-    let combo = Combobox::new(key, state, &options, access)
-        .label(label)
-        .current(Some(selected_id))
-        .placeholder(label)
-        .search_placeholder(format!("Search {label}…"))
-        .empty_message("No matching options")
-        .width(width)
-        .max_height(200.0)
-        .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
-        .build(k, layers);
-    col()
-        .key(format!("{key}-field"))
-        .gap(4.0)
-        .child(section_label(k, label).key(format!("{key}-label")))
-        .child(combo)
-}
-
-/// The Sort control, with its direction toggle folded into the trigger field.
-#[allow(clippy::too_many_arguments)]
-fn pr_sort_select(
-    s: &State,
-    k: &Kit,
-    key: &str,
-    label: &str,
-    width: f32,
-    options: Vec<ComboboxOption>,
-    selected_id: &str,
-    state: &ComboboxState,
-    access: impl for<'a> Fn(&'a mut State) -> &'a mut ComboboxState + 'static,
-    on_choose: impl Fn(&mut State, &str) + 'static,
-    layers: &mut Vec<El>,
-) -> El {
-    let trigger = pr_sort_trigger(s, k, key, width);
-    let combo = Combobox::new(key, state, &options, access)
-        .label(label)
-        .current(Some(selected_id))
-        .placeholder(label)
-        .search_placeholder(format!("Search {label}…"))
-        .empty_message("No matching options")
-        .width(width)
-        .max_height(200.0)
-        .trigger(trigger)
-        .on_choose(move |s: &mut State, id: &str, _| on_choose(s, id))
-        .build(k, layers);
-    col()
-        .key(format!("{key}-field"))
-        .gap(4.0)
-        .child(section_label(k, label).key(format!("{key}-label")))
-        .child(combo)
+        .build(k, layers)
 }
 
 /// The human name of a selected project key (`org|name`); a key without a separator is already
@@ -674,129 +800,30 @@ fn author_filter_options(
         .collect()
 }
 
-/// Stable key for one active-filter chip. The first value keeps the historical unsuffixed key;
-/// later values add their 0-based index so every selected value is addressable.
-fn pr_filter_chip_key(base: &str, index: usize) -> String {
-    if index == 0 {
-        base.to_string()
-    } else {
-        format!("{base}-{index}")
-    }
-}
-
-fn pr_filter_chip(
-    k: &Kit,
-    key: String,
-    label: String,
-    help: String,
-    clear: impl Fn(&mut State) + 'static,
-) -> El {
-    let accessible = label.clone();
-    let text_key = format!("{key}-label");
-    k.interactive(
-        row()
-            .h(26.0)
-            .px(6.0)
-            .gap(4.0)
-            .center()
-            .radius(13.0)
-            .border(1.0, k.c.border_active)
-            .fill(k.c.bg_accent.alpha(0.10))
-            .child(
-                text(label)
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_accent)
-                    .truncate()
-                    .max_w(180.0)
-                    .key(text_key)
-                    .help_when_truncated(accessible.clone()),
-            )
-            .child(icon(&icons::CLOSE, 9.0).color(k.c.text_muted)),
-    )
-    .help(help)
-    .key(key)
-    .label(accessible)
-    .on_press(clear)
-}
-
-/// The single **Filters** trigger in the inbox filter row. The button carries the active-filter
-/// count when any filter is applied and opens the compact filter panel in place.
-fn pr_filters_button(s: &State, k: &Kit) -> El {
-    let active = s.pr_filters_open;
-    let count = s.pr_inbox_active_filter_count();
-    let mut button = row()
-        .h(k.text_size(28.0))
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .radius(k.radius.sm)
-        .border(
-            1.0,
-            if active {
-                k.c.border_active
-            } else {
-                k.c.border_base
-            },
-        )
-        .fill(if active {
-            k.c.bg_accent.alpha(0.16)
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(
-            text("Filters")
-                .font(k.ty.small_medium)
-                .color(if active {
-                    k.c.text_accent
-                } else {
-                    k.c.text_muted
-                })
-                .key("pr-filters-button-label"),
-        );
-    if count > 0 {
-        button = button.child(badge(k, count.to_string(), Tone::Info).key("pr-filters-count"));
-    }
-    k.interactive(button)
-        .key("pr-filters-button")
-        .label(if count > 0 {
-            format!("Filters, {count} active")
-        } else {
-            "Filters".into()
-        })
-        .role("button")
-        .expanded(active)
-        .help("Filter pull requests by project, repository, author, branch or following")
-        .focusable(true)
-        .focus_fill(k.c.hover)
-        .no_focus_ring()
-        .on_press(|s: &mut State| s.toggle_pr_filters())
-        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                s.toggle_pr_filters();
-                true
-            } else {
-                false
-            }
-        })
-}
-
-/// The Following filter toggle inside the Filters panel. It is local-only and never fetches.
+/// The compact Following toggle in the always-visible filter strip.
 fn pr_following_filter_toggle(s: &State, k: &Kit) -> El {
     let active = s.pr_followed_only;
     k.interactive(
         row()
-            .w_full()
-            .h(30.0)
+            .h(k.text_size(28.0))
             .px(8.0)
-            .gap(7.0)
+            .gap(6.0)
             .center_y()
             .radius(k.radius.sm)
+            .border(
+                1.0,
+                if active {
+                    k.c.border_active
+                } else {
+                    k.c.border_base
+                },
+            )
             .fill(if active {
                 k.c.bg_accent.alpha(0.12)
             } else {
-                Color::TRANSPARENT
+                k.c.bg_base
             })
+            .hover(k.c.hover)
             .child(icon(&icons::BELL, 12.0).color(if active {
                 k.c.text_accent
             } else {
@@ -804,23 +831,22 @@ fn pr_following_filter_toggle(s: &State, k: &Kit) -> El {
             }))
             .child(
                 text("Following")
-                    .font(k.ty.ui)
+                    .font(k.ty.small_medium)
                     .color(if active {
-                        k.c.text_base
+                        k.c.text_accent
                     } else {
                         k.c.text_muted
                     })
-                    .grow(1.0)
                     .key("pr-following-filter-label"),
             )
             .child(if active {
-                icon(&icons::CHECK, 12.0).color(k.c.text_accent)
+                icon(&icons::CHECK, 11.0).color(k.c.text_accent)
             } else {
                 el()
             }),
     )
     .key("pr-following-filter")
-    .label("Following")
+    .label(if active { "Following, on" } else { "Following" })
     .role("checkbox")
     .checked(active)
     .help(if active {
@@ -830,7 +856,7 @@ fn pr_following_filter_toggle(s: &State, k: &Kit) -> El {
     })
     .focusable(true)
     .focus_fill(k.c.hover)
-    .no_focus_ring()
+    .focus_ring(2.0, -1.0, k.c.border_focus)
     .on_press(|s: &mut State| s.toggle_pr_followed_filter())
     .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
         if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
@@ -842,52 +868,78 @@ fn pr_following_filter_toggle(s: &State, k: &Kit) -> El {
     })
 }
 
-/// The **Views** trigger beside the filter chips. It stays in the chip row so saved views never
-/// add a permanent labelled field of their own, and opens the presets popover in place.
+/// The **Views** trigger. It shows the active saved-view name when one matches and opens the
+/// presets panel; the old always-visible preset chip strip is gone.
 fn pr_views_trigger(s: &State, k: &Kit) -> El {
-    let active = s.pr_presets_open;
-    let label = "Views";
-    let fg = if active {
+    let open = s.pr_presets_open;
+    let matched = s
+        .pr_presets
+        .iter()
+        .find(|preset| s.pr_preset_matches(preset));
+    let label = matched.map_or_else(
+        || "Views".to_string(),
+        |preset| format!("Views: {}", preset.name),
+    );
+    let highlighted = open || matched.is_some();
+    let fg = if highlighted {
         k.c.text_accent
     } else {
         k.c.text_muted
     };
     k.interactive(
         row()
-            .h(26.0)
+            .h(k.text_size(28.0))
             .px(9.0)
             .gap(6.0)
             .center()
-            .radius(13.0)
+            .radius(k.radius.sm)
             .border(
                 1.0,
-                if active {
+                if highlighted {
                     k.c.border_active
                 } else {
                     k.c.border_base
                 },
             )
-            .fill(if active {
-                k.c.bg_accent.alpha(0.16)
+            .fill(if highlighted {
+                k.c.bg_accent.alpha(0.14)
             } else {
                 Color::TRANSPARENT
             })
-            .child(icon(&icons::STAR, 11.0).color(fg))
+            .hover(k.c.hover)
             .child(
-                text(label)
+                icon(
+                    if matched.is_some() {
+                        &icons::CHECK
+                    } else {
+                        &icons::STAR
+                    },
+                    11.0,
+                )
+                .color(fg),
+            )
+            .child(
+                text(label.clone())
                     .font(k.ty.small_medium)
                     .color(fg)
-                    .key("pr-preset-trigger-label"),
-            ),
+                    .truncate()
+                    .max_w(170.0)
+                    .key("pr-preset-trigger-label")
+                    .help_when_truncated(label.clone()),
+            )
+            .child(icon(k.glyph.chevron_down, 11.0).color(fg)),
     )
     .key("pr-preset-trigger")
-    .label("Saved views")
+    .label(matched.map_or_else(
+        || "Saved views".to_string(),
+        |preset| format!("Saved views: {}", preset.name),
+    ))
     .role("button")
-    .expanded(active)
+    .expanded(open)
     .help("Save the current filters, sort and grouping, or apply a saved view")
     .focusable(true)
     .focus_fill(k.c.hover)
-    .no_focus_ring()
+    .focus_ring(2.0, -1.0, k.c.border_focus)
     .on_press(|s: &mut State| s.toggle_pr_presets())
     .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
         if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
@@ -897,86 +949,6 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
             false
         }
     })
-}
-
-/// One saved-view chip. The star/check glyph marks the preset that exactly matches the current
-/// inbox; pressing it applies that view in place. Deletion stays in the **Views** popover so a
-/// stray chip press can never lose a saved view.
-fn pr_saved_view_chip(
-    s: &State,
-    k: &Kit,
-    index: usize,
-    preset: &crate::state::PrFilterPreset,
-) -> El {
-    let active = s.pr_preset_matches(preset);
-    let name = preset.name.clone();
-    let summary = pr_preset_summary(preset);
-    let fg = if active {
-        k.c.text_accent
-    } else {
-        k.c.text_muted
-    };
-    k.interactive(
-        row()
-            .h(26.0)
-            .px(9.0)
-            .gap(6.0)
-            .center()
-            .radius(13.0)
-            .border(
-                1.0,
-                if active {
-                    k.c.border_active
-                } else {
-                    k.c.border_base
-                },
-            )
-            .fill(if active {
-                k.c.bg_accent.alpha(0.16)
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
-            .child(
-                text(name.clone())
-                    .font(k.ty.small_medium)
-                    .color(fg)
-                    .truncate()
-                    .max_w(170.0)
-                    .key(format!("pr-saved-view-{index}-label"))
-                    .help_when_truncated(name.clone()),
-            ),
-    )
-    .key(format!("pr-saved-view-{index}"))
-    .role("button")
-    .label(format!("Apply saved view {name}"))
-    .help(summary)
-    .focusable(true)
-    .press_on_return()
-    .on_press(move |s: &mut State| s.apply_pr_preset(index))
-}
-
-/// The saved-view strip below the inbox filters. The toolbar's **Views** trigger owns opening
-/// the popover; the preset chips start at the leading edge and scroll in one row so 20 saved
-/// views never push the list down. It only exists while at least one view is saved.
-fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
-    let mut chips = row().gap(6.0).center_y();
-    for (index, preset) in s.pr_presets.iter().enumerate() {
-        chips = chips.child(pr_saved_view_chip(s, k, index, preset));
-    }
-    row()
-        .key("pr-saved-views")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            el().key("pr-saved-view-strip")
-                .min_w(0.0)
-                .grow(1.0)
-                .scroll_x()
-                .scroll_edge_fade(16.0)
-                .child(chips),
-        )
 }
 
 pub(crate) fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
@@ -1061,6 +1033,8 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
             .key(format!("pr-preset-{index}"))
             .label(format!("Apply saved view {name}"))
             .help("Apply this saved view")
+            .focusable(true)
+            .press_on_return()
             .on_press(move |s: &mut State| s.apply_pr_preset(index));
         let delete = IconButton::new(&icons::DELETE)
             .variant(IconButtonVariant::GhostMuted)
@@ -1115,7 +1089,11 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
                 .key("pr-preset-save"),
         )
         .child(divider(k).my(2.0))
-        .child(rows);
+        .child(
+            rows.max_h(320.0)
+                .scroll(ScrollSpec::default())
+                .scroll_bar(k),
+        );
     if s.pr_presets.len() >= crate::state::PR_FILTER_PRESET_LIMIT {
         body = body.child(
             text(format!(
@@ -1138,7 +1116,7 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
 
 /// The inbox's page-level view tabs. The strip spans the content grid, the active tab is marked
 /// by a bottom rule, and the full labels stay the stable keys at every window size.
-fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3]) -> El {
+fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3], summary: Option<El>) -> El {
     let mut tabs = page_tab_strip(k)
         .key("pr-view-tabs")
         .role("tablist")
@@ -1158,6 +1136,9 @@ fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3]) -> El {
             )
             .label(format!("{}, {count}", view.label())),
         );
+    }
+    if let Some(summary) = summary {
+        tabs = tabs.child(el().grow(1.0)).child(summary);
     }
     tabs
 }
@@ -1380,7 +1361,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
 
     let total =
         open.len() + merged.len() + history_only.len() + open_history.len() + abandoned.len();
-    let has_prs = total > 0;
     // Building the filter options scans every PR. Do it only when a filter is applied or its
     // combobox is open; the trigger itself only needs the "All" row.
     let project_options = if !s.pr_projects.is_empty() || s.pr_project_filter.is_open() {
@@ -1417,41 +1397,46 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
 
     let mut page = col().key("screen-prs").gaps(8.0, 14.0);
 
-    let mut summary = row()
-        .key("pr-unread-summary")
-        .w_full()
-        .gap(7.0)
-        .center_y()
-        .child(text("Unread").font(k.ty.small_medium).color(k.c.text_faint));
-    if unread_new > 0 {
-        summary = summary.child(badge(k, format!("{unread_new} new"), Tone::Info));
-    }
-    if unread_updated > 0 {
-        summary = summary.child(badge(k, format!("{unread_updated} updated"), Tone::Warning));
-    }
-    if unread_new == 0 && unread_updated == 0 {
-        summary =
-            summary.child(status_text(k, "All read", Tone::Muted, false).key("pr-unread-all-read"));
-    }
-    summary = summary.child(el().grow(1.0));
-    if unread_new > 0 || unread_updated > 0 {
-        summary = summary.child(
-            text_action(k, "Mark all read", k.c.text_accent, |s: &mut State| {
-                s.mark_all_prs_read();
-            })
-            .key("pr-mark-all-read")
-            .help("Mark every unread pull request as read"),
-        );
-    }
-    if s.has_seen_prs() {
-        summary = summary.child(
-            text_action(k, "Mark all unread", k.c.text_muted, |s: &mut State| {
-                s.mark_all_prs_unread();
-            })
-            .key("pr-mark-all-unread")
-            .help("Forget the seen state and mark every pull request unread"),
-        );
-    }
+    let summary = if s.show_unread_markers {
+        let mut summary = row()
+            .key("pr-unread-summary")
+            .h(30.0)
+            .gap(6.0)
+            .center_y()
+            .child(text("Unread").font(k.ty.small_medium).color(k.c.text_faint));
+        if unread_new > 0 {
+            summary = summary.child(badge(k, format!("{unread_new} new"), Tone::Info));
+        }
+        if unread_updated > 0 {
+            summary = summary.child(badge(k, format!("{unread_updated} updated"), Tone::Warning));
+        }
+        if unread_new == 0 && unread_updated == 0 {
+            summary = summary
+                .child(status_text(k, "All read", Tone::Muted, false).key("pr-unread-all-read"));
+        }
+        if unread_new > 0 || unread_updated > 0 {
+            summary = summary.child(
+                text_action(k, "Mark all read", k.c.text_accent, |s: &mut State| {
+                    s.mark_all_prs_read();
+                })
+                .key("pr-mark-all-read")
+                .help("Mark every unread pull request as read"),
+            );
+        }
+        if s.has_seen_prs() {
+            summary = summary.child(
+                text_action(k, "Mark all unread", k.c.text_muted, |s: &mut State| {
+                    s.mark_all_prs_unread();
+                })
+                .key("pr-mark-all-unread")
+                .help("Forget the seen state and mark every pull request unread"),
+            );
+        }
+        Some(summary)
+    } else {
+        None
+    };
+
     // The opened PR owns the page. Tabs, unread summary and list controls belong to the inbox
     // surface and must not sit above the detail shell.
     if selected.is_none() {
@@ -1461,10 +1446,11 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             super::shortcut_label("mod+f"),
             super::shortcut_label("mod+k")
         );
+        let presentation_width = if compact { 172.0 } else { 206.0 };
         let toolbar = row()
             .key("pr-inbox-toolbar")
             .w_full()
-            .gap(if compact { 10.0 } else { 12.0 })
+            .gap(if compact { 8.0 } else { 10.0 })
             .center_y()
             .flex_wrap()
             .child(super::page_search_field(
@@ -1474,15 +1460,13 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 "Filter pull requests…",
                 search_help,
             ))
-            .child(pr_views_trigger(s, k));
-        let mut header = col()
+            .child(pr_views_trigger(s, k))
+            .child(pr_presentation_select(s, k, presentation_width, layers));
+        let header = col()
             .w_full()
             .gaps(6.0, 8.0)
-            .child(toolbar)
-            .child(pr_view_tabs(s, k, compact, &counts));
-        if s.show_unread_markers {
-            header = header.child(summary);
-        }
+            .child(pr_view_tabs(s, k, compact, &counts, summary))
+            .child(toolbar);
         page = page.child(header);
     }
 
@@ -1490,9 +1474,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
     }
 
-    if selected.is_none() && has_prs {
-        let gap = if compact { 10.0 } else { 12.0 };
-        let toolbar_field_width = if compact { 172.0 } else { 188.0 };
+    if selected.is_none() {
+        let scale = k.text_scale().max(1.0);
         let selected_project_labels: Vec<String> = s
             .pr_projects
             .iter()
@@ -1510,18 +1493,37 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             })
             .collect();
 
-        let mut filters = row().key("pr-filters").w_full().gap(gap).center_y();
-        filters = filters.child(
-            col()
-                .key("pr-filters-field")
-                .gap(4.0)
-                .child(
-                    el().h(k.text_size(15.0))
-                        .key("pr-filters-label")
-                        .a11y_hidden(),
-                )
-                .child(pr_filters_button(s, k)),
-        );
+        let mut filters = row()
+            .key("pr-filters")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap();
+        filters = filters.child(pr_filter_select(
+            k,
+            PrFilterSelectOptions {
+                key: "pr-project-filter",
+                label: "Project",
+                all_label: "All projects",
+                all_detail: pr_count_label(total),
+                search_placeholder: "Search projects…",
+                empty_message: "No matching projects",
+                options: project_options,
+                selected: &s.pr_projects,
+                selected_labels: selected_project_labels,
+                width: 162.0 * scale,
+            },
+            &s.pr_project_filter,
+            pr_project_filter_state,
+            |s: &mut State, values| {
+                if values.is_empty() {
+                    s.clear_pr_project_filter();
+                } else {
+                    s.set_pr_project_selection(values);
+                }
+            },
+            layers,
+        ));
         filters = filters.child(pr_filter_select(
             k,
             PrFilterSelectOptions {
@@ -1533,8 +1535,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 empty_message: "No matching repositories",
                 options: repo_options,
                 selected: &s.pr_repos,
-                selected_labels: selected_repo_labels.clone(),
-                width: toolbar_field_width,
+                selected_labels: selected_repo_labels,
+                width: 174.0 * scale,
             },
             &s.pr_repo_filter,
             pr_repo_filter_state,
@@ -1558,8 +1560,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 empty_message: "No matching authors",
                 options: author_options,
                 selected: &s.pr_authors,
-                selected_labels: selected_author_labels.clone(),
-                width: toolbar_field_width,
+                selected_labels: selected_author_labels,
+                width: 152.0 * scale,
             },
             &s.pr_author_filter,
             pr_author_filter_state,
@@ -1572,274 +1574,56 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             },
             layers,
         ));
-
-        let sort_options = PrSort::ALL
-            .into_iter()
-            .map(|sort| ComboboxOption {
-                id: sort.id().into(),
-                label: sort.label().into(),
-                detail: sort.detail().into(),
-                disabled: false,
-            })
-            .collect();
-        filters = filters.child(pr_sort_select(
-            s,
+        filters = filters.child(pr_branch_filter_select(
             k,
-            "pr-sort-select",
-            "Sort",
-            if compact { 160.0 } else { 170.0 },
-            sort_options,
-            s.pr_sort.id(),
-            &s.pr_sort_filter,
-            pr_sort_filter_state,
-            |s: &mut State, id| {
-                if let Some(sort) = PrSort::from_id(id) {
-                    s.set_pr_sort(sort);
+            "pr-source-branch-filter",
+            "Source",
+            "Any branch",
+            146.0 * scale,
+            source_branch_options,
+            s.pr_source_branch.trim(),
+            &s.pr_source_branch_filter,
+            pr_source_branch_filter_state,
+            |s: &mut State, branch| {
+                if branch.is_empty() {
+                    s.clear_pr_source_branch_filter();
+                } else {
+                    s.set_pr_source_branch_filter(branch);
                 }
             },
             layers,
         ));
-        let group_options = PrGroup::ALL
-            .into_iter()
-            .map(|group| ComboboxOption {
-                id: group.id().into(),
-                label: group.label().into(),
-                detail: group.detail().into(),
-                disabled: false,
-            })
-            .collect();
-        filters = filters.child(pr_choice_select(
+        filters = filters.child(pr_branch_filter_select(
             k,
-            "pr-group-select",
-            "Group by",
-            if compact { 126.0 } else { 134.0 },
-            group_options,
-            s.pr_group.id(),
-            &s.pr_group_filter,
-            pr_group_filter_state,
-            |s: &mut State, id| {
-                if let Some(group) = PrGroup::from_id(id) {
-                    s.pr_group = group;
+            "pr-target-branch-filter",
+            "Target",
+            "Any branch",
+            146.0 * scale,
+            target_branch_options,
+            s.pr_target_branch.trim(),
+            &s.pr_target_branch_filter,
+            pr_target_branch_filter_state,
+            |s: &mut State, branch| {
+                if branch.is_empty() {
+                    s.clear_pr_target_branch_filter();
+                } else {
+                    s.set_pr_target_branch_filter(branch);
                 }
             },
             layers,
         ));
-        page = page.child(filters);
-
-        // Active filters are the only always-visible filter feedback: one dismissible chip per
-        // active value in a single row.
-        let mut chips: Vec<El> = Vec::new();
-        for (index, (value, label)) in s
-            .pr_projects
-            .iter()
-            .zip(selected_project_labels.iter())
-            .enumerate()
-        {
-            let remaining: Vec<String> = s
-                .pr_projects
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != index)
-                .map(|(_, value)| value.clone())
-                .collect();
-            let value = value.clone();
-            chips.push(pr_filter_chip(
-                k,
-                pr_filter_chip_key("pr-filter-chip-project", index),
-                format!("Project: {label}"),
-                format!("Remove project filter {value}"),
-                move |s: &mut State| s.set_pr_project_selection(remaining.clone()),
-            ));
-        }
-        for (index, (value, label)) in s
-            .pr_repos
-            .iter()
-            .zip(selected_repo_labels.iter())
-            .enumerate()
-        {
-            let remaining: Vec<String> = s
-                .pr_repos
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != index)
-                .map(|(_, value)| value.clone())
-                .collect();
-            let value = value.clone();
-            chips.push(pr_filter_chip(
-                k,
-                pr_filter_chip_key("pr-filter-chip-repo", index),
-                format!("Repository: {label}"),
-                format!("Remove repository filter {value}"),
-                move |s: &mut State| s.set_pr_repo_selection(remaining.clone()),
-            ));
-        }
-        for (index, (value, label)) in s
-            .pr_authors
-            .iter()
-            .zip(selected_author_labels.iter())
-            .enumerate()
-        {
-            let remaining: Vec<String> = s
-                .pr_authors
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != index)
-                .map(|(_, value)| value.clone())
-                .collect();
-            let value = value.clone();
-            chips.push(pr_filter_chip(
-                k,
-                pr_filter_chip_key("pr-filter-chip-author", index),
-                format!("Author: {label}"),
-                format!("Remove author filter {value}"),
-                move |s: &mut State| s.set_pr_author_selection(remaining.clone()),
-            ));
-        }
-        let source_branch = s.pr_source_branch.trim();
-        if !source_branch.is_empty() {
-            let value = source_branch.to_string();
-            chips.push(pr_filter_chip(
-                k,
-                "pr-filter-chip-source-branch".into(),
-                format!("Source: {value}"),
-                format!("Remove source branch filter {value}"),
-                move |s: &mut State| s.clear_pr_source_branch_filter(),
-            ));
-        }
-        let target_branch = s.pr_target_branch.trim();
-        if !target_branch.is_empty() {
-            let value = target_branch.to_string();
-            chips.push(pr_filter_chip(
-                k,
-                "pr-filter-chip-target-branch".into(),
-                format!("Target: {value}"),
-                format!("Remove target branch filter {value}"),
-                move |s: &mut State| s.clear_pr_target_branch_filter(),
-            ));
-        }
-        if s.pr_followed_only {
-            chips.push(pr_filter_chip(
-                k,
-                "pr-filter-chip-following".into(),
-                "Following".into(),
-                "Remove following filter".into(),
-                |s: &mut State| s.clear_pr_followed_filter(),
-            ));
-        }
-        if !chips.is_empty() {
-            let mut chip_row = row().gap(4.0).center_y();
-            for chip in chips {
-                chip_row = chip_row.child(chip);
-            }
-            page = page.child(
-                el().key("pr-filter-summary")
-                    .w_full()
-                    .min_w(0.0)
-                    .scroll_x()
-                    .scroll_edge_fade(16.0)
-                    .child(chip_row),
+        filters = filters.child(pr_following_filter_toggle(s, k));
+        if s.pr_inbox_active_filter_count() > 0 || !query.is_empty() {
+            filters = filters.child(
+                text_action(k, "Reset", k.c.text_accent, |s: &mut State| {
+                    s.clear_page_search();
+                    s.clear_pr_inbox_filters();
+                })
+                .key("pr-filter-clear-all")
+                .help("Clear every pull request filter and the page search"),
             );
         }
-
-        if !s.pr_presets.is_empty() {
-            page = page.child(pr_saved_views_strip(s, k));
-        }
-
-        if s.pr_filters_open {
-            let mut combo_layers: Vec<El> = Vec::new();
-            let field_width = 284.0;
-            let mut panel = col()
-                .key("pr-filters-popover")
-                .w(300.0)
-                .padding(8.0)
-                .gap(8.0)
-                .role("dialog")
-                .label("Pull request filters");
-            panel = panel.child(pr_filter_select(
-                k,
-                PrFilterSelectOptions {
-                    key: "pr-project-filter",
-                    label: "Project",
-                    all_label: "All projects",
-                    all_detail: pr_count_label(total),
-                    search_placeholder: "Search projects…",
-                    empty_message: "No matching projects",
-                    options: project_options,
-                    selected: &s.pr_projects,
-                    selected_labels: selected_project_labels.clone(),
-                    width: field_width,
-                },
-                &s.pr_project_filter,
-                pr_project_filter_state,
-                |s: &mut State, values| {
-                    if values.is_empty() {
-                        s.clear_pr_project_filter();
-                    } else {
-                        s.set_pr_project_selection(values);
-                    }
-                },
-                &mut combo_layers,
-            ));
-            panel = panel.child(pr_branch_filter_select(
-                k,
-                "pr-source-branch-filter",
-                "Source branch",
-                "All source branches",
-                field_width,
-                source_branch_options,
-                s.pr_source_branch.trim(),
-                &s.pr_source_branch_filter,
-                pr_source_branch_filter_state,
-                |s: &mut State, branch| {
-                    if branch.is_empty() {
-                        s.clear_pr_source_branch_filter();
-                    } else {
-                        s.set_pr_source_branch_filter(branch);
-                    }
-                },
-                &mut combo_layers,
-            ));
-            panel = panel.child(pr_branch_filter_select(
-                k,
-                "pr-target-branch-filter",
-                "Target branch",
-                "All target branches",
-                field_width,
-                target_branch_options,
-                s.pr_target_branch.trim(),
-                &s.pr_target_branch_filter,
-                pr_target_branch_filter_state,
-                |s: &mut State, branch| {
-                    if branch.is_empty() {
-                        s.clear_pr_target_branch_filter();
-                    } else {
-                        s.set_pr_target_branch_filter(branch);
-                    }
-                },
-                &mut combo_layers,
-            ));
-            panel = panel.child(pr_following_filter_toggle(s, k));
-            if s.pr_inbox_active_filter_count() > 0 {
-                panel = panel.child(
-                    row().w_full().justify_end().child(
-                        text_action(k, "Clear all", k.c.text_accent, |s: &mut State| {
-                            s.clear_pr_inbox_filters();
-                        })
-                        .key("pr-filter-clear-all")
-                        .help("Clear every pull request filter"),
-                    ),
-                );
-            }
-            layers.push(popover::anchored(
-                k,
-                popover::raised(k, panel, k.radius.md)
-                    .modal(true, |s: &mut State| s.close_pr_filters()),
-                "pr-filters-button",
-                Placement::BottomStart,
-                6.0,
-            ));
-            layers.extend(combo_layers);
-        }
+        page = page.child(filters);
     }
 
     if prs.is_empty()

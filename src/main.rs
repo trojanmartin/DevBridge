@@ -4206,6 +4206,20 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
     }
+    fn choose_presentation(runtime: &mut Runtime<State>, query: &str, id: &str) {
+        click(runtime, "pr-presentation-value-trigger");
+        type_text(runtime, query);
+        let mut found = runtime.state.pr_sort_filter.active() == Some(id);
+        for _ in 0..30 {
+            if found {
+                break;
+            }
+            press(runtime, plain_key(rune::Key::Down));
+            found = runtime.state.pr_sort_filter.active() == Some(id);
+        }
+        assert!(found, "presentation option {id} reachable by keyboard");
+        press(runtime, plain_key(rune::Key::Enter));
+    }
     /// The diff composer's current target, if a draft is open.
     fn diff_composer_target(runtime: &Runtime<State>) -> Option<crate::comments::ThreadTarget> {
         runtime
@@ -5564,7 +5578,7 @@ mod tests {
         );
     }
     #[test]
-    fn pr_filter_summary_chips_clear_one_or_all_filters() {
+    fn pr_filter_strip_clears_dimensions_and_resets_all() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             let platform = project_key(&runtime.state, "Platform");
@@ -5572,65 +5586,88 @@ mod tests {
                 s.pr_projects = vec![platform];
                 s.pr_repos = vec!["Catalog".into()];
                 s.pr_authors = vec!["alex@contoso.com".into()];
+                s.pr_followed_only = true;
             });
             runtime.frame(1.0 / 60.0);
 
-            assert!(runtime.find("pr-filters-count").is_some(), "{size:?}");
+            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
+            for key in [
+                "pr-project-filter-clear",
+                "pr-repo-filter-clear",
+                "pr-author-filter-clear",
+            ] {
+                assert!(runtime.find(key).is_some(), "{size:?} {key}");
+            }
             assert_eq!(
-                element_label(&runtime, "pr-filters-button").as_deref(),
-                Some("Filters, 3 active"),
-                "{size:?} the Filters button shows the active filter count"
-            );
-            assert_eq!(
-                element_label(&runtime, "pr-filter-chip-project").as_deref(),
+                element_label(&runtime, "pr-project-filter-value-trigger").as_deref(),
                 Some("Project: Platform"),
                 "{size:?}"
             );
             assert_eq!(
-                element_label(&runtime, "pr-filter-chip-repo").as_deref(),
+                element_label(&runtime, "pr-repo-filter-value-trigger").as_deref(),
                 Some("Repository: Catalog"),
                 "{size:?}"
             );
             assert!(
-                element_label(&runtime, "pr-filter-chip-author")
+                element_label(&runtime, "pr-author-filter-value-trigger")
                     .is_some_and(|label| label.starts_with("Author: ")),
                 "{size:?}"
             );
-            assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
-            click(&mut runtime, "pr-filters-button");
-            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
-            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
-
-            click(&mut runtime, "pr-filter-chip-repo");
-            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
-            assert!(runtime.find("pr-filter-chip-repo").is_none(), "{size:?}");
-            assert!(runtime.find("pr-filter-chip-project").is_some(), "{size:?}");
             assert_eq!(
-                element_label(&runtime, "pr-filters-button").as_deref(),
-                Some("Filters, 2 active"),
-                "{size:?} removing a chip updates the count"
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following, on"),
+                "{size:?}"
             );
 
-            click(&mut runtime, "pr-filters-button");
+            click(&mut runtime, "pr-repo-filter-clear");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert!(runtime.find("pr-repo-filter-clear").is_none(), "{size:?}");
+            assert_eq!(runtime.state.pr_projects.len(), 1, "{size:?}");
+            assert_eq!(runtime.state.pr_authors.len(), 1, "{size:?}");
+            assert!(runtime.state.pr_followed_only, "{size:?}");
+
+            click(&mut runtime, "pr-following-filter");
+            assert!(!runtime.state.pr_followed_only, "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following"),
+                "{size:?}"
+            );
+
             click(&mut runtime, "pr-filter-clear-all");
             assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
-            assert!(runtime.find("pr-filter-chip-project").is_none(), "{size:?}");
             assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
-            assert!(runtime.find("pr-filters-count").is_none(), "{size:?}");
-            assert!(runtime.find("pr-filters").is_some(), "{size:?}");
+            assert!(
+                runtime.find("pr-project-filter-clear").is_none(),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-author-filter-clear").is_none(), "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-project-filter-value-trigger").as_deref(),
+                Some("Project: All projects"),
+                "{size:?}"
+            );
         }
     }
     #[test]
-    fn pr_sort_and_group_controls_change_order_and_headers() {
+    fn pr_presentation_controls_change_order_and_headers() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let shell = keyed_rect(&runtime, "shell");
+            let trigger = keyed_rect(&runtime, "pr-presentation-value-trigger");
+            assert!(
+                trigger[0] >= shell[0] && trigger[0] + trigger[2] <= shell[0] + shell[2],
+                "{size:?} presentation trigger stays inside the shell"
+            );
+            assert_eq!(
+                element_label(&runtime, "pr-presentation-value-trigger").as_deref(),
+                Some("Sort and grouping: Updated ↓ · Project"),
+                "{size:?}"
+            );
 
-            click(&mut runtime, "pr-group-select-value-trigger");
-            click(&mut runtime, "pr-group-select-option-none");
+            choose_presentation(&mut runtime, "updated", "updated|desc|none");
             assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
             let platform = project_key(&runtime.state, "Platform");
             assert!(
@@ -5638,9 +5675,14 @@ mod tests {
                 "{size:?} no project headers when grouping is off"
             );
 
-            click(&mut runtime, "pr-sort-select-value-trigger");
-            click(&mut runtime, "pr-sort-select-option-title");
+            choose_presentation(&mut runtime, "title", "title|asc|none");
             assert_eq!(runtime.state.pr_sort, state::PrSort::Title, "{size:?}");
+            assert_eq!(
+                runtime.state.pr_sort_direction,
+                state::SortDirection::Asc,
+                "{size:?}"
+            );
+            assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
             let titles: Vec<String> = ui::prs::visible_prs(&runtime.state)
                 .iter()
                 .map(|pr| pr.title.to_lowercase())
@@ -5649,7 +5691,13 @@ mod tests {
                 titles.windows(2).all(|pair| pair[0] <= pair[1]),
                 "{size:?} title sort is A to Z"
             );
-            click(&mut runtime, "pr-sort-direction");
+            assert_eq!(
+                element_label(&runtime, "pr-presentation-value-trigger").as_deref(),
+                Some("Sort and grouping: Title ↑ · None"),
+                "{size:?}"
+            );
+
+            choose_presentation(&mut runtime, "title", "title|desc|none");
             assert_eq!(
                 runtime.state.pr_sort_direction,
                 state::SortDirection::Desc,
@@ -5664,8 +5712,9 @@ mod tests {
                 "{size:?} title sort reverses to Z to A"
             );
 
-            click(&mut runtime, "pr-sort-select-value-trigger");
-            click(&mut runtime, "pr-sort-select-option-number");
+            choose_presentation(&mut runtime, "number", "number|desc|none");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Number, "{size:?}");
+            assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
             let ids: Vec<i64> = ui::prs::visible_prs(&runtime.state)
                 .iter()
                 .map(|pr| pr.id)
@@ -5674,7 +5723,8 @@ mod tests {
                 ids.windows(2).all(|pair| pair[0] >= pair[1]),
                 "{size:?} PR number sort puts the highest first"
             );
-            click(&mut runtime, "pr-sort-direction");
+
+            choose_presentation(&mut runtime, "number", "number|asc|none");
             let ids: Vec<i64> = ui::prs::visible_prs(&runtime.state)
                 .iter()
                 .map(|pr| pr.id)
@@ -5684,8 +5734,9 @@ mod tests {
                 "{size:?} PR number sort can ascend"
             );
 
-            click(&mut runtime, "pr-sort-select-value-trigger");
-            click(&mut runtime, "pr-sort-select-option-updated");
+            choose_presentation(&mut runtime, "updated", "updated|desc|none");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Updated, "{size:?}");
+            assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
             let updated: Vec<String> = ui::prs::visible_prs(&runtime.state)
                 .iter()
                 .map(|pr| pr.activity_time().to_string())
@@ -5695,8 +5746,7 @@ mod tests {
                 "{size:?} updated sort keeps the newest first"
             );
 
-            click(&mut runtime, "pr-group-select-value-trigger");
-            click(&mut runtime, "pr-group-select-option-repository");
+            choose_presentation(&mut runtime, "updated", "updated|desc|repository");
             assert_eq!(
                 runtime.state.pr_group,
                 state::PrGroup::Repository,
@@ -6614,24 +6664,14 @@ mod tests {
             assert!(
                 runtime
                     .find("pr-source-branch-filter-value-trigger")
-                    .is_none()
+                    .is_some(),
+                "{size:?} source branch filter is always visible"
             );
             assert!(
                 runtime
                     .find("pr-target-branch-filter-value-trigger")
-                    .is_none()
-            );
-            click(&mut runtime, "pr-filters-button");
-            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
-            assert!(
-                runtime
-                    .find("pr-source-branch-filter-value-trigger")
-                    .is_some()
-            );
-            assert!(
-                runtime
-                    .find("pr-target-branch-filter-value-trigger")
-                    .is_some()
+                    .is_some(),
+                "{size:?} target branch filter is always visible"
             );
 
             click(&mut runtime, "pr-source-branch-filter-value-trigger");
@@ -6648,8 +6688,12 @@ mod tests {
             assert_eq!(visible.len(), 1, "{size:?}");
             assert_eq!(visible[0].id, 31915, "{size:?}");
             assert_eq!(
-                element_label(&runtime, "pr-filter-chip-source-branch").as_deref(),
+                element_label(&runtime, "pr-source-branch-filter-value-trigger").as_deref(),
                 Some("Source: feat/PROJ-41851-catalog-pagination"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-source-branch-filter-clear").is_some(),
                 "{size:?}"
             );
 
@@ -6657,17 +6701,15 @@ mod tests {
             click(&mut runtime, "pr-target-branch-filter-option-main");
             assert_eq!(runtime.state.pr_target_branch, "main", "{size:?}");
             assert_eq!(
-                element_label(&runtime, "pr-filter-chip-target-branch").as_deref(),
+                element_label(&runtime, "pr-target-branch-filter-value-trigger").as_deref(),
                 Some("Target: main"),
                 "{size:?}"
             );
             let visible = ui::prs::visible_prs(&runtime.state);
             assert_eq!(visible.len(), 1, "{size:?}");
             assert_eq!(visible[0].id, 31915, "{size:?}");
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
-            click(&mut runtime, "pr-filter-chip-source-branch");
+            click(&mut runtime, "pr-source-branch-filter-clear");
             assert!(runtime.state.pr_source_branch.is_empty(), "{size:?}");
             assert_eq!(runtime.state.pr_target_branch, "main", "{size:?}");
             let visible = ui::prs::visible_prs(&runtime.state);
@@ -6676,11 +6718,15 @@ mod tests {
                 visible.iter().all(|pr| pr.target == "main"),
                 "{size:?} target filter stays active"
             );
+            assert!(
+                runtime.find("pr-source-branch-filter-clear").is_none(),
+                "{size:?}"
+            );
 
-            click(&mut runtime, "pr-filter-chip-target-branch");
+            click(&mut runtime, "pr-target-branch-filter-clear");
             assert!(runtime.state.pr_target_branch.is_empty(), "{size:?}");
             assert!(
-                runtime.find("pr-filter-chip-target-branch").is_none(),
+                runtime.find("pr-target-branch-filter-clear").is_none(),
                 "{size:?}"
             );
         }
@@ -7573,10 +7619,10 @@ mod tests {
         assert!(settings.state.settings_open);
         assert!(settings.find("settings-search").is_some());
 
-        // Pipeline definitions and wide overviews keep page search only on the overview.
+        // Pipeline definitions render inline in the overview and keep its page search.
         let definition = render(fixtures::pipelines_detail);
         assert!(definition.find("pipeline-detail").is_some());
-        assert!(definition.find("search").is_none());
+        assert!(definition.find("search").is_some());
 
         let overview = render(fixtures::pipelines_overview);
         assert!(overview.find("search").is_some());
@@ -9345,7 +9391,6 @@ mod tests {
             );
         }
 
-        click(&mut runtime, "pr-filters-button");
         let (x, y) = runtime
             .find("pr-project-filter-value-trigger")
             .expect("project filter");
@@ -9396,13 +9441,10 @@ mod tests {
             assert!(runtime.state.selected_pr.is_some(), "{size:?}");
             assert!(runtime.find("pr-filters").is_none(), "{size:?}");
             assert!(
-                runtime.find("pr-filters-button").is_none()
-                    && runtime.find("pr-filters-popover").is_none()
-                    && runtime.find("pr-repo-filter-value-trigger").is_none()
+                runtime.find("pr-repo-filter-value-trigger").is_none()
                     && runtime.find("pr-author-filter-value-trigger").is_none()
-                    && runtime.find("pr-sort-select-value-trigger").is_none()
-                    && runtime.find("pr-group-select-value-trigger").is_none()
-                    && runtime.find("pr-filter-summary").is_none()
+                    && runtime.find("pr-presentation-value-trigger").is_none()
+                    && runtime.find("pr-following-filter").is_none()
                     && runtime.find("pr-keyboard-hint").is_none(),
                 "{size:?} no filter or list chrome survives behind the PR detail"
             );
@@ -9411,33 +9453,22 @@ mod tests {
             runtime.frame(1.0 / 60.0);
             assert!(runtime.find("pr-filters").is_some(), "{size:?}");
             for key in [
-                "pr-filters-button",
+                "pr-project-filter-value-trigger",
                 "pr-repo-filter-value-trigger",
                 "pr-author-filter-value-trigger",
-                "pr-sort-select-value-trigger",
-                "pr-group-select-value-trigger",
-            ] {
-                assert!(runtime.find(key).is_some(), "{size:?} {key}");
-            }
-            click(&mut runtime, "pr-filters-button");
-            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
-            for key in [
-                "pr-project-filter-value-trigger",
                 "pr-source-branch-filter-value-trigger",
                 "pr-target-branch-filter-value-trigger",
+                "pr-following-filter",
+                "pr-presentation-value-trigger",
             ] {
                 assert!(runtime.find(key).is_some(), "{size:?} {key}");
             }
             for key in [
-                "pr-repo-filter-value-trigger",
-                "pr-author-filter-value-trigger",
+                "pr-filters-button",
+                "pr-filters-popover",
+                "pr-group-select-value-trigger",
             ] {
-                let count = runtime
-                    .elements()
-                    .into_iter()
-                    .filter(|element| !element.exiting && element.key.as_deref() == Some(key))
-                    .count();
-                assert_eq!(count, 1, "{size:?} {key} is not duplicated in the popover");
+                assert!(runtime.find(key).is_none(), "{size:?} {key} is gone");
             }
         }
     }
@@ -9453,65 +9484,53 @@ mod tests {
             );
             let in_flight = runtime.state.sync.in_flight;
 
-            // Filters, Repository, Author, Sort and Group by share the single compact row.
             let shell = keyed_rect(&runtime, "shell");
-            let filters_button = keyed_rect(&runtime, "pr-filters-button");
-            let repo = keyed_rect(&runtime, "pr-repo-filter-value-trigger");
-            let author = keyed_rect(&runtime, "pr-author-filter-value-trigger");
-            let sort = keyed_rect(&runtime, "pr-sort-select-value-trigger");
-            let group = keyed_rect(&runtime, "pr-group-select-value-trigger");
-            let centers =
-                [filters_button, repo, author, sort, group].map(|rect| rect[1] + rect[3] / 2.0);
+            let tabs = keyed_rect(&runtime, "pr-view-tabs");
+            let toolbar = keyed_rect(&runtime, "pr-inbox-toolbar");
+            let strip = keyed_rect(&runtime, "pr-filters");
             assert!(
-                centers
-                    .iter()
-                    .all(|center| (center - centers[3]).abs() < 12.0),
-                "filter row controls share one row at {size:?}: {centers:?}"
-            );
-            assert!(
-                filters_button[0] < repo[0]
-                    && repo[0] < author[0]
-                    && author[0] < sort[0]
-                    && sort[0] < group[0],
-                "filter row keeps Filters, Repository, Author, Sort, Group by order at {size:?}"
-            );
-            assert_eq!(
-                element_text(&runtime, "pr-repo-filter-label").as_deref(),
-                Some("Repository"),
-                "{size:?}"
-            );
-            assert_eq!(
-                element_text(&runtime, "pr-author-filter-label").as_deref(),
-                Some("Author"),
-                "{size:?}"
-            );
-            assert!(
-                group[0] + group[2] <= shell[0] + shell[2] - 20.0,
-                "the filter row does not overflow at {size:?}"
-            );
-            click(&mut runtime, "pr-filters-button");
-            let popover = keyed_rect(&runtime, "pr-filters-popover");
-            assert!(
-                popover[0] >= shell[0] && popover[0] + popover[2] <= shell[0] + shell[2] + 0.5,
-                "the filter panel stays inside the window at {size:?}: {popover:?} {shell:?}"
-            );
-            let project = keyed_rect(&runtime, "pr-project-filter-value-trigger");
-            let source = keyed_rect(&runtime, "pr-source-branch-filter-value-trigger");
-            let target = keyed_rect(&runtime, "pr-target-branch-filter-value-trigger");
-            assert!(
-                project[1] < source[1] && source[1] < target[1],
-                "the panel stacks Project, Source branch, Target branch at {size:?}"
+                tabs[1] + tabs[3] <= toolbar[1] + 0.5 && toolbar[1] + toolbar[3] <= strip[1] + 0.5,
+                "tabs, toolbar and filter strip stack in order at {size:?}"
             );
             for key in [
+                "pr-project-filter-value-trigger",
                 "pr-repo-filter-value-trigger",
                 "pr-author-filter-value-trigger",
+                "pr-source-branch-filter-value-trigger",
+                "pr-target-branch-filter-value-trigger",
+                "pr-following-filter",
+                "pr-presentation-value-trigger",
             ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= shell[0] && rect[0] + rect[2] <= shell[0] + shell[2] + 0.5,
+                    "{size:?} {key} stays inside the shell: {rect:?} {shell:?}"
+                );
                 let count = runtime
                     .elements()
                     .into_iter()
                     .filter(|element| !element.exiting && element.key.as_deref() == Some(key))
                     .count();
-                assert_eq!(count, 1, "{size:?} {key} is not duplicated in the popover");
+                assert_eq!(count, 1, "{size:?} {key} renders once");
+            }
+            assert!(runtime.find("pr-filters-button").is_none(), "{size:?}");
+            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
+            assert!(
+                runtime.find("pr-group-select-value-trigger").is_none(),
+                "{size:?}"
+            );
+            for (key, label) in [
+                ("pr-project-filter-label", "Project"),
+                ("pr-repo-filter-label", "Repository"),
+                ("pr-author-filter-label", "Author"),
+                ("pr-source-branch-filter-label", "Source"),
+                ("pr-target-branch-filter-label", "Target"),
+            ] {
+                assert_eq!(
+                    element_text(&runtime, key).as_deref(),
+                    Some(label),
+                    "{size:?} {key}"
+                );
             }
 
             let platform_project = project_key(&runtime.state, "Platform");
@@ -9567,6 +9586,11 @@ mod tests {
                     .all(|pr| pr.project == "Mobile"),
                 "the project choice filters the list at {size:?}"
             );
+            assert_eq!(
+                element_label(&runtime, "pr-project-filter-value-trigger").as_deref(),
+                Some("Project: Mobile"),
+                "{size:?} active project shows in its compact trigger"
+            );
 
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(&mut runtime, "pr-project-filter-option-__all__");
@@ -9575,8 +9599,6 @@ mod tests {
                 !runtime.state.pr_project_filter.is_open(),
                 "{size:?} All projects clears and closes"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
             click(&mut runtime, "pr-repo-filter-value-trigger");
             type_text(&mut runtime, "mobile");
@@ -9643,9 +9665,10 @@ mod tests {
                 Some("alex@contoso.com"),
                 "the author choice filters the list at {size:?}"
             );
-            assert!(
-                text_in_keyed_row(&runtime, "Me", "pr-author-filter-chip-alex@contoso.com"),
-                "the trigger chip keeps the Me label at {size:?}"
+            assert_eq!(
+                element_label(&runtime, "pr-author-filter-value-trigger").as_deref(),
+                Some("Author: Me"),
+                "the active author trigger keeps the Me label at {size:?}"
             );
             press(&mut runtime, plain_key(rune::Key::Escape));
             assert!(
@@ -9656,7 +9679,6 @@ mod tests {
             );
 
             // Clearing one filter keeps the others exactly as they were.
-            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(
                 &mut runtime,
@@ -9681,8 +9703,6 @@ mod tests {
                 Some("alex@contoso.com"),
                 "clearing the project filter keeps the author filter at {size:?}"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
             click_trigger(&mut runtime, "pr-author-filter-value-trigger");
             click(&mut runtime, "pr-author-filter-option-__all__");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
@@ -9707,7 +9727,6 @@ mod tests {
             runtime.state.shared.drain();
 
             // Two projects: OR inside the dimension, no Mobile row.
-            click(&mut runtime, "pr-filters-button");
             click(&mut runtime, "pr-project-filter-value-trigger");
             click(
                 &mut runtime,
@@ -9737,8 +9756,6 @@ mod tests {
                 projects.contains(&"Platform") && projects.contains(&"Web"),
                 "{size:?} both project values contribute rows"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
 
             // Repository values add to the same OR, combined with AND across dimensions.
             click(&mut runtime, "pr-repo-filter-value-trigger");
@@ -9778,82 +9795,36 @@ mod tests {
                 "{size:?} the matching author pair keeps both rows"
             );
 
-            click(&mut runtime, "pr-filters-button");
-            assert!(runtime.find("pr-filters-popover").is_some(), "{size:?}");
-            // One chip per selected value, with stable index keys.
-            for (key, label) in [
-                ("pr-filter-chip-project", "Project: Platform"),
-                ("pr-filter-chip-project-1", "Project: Web"),
-                ("pr-filter-chip-repo", "Repository: Catalog"),
-                ("pr-filter-chip-repo-1", "Repository: Storefront"),
-            ] {
-                assert_eq!(
-                    element_label(&runtime, key).as_deref(),
-                    Some(label),
-                    "{size:?} {key}"
-                );
-            }
-            assert!(
-                element_label(&runtime, "pr-filter-chip-author").is_some(),
+            // Active dimensions stay visible in their compact triggers.
+            assert_eq!(
+                element_label(&runtime, "pr-project-filter-value-trigger").as_deref(),
+                Some("Project: Platform +1"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_label(&runtime, "pr-repo-filter-value-trigger").as_deref(),
+                Some("Repository: Catalog +1"),
                 "{size:?}"
             );
             assert!(
-                element_label(&runtime, "pr-filter-chip-author-1").is_some(),
+                element_label(&runtime, "pr-author-filter-value-trigger")
+                    .is_some_and(|label| label.contains(" +1")),
                 "{size:?}"
             );
 
-            // The Rune trigger renders the same values as removable chips.
-            for key in [
-                format!("pr-project-filter-chip-{platform}"),
-                format!("pr-project-filter-chip-{web}"),
-            ] {
-                assert!(runtime.find(&key).is_some(), "{size:?} {key}");
-            }
-
-            // Everything stays inside the window at both sizes, even with several chips.
             let shell = keyed_rect(&runtime, "shell");
-            let mut trigger_rects: Vec<[f32; 4]> = Vec::new();
             for key in [
                 "pr-project-filter-value-trigger",
                 "pr-repo-filter-value-trigger",
                 "pr-author-filter-value-trigger",
+                "pr-project-filter-clear",
+                "pr-repo-filter-clear",
+                "pr-author-filter-clear",
             ] {
                 let rect = keyed_rect(&runtime, key);
-                trigger_rects.push(rect);
                 assert!(
                     rect[0] >= shell[0] && rect[0] + rect[2] <= shell[0] + shell[2] + 0.5,
                     "{size:?} {key} stays inside the shell: {rect:?} {shell:?}"
-                );
-                assert!(
-                    rect[1] >= 0.0 && rect[3] <= size.1,
-                    "{size:?} {key} stays reachable vertically: {rect:?}"
-                );
-            }
-            // Trigger chips wrap inside their trigger instead of being clipped away.
-            for (index, value) in [&platform, &web].into_iter().enumerate() {
-                let key = format!("pr-project-filter-chip-{value}");
-                let chip = keyed_rect(&runtime, &key);
-                let trigger = trigger_rects[0];
-                assert!(
-                    chip[0] >= trigger[0] - 0.5
-                        && chip[0] + chip[2] <= trigger[0] + trigger[2] + 0.5
-                        && chip[1] >= trigger[1] - 0.5
-                        && chip[1] + chip[3] <= trigger[1] + trigger[3] + 0.5,
-                    "{size:?} trigger chip {index} stays inside its trigger: {chip:?} {trigger:?}"
-                );
-            }
-            for key in [
-                "pr-filter-chip-project",
-                "pr-filter-chip-project-1",
-                "pr-filter-chip-repo",
-                "pr-filter-chip-repo-1",
-                "pr-filter-chip-author",
-                "pr-filter-chip-author-1",
-            ] {
-                let rect = keyed_rect(&runtime, key);
-                assert!(
-                    rect[0] >= shell[0] && rect[0] + rect[2] <= shell[0] + shell[2] + 0.5,
-                    "{size:?} {key} is not clipped horizontally: {rect:?} {shell:?}"
                 );
                 assert!(
                     rect[1] >= 0.0 && rect[1] + rect[3] <= size.1,
@@ -9861,45 +9832,41 @@ mod tests {
                 );
             }
 
-            // Removing the trigger chip updates the selection.
-            click(
-                &mut runtime,
-                &format!("pr-project-filter-chip-remove-{web}"),
-            );
-            assert_eq!(runtime.state.pr_projects, vec![platform.clone()]);
+            // Clearing one dimension keeps the others intact.
+            click(&mut runtime, "pr-repo-filter-clear");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert_eq!(runtime.state.pr_projects.len(), 2, "{size:?}");
+            assert_eq!(runtime.state.pr_authors.len(), 2, "{size:?}");
             assert!(
-                runtime.find("pr-filter-chip-project-1").is_none(),
-                "{size:?} the Web project chip is gone"
+                runtime.find("pr-repo-filter-clear").is_none(),
+                "{size:?} the repo clear button hides when empty"
             );
             assert!(
-                ui::prs::visible_prs(&runtime.state)
-                    .iter()
-                    .all(|pr| pr.project == "Platform"),
+                runtime.find("pr-project-filter-clear").is_some(),
                 "{size:?}"
             );
 
-            // Removing an active-filter chip updates its dimension.
+            // The All row clears only that dimension too.
+            click_trigger(&mut runtime, "pr-repo-filter-value-trigger");
+            click(&mut runtime, "pr-repo-filter-option-Catalog");
             press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.find("pr-filters-popover").is_none(), "{size:?}");
-            click(&mut runtime, "pr-filter-chip-repo-1");
             assert_eq!(runtime.state.pr_repos, vec!["Catalog"]);
-            assert!(runtime.find("pr-filter-chip-repo-1").is_none(), "{size:?}");
-
-            // The All row clears only that dimension.
             click_trigger(&mut runtime, "pr-repo-filter-value-trigger");
             click(&mut runtime, "pr-repo-filter-option-__all__");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(!runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(!runtime.state.pr_authors.is_empty(), "{size:?}");
 
-            // Clear all clears the three dimensions together.
-            click(&mut runtime, "pr-filters-button");
+            // Reset clears the remaining dimensions together.
             click(&mut runtime, "pr-filter-clear-all");
             assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
-            assert!(runtime.find("pr-filter-chip-project").is_none(), "{size:?}");
             assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
+            assert!(
+                runtime.find("pr-project-filter-clear").is_none(),
+                "{size:?}"
+            );
 
             assert!(
                 runtime.state.shared.drain().is_empty(),
@@ -9919,8 +9886,6 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         let web_project = project_key(&runtime.state, "Web");
 
-        click(&mut runtime, "pr-filters-button");
-        assert!(runtime.find("pr-filters-popover").is_some());
         runtime.update(|_, tx| tx.focus("pr-project-filter-value-trigger", false));
         runtime.frame(1.0 / 60.0);
         press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
@@ -9958,10 +9923,9 @@ mod tests {
             runtime.state.shared.drain().is_empty(),
             "keyboard filtering starts no worker work"
         );
-        press(&mut runtime, plain_key(rune::Key::Escape));
         assert!(
-            !runtime.state.pr_filters_open,
-            "Escape closes the filter panel when no combobox is open"
+            !runtime.state.pr_project_filter.is_open(),
+            "the filter combobox is closed"
         );
     }
     #[test]
@@ -12199,6 +12163,24 @@ mod tests {
         click(&mut runtime, &catalog_leaf);
         assert!(runtime.find("pipeline-detail").is_some());
         assert!(runtime.find("pipeline-runs").is_none());
+        assert!(
+            runtime.find("pipeline-tree").is_some(),
+            "compact inline detail keeps the opened tree mounted"
+        );
+        click(&mut runtime, "pipeline-tree-pinned-301");
+        assert_eq!(
+            element_text(&runtime, "pipeline-detail-title").as_deref(),
+            Some("MobileApp CI"),
+            "selecting another tree leaf updates the inline detail in place"
+        );
+        assert!(runtime.find("pipeline-tree").is_some());
+        assert!(runtime.find("pipeline-runs").is_none());
+        click(&mut runtime, "nav-back");
+        assert_eq!(
+            element_text(&runtime, "pipeline-detail-title").as_deref(),
+            Some("Catalog CI"),
+            "Back restores the previous inline definition"
+        );
         click(&mut runtime, "nav-back");
         assert!(runtime.find("pipeline-runs").is_some());
 
@@ -12235,6 +12217,16 @@ mod tests {
         );
         click(&mut wide, &gateway_leaf);
         assert!(wide.find("pipeline-detail").is_some());
+        assert!(
+            wide.find("pipeline-tree").is_some(),
+            "wide inline detail keeps the tree beside the definition"
+        );
+        assert!(wide.find("pipeline-runs").is_none());
+        assert!(wide.find("pipeline-inspector").is_none());
+        assert_eq!(
+            element_text(&wide, "pipeline-detail-title").as_deref(),
+            Some("Gateway API")
+        );
         assert!(wide.find("pipeline-recent-runs").is_some());
         assert!(
             wide.find(&run_in_definition_key(&wide.state, "Platform", 3120))
@@ -33901,7 +33893,11 @@ mod tests {
             );
             assert!(runtime.find("pipeline-detail").is_some());
             assert!(runtime.find("pipeline-detail-back").is_none());
-            assert!(runtime.find("search").is_none());
+            assert!(runtime.find("search").is_some());
+            assert!(
+                runtime.find("pipeline-runs").is_none(),
+                "the inline detail replaces the runs list"
+            );
         }
     }
     #[test]
@@ -38119,177 +38115,139 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn pr_saved_view_chips_render_apply_and_follow_active_state() {
+    fn pr_saved_views_show_active_state_and_apply_from_the_panel() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            // No saved views means no strip: the Views trigger keeps its old place.
             let empty = render_sized(fixtures::pull_requests_inbox, size);
-            assert!(
-                empty.find("pr-saved-views").is_none(),
-                "{size:?} no strip without saved views"
-            );
-            assert!(
-                empty.find("pr-saved-view-strip").is_none(),
-                "{size:?} no strip viewport without saved views"
-            );
-            assert!(
-                empty.find("pr-preset-trigger").is_some(),
-                "{size:?} the Views trigger stays available"
+            assert!(empty.find("pr-saved-views").is_none(), "{size:?}");
+            assert!(empty.find("pr-saved-view-strip").is_none(), "{size:?}");
+            assert!(empty.find("pr-preset-trigger").is_some(), "{size:?}");
+            assert_eq!(
+                element_text(&empty, "pr-preset-trigger-label").as_deref(),
+                Some("Views"),
+                "{size:?}"
             );
 
             let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
-            assert!(runtime.find("pr-saved-views").is_some(), "{size:?}");
-            assert!(runtime.find("pr-saved-view-strip").is_some(), "{size:?}");
+            assert!(runtime.find("pr-saved-views").is_none(), "{size:?}");
             assert!(runtime.find("pr-preset-trigger").is_some(), "{size:?}");
             assert_eq!(runtime.state.pr_presets.len(), 6, "{size:?}");
-            for index in 0..6 {
-                assert!(
-                    runtime.find(&format!("pr-saved-view-{index}")).is_some(),
-                    "{size:?} chip {index}"
-                );
-            }
             assert_eq!(
-                element_label(&runtime, "pr-saved-view-1").as_deref(),
-                Some("Apply saved view My merged work"),
-                "{size:?}"
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views: All open by project"),
+                "{size:?} the matching saved view names the Views trigger"
             );
-            assert_eq!(
-                element_info(&runtime, "pr-saved-view-1").help.as_deref(),
-                Some("Merged, Platform, alex@contoso.com, Created Desc, None"),
-                "{size:?} chips carry the popover summary as help"
-            );
-
-            // The preset that describes the opening state is marked; the others are not. This is
-            // independent of the active-filter chips.
             assert!(
-                element_info(&runtime, "pr-saved-view-3").fill.a > 0.0,
-                "{size:?} the matching preset is active"
+                element_info(&runtime, "pr-preset-trigger").fill.a > 0.0,
+                "{size:?} the active view highlights its trigger"
             );
-            for index in [0usize, 1, 2, 4, 5] {
-                assert_eq!(
-                    element_info(&runtime, &format!("pr-saved-view-{index}"))
-                        .fill
-                        .a,
-                    0.0,
-                    "{size:?} chip {index} is not active"
-                );
-            }
 
             runtime.state.shared.drain();
             let in_flight = runtime.state.sync.in_flight;
             runtime.update(|s, _| s.pr_cursor = Some("stale".into()));
             runtime.frame(1.0 / 60.0);
-            click(&mut runtime, "pr-saved-view-1");
-            assert_eq!(
-                runtime.state.pr_view,
-                state::PrView::Merged,
-                "{size:?} chip applies its view"
-            );
-            assert_eq!(
-                runtime.state.pr_sort,
-                state::PrSort::Created,
-                "{size:?} chip applies its sort"
-            );
-            assert_eq!(
-                runtime.state.pr_group,
-                state::PrGroup::None,
-                "{size:?} chip applies its grouping"
-            );
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            click(&mut runtime, "pr-preset-1");
+            assert_eq!(runtime.state.pr_view, state::PrView::Merged, "{size:?}");
+            assert_eq!(runtime.state.pr_sort, state::PrSort::Created, "{size:?}");
+            assert_eq!(runtime.state.pr_group, state::PrGroup::None, "{size:?}");
             assert_eq!(
                 runtime.state.pr_projects.first().map(String::as_str),
                 Some(project_key(&runtime.state, "Platform").as_str()),
-                "{size:?} chip applies its project"
+                "{size:?}"
             );
             assert_eq!(
                 runtime.state.pr_authors.first().map(String::as_str),
                 Some("alex@contoso.com"),
-                "{size:?} chip applies its author"
+                "{size:?}"
             );
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert_ne!(
                 runtime.state.pr_cursor.as_deref(),
                 Some("stale"),
-                "{size:?} applying a chip resets the list cursor"
+                "{size:?} applying a view resets the list cursor"
             );
             assert!(!runtime.state.pr_presets_open, "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views: My merged work"),
+                "{size:?} applying names the active view"
+            );
             settle(&mut runtime);
             assert!(
-                element_info(&runtime, "pr-saved-view-1").fill.a > 0.0,
-                "{size:?} the selected chip becomes active"
-            );
-            assert_eq!(
-                element_info(&runtime, "pr-saved-view-3").fill.a,
-                0.0,
-                "{size:?} the previous chip clears"
+                element_info(&runtime, "pr-preset-trigger").fill.a > 0.0,
+                "{size:?} the applied view stays highlighted"
             );
 
-            // A manual filter change that matches no preset clears every active chip, and choosing
-            // another chip marks it instead.
             runtime.update(|s, _| {
                 s.pr_view = state::PrView::Merged;
                 s.pr_authors.clear();
                 s.pr_projects.clear();
                 s.pr_sort = state::PrSort::Number;
             });
-            runtime.frame(1.0 / 60.0);
             settle(&mut runtime);
-            for index in 0..6 {
-                assert_eq!(
-                    element_info(&runtime, &format!("pr-saved-view-{index}"))
-                        .fill
-                        .a,
-                    0.0,
-                    "{size:?} chip {index} follows the current state"
-                );
-            }
-            click(&mut runtime, "pr-saved-view-0");
-            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views"),
+                "{size:?} editing away from the saved view clears its name"
+            );
+            assert!(
+                element_info(&runtime, "pr-preset-trigger").fill.a <= 0.0,
+                "{size:?} an unmatched view does not stay highlighted"
+            );
+            click(&mut runtime, "pr-preset-trigger");
+            click(&mut runtime, "pr-preset-0");
             assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
             assert_eq!(runtime.state.pr_sort, state::PrSort::Updated, "{size:?}");
             assert_eq!(runtime.state.pr_group, state::PrGroup::Project, "{size:?}");
-            assert!(
-                element_info(&runtime, "pr-saved-view-0").fill.a > 0.0,
-                "{size:?} selecting another chip updates the active state"
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views: Review queue"),
+                "{size:?}"
             );
 
             assert!(
                 runtime.state.shared.drain().is_empty(),
-                "{size:?} applying a chip starts no worker work"
+                "{size:?} applying a view starts no worker work"
             );
             assert_eq!(
                 runtime.state.sync.in_flight, in_flight,
-                "{size:?} applying a chip starts no sync"
+                "{size:?} applying a view starts no sync"
             );
             assert!(
                 !runtime.state.pr_inbox_history.loading,
-                "{size:?} applying a chip loads no history page"
+                "{size:?} applying a view loads no history page"
             );
         }
     }
     #[test]
-    fn pr_saved_view_chips_activate_with_enter_and_space() {
+    fn pr_saved_views_activate_with_enter_and_space() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
+            click(&mut runtime, "pr-preset-trigger");
             assert!(
-                element_info(&runtime, "pr-saved-view-1").focusable,
-                "{size:?} saved-view chips are focusable"
+                element_info(&runtime, "pr-preset-1").focusable,
+                "{size:?} saved-view rows are focusable"
             );
 
-            runtime.update(|_, tx| tx.focus("pr-saved-view-1", false));
+            runtime.update(|_, tx| tx.focus("pr-preset-1", false));
             runtime.frame(1.0 / 60.0);
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-1"),
+                Some("pr-preset-1"),
                 "{size:?}"
             );
             press(&mut runtime, plain_key(rune::Key::Enter));
             assert_eq!(runtime.state.pr_view, state::PrView::Merged, "{size:?}");
             assert_eq!(runtime.state.pr_sort, state::PrSort::Created, "{size:?}");
 
-            runtime.update(|_, tx| tx.focus("pr-saved-view-0", false));
+            click(&mut runtime, "pr-preset-trigger");
+            runtime.update(|_, tx| tx.focus("pr-preset-0", false));
             runtime.frame(1.0 / 60.0);
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-0"),
+                Some("pr-preset-0"),
                 "{size:?}"
             );
             press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
@@ -38299,7 +38257,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn pr_saved_view_strip_scrolls_twenty_long_names_in_one_row() {
+    fn pr_saved_views_panel_stays_bounded_with_twenty_names() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
             runtime.update(|s, _| {
@@ -38323,81 +38281,43 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             let in_flight = runtime.state.sync.in_flight;
 
             let shell = keyed_rect(&runtime, "shell");
-            let row_rect = keyed_rect(&runtime, "pr-saved-views");
-            let strip = keyed_rect(&runtime, "pr-saved-view-strip");
+            let toolbar = keyed_rect(&runtime, "pr-inbox-toolbar");
             let trigger = keyed_rect(&runtime, "pr-preset-trigger");
             assert!(
-                row_rect[0] >= shell[0] && row_rect[0] + row_rect[2] <= shell[0] + shell[2],
-                "{size:?} the strip stays inside the page: {row_rect:?} {shell:?}"
+                trigger[1] >= toolbar[1] - 0.5
+                    && trigger[1] + trigger[3] <= toolbar[1] + toolbar[3] + 0.5,
+                "{size:?} the one Views trigger stays in the toolbar"
             );
             assert!(
-                trigger[1] + trigger[3] <= row_rect[1],
-                "{size:?} the one Views trigger stays in the toolbar above the strip: {trigger:?} {row_rect:?}"
-            );
-            let first_chip = keyed_rect(&runtime, "pr-saved-view-0");
-            assert!(
-                (first_chip[0] - strip[0]).abs() <= 1.0,
-                "{size:?} saved-view chips start at the strip leading edge: {first_chip:?} {strip:?}"
+                runtime.find("pr-saved-views").is_none()
+                    && runtime.find("pr-saved-view-strip").is_none(),
+                "{size:?} twenty presets add no page row"
             );
 
-            let rects: Vec<[f32; 4]> = (0..state::PR_FILTER_PRESET_LIMIT)
-                .map(|index| keyed_rect(&runtime, &format!("pr-saved-view-{index}")))
-                .collect();
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            let panel = keyed_rect(&runtime, "pr-presets-panel");
             assert!(
-                rects.iter().all(|rect| (rect[1] - rects[0][1]).abs() < 0.5),
-                "{size:?} all twenty chips stay on one row"
-            );
-            let last = rects[state::PR_FILTER_PRESET_LIMIT - 1];
-            assert!(
-                last[0] + last[2] > strip[0] + strip[2],
-                "{size:?} the last chip overflows the viewport instead of wrapping: {last:?} {strip:?}"
-            );
-
-            // The horizontal viewport scrolls to reveal the last chip while the trigger stays put.
-            runtime.update(|_, tx| {
-                tx.scroll_into_view(format!(
-                    "pr-saved-view-{}",
-                    state::PR_FILTER_PRESET_LIMIT - 1
-                ))
-            });
-            settle(&mut runtime);
-            let scrolled = keyed_rect(
-                &runtime,
-                &format!("pr-saved-view-{}", state::PR_FILTER_PRESET_LIMIT - 1),
+                panel[0] >= shell[0] && panel[0] + panel[2] <= shell[0] + shell[2] + 0.5,
+                "{size:?} panel stays horizontally inside the shell: {panel:?} {shell:?}"
             );
             assert!(
-                scrolled[0] >= strip[0] - 0.5
-                    && scrolled[0] + scrolled[2] <= strip[0] + strip[2] + 0.5,
-                "{size:?} the strip scrolls to the last chip: {scrolled:?} {strip:?}"
+                panel[1] >= 0.0 && panel[1] + panel[3] <= size.1 + 0.5,
+                "{size:?} panel stays vertically inside the window: {panel:?}"
             );
-            assert_eq!(
-                keyed_rect(&runtime, "pr-preset-trigger"),
-                trigger,
-                "{size:?} scrolling the strip leaves the toolbar Views trigger in place"
-            );
-            assert!(
-                keyed_rect(&runtime, "pr-saved-views")[1] == row_rect[1],
-                "{size:?} scrolling adds no row"
-            );
+            assert!(runtime.find("pr-preset-0").is_some(), "{size:?}");
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
 
             assert!(
                 runtime.state.shared.drain().is_empty(),
-                "{size:?} rendering and scrolling start no worker work"
+                "{size:?} rendering and toggling start no worker work"
             );
             assert_eq!(
                 runtime.state.sync.in_flight, in_flight,
-                "{size:?} rendering and scrolling start no sync"
+                "{size:?} rendering and toggling start no sync"
             );
             assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
-            assert!(
-                runtime
-                    .state
-                    .db
-                    .pref("pr_filter_presets")
-                    .unwrap()
-                    .is_none(),
-                "{size:?} fixture presets stay in memory"
-            );
         }
     }
     #[test]
@@ -38509,11 +38429,12 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .cloned()
                 .expect("fixture pull request");
             let marker = format!("pr-followed-marker-{}", pr.id);
-            assert!(
-                runtime.find("pr-filter-chip-following").is_none(),
-                "{size:?} inactive following is not shown"
-            );
             assert!(runtime.find(&marker).is_none(), "{size:?}");
+            assert_eq!(
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following"),
+                "{size:?}"
+            );
 
             runtime.update(|s, _| s.toggle_pr_follow(&pr));
             runtime.frame(1.0 / 60.0);
@@ -38525,11 +38446,13 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
 
-            click(&mut runtime, "pr-filters-button");
-            assert!(runtime.find("pr-following-filter").is_some(), "{size:?}");
             click(&mut runtime, "pr-following-filter");
             assert!(runtime.state.pr_followed_only, "{size:?}");
-            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert_eq!(
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following, on"),
+                "{size:?}"
+            );
             let visible = ui::prs::visible_prs(&runtime.state);
             assert!(!visible.is_empty(), "{size:?}");
             assert!(
@@ -38540,30 +38463,31 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.state.shared.drain().is_empty(),
                 "{size:?} following filters locally"
             );
-            assert!(
-                runtime.find("pr-filter-chip-following").is_some(),
+            assert_eq!(
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following, on"),
                 "{size:?}"
             );
 
             runtime.update(|s, _| s.pr_authors = vec!["nobody@example.com".into()]);
             runtime.frame(1.0 / 60.0);
             assert!(ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
-            assert!(
-                runtime.find("pr-filter-chip-following").is_some(),
-                "{size:?} the chip survives an empty result"
+            assert_eq!(
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following, on"),
+                "{size:?} the active toggle survives an empty result"
             );
             assert!(
                 runtime.find("pr-followed-empty-clear").is_some(),
                 "{size:?}"
             );
 
-            click(&mut runtime, "pr-filters-button");
-            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
             click(&mut runtime, "pr-filter-clear-all");
             assert!(!runtime.state.pr_followed_only, "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
-            assert!(
-                runtime.find("pr-filter-chip-following").is_none(),
+            assert_eq!(
+                element_label(&runtime, "pr-following-filter").as_deref(),
+                Some("Following"),
                 "{size:?}"
             );
             assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
@@ -44295,7 +44219,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 .collect();
             assert_eq!(triggers.len(), 1, "{size:?} exactly one Views trigger");
             let toolbar = keyed_rect(&runtime, "pr-inbox-toolbar");
-            let strip = keyed_rect(&runtime, "pr-saved-view-strip");
             let trigger = keyed_rect(&runtime, "pr-preset-trigger");
             assert!(
                 trigger[1] >= toolbar[1] - 0.5
@@ -44303,13 +44226,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} the one Views trigger sits in the inbox toolbar"
             );
             assert!(
-                trigger[1] + trigger[3] <= strip[1] + 0.5,
-                "{size:?} the saved-view strip adds no second trigger: {trigger:?} {strip:?}"
-            );
-            let chip = keyed_rect(&runtime, "pr-saved-view-0");
-            assert!(
-                (chip[0] - strip[0]).abs() <= 1.0,
-                "{size:?} chips start at the leading edge of the strip: {chip:?} {strip:?}"
+                runtime.find("pr-saved-views").is_none(),
+                "{size:?} there is no saved-view strip"
             );
 
             click(&mut runtime, "pr-preset-trigger");
@@ -44323,7 +44241,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     })
                     .count(),
                 1,
-                "{size:?} one popover opens"
+                "{size:?} one panel opens"
             );
             assert!(runtime.find("pr-preset-0").is_some(), "{size:?}");
             click(&mut runtime, "pr-preset-trigger");

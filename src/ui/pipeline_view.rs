@@ -492,12 +492,11 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
     // same two collections instead of re-walking every snapshot.
     let pipelines = s.all_pipelines();
     let runs = s.all_runs();
-    if s.pipeline_detail_open && s.selected_pipeline.is_some() {
-        return definition_surface(s, k, &pipelines, &runs);
-    }
+    let detail_open = s.pipeline_detail_open && s.selected_pipeline.is_some();
     let tree_rows = tree_rows(s, &pipelines, &runs);
     let scoped = run_rows(s, &pipelines, &runs);
     if compact
+        && !detail_open
         && s.pipeline_inspector_open
         && let Some(selected) = selected_run_row(s, &pipelines, &runs)
     {
@@ -522,30 +521,56 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
     }
 
     if compact {
-        if s.pipeline_compact_tree_open {
+        if detail_open {
+            // Detail keeps the tree beside it so selection stays visible while inspecting.
             page = page.child(
-                col()
+                row()
                     .w_full()
-                    .h(280.0)
+                    .grow(1.0)
                     .min_h(0.0)
-                    .child(tree_panel(s, k, &tree_rows).w_full().h_full()),
+                    .gap(10.0)
+                    .child(tree_panel(s, k, &tree_rows).w(200.0).h_full().min_h(0.0))
+                    .child(
+                        definition_surface(s, k, &pipelines, &runs)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .min_h(0.0),
+                    ),
+            );
+        } else {
+            if s.pipeline_compact_tree_open {
+                page = page.child(
+                    col()
+                        .w_full()
+                        .h(280.0)
+                        .min_h(0.0)
+                        .child(tree_panel(s, k, &tree_rows).w_full().h_full()),
+                );
+            }
+            page = page.child(
+                run_list_panel(s, k, &visible, false, true)
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0),
             );
         }
-        page = page.child(
-            run_list_panel(s, k, &visible, false, true)
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0),
-        );
     } else {
-        let selected = selected_run_row(s, &pipelines, &runs);
-        page = page.child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(10.0)
-                .child(tree_panel(s, k, &tree_rows).w(216.0).h_full().min_h(0.0))
+        let mut panes = row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(10.0)
+            .child(tree_panel(s, k, &tree_rows).w(216.0).h_full().min_h(0.0));
+        if detail_open {
+            panes = panes.child(
+                definition_surface(s, k, &pipelines, &runs)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0),
+            );
+        } else {
+            let selected = selected_run_row(s, &pipelines, &runs);
+            panes = panes
                 .child(
                     run_list_panel(s, k, &visible, true, false)
                         .grow(1.0)
@@ -557,8 +582,9 @@ pub(super) fn overview(s: &State, k: &Kit, compact: bool) -> El {
                         .w(340.0)
                         .h_full()
                         .min_h(0.0),
-                ),
-        );
+                );
+        }
+        page = page.child(panes);
     }
     page
 }
@@ -586,7 +612,8 @@ const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
 
 fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
     let mut bar = row().w_full().gap(8.0).center_y().wrap();
-    if compact {
+    let inline_detail = s.pipeline_detail_open && s.selected_pipeline.is_some();
+    if compact && !inline_detail {
         let label = pipeline_scope_label(s);
         bar = bar.child(
             Button::new(label)
@@ -1286,17 +1313,32 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
         );
         for pipeline in pinned {
             let select = pipeline.clone();
+            let selected = s.selected_pipeline.as_deref() == Some(pipeline.key().as_str());
             section = section.child(
                 k.interactive(
                     tree_row(0)
+                        .fill(if selected {
+                            selection_fill(k)
+                        } else {
+                            Color::TRANSPARENT
+                        })
                         .hover(k.c.layer_02)
+                        .focus_selected(selected)
                         .child(tree_chevron_slot(None))
                         .child(tree_icon_slot(None))
                         .child(
                             text(pipeline.name.clone())
                                 .key(format!("pipeline-tree-pinned-label-{}", pipeline.id))
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_muted)
+                                .font(if selected {
+                                    k.ty.small_medium
+                                } else {
+                                    k.ty.small
+                                })
+                                .color(if selected {
+                                    k.c.text_base
+                                } else {
+                                    k.c.text_muted
+                                })
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .truncate(),
@@ -1314,7 +1356,9 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
     }
 
     let filtering = !s.search.text.trim().is_empty() || !s.pipeline_filter.text.trim().is_empty();
-    let all_selected = s.pipeline_project.is_none() && s.pipeline_folder.is_none();
+    let detail_selected = s.pipeline_detail_open && s.selected_pipeline.is_some();
+    let all_selected =
+        !detail_selected && s.pipeline_project.is_none() && s.pipeline_folder.is_none();
     let all_key = "pipeline-tree-all";
     body = body.child(
         k.interactive(
@@ -1364,8 +1408,9 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
         }
         let key = project_key(project);
         let collapsed = !filtering && s.is_pipeline_project_collapsed(&key);
-        let selected =
-            s.pipeline_project.as_deref() == Some(key.as_str()) && s.pipeline_folder.is_none();
+        let selected = !detail_selected
+            && s.pipeline_project.as_deref() == Some(key.as_str())
+            && s.pipeline_folder.is_none();
         body = body.child(tree_project_header(
             k, project, &key, &rows, collapsed, selected,
         ));
@@ -1541,7 +1586,9 @@ fn tree_folder_groups(
     if show_header {
         let collapse_key = folder_collapse_key(project_key, &node.path);
         let collapsed = !filtering && s.is_pipeline_folder_collapsed(&collapse_key);
-        let selected = s.pipeline_project.as_deref() == Some(project_key)
+        let detail_selected = s.pipeline_detail_open && s.selected_pipeline.is_some();
+        let selected = !detail_selected
+            && s.pipeline_project.as_deref() == Some(project_key)
             && s.pipeline_folder
                 .as_deref()
                 .is_some_and(|folder| normalize_pipeline_folder(folder) == node.path);
@@ -1560,7 +1607,7 @@ fn tree_folder_groups(
     let leaf_depth = if is_root { depth + 1 } else { depth };
     for index in &node.pipelines {
         if let Some(data) = rows.get(*index) {
-            out = out.child(tree_pipeline_leaf(k, data, leaf_depth));
+            out = out.child(tree_pipeline_leaf(k, s, data, leaf_depth));
         }
     }
     for child in &node.children {
@@ -1569,21 +1616,34 @@ fn tree_folder_groups(
     out
 }
 
-fn tree_pipeline_leaf(k: &Kit, data: &PipelineRow<'_>, depth: usize) -> El {
+fn tree_pipeline_leaf(k: &Kit, s: &State, data: &PipelineRow<'_>, depth: usize) -> El {
     let pipeline = data.pipeline;
     let select = pipeline.clone();
     let paused = pipeline.paused;
     let disabled = pipeline.disabled || paused;
+    let selected = s.selected_pipeline.as_deref() == Some(pipeline.key().as_str());
     k.interactive(
         tree_row(depth)
+            .fill(if selected {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
             .hover(k.c.layer_02)
+            .focus_selected(selected)
             .child(tree_chevron_slot(None))
             .child(tree_icon_slot(None))
             .child(
                 text(pipeline.name.clone())
                     .key(format!("pipeline-tree-leaf-label-{}", pipeline.key()))
-                    .font(k.ty.small)
-                    .color(if disabled {
+                    .font(if selected {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if selected {
+                        k.c.text_base
+                    } else if disabled {
                         k.c.text_faint
                     } else {
                         k.c.text_muted
@@ -2928,7 +2988,7 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
 
     let header = col()
         .grow(1.0)
-        .min_w(0.0)
+        .min_w(200.0)
         .gap(2.0)
         .key("pipeline-detail-header")
         .child(

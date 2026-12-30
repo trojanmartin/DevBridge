@@ -1298,7 +1298,8 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
 
 /// Whether the current content surface mounts the shared page filter. Filters live inside each
 /// screen's toolbar now, so a modal, diff workspace, detail page, or repository workspace with
-/// its own file/PR filters never mounts a second field.
+/// its own file/PR filters never mounts a second field. The pipeline definition renders inline
+/// in the overview beside the tree and keeps that page toolbar.
 pub(crate) fn page_search_available(s: &State) -> bool {
     if s.screen == Screen::Setup || s.settings_open || s.diff_view.is_some() {
         return false;
@@ -1306,9 +1307,7 @@ pub(crate) fn page_search_available(s: &State) -> bool {
     match s.screen {
         Screen::Dashboard => true,
         Screen::PullRequests => s.selected_pr.is_none(),
-        Screen::Pipelines => {
-            s.run_view.is_none() && !s.pipeline_detail_open && !s.pipeline_inspector_open
-        }
+        Screen::Pipelines => s.run_view.is_none() && !s.pipeline_inspector_open,
         Screen::Releases => {
             s.selected_release.is_none()
                 || (s

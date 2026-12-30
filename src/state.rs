@@ -5980,13 +5980,10 @@ pub struct State {
     pub pr_source_branch_filter: ComboboxState,
     pub pr_target_branch_filter: ComboboxState,
     pub pr_sort_filter: ComboboxState,
-    pub pr_group_filter: ComboboxState,
     /// Named inbox view presets, persisted as one JSON pref.
     pub pr_presets: Vec<PrFilterPreset>,
     /// The inline saved-views popover. Transient.
     pub pr_presets_open: bool,
-    /// The Filters popover above the inbox list. Transient.
-    pub pr_filters_open: bool,
     /// Draft name for the next saved view. Transient.
     pub pr_preset_name: TextEdit,
     /// The row the list cursor is on. It highlights and receives focus; `selected_pr` is the PR
@@ -7040,10 +7037,8 @@ impl State {
             pr_source_branch_filter: ComboboxState::default(),
             pr_target_branch_filter: ComboboxState::default(),
             pr_sort_filter: ComboboxState::default(),
-            pr_group_filter: ComboboxState::default(),
             pr_presets,
             pr_presets_open: false,
-            pr_filters_open: false,
             pr_preset_name: TextEdit::default(),
             pr_cursor: None,
             pr_row_menu: None,
@@ -7986,7 +7981,6 @@ impl State {
         self.repo_pr_sort_direction = location.repo_pr_sort_direction;
 
         // Reset transient surfaces that are never part of a history entry.
-        self.pr_filters_open = false;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = None;
@@ -11373,7 +11367,6 @@ impl State {
 
     /// Clear the global pull-request inbox filters and close their combobox popovers.
     fn reset_pr_filters(&mut self) {
-        self.pr_filters_open = false;
         self.pr_projects.clear();
         self.pr_repos.clear();
         self.pr_authors.clear();
@@ -11465,6 +11458,7 @@ impl State {
 
     /// Change the inbox sort. A new field starts in its natural direction (dates/numbers
     /// descending, titles ascending); choosing the current field keeps the user's direction.
+    #[cfg(test)]
     pub fn set_pr_sort(&mut self, sort: PrSort) {
         if self.pr_sort != sort {
             self.pr_sort = sort;
@@ -11472,6 +11466,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub fn toggle_pr_sort_direction(&mut self) {
         self.pr_sort_direction = self.pr_sort_direction.toggled();
     }
@@ -11504,16 +11499,6 @@ impl State {
         self.maybe_auto_load_inbox_pages();
     }
 
-    /// Remove the Following filter from its active chip.
-    pub fn clear_pr_followed_filter(&mut self) {
-        if !self.pr_followed_only {
-            return;
-        }
-        self.pr_followed_only = false;
-        self.disarm_pr_inbox_auto_load();
-        self.maybe_auto_load_inbox_pages();
-    }
-
     /// Number of active filter values shown on the Filters button badge.
     pub fn pr_inbox_active_filter_count(&self) -> usize {
         self.pr_projects.len()
@@ -11522,28 +11507,6 @@ impl State {
             + usize::from(!self.pr_source_branch.trim().is_empty())
             + usize::from(!self.pr_target_branch.trim().is_empty())
             + usize::from(self.pr_followed_only)
-    }
-
-    pub fn open_pr_filters(&mut self) {
-        self.pr_filters_open = true;
-        self.pr_presets_open = false;
-    }
-
-    pub fn close_pr_filters(&mut self) {
-        self.pr_filters_open = false;
-        self.pr_project_filter.close();
-        self.pr_repo_filter.close();
-        self.pr_author_filter.close();
-        self.pr_source_branch_filter.close();
-        self.pr_target_branch_filter.close();
-    }
-
-    pub fn toggle_pr_filters(&mut self) {
-        if self.pr_filters_open {
-            self.close_pr_filters();
-        } else {
-            self.open_pr_filters();
-        }
     }
 
     /// Whether this pull request carries an app-local follow marker.
@@ -11577,7 +11540,12 @@ impl State {
     pub fn open_pr_presets(&mut self) {
         self.pr_preset_name = TextEdit::default();
         self.pr_presets_open = true;
-        self.pr_filters_open = false;
+        self.pr_project_filter.close();
+        self.pr_repo_filter.close();
+        self.pr_author_filter.close();
+        self.pr_source_branch_filter.close();
+        self.pr_target_branch_filter.close();
+        self.pr_sort_filter.close();
     }
 
     pub fn close_pr_presets(&mut self) {
@@ -11675,7 +11643,6 @@ impl State {
         self.pr_source_branch_filter.close();
         self.pr_target_branch_filter.close();
         self.pr_sort_filter.close();
-        self.pr_group_filter.close();
         self.pr_cursor = None;
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
@@ -11708,7 +11675,6 @@ impl State {
             || self.pr_source_branch_filter.search().focused
             || self.pr_target_branch_filter.search().focused
             || self.pr_sort_filter.search().focused
-            || self.pr_group_filter.search().focused
             || self.pr_preset_name.focused
     }
 

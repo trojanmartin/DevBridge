@@ -3554,11 +3554,18 @@ pub fn pull_requests_inbox(s: &mut State) {
     };
 }
 
-/// The inbox with the consolidated Filters popover open, so all filter dimensions and the
-/// Clear all action render without any network work.
+/// The inbox with the always-visible filter strip and representative active filters. All six
+/// dimensions render without any network work.
 pub fn pull_requests_filters(s: &mut State) {
     pull_requests_inbox(s);
-    s.pr_filters_open = true;
+    let platform = s
+        .projects
+        .iter()
+        .find(|project| project.name == "Platform")
+        .map(Project::key)
+        .expect("fixture Platform project");
+    s.pr_projects = vec![platform];
+    s.pr_repos = vec!["Catalog".into()];
 }
 
 /// The inbox with a handful of saved views held in memory. The third preset exactly matches the
