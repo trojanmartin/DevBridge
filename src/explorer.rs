@@ -203,6 +203,104 @@ impl RepoCommitChange {
     }
 }
 
+/// The grouped kind of one changed file in a commit, used for summary counts, filter chips
+/// and the row's icon/tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommitChangeKind {
+    Added,
+    Edited,
+    Renamed,
+    Deleted,
+    Other,
+}
+
+impl CommitChangeKind {
+    /// The summary/filter order: the four common kinds first, anything else last.
+    pub const SUMMARY: [CommitChangeKind; 4] = [
+        CommitChangeKind::Added,
+        CommitChangeKind::Edited,
+        CommitChangeKind::Renamed,
+        CommitChangeKind::Deleted,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CommitChangeKind::Added => "added",
+            CommitChangeKind::Edited => "edited",
+            CommitChangeKind::Renamed => "renamed",
+            CommitChangeKind::Deleted => "deleted",
+            CommitChangeKind::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CommitChangeKind::Added => "Added",
+            CommitChangeKind::Edited => "Edited",
+            CommitChangeKind::Renamed => "Renamed",
+            CommitChangeKind::Deleted => "Deleted",
+            CommitChangeKind::Other => "Changed",
+        }
+    }
+
+    fn from_label(label: &str) -> CommitChangeKind {
+        match label {
+            "Added" => CommitChangeKind::Added,
+            "Edited" => CommitChangeKind::Edited,
+            "Renamed" | "Branched" => CommitChangeKind::Renamed,
+            "Deleted" => CommitChangeKind::Deleted,
+            _ => CommitChangeKind::Other,
+        }
+    }
+}
+
+/// Counts of changed files in one commit by kind. Folder placeholders are ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitChangeSummary {
+    pub added: usize,
+    pub edited: usize,
+    pub renamed: usize,
+    pub deleted: usize,
+    pub other: usize,
+}
+
+impl CommitChangeSummary {
+    pub fn from_changes(changes: &[RepoCommitChange]) -> CommitChangeSummary {
+        let mut summary = CommitChangeSummary::default();
+        for change in changes.iter().filter(|change| !change.is_folder) {
+            match change.kind() {
+                CommitChangeKind::Added => summary.added += 1,
+                CommitChangeKind::Edited => summary.edited += 1,
+                CommitChangeKind::Renamed => summary.renamed += 1,
+                CommitChangeKind::Deleted => summary.deleted += 1,
+                CommitChangeKind::Other => summary.other += 1,
+            }
+        }
+        summary
+    }
+
+    pub fn count(&self, kind: CommitChangeKind) -> usize {
+        match kind {
+            CommitChangeKind::Added => self.added,
+            CommitChangeKind::Edited => self.edited,
+            CommitChangeKind::Renamed => self.renamed,
+            CommitChangeKind::Deleted => self.deleted,
+            CommitChangeKind::Other => self.other,
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.added + self.edited + self.renamed + self.deleted + self.other
+    }
+}
+
+impl RepoCommitChange {
+    /// The grouped kind used by the detail summary and filter chips.
+    pub fn kind(&self) -> CommitChangeKind {
+        CommitChangeKind::from_label(self.label())
+    }
+}
+
 /// The lazily loaded detail for one selected commit.
 #[derive(Clone, Debug, Default)]
 pub struct RepoCommitDetailState {
@@ -225,6 +323,10 @@ pub struct RepoCommitDetailState {
     pub file_errors: HashMap<String, String>,
     /// Monotonic per-file request id, so retries and reselects drop stale replies.
     pub file_seq: u64,
+    /// Client-side filter for the changed-file list inside this commit.
+    pub file_filter: TextEdit,
+    /// Optional kind filter toggled by the summary badges.
+    pub kind_filter: Option<CommitChangeKind>,
 }
 
 impl RepoCommitDetailState {
@@ -271,6 +373,36 @@ impl RepoCommitDetailState {
 
     pub fn is_loading_file(&self, path: &str) -> bool {
         self.loading_files.contains_key(&normalize_item_path(path))
+    }
+
+    /// Summary counts over every file change in this commit, unaffected by the list filter.
+    pub fn summary(&self) -> CommitChangeSummary {
+        CommitChangeSummary::from_changes(&self.changes)
+    }
+
+    /// File changes remaining after the text and kind filters, in commit order. Folder
+    /// placeholders are always excluded. The text filter matches only the new and original
+    /// paths (never status labels) with an allocation-free ASCII-insensitive substring check.
+    pub fn visible_changes(&self) -> Vec<&RepoCommitChange> {
+        let query = self.file_filter.text.trim();
+        self.changes
+            .iter()
+            .filter(|change| !change.is_folder)
+            .filter(|change| self.kind_filter.is_none_or(|kind| change.kind() == kind))
+            .filter(|change| {
+                query.is_empty()
+                    || ascii_contains_ignore_case(&change.path, query)
+                    || change
+                        .original_path
+                        .as_deref()
+                        .is_some_and(|original| ascii_contains_ignore_case(original, query))
+            })
+            .collect()
+    }
+
+    /// Whether a text or kind filter is narrowing the changed-file list.
+    pub fn has_file_filter(&self) -> bool {
+        !self.file_filter.text.trim().is_empty() || self.kind_filter.is_some()
     }
 
     pub fn apply_diff_result(&mut self, path: &str, result: Result<FileDiff, String>) {
@@ -567,6 +699,41 @@ impl RepoCommitsState {
                     || commit.author_name.to_ascii_lowercase().contains(&query)
             })
             .collect()
+    }
+
+    /// Whether the visible commit list has another row one step newer (delta -1) or older
+    /// (delta +1) than the open detail. Used to enable the detail's prev/next controls without
+    /// performing any work during render.
+    pub fn can_step_detail(&self, delta: isize) -> bool {
+        let current = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.id.as_str())
+            .or(self.selected.as_deref());
+        let Some(current) = current else {
+            return false;
+        };
+        let rows = self.visible_commits();
+        let Some(index) = rows.iter().position(|commit| commit.id == current) else {
+            return false;
+        };
+        index
+            .checked_add_signed(delta)
+            .is_some_and(|next| next < rows.len())
+    }
+
+    /// The id one row newer (delta -1) or older (delta +1) than the open detail, among the
+    /// rows that survive the local history filter.
+    pub fn adjacent_commit_id(&self, delta: isize) -> Option<String> {
+        let current = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.id.as_str())
+            .or(self.selected.as_deref())?;
+        let rows = self.visible_commits();
+        let index = rows.iter().position(|commit| commit.id == current)?;
+        rows.get(index.checked_add_signed(delta)?)
+            .map(|commit| commit.id.clone())
     }
 
     /// Move the row cursor without fetching anything. The detail only changes on Enter/click.
@@ -1675,6 +1842,44 @@ impl RepoExplorerState {
         self.expanded.contains(&normalize_item_path(path))
     }
 
+    /// Collapse every expanded folder while keeping cached directories and the selection.
+    /// Returns whether anything changed.
+    pub fn collapse_all(&mut self) -> bool {
+        if self.expanded.is_empty() {
+            return false;
+        }
+        self.expanded.clear();
+        true
+    }
+
+    /// Folders already fetched that are not expanded yet. Expanding these never starts a
+    /// request, so the repository stays lazy regardless of tree size.
+    pub fn expandable_loaded_folders(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .dirs
+            .iter()
+            .filter(|(path, dir)| path.as_str() != "/" && dir.loaded && dir.error.is_none())
+            .map(|(path, _)| path.clone())
+            .filter(|path| !self.expanded.contains(path))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Expand every folder whose contents are already loaded. Never fetches anything and never
+    /// expands unopened folders, preserving bounded lazy loading. Returns whether anything
+    /// changed.
+    pub fn expand_all_loaded(&mut self) -> bool {
+        let paths = self.expandable_loaded_folders();
+        if paths.is_empty() {
+            return false;
+        }
+        for path in paths {
+            self.expanded.insert(path);
+        }
+        true
+    }
+
     /// Insert a directory reply, respecting the per-directory and whole-tree caps.
     pub fn apply_tree_page(&mut self, dir: &str, page: RepoTreePage) {
         let dir = normalize_item_path(dir);
@@ -2043,6 +2248,20 @@ impl ExplorerRow {
 pub struct VisibleTree {
     pub rows: Vec<ExplorerRow>,
     pub truncated: bool,
+}
+
+/// Case-insensitive ASCII substring search without allocating a lowercase copy of the path on
+/// every keystroke. Non-ASCII bytes still compare exactly.
+fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn file_content_bytes(content: &FileContent) -> usize {
@@ -3679,6 +3898,125 @@ mod tests {
         assert_eq!(
             page.info.as_deref(),
             Some("Some files or folders could not be read.")
+        );
+    }
+
+    #[test]
+    fn tree_collapse_all_and_expand_loaded_never_expand_unloaded_folders() {
+        let mut explorer = RepoExplorerState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        explorer.apply_tree_page(
+            "/",
+            RepoTreePage {
+                entries: vec![
+                    entry("/src", true),
+                    entry("/docs", true),
+                    entry("/README.md", false),
+                ],
+                truncated: false,
+            },
+        );
+        explorer.apply_tree_page(
+            "/src",
+            RepoTreePage {
+                entries: vec![entry("/src/Core", true), entry("/src/main.rs", false)],
+                truncated: false,
+            },
+        );
+        explorer.expanded.insert("/src".into());
+        assert_eq!(explorer.visible_rows().rows.len(), 5);
+
+        assert!(explorer.collapse_all());
+        assert!(
+            !explorer.collapse_all(),
+            "a collapsed tree is already collapsed"
+        );
+        assert!(explorer.expanded.is_empty());
+        assert_eq!(
+            explorer.visible_rows().rows.len(),
+            3,
+            "collapsing hides loaded children but keeps the root rows"
+        );
+        assert!(
+            explorer.dirs.contains_key("/src"),
+            "collapse keeps loaded dirs"
+        );
+
+        assert_eq!(
+            explorer.expandable_loaded_folders(),
+            vec!["/src".to_string()]
+        );
+        assert!(explorer.expand_all_loaded());
+        assert_eq!(
+            explorer.expanded,
+            ["/src".to_string()].into_iter().collect(),
+            "only the already-loaded folder expands; unopened /docs and /src/Core stay lazy"
+        );
+        assert!(!explorer.expand_all_loaded());
+        assert!(!explorer.expanded.contains("/docs"));
+        assert!(!explorer.expanded.contains("/src/Core"));
+        assert_eq!(explorer.visible_rows().rows.len(), 5);
+    }
+
+    #[test]
+    fn commit_detail_summary_and_filters_ignore_folder_placeholders() {
+        let change = |path: &str, change_type: &str, is_folder: bool, original: Option<&str>| {
+            RepoCommitChange {
+                path: path.into(),
+                original_path: original.map(str::to_string),
+                change_type: change_type.into(),
+                is_folder,
+            }
+        };
+        let mut detail = RepoCommitDetailState {
+            changes: vec![
+                change("/src", "edit", true, None),
+                change("/src/Add.cs", "add", false, None),
+                change("/src/Edit.cs", "edit", false, None),
+                change("/src/NewName.cs", "rename", false, Some("/src/OldName.cs")),
+                change("/src/Delete.cs", "delete", false, None),
+                change("/src/Branch.cs", "branch", false, None),
+            ],
+            ..RepoCommitDetailState::default()
+        };
+        let summary = detail.summary();
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.edited, 1);
+        assert_eq!(summary.renamed, 2, "Branched groups with Renamed");
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(summary.total(), 5);
+        assert_eq!(detail.visible_changes().len(), 5);
+
+        detail.file_filter = TextEdit::new("OLDNAME");
+        let visible = detail.visible_changes();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path, "/src/NewName.cs");
+        assert!(detail.has_file_filter());
+        // Status labels are not searchable: a query like "added" or "deleted" must not match
+        // every row with that change kind.
+        for label in ["added", "deleted", "edited", "renamed"] {
+            detail.file_filter = TextEdit::new(label);
+            assert!(
+                detail.visible_changes().is_empty(),
+                "{label:?} must not match change labels, only paths"
+            );
+        }
+
+        detail.file_filter = TextEdit::default();
+        detail.kind_filter = Some(CommitChangeKind::Added);
+        let visible = detail.visible_changes();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path, "/src/Add.cs");
+
+        detail.kind_filter = Some(CommitChangeKind::Deleted);
+        detail.file_filter = TextEdit::new("add.cs");
+        assert!(
+            detail.visible_changes().is_empty(),
+            "text and kind filters combine"
+        );
+        assert_eq!(
+            detail.summary(),
+            summary,
+            "summary counts stay over the whole commit while filtering"
         );
     }
 }

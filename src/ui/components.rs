@@ -352,6 +352,92 @@ pub fn branch_badges(k: &Kit, is_default: bool, is_protected: bool) -> El {
     badges
 }
 
+/// Plain default-branch metadata shared by branch rows. The interactive protected badge is a
+/// sibling control built by [`branch_protected_badge`] so rows never nest buttons inside buttons.
+pub fn branch_default_label(k: &Kit, is_protected: bool) -> El {
+    text("default")
+        .font(k.ty.small)
+        .color(k.c.text_faint)
+        .help(if is_protected {
+            "Default branch and protected by branch policies"
+        } else {
+            "Repository default branch"
+        })
+}
+
+/// The keyboard-focusable protected badge used as a sibling control next to branch-row and
+/// branch-trigger activation buttons. Clicking or pressing Enter/Space opens the branch-policy
+/// popover anchored at `anchor_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn branch_protected_badge(
+    s: &State,
+    k: &Kit,
+    org_url: &str,
+    project: &str,
+    repository: &str,
+    branch: &str,
+    is_default: bool,
+    anchor_key: &str,
+) -> El {
+    let branch_name = branch.trim().to_string();
+    let repo_key = s.repo_scope_key(org_url, project, repository);
+    let details = s.branch_policy_details(org_url, project, repository, &branch_name);
+    let help = if details.is_empty() {
+        "Branch policies".to_string()
+    } else if details.len() == 1 {
+        format!("Protected by {}", details[0].policy_label())
+    } else {
+        format!("Protected by {} branch policies", details.len())
+    };
+    let open = s
+        .repo_branch_policy_popover
+        .as_ref()
+        .is_some_and(|popover| {
+            popover.repo_key == repo_key
+                && popover.anchor == anchor_key
+                && popover.branch == branch_name
+        });
+    let fg = tone_fg(k, Tone::Info);
+    let badge_el = row()
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .center()
+        .radius(k.radius.sm + 2.0)
+        .fill(if open { fg.alpha(0.22) } else { fg.alpha(0.13) })
+        .child(text("protected").font(k.ty.small_medium).color(fg));
+    let anchor = anchor_key.to_string();
+    let press_branch = branch_name.clone();
+    let key_branch = branch_name.clone();
+    let key_anchor = anchor_key.to_string();
+    let press_repo = repo_key.clone();
+    let key_repo = repo_key;
+    k.interactive(badge_el)
+        .key(anchor_key)
+        .role("button")
+        .label(format!("Branch policies for {branch_name}"))
+        .help(help)
+        .expanded(open)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(move |s: &mut State| {
+            s.toggle_branch_policy_popover(&press_repo, &anchor, &press_branch, is_default)
+        })
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                if ev.key == rune::Key::Enter
+                    || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                {
+                    s.toggle_branch_policy_popover(&key_repo, &key_anchor, &key_branch, is_default);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+}
+
 /// Secondary detail text for one branch option in a combobox.
 pub fn branch_status_detail(is_default: bool, is_protected: bool) -> String {
     crate::state::branch_status_detail(is_default, is_protected)

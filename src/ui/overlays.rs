@@ -128,6 +128,19 @@ pub fn collect(
     {
         out.push(repo_ref_menu(s, k));
     }
+    if s.repo_branch_policy_popover.is_some()
+        && s.screen == Screen::Repositories
+        && s.repo_mode == crate::state::RepoMode::Files
+        && s.selected_repo_ref().is_some_and(|repo| {
+            s.repo_branch_policy_popover
+                .as_ref()
+                .is_some_and(|popover| {
+                    popover.repo_key == s.repo_scope_key(&repo.org_url, &repo.project, &repo.name)
+                })
+        })
+    {
+        out.push(branch_policy_popover(s, k));
+    }
     if s.jira_create.is_some() && s.selected_pr.is_some() {
         out.push(super::prs::jira_create_modal(s, k, popover_layers));
     }
@@ -2550,6 +2563,150 @@ fn repo_ref_menu(s: &State, k: &Kit) -> El {
         k,
         popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_repo_ref_menu()),
         &trigger,
+        Placement::BottomEnd,
+        6.0,
+    )
+}
+
+/// The branch-policy explanation popover opened from a protected badge. It names each enabled
+/// policy that applies to the branch with its exact/wildcard scope pattern and offers an
+/// explicit action to open Azure DevOps' branch policies page.
+fn branch_policy_popover(s: &State, k: &Kit) -> El {
+    let Some(popover) = &s.repo_branch_policy_popover else {
+        return el();
+    };
+    let Some(repo) = s.selected_repo_ref() else {
+        return el();
+    };
+    let details =
+        s.branch_policy_details(&repo.org_url, &repo.project, &repo.name, &popover.branch);
+    let url = s.branch_policies_url(&repo.org_url, &repo.project, &repo.name, &popover.branch);
+    let branch_help = if popover.is_default {
+        format!("{} (default branch)", popover.branch)
+    } else {
+        popover.branch.clone()
+    };
+    let mut body = col()
+        .key("branch-policy-popover")
+        .w(320.0)
+        .padding(12.0)
+        .gap(8.0)
+        .role("dialog")
+        .label(format!("Branch policies for {}", popover.branch))
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .center_y()
+                .child(icon(&icons::BRANCH, 14.0).color(k.c.icon_muted))
+                .child(
+                    text(popover.branch.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help(branch_help),
+                )
+                .child(
+                    IconButton::new(&icons::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label("Close branch policies")
+                        .help("Close")
+                        .on_press(|s: &mut State| {
+                            s.close_branch_policy_popover();
+                        })
+                        .build(k)
+                        .key("branch-policy-popover-close"),
+                ),
+        );
+    if details.is_empty() {
+        body = body.child(
+            text("Policy details unavailable")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .help("Open Azure DevOps to review the branch policies.")
+                .key("branch-policy-empty"),
+        );
+    } else {
+        let mut rows = col().w_full().gap(8.0);
+        for (index, scope) in details.iter().enumerate() {
+            rows = rows.child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .key(format!("branch-policy-item-{index}"))
+                    .child(
+                        text(scope.policy_label())
+                            .font(k.ty.ui)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(scope.match_label())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(if scope.is_default_branch() {
+                                el().grow(1.0)
+                            } else {
+                                text(scope.pattern_label())
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_faint)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help(scope.pattern_label())
+                            })
+                            .child(
+                                text(if scope.is_blocking {
+                                    "Blocking"
+                                } else {
+                                    "Optional"
+                                })
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                            ),
+                    ),
+            );
+        }
+        body = body.child(
+            col()
+                .w_full()
+                .max_h(190.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(10.0)
+                .key("branch-policy-list")
+                .child(rows)
+                .scroll_bar(k),
+        );
+    }
+    let open_url = url;
+    let body = body.child(
+        Button::new("Open branch policies in Azure DevOps")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::EXTERNAL)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.close_branch_policy_popover();
+                open_external(tx, &open_url);
+            })
+            .build(k)
+            .key("branch-policy-open"),
+    );
+    popover::anchored(
+        k,
+        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| {
+            s.close_branch_policy_popover();
+        }),
+        &popover.anchor,
         Placement::BottomEnd,
         6.0,
     )

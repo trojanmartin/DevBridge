@@ -319,6 +319,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             tx.instant();
             return true;
         }
+        // The branch-policy popover is anchored inside the repository workspace; Escape closes
+        // it before the ref picker, filters or workspace tab handle the key.
+        if !pr_nav_blocked(s) && ev.key == rune::Key::Escape && s.close_branch_policy_popover() {
+            return true;
+        }
         // A zoomed repository image fits before the Files workspace, its pickers or the
         // repository itself own Escape. At fit the key falls through unchanged.
         if !pr_nav_blocked(s)

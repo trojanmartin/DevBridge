@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, col, icon, row, text};
+use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar, Spinner, TextInput};
 
 use super::components::*;
@@ -83,7 +83,9 @@ pub(crate) fn ref_picker(
             body = body.child(ref_group_header(k, "Branches"));
             for entry in rows {
                 body = body.child(ref_row(
+                    s,
                     k,
+                    repo,
                     RepoRefKind::Branch,
                     &entry.name,
                     current,
@@ -141,7 +143,9 @@ pub(crate) fn ref_picker(
                 body = body.child(ref_group_header(k, "Tags"));
                 for tag in rows {
                     body = body.child(ref_row(
+                        s,
                         k,
+                        repo,
                         RepoRefKind::Tag,
                         tag,
                         current,
@@ -230,8 +234,11 @@ fn ref_group_header(k: &Kit, label: &str) -> El {
         .child(section_label(k, label))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ref_row(
+    s: &State,
     k: &Kit,
+    repo: &Repo,
     kind: RepoRefKind,
     name: &str,
     active: Option<&RepoRef>,
@@ -244,6 +251,94 @@ fn ref_row(
     let is_protected = entry.is_some_and(|entry| entry.is_protected);
     let chosen = name.to_string();
     let choose = Rc::clone(on_choose);
+    let icon_color = if selected {
+        k.c.icon_accent
+    } else {
+        k.c.icon_faint
+    };
+    let name_color = if selected {
+        k.c.text_base
+    } else {
+        k.c.text_muted
+    };
+    let glyph = if kind == RepoRefKind::Branch {
+        &icons::BRANCH
+    } else {
+        &icons::TAG
+    };
+    if kind == RepoRefKind::Branch {
+        // The row is a plain container so the activation button and the protected policy badge
+        // are sibling controls instead of a button nested inside another button.
+        let main = k
+            .interactive(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .gap(7.0)
+                    .center_y()
+                    .child(icon(glyph, 12.0).color(icon_color))
+                    .child(
+                        text(name.to_string())
+                            .font(k.ty.ui)
+                            .color(name_color)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(if is_default {
+                        branch_default_label(k, is_protected)
+                    } else {
+                        el()
+                    }),
+            )
+            .key(format!("{key}-button"))
+            .role("button")
+            .label(format!(
+                "Browse {} {}",
+                kind.label().to_ascii_lowercase(),
+                name
+            ))
+            .help(format!(
+                "Browse {} {}",
+                kind.label().to_ascii_lowercase(),
+                name
+            ))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                choose(s, kind, &chosen);
+                tx.blur();
+            })
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .focus_ring(2.0, -2.0, k.c.border_focus)
+            .press_on_return();
+        let mut outer = row()
+            .w_full()
+            .h(28.0)
+            .px(7.0)
+            .gap(7.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(if selected {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .key(key)
+            .child(main);
+        if is_protected {
+            outer = outer.child(branch_protected_badge(
+                s,
+                k,
+                &repo.org_url,
+                &repo.project,
+                &repo.name,
+                name,
+                is_default,
+                &format!("{key}-policy"),
+            ));
+        }
+        return outer;
+    }
     k.interactive(
         row()
             .w_full()
@@ -257,29 +352,11 @@ fn ref_row(
             } else {
                 Color::TRANSPARENT
             })
-            .child(
-                icon(
-                    if kind == RepoRefKind::Branch {
-                        &icons::BRANCH
-                    } else {
-                        &icons::TAG
-                    },
-                    12.0,
-                )
-                .color(if selected {
-                    k.c.icon_accent
-                } else {
-                    k.c.icon_faint
-                }),
-            )
+            .child(icon(glyph, 12.0).color(icon_color))
             .child(
                 text(name.to_string())
                     .font(k.ty.ui)
-                    .color(if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    })
+                    .color(name_color)
                     .grow(1.0)
                     .truncate(),
             )

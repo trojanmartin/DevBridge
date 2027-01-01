@@ -15,17 +15,19 @@ use super::prs::activity_tone;
 use super::ref_picker::ref_picker;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
-    CODE_SEARCH_MIN_QUERY_CHARS, ExplorerRow, ExplorerRowStatus, MAX_CODE_SEARCH_RESULTS,
-    MAX_PREVIEW_LINES, RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode,
-    RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState,
-    RepoRef, RepoRefKind,
+    CODE_SEARCH_MIN_QUERY_CHARS, CommitChangeKind, ExplorerRow, ExplorerRowStatus,
+    MAX_CODE_SEARCH_RESULTS, MAX_PREVIEW_LINES, RepoBranchesState, RepoBranchesTab, RepoCodeMatch,
+    RepoCodeSearchMode, RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState,
+    RepoExplorerState, RepoRef, RepoRefKind,
 };
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
-    DiffLayout, PrActivityKind, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, RepoCommitMenu,
-    RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoTab,
-    RepoWriteKind, State,
+    DiffLayout, PrActivityKind, REPO_HISTORY_COMPACT_MIN_DETAIL, REPO_HISTORY_COMPACT_MIN_LIST,
+    REPO_HISTORY_COMPACT_RATIO_DEFAULT, REPO_HISTORY_DETAIL_MIN_WIDTH, REPO_HISTORY_WIDTH_DEFAULT,
+    REPO_HISTORY_WIDTH_MAX, REPO_HISTORY_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN,
+    REPO_PREVIEW_MIN_WIDTH, REPO_TREE_WIDTH_MIN, RepoCommitMenu, RepoFilesView, RepoMode,
+    RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoTab, RepoWriteKind, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -125,6 +127,60 @@ fn repo_files_height(viewport_height: f32) -> f32 {
     (viewport_height - CHROME_ABOVE_AND_BELOW).clamp(240.0, 760.0)
 }
 
+/// Shared divider geometry for the file-tree and commit-history splits.
+const REPO_SPLITTER_WIDTH: f32 = 10.0;
+const REPO_SPLIT_DIVIDER_WIDTH: f32 = 1.0;
+
+/// Measured span of one repository split workspace. Memo layout is reactive, so the split
+/// re-derives its point width from the persisted preference after the first layout pass.
+fn repo_pane_span(key: &str) -> Option<f32> {
+    rune::memo::layout(key)
+        .map(|rect| rect[2])
+        .filter(|width| width.is_finite() && *width > REPO_SPLIT_DIVIDER_WIDTH + 1.0)
+}
+
+fn repo_pane_available(span: Option<f32>, fallback: f32) -> f32 {
+    (span.unwrap_or(fallback) - REPO_SPLIT_DIVIDER_WIDTH).max(1.0)
+}
+
+/// The slim left rail shown while the repository file tree is collapsed. Clicking it or
+/// pressing Enter/Space reopens the tree at its persisted width.
+fn repo_tree_rail(k: &Kit) -> El {
+    k.interactive(
+        col()
+            .w(34.0)
+            .h_full()
+            .py(12.0)
+            .gap(5.0)
+            .items_center()
+            .fill(k.c.layer_01)
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+            .child(icon(&icons::FOLDER, 14.0).color(k.c.icon_muted))
+            .child(
+                text("Tree")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .single_line(),
+            ),
+    )
+    .key("repo-explorer-tree-rail")
+    .role("button")
+    .label("Show file tree")
+    .help("Show file tree")
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .focus_ring(2.0, -2.0, k.c.border_focus)
+    .on_press(|s: &mut State| s.toggle_repo_tree_collapsed())
+    .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+        if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
+            s.toggle_repo_tree_collapsed();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// The Files workspace. One card routes to the existing Browse/History/Refs renderers. Each
 /// sub-view keeps its own card key so the tree, commit list and ref table stay addressable.
 fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f32) -> El {
@@ -186,21 +242,51 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
     }
 
     let height = repo_files_height(viewport_height);
-    let tree_width = if compact { 260.0 } else { 340.0 };
-    // Code mode replaces only the left pane: the preview keeps the same read-only file view, so
-    // a result click opens the file where the reader already is.
-    let left = match code_search.filter(|state| state.mode == RepoCodeSearchMode::Code) {
-        Some(state) => explorer_code_results(k, repo, state),
-        None => explorer_tree(k, repo, explorer),
-    };
-    body.child(
+    let code_results = code_search.filter(|state| state.mode == RepoCodeSearchMode::Code);
+    // Collapsing the tree only applies to the Names file tree. Code-search results own the left
+    // pane and stay visible even when the tree was collapsed earlier.
+    let tree_collapsed = s.repo_tree_collapsed && code_results.is_none();
+    let preview = explorer_preview(s, k, repo, explorer, compact);
+    let layout = if tree_collapsed {
+        // Do not build the hidden tree/code pane at all while collapsed.
         row()
             .w_full()
             .h(height)
             .items_stretch()
-            .child(left.w(tree_width))
-            .child(explorer_preview(s, k, repo, explorer).grow(1.0).min_w(0.0)),
-    )
+            .child(repo_tree_rail(k))
+            .child(preview.grow(1.0).min_w(0.0))
+    } else {
+        // The file tree keeps a responsive default or persisted point width, clamped so the
+        // preview always retains a readable minimum (360 pt) at 1040x680.
+        let fallback = if compact { 700.0 } else { 1040.0 };
+        let available = repo_pane_available(repo_pane_span("repo-explorer-split"), fallback);
+        let tree_width = s.repo_tree_effective_width(compact, available);
+        let ratio = (tree_width / available).clamp(0.0, 1.0);
+        let left = match code_results {
+            Some(state) => explorer_code_results(k, repo, state),
+            None => explorer_tree(s, k, repo, explorer),
+        };
+        let split = SplitPane::horizontal(ratio, left, preview)
+            .key("repo-explorer-split")
+            .handle_key("repo-explorer-splitter")
+            .label("Resize the file tree")
+            .help("Drag the divider, or focus it and use the arrow keys, to resize the file tree")
+            .min_sizes(REPO_TREE_WIDTH_MIN, REPO_PREVIEW_MIN_WIDTH)
+            .divider_width(REPO_SPLIT_DIVIDER_WIDTH)
+            .divider_color(k.c.border_muted)
+            .active_color(k.c.border_focus)
+            .handle_size(REPO_SPLITTER_WIDTH)
+            .tab_stop(true)
+            .step(0.02, 0.1)
+            .on_change(move |s: &mut State, ratio: f32| {
+                s.set_repo_tree_width(ratio * available);
+                s.save_repo_tree_width();
+            })
+            .on_double_press(|s: &mut State| s.reset_repo_tree_width())
+            .build(k);
+        row().w_full().h(height).items_stretch().child(split)
+    };
+    body.child(layout)
 }
 
 /// The Files-mode toolbar owns the branch/tag picker and the one search field. The search field
@@ -426,6 +512,7 @@ struct RefTriggerStyle {
 /// frame so it can sit inside the shared [`repo_source_bar`] with the search field.
 #[allow(clippy::too_many_arguments)]
 fn repo_ref_trigger(
+    s: &State,
     k: &Kit,
     repo: &Repo,
     reference: Option<&RepoRef>,
@@ -440,19 +527,30 @@ fn repo_ref_trigger(
     let is_default = reference.is_some_and(|reference| {
         reference.kind == RepoRefKind::Branch && reference.name == default_branch
     });
-    let mut trigger = row()
+    let help = reference.map_or_else(
+        || "Choose a branch or tag".to_string(),
+        |reference| {
+            format!(
+                "Currently {}. Choose another branch or tag.",
+                reference.label()
+            )
+        },
+    );
+    // The outer trigger is a plain container so the activation button and the protected policy
+    // badge are sibling hit regions instead of one interactive control nested in another.
+    let mut outer = row()
         .h(26.0)
         .px(if grouped { 7.0 } else { 8.0 })
-        .gap(6.0)
+        .gap(4.0)
         .center();
     if grouped {
-        trigger = trigger.shrink().min_w(0.0).fill(if picker_open {
+        outer = outer.shrink().min_w(0.0).fill(if picker_open {
             k.c.hover
         } else {
             Color::TRANSPARENT
         });
     } else {
-        trigger = trigger
+        outer = outer
             .radius(k.radius.md)
             .border(
                 1.0,
@@ -464,8 +562,14 @@ fn repo_ref_trigger(
             )
             .fill(if picker_open { k.c.hover } else { k.c.layer_01 });
     }
-    trigger = match reference {
-        Some(reference) => trigger
+    let mut main = row()
+        .h(24.0)
+        .gap(6.0)
+        .center()
+        .min_w(0.0)
+        .radius(k.radius.sm);
+    main = match reference {
+        Some(reference) => main
             .child(
                 icon(
                     if reference.kind == RepoRefKind::Branch {
@@ -495,8 +599,13 @@ fn repo_ref_trigger(
                 text(reference.kind.label())
                     .font(k.ty.small)
                     .color(k.c.text_faint),
-            ),
-        None => trigger
+            )
+            .child(if is_default {
+                branch_default_label(k, is_protected)
+            } else {
+                el()
+            }),
+        None => main
             .child(icon(&icons::BRANCH, 12.0).color(k.c.icon_faint))
             .child(
                 text("Choose a branch or tag")
@@ -505,10 +614,32 @@ fn repo_ref_trigger(
                     .truncate(),
             ),
     };
-    if is_default || is_protected {
-        trigger = trigger.child(branch_badges(k, is_default, is_protected));
+    main = k
+        .interactive(main)
+        .key(format!("{key}-button"))
+        .label(help.clone())
+        .role("button")
+        .expanded(picker_open)
+        .help(help)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .press_on_return()
+        .on_press(toggle);
+    outer = outer.key(key).child(main);
+    if is_protected && let Some(reference) = reference {
+        outer = outer.child(branch_protected_badge(
+            s,
+            k,
+            &repo.org_url,
+            &repo.project,
+            &repo.name,
+            &reference.name,
+            is_default,
+            &format!("{key}-policy"),
+        ));
     }
-    trigger = trigger.child(
+    outer.child(
         icon(
             if picker_open {
                 &icons::CHEVRON_DOWN
@@ -518,26 +649,7 @@ fn repo_ref_trigger(
             11.0,
         )
         .color(k.c.icon_faint),
-    );
-    let help = reference.map_or_else(
-        || "Choose a branch or tag".to_string(),
-        |reference| {
-            format!(
-                "Currently {}. Choose another branch or tag.",
-                reference.label()
-            )
-        },
-    );
-    k.interactive(trigger)
-        .key(key)
-        .label(help.clone())
-        .role("button")
-        .expanded(picker_open)
-        .help(help)
-        .focusable(true)
-        .focus_fill(k.c.hover)
-        .no_focus_ring()
-        .on_press(toggle)
+    )
 }
 
 fn explorer_ref_trigger(
@@ -557,6 +669,7 @@ fn explorer_ref_trigger(
     let trigger_repo = repo.clone();
     let toggle_repo = repo.clone();
     repo_ref_trigger(
+        s,
         k,
         &trigger_repo,
         explorer.reference.as_ref(),
@@ -594,6 +707,7 @@ fn commits_ref_trigger(
     let trigger_repo = repo.clone();
     let toggle_repo = repo.clone();
     repo_ref_trigger(
+        s,
         k,
         &trigger_repo,
         state.reference.as_ref(),
@@ -614,7 +728,7 @@ fn commits_ref_trigger(
     )
 }
 
-fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+fn explorer_tree(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
     let query = explorer.search.text.trim().to_ascii_lowercase();
     let tree = explorer.visible_rows_matching(&query);
     let root = explorer.root();
@@ -777,16 +891,107 @@ fn explorer_tree(k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
             .key("repo-explorer-tree-scroll")
     };
     let body = highlight_filter_matches(body, k, &[query.as_str()], "filter-hit-repo-explorer");
-    focus_list(
-        col()
-            .key("repo-explorer-tree")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
-            .child(search_status)
-            .child(el().w_full().grow(1.0).min_h(0.0).child(body)),
-        "Repository files",
+    let controls = explorer_tree_controls(s, k, repo, explorer);
+    col()
+        .key("repo-explorer-tree")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
+        .child(controls)
+        .child(focus_list(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(search_status)
+                .child(el().w_full().grow(1.0).min_h(0.0).child(body)),
+            "Repository files",
+        ))
+}
+
+/// The file tree's compact control row: collapse/expand all, clear the active selection, reset
+/// the persisted pane width and collapse the tree to its rail. Every action is a local state
+/// change; none fetches or walks the repository.
+fn explorer_tree_controls(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+    let can_collapse = !explorer.expanded.is_empty();
+    let can_expand = !explorer.expandable_loaded_folders().is_empty();
+    let has_selection = explorer.selected.is_some();
+    let at_default = !s.repo_tree_width_explicit;
+    let collapse_repo = repo.clone();
+    let expand_repo = repo.clone();
+    let clear_repo = repo.clone();
+    let mut controls = row()
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(2.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .key("repo-explorer-tree-controls")
+        .child(section_label(k, "Files"))
+        .child(el().grow(1.0))
+        .child(
+            IconButton::new(&icons::COLLAPSE_ALL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(!can_collapse)
+                .label("Collapse all folders")
+                .help("Collapse all folders in the tree")
+                .on_press(move |s: &mut State| {
+                    s.collapse_all_repo_explorer_folders(&collapse_repo);
+                })
+                .build(k)
+                .key("repo-explorer-collapse-all"),
+        )
+        .child(
+            IconButton::new(&icons::EXPAND_ALL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(!can_expand)
+                .label("Expand all loaded folders")
+                .help("Expand every folder already loaded in the tree. Unopened folders stay lazy.")
+                .on_press(move |s: &mut State| {
+                    s.expand_all_loaded_repo_explorer_folders(&expand_repo);
+                })
+                .build(k)
+                .key("repo-explorer-expand-all"),
+        );
+    if has_selection {
+        controls = controls.child(
+            IconButton::new(&icons::CLEAR_SELECTION)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Clear selection")
+                .help("Clear the selected file or folder and show the README")
+                .on_press(move |s: &mut State| {
+                    s.clear_repo_explorer_selection(&clear_repo);
+                })
+                .build(k)
+                .key("repo-explorer-clear-selection"),
+        );
+    }
+    if !at_default {
+        controls = controls.child(
+            IconButton::new(&icons::RESET_WIDTH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Reset file tree width")
+                .help("Reset the file tree pane to its default width")
+                .on_press(|s: &mut State| s.reset_repo_tree_width())
+                .build(k)
+                .key("repo-explorer-reset-width"),
+        );
+    }
+    controls.child(
+        IconButton::new(&icons::SIDEBAR)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label("Hide file tree")
+            .help("Hide the file tree; reopen it from the Files rail")
+            .on_press(|s: &mut State| s.toggle_repo_tree_collapsed())
+            .build(k)
+            .key("repo-explorer-tree-hide"),
     )
 }
 
@@ -1465,7 +1670,13 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
         )
 }
 
-fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+fn explorer_preview(
+    s: &State,
+    k: &Kit,
+    repo: &Repo,
+    explorer: &RepoExplorerState,
+    compact: bool,
+) -> El {
     if let Some(edit) = s.repo_file_edit_for(repo) {
         return repo_file_editor_preview(k, edit);
     }
@@ -1477,26 +1688,6 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
     let is_folder = explorer.selected_is_folder || entry.is_some_and(|entry| entry.is_folder);
     let is_image = !is_folder && diff::is_image_path(selected);
     let find_hits = explorer.find_hits();
-    let mut header = row()
-        .w_full()
-        .min_h(36.0)
-        .px(12.0)
-        .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .key("repo-explorer-file-header")
-        .child(
-            // Keep this path plain: the preview below owns the file's selection group, and a
-            // second selectable label in the header would make Cmd+A ambiguous.
-            text(selected.to_string())
-                .key("repo-explorer-file-path")
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .truncate()
-                .help(selected.to_string()),
-        );
     let content = explorer.content(selected);
     let size = entry.and_then(|entry| entry.size);
     let mut meta = row().key("repo-explorer-file-meta").gap(8.0).center_y();
@@ -1530,8 +1721,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
                 .color(k.c.text_faint),
         );
     }
-    header = header.child(meta);
-    header = header.child(
+    let mut actions = row().gap(8.0).center_y().child(
         text_action(k, "Show readme", k.c.text_muted, |s: &mut State| {
             s.show_repo_readme_preview()
         })
@@ -1544,7 +1734,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
     );
     if !is_folder && s.repo_file_edit_selected_available(repo) {
         let repo = repo.clone();
-        header = header.child(
+        actions = actions.child(
             text_action(k, "Edit file", k.c.text_accent, move |s: &mut State| {
                 s.begin_repo_file_edit(&repo);
             })
@@ -1557,7 +1747,7 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
         );
     }
     if !is_folder {
-        header = header.child(
+        actions = actions.child(
             text_action(k, "History", k.c.text_accent, {
                 let repo = repo.clone();
                 let path = selected.to_string();
@@ -1568,9 +1758,51 @@ fn explorer_preview(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerStat
             .focusable(true)
             .press_on_return()
             .focus_fill(k.c.hover)
-            .no_focus_ring(),
+            .focus_ring(2.0, -2.0, k.c.border_focus),
         );
     }
+    // Keep this path plain: the preview below owns the file's selection group, and a second
+    // selectable label in the header would make Cmd+A ambiguous. Compact previews put the path
+    // and metadata on their own row so the path never truncates beside the action links.
+    let path = text(selected.to_string())
+        .key("repo-explorer-file-path")
+        .font(k.ty.mono)
+        .color(k.c.text_base)
+        .grow(1.0)
+        .min_w(0.0)
+        .truncate()
+        .help(selected.to_string());
+    let header = if compact {
+        col()
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(5.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .key("repo-explorer-file-header")
+            .child(row().w_full().gap(8.0).center_y().child(path).child(meta))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().grow(1.0))
+                    .child(actions),
+            )
+    } else {
+        row()
+            .w_full()
+            .min_h(36.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .key("repo-explorer-file-header")
+            .child(path)
+            .child(meta)
+            .child(actions)
+    };
 
     let body = if is_folder {
         compact_notice(
@@ -2297,24 +2529,127 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
     let height = repo_history_height(viewport_height);
     let list = repo_commits_list(s, k, repo, state);
     let detail = repo_commit_detail(s, k, repo, state);
-    if compact {
-        // Stacked master-detail, bounded to the card like Browse: the list keeps a readable
-        // window and the commit detail scrolls inside its own pane instead of pushing part of
-        // the card below the window.
-        let list_height = (height * 0.46).clamp(180.0, 260.0);
-        let detail_height = (height - list_height - 10.0).max(180.0);
-        body.child(list.w_full().h(list_height))
-            .child(detail.w_full().h(detail_height))
+    if s.repo_history_collapsed {
+        if compact {
+            body.child(
+                col()
+                    .w_full()
+                    .h(height)
+                    .child(repo_history_rail(k, state, true))
+                    .child(detail.w_full().grow(1.0).min_h(0.0)),
+            )
+        } else {
+            body.child(
+                row()
+                    .w_full()
+                    .h(height)
+                    .items_stretch()
+                    .child(repo_history_rail(k, state, false))
+                    .child(detail.grow(1.0).min_w(0.0)),
+            )
+        }
+    } else if compact {
+        // Compact layouts stack the list above the detail with a draggable, persisted vertical
+        // splice. Both panes keep real minimum heights so neither clips at 1040x680.
+        let ratio = s.repo_history_compact_ratio.clamp(0.2, 0.75);
+        let split = SplitPane::vertical(ratio, list, detail)
+            .key("repo-history-split")
+            .handle_key("repo-history-splitter")
+            .label("Resize the commit history panes")
+            .help("Drag the divider, or focus it and use the up and down arrow keys, to resize the commit list")
+            .min_sizes(REPO_HISTORY_COMPACT_MIN_LIST, REPO_HISTORY_COMPACT_MIN_DETAIL)
+            .divider_width(REPO_SPLIT_DIVIDER_WIDTH)
+            .divider_color(k.c.border_muted)
+            .active_color(k.c.border_focus)
+            .handle_size(REPO_SPLITTER_WIDTH)
+            .tab_stop(true)
+            .step(0.02, 0.1)
+            .on_change(|s: &mut State, ratio: f32| {
+                s.set_repo_history_compact_ratio(ratio);
+                s.save_repo_history_compact_ratio();
+            })
+            .on_double_press(|s: &mut State| s.reset_repo_history_size())
+            .build(k);
+        body.child(row().w_full().h(height).child(split))
     } else {
-        body.child(
-            row()
-                .w_full()
-                .h(height)
-                .items_stretch()
-                .child(list.w(430.0))
-                .child(detail.grow(1.0).min_w(0.0)),
-        )
+        // Wide layouts keep the list beside the detail with a persisted point width and a
+        // readable minimum for the commit detail/diff.
+        let available = repo_pane_available(repo_pane_span("repo-history-split"), 1040.0);
+        let ratio = (s.repo_history_width / available).clamp(0.0, 1.0);
+        let split = SplitPane::horizontal(ratio, list, detail)
+            .key("repo-history-split")
+            .handle_key("repo-history-splitter")
+            .label("Resize the commit history list")
+            .help("Drag the divider, or focus it and use the arrow keys, to resize the commit history list")
+            .min_sizes(
+                REPO_HISTORY_WIDTH_MIN,
+                (available - REPO_HISTORY_WIDTH_MAX).max(REPO_HISTORY_DETAIL_MIN_WIDTH),
+            )
+            .divider_width(REPO_SPLIT_DIVIDER_WIDTH)
+            .divider_color(k.c.border_muted)
+            .active_color(k.c.border_focus)
+            .handle_size(REPO_SPLITTER_WIDTH)
+            .tab_stop(true)
+            .step(0.02, 0.1)
+            .on_change(move |s: &mut State, ratio: f32| {
+                s.set_repo_history_width(ratio * available);
+                s.save_repo_history_width();
+            })
+            .on_double_press(|s: &mut State| s.reset_repo_history_size())
+            .build(k);
+        body.child(row().w_full().h(height).child(split))
     }
+}
+
+/// Slim handle shown while the commit history list is collapsed. In wide layouts it is a left
+/// rail; in compact stacked layouts it is a horizontal bar above the detail.
+fn repo_history_rail(k: &Kit, _state: &RepoCommitsState, compact: bool) -> El {
+    let help = "Show commit history list".to_string();
+    let rail = if compact {
+        row()
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .fill(k.c.layer_01)
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .child(icon(&icons::CLOCK, 14.0).color(k.c.icon_muted))
+            .child(
+                text("History")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(el().grow(1.0))
+            .child(icon(&icons::CHEVRON_DOWN, 11.0).color(k.c.icon_faint))
+    } else {
+        col()
+            .w(34.0)
+            .h_full()
+            .py(12.0)
+            .items_center()
+            .fill(k.c.layer_01)
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+            .child(icon(&icons::CLOCK, 14.0).color(k.c.icon_muted))
+    };
+    k.interactive(rail)
+        .key("repo-history-rail")
+        .role("button")
+        .label(help.clone())
+        .help(help)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(|s: &mut State| s.toggle_repo_history_collapsed())
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                s.toggle_repo_history_collapsed();
+                true
+            } else {
+                false
+            }
+        })
 }
 
 fn repo_commits_toolbar(
@@ -2409,12 +2744,16 @@ fn repo_commits_list(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState) 
         .h_full()
         .min_h(0.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
-        .child(
+        .child({
+            let at_default = (s.repo_history_width - REPO_HISTORY_WIDTH_DEFAULT).abs() < 0.5
+                && (s.repo_history_compact_ratio - REPO_HISTORY_COMPACT_RATIO_DEFAULT).abs()
+                    < 0.005;
             row()
                 .w_full()
+                .min_h(34.0)
                 .px(10.0)
-                .py(6.0)
-                .gap(7.0)
+                .py(5.0)
+                .gap(3.0)
                 .center_y()
                 .key("repo-commits-count")
                 .help(format!("{} commits loaded", state.commits.len()))
@@ -2426,8 +2765,30 @@ fn repo_commits_list(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState) 
                         "History"
                     },
                 ))
-                .child(el().grow(1.0)),
-        );
+                .child(el().grow(1.0))
+                .child(if at_default {
+                    el()
+                } else {
+                    IconButton::new(&icons::RESET_WIDTH)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label("Reset commit history size")
+                        .help("Reset the commit history panes to their default size")
+                        .on_press(|s: &mut State| s.reset_repo_history_size())
+                        .build(k)
+                        .key("repo-history-reset-size")
+                })
+                .child(
+                    IconButton::new(&icons::SIDEBAR)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label("Hide commit history list")
+                        .help("Hide the commit history list; reopen it from the History rail")
+                        .on_press(|s: &mut State| s.toggle_repo_history_collapsed())
+                        .build(k)
+                        .key("repo-history-list-hide"),
+                )
+        });
     let body = if state.commits.is_empty() {
         if let Some(error) = state.error.as_deref() {
             col()
@@ -2683,6 +3044,41 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
                 .help(detail.id.clone()),
         ))
         .child(el().grow(1.0));
+    let can_newer = state.can_step_detail(-1);
+    let can_older = state.can_step_detail(1);
+    header = header
+        .child(
+            IconButton::new(&icons::ARROW_UP)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(!can_newer)
+                .label("Newer commit")
+                .help("Show the newer commit in the filtered history")
+                .on_press({
+                    let repo = repo.clone();
+                    move |s: &mut State| {
+                        s.step_repo_commit(&repo, -1);
+                    }
+                })
+                .build(k)
+                .key("repo-commit-newer"),
+        )
+        .child(
+            IconButton::new(&icons::ARROW_DOWN)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(!can_older)
+                .label("Older commit")
+                .help("Show the older commit in the filtered history")
+                .on_press({
+                    let repo = repo.clone();
+                    move |s: &mut State| {
+                        s.step_repo_commit(&repo, 1);
+                    }
+                })
+                .build(k)
+                .key("repo-commit-older"),
+        );
     let copy_id = detail.id.clone();
     let copy_key = "repo-commit-copy";
     header = header.child(
@@ -2869,40 +3265,101 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
         }
         content = content.child(parents.key("repo-commit-parents"));
     }
-    content = content.child(divider(k)).child(
+    content = content.child(divider(k));
+    let summary = detail.summary();
+    let total = summary.total();
+    let visible = detail.visible_changes();
+    let filtered = detail.has_file_filter();
+    let count_label = if filtered {
+        format!("{} of {}", visible.len(), total)
+    } else {
+        format!("{total}")
+    };
+    content = content.child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
+            .key("repo-commit-changes-header")
             .child(section_label(k, "Changed files"))
+            .child(
+                text(count_label)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .key("repo-commit-changes-count"),
+            )
             .child(el().grow(1.0)),
     );
-    let changes: Vec<&RepoCommitChange> = detail
-        .changes
-        .iter()
-        .filter(|change| !change.is_folder)
-        .collect();
-    if changes.is_empty() {
+    if total == 0 {
         content = content.child(compact_notice(
             k,
             "No changed files",
             "This commit reports no file changes.",
         ));
     } else {
-        let mut files = col().w_full().gap(1.0);
-        for change in changes {
-            files = files.child(commit_change_row(k, repo, change));
+        // Summary badges count every file in the commit and double as kind filters. Zero-count
+        // kinds are omitted so root commits never show an empty Edited/Renamed chip.
+        let mut chips = row()
+            .w_full()
+            .gap(5.0)
+            .flex_wrap()
+            .key("repo-commit-change-summary");
+        for kind in CommitChangeKind::SUMMARY
+            .into_iter()
+            .chain((summary.other > 0).then_some(CommitChangeKind::Other))
+        {
+            let count = summary.count(kind);
+            if count == 0 {
+                continue;
+            }
+            chips = chips.child(commit_summary_chip(k, repo, detail, kind, count));
         }
-        content = content.child(files);
-        if detail.truncated {
+        content = content.child(chips);
+        let edit_repo = repo.clone();
+        let clear_repo = repo.clone();
+        // One stable full-width field owns the only clear affordance; the X clears both the
+        // text and the kind chip filter so the row never gains or loses a sibling control.
+        content = content.child(
+            TextInput::new(&detail.file_filter)
+                .label("Filter changed files")
+                .placeholder("Filter changed files…")
+                .leading_icon(&icons::SEARCH)
+                .clear_button()
+                .clear_button_label("Clear changed-file filters")
+                .width(None)
+                .height(28.0)
+                .on_edit(move |s: &mut State| s.repo_commit_detail_filter_mut(&edit_repo))
+                .on_action(move |s: &mut State, _: &mut rune::Tx| {
+                    s.clear_repo_commit_file_filters(&clear_repo);
+                })
+                .build(k)
+                .key("repo-commit-file-filter"),
+        );
+        if visible.is_empty() {
             content = content.child(
-                text(format!(
-                    "Showing the first {} changed files.",
-                    crate::explorer::MAX_COMMIT_CHANGES
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_faint),
+                compact_notice(
+                    k,
+                    "No changed files match these filters",
+                    "Clear the filter to see all changed files.",
+                )
+                .key("repo-commit-files-filter-empty"),
             );
+        } else {
+            let mut files = col().w_full().gap(1.0).key("repo-commit-files");
+            for change in visible {
+                files = files.child(commit_change_row(k, repo, change));
+            }
+            content = content.child(files);
+            if detail.truncated {
+                content = content.child(
+                    text(format!(
+                        "Showing the first {} changed files.",
+                        crate::explorer::MAX_COMMIT_CHANGES
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+                );
+            }
         }
     }
     pane.child(
@@ -2934,46 +3391,125 @@ fn change_tone(label: &str) -> Tone {
     }
 }
 
+/// One summary/filter badge above the commit's changed-file list. It shows the kind's count
+/// across the whole commit and toggles a kind filter without changing the list or fetching.
+fn commit_summary_chip(
+    k: &Kit,
+    repo: &Repo,
+    detail: &crate::explorer::RepoCommitDetailState,
+    kind: CommitChangeKind,
+    count: usize,
+) -> El {
+    let active = detail.kind_filter == Some(kind);
+    let fg = tone_fg(k, change_tone(kind.label()));
+    let press_repo = repo.clone();
+    let key_repo = repo.clone();
+    let label = kind.label();
+    let press_label = label.to_ascii_lowercase();
+    k.interactive(
+        row()
+            .h(22.0)
+            .px(7.0)
+            .gap(4.0)
+            .center()
+            .radius(k.radius.sm + 2.0)
+            .fill(if active {
+                fg.alpha(0.18)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(
+                text(format!("{label} {count}"))
+                    .font(k.ty.small_medium)
+                    .color(fg),
+            ),
+    )
+    .key(format!("repo-commit-kind-{}", kind.key()))
+    .role("button")
+    .checked(active)
+    .label(format!("{label} files: {count}"))
+    .help(if active {
+        "Show every changed file".to_string()
+    } else {
+        format!("Show only {press_label} changed files")
+    })
+    .focusable(true)
+    .focus_fill(k.c.hover)
+    .focus_ring(2.0, -2.0, k.c.border_focus)
+    .on_press(move |s: &mut State| s.toggle_repo_commit_kind_filter(&press_repo, kind))
+    .on_key(
+        move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                s.toggle_repo_commit_kind_filter(&key_repo, kind);
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
 fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
     let label = change.label();
-    let mut line = row()
+    let kind = change.kind();
+    let (glyph, glyph_color) = match kind {
+        CommitChangeKind::Added => (&icons::PLUS, k.c.success.fg),
+        CommitChangeKind::Deleted => (&icons::DELETE, k.c.danger.fg),
+        CommitChangeKind::Renamed => (&icons::SWAP, k.c.info.fg),
+        _ => (&icons::FILE, k.c.icon_faint),
+    };
+    let mut body = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(change.path.clone())
+            .font(k.ty.mono)
+            .color(if kind == CommitChangeKind::Deleted {
+                k.c.text_muted
+            } else {
+                k.c.text_base
+            })
+            .truncate()
+            .help(change.path.clone()),
+    );
+    if let Some(original) = change.original_path.as_deref()
+        && original != change.path
+    {
+        body = body.child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(icon(&icons::CHEVRON_RIGHT, 9.0).color(k.c.icon_faint))
+                .child(
+                    text(format!("from {original}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help(format!("Renamed from {original}")),
+                ),
+        );
+    }
+    let line = row()
         .w_full()
-        .min_h(26.0)
+        .min_h(28.0)
         .px(6.0)
         .py(4.0)
         .gap(7.0)
         .center_y()
         .radius(k.radius.sm)
-        .child(icon(&icons::FILE, 12.0).color(k.c.icon_faint))
-        .child(
-            text(change.path.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .truncate()
-                .help(change.path.clone()),
-        )
+        .child(icon(glyph, 12.0).color(glyph_color))
+        .child(body)
         .child(
             text(label)
                 .font(k.ty.small_medium)
                 .color(tone_fg(k, change_tone(label))),
         );
-    if let Some(original) = change.original_path.as_deref()
-        && original != change.path
-    {
-        line = line.child(
-            text(format!("from {original}"))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .max_w(180.0)
-                .truncate(),
-        );
-    }
     let repo = repo.clone();
     let path = change.path.clone();
     k.interactive(line)
         .key(format!("repo-commit-file-{}", change.path))
-        .help(format!("Preview {}", change.path))
+        .help(format!("Preview {} ({label})", change.path))
         .on_press(move |s: &mut State| s.select_repo_commit_file(&repo, &path))
         .focusable(true)
         .focus_fill(k.c.hover)
@@ -3057,6 +3593,19 @@ fn commit_file_preview(
                 ),
         );
     }
+    header = header.child(
+        text_action(k, "History", k.c.text_accent, {
+            let history_repo = repo.clone();
+            let history_path = path.to_string();
+            move |s: &mut State| s.show_repo_file_history(&history_repo, &history_path)
+        })
+        .key("repo-commit-file-history")
+        .help("Show the commits that touched this file at the selected ref")
+        .focusable(true)
+        .press_on_return()
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -2.0, k.c.border_focus),
+    );
     header = header
         .child(
             CopyButton::on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
@@ -3705,27 +4254,56 @@ fn branch_row(
                 .truncate()
                 .help(name.clone()),
         ));
-    if is_default || is_protected {
-        title = title.child(branch_badges(k, is_default, is_protected));
+    if is_default {
+        title = title.child(branch_default_label(k, is_protected));
     }
-    let content = row()
-        .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .radius(k.radius.sm)
-        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(title).child(meta))
-        .child(row_actions(s, k, repo, name, RepoRefKind::Branch));
     let browse_repo = repo.clone();
     let browse_name = name.clone();
-    k.interactive(content)
-        .key(format!("repo-branch-{name}"))
+    // Sibling controls: the branch activation button, the policy badge (when protected) and the
+    // row actions each own a separate hit region, so no interactive control nests inside another.
+    let main = k
+        .interactive(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .pt(2.0)
+                .pb(2.0)
+                .radius(k.radius.sm)
+                .child(title)
+                .child(meta),
+        )
+        .key(format!("repo-branch-activate-{name}"))
+        .label(format!("Browse files at branch {name}"))
+        .role("button")
         .help(format!("Browse files at branch {name}"))
         .focusable(true)
         .focus_fill(k.c.hover)
-        .no_focus_ring()
-        .on_press(move |s: &mut State| s.browse_repo_branch(&browse_repo, &browse_name))
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .press_on_return()
+        .on_press(move |s: &mut State| s.browse_repo_branch(&browse_repo, &browse_name));
+    let mut content = row()
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .key(format!("repo-branch-{name}"))
+        .child(main);
+    if is_protected {
+        content = content.child(branch_protected_badge(
+            s,
+            k,
+            &repo.org_url,
+            &repo.project,
+            &repo.name,
+            name,
+            is_default,
+            &format!("repo-branch-policy-{name}"),
+        ));
+    }
+    content.child(row_actions(s, k, repo, name, RepoRefKind::Branch))
 }
 
 fn tag_row(s: &State, k: &Kit, repo: &Repo, tag: &RepoTag, state: &RepoBranchesState) -> El {

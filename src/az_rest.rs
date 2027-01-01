@@ -4452,6 +4452,19 @@ fn parse_branch_refs(value: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// Combine the policy type and its optional custom settings name into one readable label.
+fn policy_display_name(kind: &str, settings_name: &str) -> String {
+    let kind = kind.trim();
+    let settings_name = settings_name.trim();
+    match (kind.is_empty(), settings_name.is_empty()) {
+        (false, true) => kind.to_string(),
+        (true, false) => settings_name.to_string(),
+        (false, false) if settings_name.eq_ignore_ascii_case(kind) => kind.to_string(),
+        (false, false) => format!("{kind}: {settings_name}"),
+        (true, true) => String::new(),
+    }
+}
+
 /// Parse enabled, non-deleted policy configurations into their branch scopes. `settings` may be
 /// a JSON object or a JSON-encoded string depending on the endpoint version. Scopes belonging to
 /// another repository are ignored so project-level configurations cannot leak a badge into the
@@ -4473,6 +4486,19 @@ fn parse_branch_policy_scopes(value: &Value, repository_id: &str) -> Vec<BranchP
         let Some(scope_value) = settings.as_ref().and_then(|settings| settings.get("scope")) else {
             continue;
         };
+        let policy_kind = item
+            .get("type")
+            .map(|kind| s(kind, "displayName"))
+            .unwrap_or_default();
+        let settings_name = settings
+            .as_ref()
+            .and_then(|settings| opt_s(settings, "displayName"))
+            .unwrap_or_default();
+        let policy_name = policy_display_name(&policy_kind, &settings_name);
+        let is_blocking = item
+            .get("isBlocking")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let scopes: Vec<&Value> = match scope_value {
             Value::Array(items) => items.iter().collect(),
             Value::Object(_) => vec![scope_value],
@@ -4495,6 +4521,9 @@ fn parse_branch_policy_scopes(value: &Value, repository_id: &str) -> Vec<BranchP
                 repository_id: scope_repo.trim().to_string(),
                 ref_name: ref_name.trim().to_string(),
                 match_kind: match_kind.trim().to_string(),
+                policy_name: policy_name.clone(),
+                policy_kind: policy_kind.trim().to_string(),
+                is_blocking,
             });
             if out.len() >= MAX_BRANCH_POLICY_SCOPES {
                 return out;
@@ -6622,9 +6651,11 @@ mod tests {
             {
                 "isEnabled": true,
                 "isDeleted": false,
+                "isBlocking": true,
                 "type": { "displayName": "Build" },
                 "settings": {
                     "buildDefinitionId": 42,
+                    "displayName": "Catalog CI",
                     "scope": [
                         { "refName": "refs/heads/main", "matchKind": "Exact", "repositoryId": "repo-catalog" },
                         { "refName": "refs/heads/rc/", "matchKind": "Prefix", "repositoryId": "repo-catalog" },
@@ -6655,6 +6686,9 @@ mod tests {
         let scopes = parse_branch_policy_scopes(&value, "repo-catalog");
         assert_eq!(scopes.len(), 4);
         assert_eq!(scopes[0].ref_name, "refs/heads/main");
+        assert_eq!(scopes[0].policy_name, "Build: Catalog CI");
+        assert_eq!(scopes[0].policy_kind, "Build");
+        assert!(scopes[0].is_blocking);
         assert_eq!(scopes[1].ref_name, "refs/heads/rc/");
         assert_eq!(scopes[1].match_kind, "Prefix");
         assert!(scopes[2].repository_id.is_empty());

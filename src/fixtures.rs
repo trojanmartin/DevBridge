@@ -23,9 +23,9 @@ use crate::explorer::{
 use crate::jira::{JiraIssue, JiraProjectMetadata};
 use crate::model::RepoTag;
 use crate::model::{
-    Favorite, GroupMember, Me, MergeStrategy, Org, Pipeline, PipelineRun, Policy, Project,
-    PullRequest, Recent, Repo, RepoReadme, Reviewer, RunDetail, Snapshot, TimelineRecord,
-    order_timeline, sort_tags_newest_first,
+    BranchPolicyScope, Favorite, GroupMember, Me, MergeStrategy, Org, Pipeline, PipelineRun,
+    Policy, Project, PullRequest, Recent, Repo, RepoReadme, Reviewer, RunDetail, Snapshot,
+    TimelineRecord, order_timeline, sort_tags_newest_first,
 };
 use crate::release_tracker::{
     ReleaseComponent, ReleaseDetail, ReleaseJiraInformation, ReleaseJiraIssue, ReleaseJiraItem,
@@ -1043,6 +1043,7 @@ fn install(s: &mut State) {
                 protected: [repo.default_branch.clone(), "release/7.2".to_string()]
                     .into_iter()
                     .collect(),
+                policy_scopes: fixture_branch_scopes(&repo.id, &repo.default_branch, &repo.name),
                 protection_loaded: true,
                 loading: false,
                 error: None,
@@ -2395,6 +2396,31 @@ pub fn repository_files(s: &mut State) {
     s.repo_explorer.insert(repo.key(), explorer);
 }
 
+/// Browse with the file tree collapsed to its slim rail, keeping the selected file preview.
+pub fn repository_files_tree_collapsed(s: &mut State) {
+    repository_files(s);
+    s.repo_tree_collapsed = true;
+}
+
+/// Browse with a resized, persisted file tree and the selected file preview. Uses the canonical
+/// setter so the width is clamped by the same limits as a real drag, and the renderer still
+/// clamps it further against the compact preview minimum.
+pub fn repository_files_tree_resized(s: &mut State) {
+    repository_files(s);
+    s.set_repo_tree_width(380.0);
+}
+
+/// Browse with the tree name filter narrowing matching files and folders without fetching.
+pub fn repository_files_tree_filtered(s: &mut State) {
+    repository_files(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    if let Some(explorer) = s.repo_explorer.get_mut(&repo.key()) {
+        explorer.search = rune::TextEdit::new("cat");
+    }
+}
+
 /// The repository Browse view with the shared branch picker open, so policy branches lead
 /// and carry their default/protected badges.
 pub fn repository_branch_picker(s: &mut State) {
@@ -2706,6 +2732,39 @@ pub fn repository_commits(s: &mut State) {
         ..RepoCommitsState::default()
     };
     s.repo_commits.insert(repo.key(), state);
+}
+
+/// Commit history with the changed-file text filter narrowing the summary list, while every
+/// summary count still reflects the whole commit.
+pub fn repository_commits_files_filtered(s: &mut State) {
+    repository_commits(s);
+    if let Some(detail) = s
+        .repo_commits
+        .values_mut()
+        .next()
+        .and_then(|state| state.detail.as_mut())
+    {
+        detail.file_filter = rune::TextEdit::new("search");
+    }
+}
+
+/// Commit history with the list collapsed to its rail so the detail and diff own the width.
+pub fn repository_commits_list_collapsed(s: &mut State) {
+    repository_commits(s);
+    s.repo_history_collapsed = true;
+}
+
+/// Commit history with the kind filter restricted to Added files via the summary badge.
+pub fn repository_commits_kind_filtered(s: &mut State) {
+    repository_commits(s);
+    if let Some(detail) = s
+        .repo_commits
+        .values_mut()
+        .next()
+        .and_then(|state| state.detail.as_mut())
+    {
+        detail.kind_filter = Some(crate::explorer::CommitChangeKind::Added);
+    }
 }
 
 fn commit_diff(
@@ -3117,6 +3176,77 @@ fn change(path: &str, change_type: &str, is_folder: bool) -> RepoCommitChange {
     }
 }
 
+fn branch_policy_scope(
+    repository_id: &str,
+    ref_name: &str,
+    match_kind: &str,
+    policy_name: &str,
+    policy_kind: &str,
+    is_blocking: bool,
+) -> BranchPolicyScope {
+    BranchPolicyScope {
+        repository_id: repository_id.into(),
+        ref_name: ref_name.into(),
+        match_kind: match_kind.into(),
+        policy_name: policy_name.into(),
+        policy_kind: policy_kind.into(),
+        is_blocking,
+    }
+}
+
+/// Fixture branch-policy scopes for tests that seed the branch cache without a backend.
+#[cfg(test)]
+pub(crate) fn branch_policy_scopes_for_test(
+    repository_id: &str,
+    repo_name: &str,
+) -> Vec<BranchPolicyScope> {
+    fixture_branch_scopes(repository_id, "main", repo_name)
+}
+
+/// Branch policies shared by fixture repositories: exact policies on the default branch and a
+/// wildcard release policy. Both patterns feed the branch-policy popover.
+fn fixture_branch_scopes(
+    repository_id: &str,
+    default_branch: &str,
+    repo_name: &str,
+) -> Vec<BranchPolicyScope> {
+    let default_ref = format!("refs/heads/{default_branch}");
+    vec![
+        branch_policy_scope(
+            repository_id,
+            &default_ref,
+            "Exact",
+            "Require a minimum number of reviewers",
+            "Required reviewers",
+            true,
+        ),
+        branch_policy_scope(
+            repository_id,
+            &default_ref,
+            "Exact",
+            &format!("Build: {repo_name} CI"),
+            "Build",
+            true,
+        ),
+        branch_policy_scope(
+            repository_id,
+            "refs/heads/release/",
+            "Prefix",
+            "Check for linked work items",
+            "Work item linking",
+            false,
+        ),
+        branch_policy_scope(
+            repository_id,
+            "refs/heads/release/",
+            "Prefix",
+            "Build: Release validation",
+            "Build",
+            true,
+        ),
+    ]
+}
+
 /// Code mode after the Search service reported unavailable and the bounded local walk landed
 /// matches with a cap note. The fixture is deterministic and starts no worker.
 pub fn repository_code_search_local(s: &mut State) {
@@ -3288,6 +3418,7 @@ pub fn repository_branches(s: &mut State) {
             protected: ["main".to_string(), "release/2.4".to_string()]
                 .into_iter()
                 .collect(),
+            policy_scopes: fixture_branch_scopes(&repo.id, "main", &repo.name),
             protection_loaded: true,
             loading: false,
             error: None,
@@ -3317,6 +3448,51 @@ pub fn repository_branches(s: &mut State) {
         crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
         state,
     );
+}
+
+/// Refs with the branch-policy popover open on the protected default branch (exact policies).
+pub fn repository_branch_policy_popover(s: &mut State) {
+    repository_branches(s);
+    let repo_key = s
+        .selected_repo_ref()
+        .map(|repo| s.repo_scope_key(&repo.org_url, &repo.project, &repo.name))
+        .unwrap_or_default();
+    s.repo_branch_policy_popover = Some(crate::state::BranchPolicyPopover {
+        repo_key,
+        anchor: "repo-branch-policy-main".into(),
+        branch: "main".into(),
+        is_default: true,
+    });
+}
+
+/// Refs with the branch-policy popover open on a release branch matched by wildcard policies.
+pub fn repository_branch_policy_wildcard(s: &mut State) {
+    repository_branches(s);
+    let repo_key = s
+        .selected_repo_ref()
+        .map(|repo| s.repo_scope_key(&repo.org_url, &repo.project, &repo.name))
+        .unwrap_or_default();
+    s.repo_branch_policy_popover = Some(crate::state::BranchPolicyPopover {
+        repo_key,
+        anchor: "repo-branch-policy-release/2.4".into(),
+        branch: "release/2.4".into(),
+        is_default: false,
+    });
+}
+
+/// Browse branch picker open with the wildcard branch policy popover anchored to a picker row.
+pub fn repository_branch_picker_policy(s: &mut State) {
+    repository_branch_picker(s);
+    let repo_key = s
+        .selected_repo_ref()
+        .map(|repo| s.repo_scope_key(&repo.org_url, &repo.project, &repo.name))
+        .unwrap_or_default();
+    s.repo_branch_policy_popover = Some(crate::state::BranchPolicyPopover {
+        repo_key,
+        anchor: "repo-explorer-branch-release/7.2-policy".into(),
+        branch: "release/7.2".into(),
+        is_default: false,
+    });
 }
 
 pub fn pr_create(s: &mut State) {

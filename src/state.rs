@@ -48,12 +48,13 @@ use crate::jira::{
     JiraFollowupTarget, JiraIssue, JiraIssueDraft, JiraIssueType, JiraProjectMetadata, JiraUser,
 };
 use crate::model::{
-    ApprovalDecision, Environment, Favorite, GroupMember, IdentityRef, Me, MergeStrategy,
-    NewPullRequest, Org, Pipeline, PipelineApproval, PipelineQueueStatus, PipelineRun, Policy,
-    PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme, RepoTag, Reviewer,
-    RunDetail, Snapshot, SnapshotSections, TimelineRecord, age_secs, branch_matches_search,
-    favorite_key, log_text, normalize_pipeline_folder, now_iso, protected_branches,
-    sort_tags_newest_first, strip_ref, suggested_log_file_name,
+    ApprovalDecision, BranchPolicyScope, Environment, Favorite, GroupMember, IdentityRef, Me,
+    MergeStrategy, NewPullRequest, Org, Pipeline, PipelineApproval, PipelineQueueStatus,
+    PipelineRun, Policy, PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme,
+    RepoTag, Reviewer, RunDetail, Snapshot, SnapshotSections, TimelineRecord, age_secs,
+    branch_matches_search, favorite_key, log_text, normalize_pipeline_folder, now_iso,
+    protected_branches, repo_branch_policies_web_url, sort_tags_newest_first, strip_ref,
+    suggested_log_file_name,
 };
 use crate::notifications::{self, AppNotification, NotificationTarget};
 use crate::release_tracker::{
@@ -115,6 +116,28 @@ pub const DIFF_COLUMNS_RATIO_DEFAULT: f32 = 0.5;
 pub const DIFF_COLUMNS_RATIO_MIN: f32 = 0.2;
 pub const DIFF_COLUMNS_RATIO_MAX: f32 = 0.8;
 pub const DIFF_COLUMNS_MIN_PANE_WIDTH: f32 = 160.0;
+/// The repository file tree's responsive default (wide), persisted custom width and drag
+/// limits. Compact layouts default narrower and keep the preview at least
+/// [`REPO_PREVIEW_MIN_WIDTH`] points wide so code and path headers stay readable at 1040x680.
+pub const REPO_TREE_WIDTH_DEFAULT: f32 = 320.0;
+pub const REPO_TREE_WIDTH_COMPACT_DEFAULT: f32 = 260.0;
+pub const REPO_TREE_WIDTH_MIN: f32 = 200.0;
+pub const REPO_TREE_WIDTH_MAX: f32 = 480.0;
+pub const REPO_PREVIEW_MIN_WIDTH: f32 = 360.0;
+/// The commit history list's persisted point width and drag limits for the wide split.
+pub const REPO_HISTORY_WIDTH_DEFAULT: f32 = 400.0;
+pub const REPO_HISTORY_WIDTH_MIN: f32 = 280.0;
+pub const REPO_HISTORY_WIDTH_MAX: f32 = 560.0;
+pub const REPO_HISTORY_DETAIL_MIN_WIDTH: f32 = 380.0;
+/// Compact layouts stack the commit list above the detail and persist their height ratio.
+pub const REPO_HISTORY_COMPACT_RATIO_DEFAULT: f32 = 0.42;
+pub const REPO_HISTORY_COMPACT_MIN_LIST: f32 = 130.0;
+pub const REPO_HISTORY_COMPACT_MIN_DETAIL: f32 = 170.0;
+const REPO_TREE_WIDTH_PREF: &str = "repo_tree_width";
+const REPO_TREE_COLLAPSED_PREF: &str = "repo_tree_collapsed";
+const REPO_HISTORY_WIDTH_PREF: &str = "repo_history_width";
+const REPO_HISTORY_COLLAPSED_PREF: &str = "repo_history_collapsed";
+const REPO_HISTORY_COMPACT_RATIO_PREF: &str = "repo_history_compact_ratio";
 /// Collapsed pipeline folder paths, shared by the Pipelines overview's folder tree.
 const COLLAPSED_PIPELINE_FOLDERS_PREF: &str = "collapsed_pipeline_folders";
 /// The saved "Only problems" preset. Stored separately so it survives a restart.
@@ -128,10 +151,11 @@ const PR_FILTER_PRESETS_PREF: &str = "pr_filter_presets";
 const PIPELINE_RECENT_RUN_SECS: i64 = 24 * 60 * 60;
 /// Cached branch lists are a fetched detail, not workspace state, so they live in the cache table.
 const BRANCH_CACHE_TTL_SECS: i64 = 600;
-/// Version the branch cache key. Older builds read the wrong policy endpoint and stored
-/// `protection_loaded: true` with no protected branches; a new prefix discards those rows so the
-/// picker reloads real branch policies instead of trusting an empty result until the TTL expires.
-const BRANCH_CACHE_VERSION: &str = "branches|v2|";
+/// Version the branch cache key. Older builds read the wrong policy endpoint or stored only
+/// protected branch names without policy details; a new prefix discards those rows so the
+/// picker reloads real branch policies and their names/patterns instead of trusting partial
+/// results until the TTL expires.
+const BRANCH_CACHE_VERSION: &str = "branches|v3|";
 /// The repository README reuses its in-memory result for this long before a background
 /// revalidation. The data is read-only and bounded; stale values stay visible while loading.
 const REPO_README_TTL: Duration = Duration::from_secs(300);
@@ -2649,6 +2673,9 @@ pub struct BranchState {
     /// Branch names protected by enabled Azure DevOps branch policies. Only meaningful when
     /// `protection_loaded` is true.
     pub protected: HashSet<String>,
+    /// Enabled policy scopes from the policy-configurations read, including policy names and
+    /// exact/wildcard patterns for the branch-policy popover.
+    pub policy_scopes: Vec<BranchPolicyScope>,
     /// Whether the policy-scope read succeeded, so protection is known (not merely missing).
     pub protection_loaded: bool,
     pub loading: bool,
@@ -2708,6 +2735,16 @@ pub struct BranchEntry {
     pub commit: Option<String>,
 }
 
+/// The open branch-policy explanation popover, anchored to one protected badge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPolicyPopover {
+    /// The repository-scope key (`org|project|name`) this popover belongs to.
+    pub repo_key: String,
+    pub anchor: String,
+    pub branch: String,
+    pub is_default: bool,
+}
+
 /// Secondary detail text for one branch option in a picker or combobox.
 pub fn branch_status_detail(is_default: bool, is_protected: bool) -> String {
     match (is_default, is_protected) {
@@ -2728,6 +2765,8 @@ struct BranchCache {
     protected: Vec<String>,
     #[serde(default)]
     protection_loaded: bool,
+    #[serde(default)]
+    policy_scopes: Vec<BranchPolicyScope>,
 }
 
 /// Result of one branch-list + policy-scope read. A policy failure keeps the branch list usable
@@ -2737,6 +2776,7 @@ pub struct BranchLoad {
     pub commits: HashMap<String, String>,
     pub protected: Vec<String>,
     pub protection_loaded: bool,
+    pub policy_scopes: Vec<BranchPolicyScope>,
 }
 
 /// Run the independent branch-refs and policy-scope reads concurrently inside one worker and
@@ -2763,12 +2803,14 @@ where
                 branches,
                 commits,
                 protection_loaded: true,
+                policy_scopes: scopes,
             },
             None => BranchLoad {
                 branches,
                 commits,
                 protected: Vec::new(),
                 protection_loaded: false,
+                policy_scopes: Vec::new(),
             },
         }
     };
@@ -6037,6 +6079,8 @@ pub struct State {
     pub repo_commit_menu: Option<RepoCommitMenu>,
     /// The branch/tag row overflow menu. Transient.
     pub repo_ref_menu: Option<RepoRefMenu>,
+    /// The branch-policy explanation popover anchored to a protected badge. Transient.
+    pub repo_branch_policy_popover: Option<BranchPolicyPopover>,
     pub repo_pr_filter: RepoPrFilter,
     pub repo_pr_sort: RepoPrSort,
     pub repo_pr_sort_direction: SortDirection,
@@ -6047,6 +6091,15 @@ pub struct State {
     /// Persisted width and collapsed state for the repository PR queue.
     pub repo_pr_list_width: f32,
     pub repo_pr_list_collapsed: bool,
+    /// Persisted file-tree width/collapsed state and commit-history width/collapsed state.
+    /// `repo_tree_width_explicit` distinguishes a user-resized width from the responsive
+    /// wide/compact defaults.
+    pub repo_tree_width: f32,
+    pub repo_tree_width_explicit: bool,
+    pub repo_tree_collapsed: bool,
+    pub repo_history_width: f32,
+    pub repo_history_collapsed: bool,
+    pub repo_history_compact_ratio: f32,
     /// Persisted changed-files column width and old/new ratio for the diff viewer.
     pub diff_files_width: f32,
     pub diff_columns_ratio: f32,
@@ -6443,6 +6496,42 @@ pub(crate) fn load_diff_files_width(db: &Store) -> f32 {
         .clamp(DIFF_FILES_WIDTH_MIN, DIFF_FILES_WIDTH_MAX)
 }
 
+/// Load a persisted pane width, clamping invalid or out-of-range values to its drag limits.
+fn load_repo_pane_width(db: &Store, key: &str, default: f32, min: f32, max: f32) -> f32 {
+    db.pref(key)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|width| width.is_finite())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+fn load_repo_pane_collapsed(db: &Store, key: &str) -> bool {
+    db.pref(key).ok().flatten().as_deref() == Some("1")
+}
+
+/// Load an optional persisted pane width. `None` means the caller uses its responsive default.
+fn load_optional_repo_pane_width(db: &Store, key: &str, min: f32, max: f32) -> Option<f32> {
+    db.pref(key)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|width| width.is_finite())
+        .map(|width| width.clamp(min, max))
+}
+
+/// Load the persisted compact commit-history height ratio with its bounds applied.
+pub(crate) fn load_repo_history_compact_ratio(db: &Store) -> f32 {
+    db.pref(REPO_HISTORY_COMPACT_RATIO_PREF)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|ratio| ratio.is_finite())
+        .unwrap_or(REPO_HISTORY_COMPACT_RATIO_DEFAULT)
+        .clamp(0.2, 0.75)
+}
+
 /// Load the persisted old/new split ratio with the preference clamps applied. The measured
 /// viewport's minimum pane width is enforced per render and per drag/key step.
 pub(crate) fn load_diff_columns_ratio(db: &Store) -> f32 {
@@ -6836,6 +6925,24 @@ impl State {
             .clamp(REPO_PR_LIST_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX);
         let repo_pr_list_collapsed =
             db.pref("repo_pr_list_collapsed").ok().flatten().as_deref() == Some("1");
+        let stored_repo_tree_width = load_optional_repo_pane_width(
+            &db,
+            REPO_TREE_WIDTH_PREF,
+            REPO_TREE_WIDTH_MIN,
+            REPO_TREE_WIDTH_MAX,
+        );
+        let repo_tree_width_explicit = stored_repo_tree_width.is_some();
+        let repo_tree_width = stored_repo_tree_width.unwrap_or(REPO_TREE_WIDTH_DEFAULT);
+        let repo_tree_collapsed = load_repo_pane_collapsed(&db, REPO_TREE_COLLAPSED_PREF);
+        let repo_history_width = load_repo_pane_width(
+            &db,
+            REPO_HISTORY_WIDTH_PREF,
+            REPO_HISTORY_WIDTH_DEFAULT,
+            REPO_HISTORY_WIDTH_MIN,
+            REPO_HISTORY_WIDTH_MAX,
+        );
+        let repo_history_collapsed = load_repo_pane_collapsed(&db, REPO_HISTORY_COLLAPSED_PREF);
+        let repo_history_compact_ratio = load_repo_history_compact_ratio(&db);
         let diff_files_width = load_diff_files_width(&db);
         let diff_columns_ratio = load_diff_columns_ratio(&db);
         let mut sidebar_project_order = db
@@ -7048,6 +7155,7 @@ impl State {
             repo_refs_menu: false,
             repo_commit_menu: None,
             repo_ref_menu: None,
+            repo_branch_policy_popover: None,
             repo_pr_filter: RepoPrFilter::Open,
             repo_pr_history: RepoPrHistory::default(),
             repo_pr_sort: RepoPrSort::Recent,
@@ -7055,6 +7163,12 @@ impl State {
             repo_pr_search: TextEdit::default(),
             repo_pr_list_width,
             repo_pr_list_collapsed,
+            repo_tree_width,
+            repo_tree_width_explicit,
+            repo_tree_collapsed,
+            repo_history_width,
+            repo_history_collapsed,
+            repo_history_compact_ratio,
             diff_files_width,
             diff_columns_ratio,
             diff_columns_drag: None,
@@ -7428,6 +7542,7 @@ impl State {
         }
         self.selected_pr = session.selected_pr.clone();
         self.pr_review_sheet = None;
+        self.repo_branch_policy_popover = None;
         if let Some(expanded) = &session.expanded_orgs {
             self.expanded_orgs = expanded.iter().cloned().collect();
         }
@@ -7947,6 +8062,7 @@ impl State {
         self.repo_pr_sort_direction = location.repo_pr_sort_direction;
 
         // Reset transient surfaces that are never part of a history entry.
+        self.repo_branch_policy_popover = None;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = None;
@@ -10887,12 +11003,147 @@ impl State {
         );
     }
 
+    /// Live resize for the repository file tree; persisted on every drag/key step like the PR
+    /// queue so closing the window mid-resize keeps the last width.
+    pub fn set_repo_tree_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.repo_tree_width = width.clamp(REPO_TREE_WIDTH_MIN, REPO_TREE_WIDTH_MAX);
+            self.repo_tree_width_explicit = true;
+        }
+    }
+
+    pub fn save_repo_tree_width(&mut self) {
+        let value = if self.repo_tree_width_explicit {
+            self.repo_tree_width.to_string()
+        } else {
+            String::new()
+        };
+        let _ = self.db.set_pref(REPO_TREE_WIDTH_PREF, &value);
+    }
+
+    /// Reset the file tree to its responsive default width and clear the persisted override.
+    pub fn reset_repo_tree_width(&mut self) {
+        self.repo_tree_width = REPO_TREE_WIDTH_DEFAULT;
+        self.repo_tree_width_explicit = false;
+        self.save_repo_tree_width();
+    }
+
+    /// The responsive file-tree width for this layout: a persisted custom width when present,
+    /// otherwise 260 pt compact / 320 pt wide, clamped so the preview keeps at least
+    /// [`REPO_PREVIEW_MIN_WIDTH`] points.
+    pub fn repo_tree_effective_width(&self, compact: bool, available: f32) -> f32 {
+        let preferred = if self.repo_tree_width_explicit {
+            self.repo_tree_width
+        } else if compact {
+            REPO_TREE_WIDTH_COMPACT_DEFAULT
+        } else {
+            REPO_TREE_WIDTH_DEFAULT
+        };
+        let available = if available.is_finite() && available > 0.0 {
+            available
+        } else {
+            REPO_PREVIEW_MIN_WIDTH + REPO_TREE_WIDTH_MAX
+        };
+        let max_first =
+            (available - REPO_PREVIEW_MIN_WIDTH).clamp(REPO_TREE_WIDTH_MIN, REPO_TREE_WIDTH_MAX);
+        preferred.clamp(REPO_TREE_WIDTH_MIN, max_first)
+    }
+
+    pub fn toggle_repo_tree_collapsed(&mut self) {
+        self.repo_tree_collapsed = !self.repo_tree_collapsed;
+        let _ = self.db.set_pref(
+            REPO_TREE_COLLAPSED_PREF,
+            if self.repo_tree_collapsed { "1" } else { "0" },
+        );
+    }
+
+    /// Live resize for the wide commit-history list; persisted per drag/key step.
+    pub fn set_repo_history_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.repo_history_width = width.clamp(REPO_HISTORY_WIDTH_MIN, REPO_HISTORY_WIDTH_MAX);
+        }
+    }
+
+    pub fn save_repo_history_width(&mut self) {
+        let _ = self.db.set_pref(
+            REPO_HISTORY_WIDTH_PREF,
+            &self.repo_history_width.to_string(),
+        );
+    }
+
+    /// Live resize for the compact stacked history split, stored as a height ratio.
+    pub fn set_repo_history_compact_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() {
+            self.repo_history_compact_ratio = ratio.clamp(0.2, 0.75);
+        }
+    }
+
+    pub fn save_repo_history_compact_ratio(&mut self) {
+        let _ = self.db.set_pref(
+            REPO_HISTORY_COMPACT_RATIO_PREF,
+            &self.repo_history_compact_ratio.to_string(),
+        );
+    }
+
+    /// Reset both history pane sizes (wide point width and compact height ratio) and persist.
+    pub fn reset_repo_history_size(&mut self) {
+        self.repo_history_width = REPO_HISTORY_WIDTH_DEFAULT;
+        self.repo_history_compact_ratio = REPO_HISTORY_COMPACT_RATIO_DEFAULT;
+        self.save_repo_history_width();
+        self.save_repo_history_compact_ratio();
+    }
+
+    pub fn toggle_repo_history_collapsed(&mut self) {
+        self.repo_history_collapsed = !self.repo_history_collapsed;
+        let _ = self.db.set_pref(
+            REPO_HISTORY_COLLAPSED_PREF,
+            if self.repo_history_collapsed {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    }
+
+    pub fn toggle_branch_policy_popover(
+        &mut self,
+        repo_key: &str,
+        anchor: &str,
+        branch: &str,
+        is_default: bool,
+    ) {
+        let same = self
+            .repo_branch_policy_popover
+            .as_ref()
+            .is_some_and(|popover| {
+                popover.repo_key == repo_key && popover.anchor == anchor && popover.branch == branch
+            });
+        self.close_other_repo_menus();
+        self.repo_branch_policy_popover = (!same).then(|| BranchPolicyPopover {
+            repo_key: repo_key.to_string(),
+            anchor: anchor.to_string(),
+            branch: branch.trim().to_string(),
+            is_default,
+        });
+    }
+
+    /// The repository-scope key (`org|project|name`) used to bind transient popovers and
+    /// branch caches to one repository.
+    pub fn repo_scope_key(&self, org_url: &str, project: &str, repository: &str) -> String {
+        branch_key(org_url, project, repository)
+    }
+
+    pub fn close_branch_policy_popover(&mut self) -> bool {
+        self.repo_branch_policy_popover.take().is_some()
+    }
+
     fn close_other_repo_menus(&mut self) {
         self.repo_actions_menu = false;
         self.repo_search_scope_open = false;
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
         self.repo_ref_menu = None;
+        self.repo_branch_policy_popover = None;
     }
 
     pub fn toggle_repo_actions_menu(&mut self) {
@@ -10906,6 +11157,7 @@ impl State {
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
         self.repo_ref_menu = None;
+        self.repo_branch_policy_popover = None;
     }
 
     pub fn toggle_repo_refs_menu(&mut self) {
@@ -13017,6 +13269,7 @@ impl State {
 
     fn set_screen_inner(&mut self, screen: Screen) {
         self.close_sidebar_popovers();
+        self.repo_branch_policy_popover = None;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.pr_action = None;
@@ -23031,6 +23284,66 @@ impl State {
             .is_some_and(|state| state.protection_loaded && state.protected.contains(branch.trim()))
     }
 
+    /// The enabled policy scopes that apply to one branch, in policy-name order for the
+    /// branch-policy popover. Pure state read; never starts a fetch. An unloaded or failed
+    /// policy read returns an empty list rather than claiming the branch is unprotected.
+    pub fn branch_policy_details(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        branch: &str,
+    ) -> Vec<BranchPolicyScope> {
+        let Some(state) = self
+            .repo_branches
+            .get(&branch_key(org_url, project, repository))
+        else {
+            return Vec::new();
+        };
+        if !state.protection_loaded {
+            return Vec::new();
+        }
+        let repository_id = self
+            .snapshot_repo_id(org_url, project, repository)
+            .unwrap_or_default();
+        let default_branch = self.snapshot_repo_default_branch(org_url, project, repository);
+        let mut details: Vec<BranchPolicyScope> = state
+            .policy_scopes
+            .iter()
+            .filter(|scope| scope.applies_to(&repository_id, &default_branch, branch))
+            .cloned()
+            .collect();
+        details.sort_by(|a, b| {
+            a.policy_label()
+                .to_ascii_lowercase()
+                .cmp(&b.policy_label().to_ascii_lowercase())
+                .then_with(|| a.match_label().cmp(b.match_label()))
+                .then_with(|| a.pattern_label().cmp(&b.pattern_label()))
+        });
+        details.dedup_by(|a, b| {
+            a.policy_name == b.policy_name
+                && a.policy_kind == b.policy_kind
+                && a.repository_id == b.repository_id
+                && a.ref_name == b.ref_name
+                && a.match_kind == b.match_kind
+        });
+        details
+    }
+
+    /// The Azure DevOps web page for this repository's branch policies, focused on `branch`.
+    pub fn branch_policies_url(
+        &self,
+        org_url: &str,
+        project: &str,
+        repository: &str,
+        branch: &str,
+    ) -> String {
+        let repository_id = self
+            .snapshot_repo_id(org_url, project, repository)
+            .unwrap_or_default();
+        repo_branch_policies_web_url(org_url, project, &repository_id, branch)
+    }
+
     /// The canonical branch-picker list for one repository. Policy-protected branches lead
     /// (default branch first when it is protected), each entry carries its default/protected
     /// marks, and the cached tip commit is attached when present. When policy protection has not
@@ -23772,6 +24085,7 @@ impl State {
             s.repo_refs_menu = false;
             s.repo_commit_menu = None;
             s.repo_ref_menu = None;
+            s.repo_branch_policy_popover = None;
             s.repo_search_scope_open = false;
             s.reset_open_pr_background();
             s.selected_pr = None;
@@ -23865,6 +24179,7 @@ impl State {
             s.repo_refs_menu = false;
             s.repo_commit_menu = None;
             s.repo_ref_menu = None;
+            s.repo_branch_policy_popover = None;
             s.repo_search_scope_open = false;
             if s.repo_mode == mode {
                 if mode == RepoMode::PullRequests
@@ -23964,6 +24279,7 @@ impl State {
             s.repo_refs_menu = false;
             s.repo_commit_menu = None;
             s.repo_ref_menu = None;
+            s.repo_branch_policy_popover = None;
             s.repo_search_scope_open = false;
             let leaving_pr = s.repo_mode == RepoMode::PullRequests || s.selected_pr.is_some();
             if s.repo_mode == RepoMode::Files && s.repo_files_view == view && !leaving_pr {
@@ -23997,6 +24313,7 @@ impl State {
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
         self.repo_ref_menu = None;
+        self.repo_branch_policy_popover = None;
         self.repo_search_scope_open = false;
         if let Some(repo_key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&repo_key)
@@ -24026,6 +24343,7 @@ impl State {
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
         self.repo_ref_menu = None;
+        self.repo_branch_policy_popover = None;
         self.repo_search_scope_open = false;
         match self.repo_files_view {
             RepoFilesView::Browse => {
@@ -24048,6 +24366,7 @@ impl State {
         let Some(repo) = self.selected_repo_ref().cloned() else {
             return;
         };
+        self.repo_branch_policy_popover = None;
         if let Some(state) = self.repo_explorer.get_mut(&repo.key()) {
             state.selected = None;
             state.selected_is_folder = false;
@@ -24072,6 +24391,7 @@ impl State {
             s.repo_refs_menu = false;
             s.repo_commit_menu = None;
             s.repo_ref_menu = None;
+            s.repo_branch_policy_popover = None;
             s.repo_search_scope_open = false;
             let status = RepoPrStatus::for_pr(pr);
             if !s.repo_pr_filter.includes(status) {
@@ -24126,6 +24446,7 @@ impl State {
             return;
         };
         self.navigation_batch(|s| {
+            s.repo_branch_policy_popover = None;
             let same =
                 s.screen == Screen::Repositories && s.selected_repo.as_deref() == Some(repo_key);
             if same {
@@ -24317,6 +24638,7 @@ impl State {
                 branches: cache.branches,
                 commits: cache.commits,
                 protected: cache.protected.into_iter().collect(),
+                policy_scopes: cache.policy_scopes,
                 protection_loaded: cache.protection_loaded,
                 loading: false,
                 error: None,
@@ -24369,6 +24691,7 @@ impl State {
             let branches = cache.branches;
             let commits = cache.commits;
             let protected: HashSet<String> = cache.protected.into_iter().collect();
+            let policy_scopes = cache.policy_scopes;
             let protection_loaded = cache.protection_loaded;
             if fresh {
                 self.repo_branches.insert(
@@ -24377,6 +24700,7 @@ impl State {
                         branches,
                         commits,
                         protected,
+                        policy_scopes,
                         protection_loaded,
                         ..BranchState::default()
                     },
@@ -24390,6 +24714,7 @@ impl State {
                     branches,
                     commits,
                     protected,
+                    policy_scopes,
                     protection_loaded,
                     loading: true,
                     error: None,
@@ -24809,6 +25134,7 @@ impl State {
     /// Open or close the inline branch/tag picker. Opening it is a user action, so it is also the
     /// point where missing branch and tag lists are fetched.
     pub fn toggle_repo_explorer_picker(&mut self, repo: &crate::model::Repo) -> bool {
+        self.repo_branch_policy_popover = None;
         self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
         self.load_repo_tags(repo);
         let state = self.ensure_repo_explorer(repo);
@@ -24852,6 +25178,7 @@ impl State {
             }
         }
         const MAX_EXPANDED_RELOAD: usize = 256;
+        self.repo_branch_policy_popover = None;
         let (selected, selected_is_folder, expanded) = {
             let state = self.ensure_repo_explorer(repo);
             if let Some(path) = state.selected.clone()
@@ -24917,6 +25244,47 @@ impl State {
         }
     }
 
+    /// Collapse every expanded folder in one repository's file tree without fetching anything.
+    /// Cached directories and file contents stay intact.
+    pub fn collapse_all_repo_explorer_folders(&mut self, repo: &crate::model::Repo) -> bool {
+        self.repo_explorer
+            .get_mut(&repo.key())
+            .is_some_and(RepoExplorerState::collapse_all)
+    }
+
+    /// Expand every folder whose directory is already loaded. Never fetches unopened folders,
+    /// so expanding cannot pull the whole repository into memory. An active search walk keeps
+    /// running so the filtered view never freezes on partial results.
+    pub fn expand_all_loaded_repo_explorer_folders(&mut self, repo: &crate::model::Repo) -> bool {
+        self.repo_explorer
+            .get_mut(&repo.key())
+            .is_some_and(RepoExplorerState::expand_all_loaded)
+    }
+
+    /// Clear the active folder/file selection so Browse returns to the README landing preview.
+    /// Keeps the loaded tree, filter text and cached files. When the repository has an active
+    /// editor this defers to the same unsaved-edit guard as the preview's readme action.
+    pub fn clear_repo_explorer_selection(&mut self, repo: &crate::model::Repo) -> bool {
+        if self
+            .selected_repo_ref()
+            .is_none_or(|selected| selected.key() != repo.key())
+        {
+            return false;
+        }
+        if !self
+            .repo_explorer
+            .get(&repo.key())
+            .is_some_and(|state| state.selected.is_some())
+        {
+            return false;
+        }
+        self.show_repo_readme_preview();
+        // An unsaved editor keeps the selection and opens the discard confirmation instead.
+        self.repo_explorer
+            .get(&repo.key())
+            .is_some_and(|state| state.selected.is_none())
+    }
+
     /// Select a file and load its bounded preview on first use. Cached files are immediate. Raster
     /// images use the image preview path; everything else keeps the text/binary read.
     pub fn select_repo_explorer_file(&mut self, repo: &crate::model::Repo, path: &str) {
@@ -24930,6 +25298,7 @@ impl State {
                 return;
             }
         }
+        self.repo_branch_policy_popover = None;
         let image = crate::diff::is_image_path(&path);
         let mut image_request = None;
         let load = {
@@ -25525,6 +25894,7 @@ impl State {
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
         self.repo_ref_menu = None;
+        self.repo_branch_policy_popover = None;
         self.repo_search_scope_open = false;
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
@@ -25644,6 +26014,7 @@ impl State {
     /// Open or close the inline branch/tag picker in Commits mode. Opening it fetches the names
     /// through the same caches the Files picker uses.
     pub fn toggle_repo_commits_picker(&mut self, repo: &crate::model::Repo) -> bool {
+        self.repo_branch_policy_popover = None;
         self.load_repo_branches(&repo.org_url, &repo.project, &repo.name);
         self.load_repo_tags(repo);
         let state = self.ensure_repo_commits(repo);
@@ -25723,6 +26094,65 @@ impl State {
         };
         let next = !state.wraps();
         state.diff_wrap = Some(next);
+    }
+
+    /// Mutable filter text for the open commit detail's changed-file list. Only called from
+    /// the filter field's input handler, never during render.
+    pub fn repo_commit_detail_filter_mut(&mut self, repo: &crate::model::Repo) -> &mut TextEdit {
+        let detail = self
+            .repo_commits
+            .entry(repo.key())
+            .or_default()
+            .detail
+            .get_or_insert_with(crate::explorer::RepoCommitDetailState::default);
+        &mut detail.file_filter
+    }
+
+    /// Toggle the changed-file kind filter driven by one summary badge.
+    pub fn toggle_repo_commit_kind_filter(
+        &mut self,
+        repo: &crate::model::Repo,
+        kind: crate::explorer::CommitChangeKind,
+    ) {
+        let Some(detail) = self
+            .repo_commits
+            .get_mut(&repo.key())
+            .and_then(|state| state.detail.as_mut())
+        else {
+            return;
+        };
+        detail.kind_filter = (detail.kind_filter != Some(kind)).then_some(kind);
+    }
+
+    /// Clear both changed-file filters in the open commit detail.
+    pub fn clear_repo_commit_file_filters(&mut self, repo: &crate::model::Repo) -> bool {
+        let Some(detail) = self
+            .repo_commits
+            .get_mut(&repo.key())
+            .and_then(|state| state.detail.as_mut())
+        else {
+            return false;
+        };
+        if !detail.has_file_filter() {
+            return false;
+        }
+        detail.file_filter = TextEdit::default();
+        detail.kind_filter = None;
+        true
+    }
+
+    /// Step the open commit detail to the adjacent visible commit (delta -1 newer, +1 older) and
+    /// load its bounded detail. Returns false at the ends of the filtered history.
+    pub fn step_repo_commit(&mut self, repo: &crate::model::Repo, delta: isize) -> bool {
+        let Some(id) = self
+            .repo_commits
+            .get(&repo.key())
+            .and_then(|state| state.adjacent_commit_id(delta))
+        else {
+            return false;
+        };
+        self.select_repo_commit(repo, &id);
+        true
     }
 
     /// Escape inside Files → History: close a selected file diff, dismiss the ref picker or the
@@ -25814,6 +26244,7 @@ impl State {
         if commit_id.is_empty() {
             return;
         }
+        self.repo_branch_policy_popover = None;
         self.ensure_repo_commits(repo).select(commit_id);
         self.load_repo_commit_detail(repo, commit_id);
     }
@@ -25879,6 +26310,7 @@ impl State {
     /// Open a changed file's before/after diff against its parent inside the commit detail. The
     /// worker reads both sides through the same bounded Git Items path as the PR diff builder.
     pub fn select_repo_commit_file(&mut self, repo: &crate::model::Repo, path: &str) {
+        self.repo_branch_policy_popover = None;
         self.repo_commit_menu = None;
         let key = repo.key();
         let backend = self.backend.clone();
@@ -25985,6 +26417,7 @@ impl State {
         self.repo_refs_menu = false;
         self.repo_commit_menu = None;
         self.repo_ref_menu = None;
+        self.repo_branch_policy_popover = None;
         self.repo_search_scope_open = false;
         if let Some(key) = self.selected_repo.clone()
             && let Some(state) = self.repo_explorer.get_mut(&key)
@@ -26651,12 +27084,14 @@ impl State {
     /// Browse the Files browser at a branch. This is the same path as the inline ref picker:
     /// set the reference (clearing tree caches), load the root, then land in Browse.
     pub fn browse_repo_branch(&mut self, repo: &crate::model::Repo, name: &str) {
+        self.repo_branch_policy_popover = None;
         self.select_repo_explorer_ref(repo, RepoRefKind::Branch, name);
         self.set_repo_files_view(RepoFilesView::Browse);
     }
 
     /// Browse the Files browser at a tag, sharing the ref picker's path.
     pub fn browse_repo_tag(&mut self, repo: &crate::model::Repo, name: &str) {
+        self.repo_branch_policy_popover = None;
         self.select_repo_explorer_ref(repo, RepoRefKind::Tag, name);
         self.set_repo_files_view(RepoFilesView::Browse);
     }
@@ -31589,6 +32024,7 @@ impl State {
                         state.branches = load.branches;
                         state.commits = load.commits;
                         state.protected = load.protected.into_iter().collect();
+                        state.policy_scopes = load.policy_scopes;
                         state.protection_loaded = load.protection_loaded;
                         state.error = None;
                         if let Ok(payload) = serde_json::to_string(&BranchCache {
@@ -31597,6 +32033,7 @@ impl State {
                             commits: state.commits.clone(),
                             protected: state.protected.iter().cloned().collect(),
                             protection_loaded: state.protection_loaded,
+                            policy_scopes: state.policy_scopes.clone(),
                         }) {
                             let _ = self.db.cache_put(&branch_cache_key(&key), &payload);
                         }
@@ -37887,6 +38324,7 @@ mod tests {
             )]),
             protected: vec!["main".into()],
             protection_loaded: true,
+            policy_scopes: Vec::new(),
         };
         state
             .db
@@ -37925,6 +38363,7 @@ mod tests {
             )]),
             protected: vec!["main".into()],
             protection_loaded: true,
+            policy_scopes: Vec::new(),
         };
         state
             .db
@@ -37966,6 +38405,7 @@ mod tests {
             commits: HashMap::new(),
             protected: Vec::new(),
             protection_loaded: true,
+            policy_scopes: Vec::new(),
         };
         state
             .db
@@ -38354,6 +38794,7 @@ mod tests {
                 commits: HashMap::new(),
                 protected: vec!["main".into(), "release/1.0".into()],
                 protection_loaded: true,
+                policy_scopes: Vec::new(),
             }),
         }));
         assert_eq!(
@@ -42258,6 +42699,7 @@ stages:
                     commits: HashMap::new(),
                     protected: vec!["main".into()],
                     protection_loaded: true,
+                    policy_scopes: Vec::new(),
                 })
                 .unwrap(),
             )
@@ -44605,6 +45047,7 @@ stages:
                 commits: HashMap::new(),
                 protected: vec!["main".into()],
                 protection_loaded: true,
+                policy_scopes: Vec::new(),
             }),
         });
         assert!(
@@ -46811,6 +47254,475 @@ stages:
         state.set_diff_columns_ratio(f32::NAN);
         assert_eq!(state.diff_columns_ratio, DIFF_COLUMNS_RATIO_MAX);
     }
+    #[test]
+    fn repository_pane_prefs_clamp_restore_and_persist() {
+        let mut db = Store::open_in_memory().expect("in-memory store");
+        assert_eq!(
+            load_repo_pane_width(
+                &db,
+                REPO_TREE_WIDTH_PREF,
+                REPO_TREE_WIDTH_DEFAULT,
+                REPO_TREE_WIDTH_MIN,
+                REPO_TREE_WIDTH_MAX,
+            ),
+            REPO_TREE_WIDTH_DEFAULT
+        );
+        assert_eq!(
+            load_repo_pane_width(
+                &db,
+                REPO_HISTORY_WIDTH_PREF,
+                REPO_HISTORY_WIDTH_DEFAULT,
+                REPO_HISTORY_WIDTH_MIN,
+                REPO_HISTORY_WIDTH_MAX,
+            ),
+            REPO_HISTORY_WIDTH_DEFAULT
+        );
+        assert_eq!(
+            load_repo_history_compact_ratio(&db),
+            REPO_HISTORY_COMPACT_RATIO_DEFAULT
+        );
+        db.set_pref(REPO_TREE_WIDTH_PREF, "9999").unwrap();
+        assert_eq!(
+            load_repo_pane_width(
+                &db,
+                REPO_TREE_WIDTH_PREF,
+                REPO_TREE_WIDTH_DEFAULT,
+                REPO_TREE_WIDTH_MIN,
+                REPO_TREE_WIDTH_MAX,
+            ),
+            REPO_TREE_WIDTH_MAX
+        );
+        db.set_pref(REPO_TREE_WIDTH_PREF, "12").unwrap();
+        assert_eq!(
+            load_repo_pane_width(
+                &db,
+                REPO_TREE_WIDTH_PREF,
+                REPO_TREE_WIDTH_DEFAULT,
+                REPO_TREE_WIDTH_MIN,
+                REPO_TREE_WIDTH_MAX,
+            ),
+            REPO_TREE_WIDTH_MIN
+        );
+        db.set_pref(REPO_HISTORY_COMPACT_RATIO_PREF, "0.99")
+            .unwrap();
+        assert_eq!(load_repo_history_compact_ratio(&db), 0.75);
+        for invalid in ["", "wide", "NaN", "inf"] {
+            db.set_pref(REPO_TREE_WIDTH_PREF, invalid).unwrap();
+            assert_eq!(
+                load_repo_pane_width(
+                    &db,
+                    REPO_TREE_WIDTH_PREF,
+                    REPO_TREE_WIDTH_DEFAULT,
+                    REPO_TREE_WIDTH_MIN,
+                    REPO_TREE_WIDTH_MAX,
+                ),
+                REPO_TREE_WIDTH_DEFAULT
+            );
+        }
+        assert!(!load_repo_pane_collapsed(&db, REPO_TREE_COLLAPSED_PREF));
+        db.set_pref(REPO_TREE_COLLAPSED_PREF, "1").unwrap();
+        assert!(load_repo_pane_collapsed(&db, REPO_TREE_COLLAPSED_PREF));
+
+        let mut state = State::init();
+        assert_eq!(state.repo_tree_width, REPO_TREE_WIDTH_DEFAULT);
+        assert!(!state.repo_tree_collapsed);
+        assert_eq!(state.repo_history_width, REPO_HISTORY_WIDTH_DEFAULT);
+        assert!(!state.repo_history_collapsed);
+        assert_eq!(
+            state.repo_history_compact_ratio,
+            REPO_HISTORY_COMPACT_RATIO_DEFAULT
+        );
+        state.set_repo_tree_width(12.0);
+        assert_eq!(state.repo_tree_width, REPO_TREE_WIDTH_MIN);
+        state.set_repo_tree_width(9999.0);
+        assert_eq!(state.repo_tree_width, REPO_TREE_WIDTH_MAX);
+        state.save_repo_tree_width();
+        assert_eq!(
+            state
+                .db
+                .pref(REPO_TREE_WIDTH_PREF)
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(REPO_TREE_WIDTH_MAX)
+        );
+        state.toggle_repo_tree_collapsed();
+        assert!(state.repo_tree_collapsed);
+        assert_eq!(
+            state.db.pref(REPO_TREE_COLLAPSED_PREF).unwrap().as_deref(),
+            Some("1")
+        );
+        state.reset_repo_tree_width();
+        assert_eq!(state.repo_tree_width, REPO_TREE_WIDTH_DEFAULT);
+        assert!(!state.repo_tree_width_explicit);
+        assert_eq!(
+            state
+                .db
+                .pref(REPO_TREE_WIDTH_PREF)
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            None,
+            "reset clears the persisted override so responsive defaults apply"
+        );
+        assert_eq!(
+            state.repo_tree_effective_width(true, 700.0),
+            REPO_TREE_WIDTH_COMPACT_DEFAULT
+        );
+        assert_eq!(
+            state.repo_tree_effective_width(false, 1000.0),
+            REPO_TREE_WIDTH_DEFAULT
+        );
+        // Compact rendering clamps a wide custom width against the 360 pt preview minimum.
+        state.set_repo_tree_width(REPO_TREE_WIDTH_MAX);
+        assert!(state.repo_tree_width_explicit);
+        assert_eq!(
+            state.repo_tree_effective_width(true, 700.0),
+            340.0,
+            "compact effective width stops at available minus preview minimum"
+        );
+        assert_eq!(
+            state.repo_tree_effective_width(false, 1000.0),
+            REPO_TREE_WIDTH_MAX
+        );
+        state.toggle_repo_tree_collapsed();
+        assert!(!state.repo_tree_collapsed);
+        assert_eq!(
+            state.db.pref(REPO_TREE_COLLAPSED_PREF).unwrap().as_deref(),
+            Some("0")
+        );
+
+        state.set_repo_history_width(12.0);
+        assert_eq!(state.repo_history_width, REPO_HISTORY_WIDTH_MIN);
+        state.set_repo_history_width(9999.0);
+        assert_eq!(state.repo_history_width, REPO_HISTORY_WIDTH_MAX);
+        state.save_repo_history_width();
+        state.set_repo_history_compact_ratio(0.01);
+        assert_eq!(state.repo_history_compact_ratio, 0.2);
+        state.save_repo_history_compact_ratio();
+        state.toggle_repo_history_collapsed();
+        assert!(state.repo_history_collapsed);
+        assert_eq!(
+            state
+                .db
+                .pref(REPO_HISTORY_COLLAPSED_PREF)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        state.reset_repo_history_size();
+        assert_eq!(state.repo_history_width, REPO_HISTORY_WIDTH_DEFAULT);
+        assert_eq!(
+            state.repo_history_compact_ratio,
+            REPO_HISTORY_COMPACT_RATIO_DEFAULT
+        );
+        assert_eq!(
+            state
+                .db
+                .pref(REPO_HISTORY_WIDTH_PREF)
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(REPO_HISTORY_WIDTH_DEFAULT)
+        );
+        assert_eq!(
+            state
+                .db
+                .pref(REPO_HISTORY_COMPACT_RATIO_PREF)
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(REPO_HISTORY_COMPACT_RATIO_DEFAULT)
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn tree_collapse_expand_loaded_and_clear_selection_stay_local() {
+        let mut state = State::init();
+        crate::fixtures::repository_files(&mut state);
+        let repo = state.selected_repo_ref().cloned().expect("fixture repo");
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert!(explorer.is_expanded("/src"));
+        assert!(explorer.is_expanded("/src/Catalog.Api"));
+
+        assert!(state.collapse_all_repo_explorer_folders(&repo));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert!(explorer.expanded.is_empty());
+        assert!(
+            explorer.dirs.contains_key("/src"),
+            "loaded dirs stay cached"
+        );
+        assert_eq!(
+            explorer.selected.as_deref(),
+            Some("/src/Catalog.Api/Startup.cs"),
+            "collapsing keeps the file preview selected"
+        );
+        assert!(!state.collapse_all_repo_explorer_folders(&repo));
+
+        // Expand-all only re-expands folders already loaded; unopened folders stay lazy.
+        // An active tree search walk keeps running across collapse/expand-all so the filtered
+        // view never freezes on partial results.
+        {
+            let explorer = state.repo_explorer.get_mut(&repo.key()).expect("explorer");
+            explorer.search = TextEdit::new("cat");
+            let target = RepoSearchTarget {
+                repo_key: repo.key(),
+                org_url: repo.org_url.clone(),
+                project: repo.project.clone(),
+                repository: repo.name.clone(),
+            };
+            assert!(explorer.begin_search("cat", target));
+            assert!(explorer.search_is_searching());
+        }
+        assert!(state.expand_all_loaded_repo_explorer_folders(&repo));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert_eq!(explorer.search.text, "cat");
+        assert!(
+            explorer.search_is_searching(),
+            "expand-all keeps the active filter walk alive"
+        );
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        for loaded in [
+            "/assets",
+            "/.github",
+            "/.github/workflows",
+            "/docs",
+            "/src",
+            "/src/Catalog.Api",
+        ] {
+            assert!(
+                explorer.is_expanded(loaded),
+                "{loaded} is loaded and expands"
+            );
+        }
+        assert!(!explorer.is_expanded("/"));
+        assert!(
+            !explorer.is_expanded("/src/Catalog.Core"),
+            "an unloaded folder is never expanded by expand-all"
+        );
+        assert!(
+            explorer.search_plan.pending.is_empty() && explorer.search_plan.requests == 0,
+            "expanding loaded folders starts no search or folder worker"
+        );
+        assert!(state.shared.drain().is_empty());
+
+        // Clearing the selection returns to the README landing while keeping the tree/expanded.
+        assert!(state.clear_repo_explorer_selection(&repo));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert!(explorer.selected.is_none());
+        assert!(!explorer.selected_is_folder);
+        assert!(explorer.is_expanded("/src"));
+        assert_eq!(explorer.search.text, "cat");
+        assert!(!state.clear_repo_explorer_selection(&repo));
+
+        // Collapse-all also keeps the active search walk alive instead of freezing partial
+        // filtered results.
+        assert!(state.collapse_all_repo_explorer_folders(&repo));
+        let explorer = state.repo_explorer(&repo).expect("explorer");
+        assert!(explorer.expanded.is_empty());
+        assert_eq!(explorer.search.text, "cat");
+        assert!(explorer.search_is_searching());
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn commit_detail_summary_filters_and_step_are_local() {
+        let mut state = State::init();
+        crate::fixtures::repository_commits(&mut state);
+        let repo = state.selected_repo_ref().cloned().expect("fixture repo");
+        let summary = state
+            .repo_commits(&repo)
+            .and_then(|commits| commits.detail.as_ref())
+            .expect("detail")
+            .summary();
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.edited, 5);
+        assert_eq!(summary.renamed, 1);
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(summary.total(), 8);
+
+        state.toggle_repo_commit_kind_filter(&repo, crate::explorer::CommitChangeKind::Added);
+        let detail = state
+            .repo_commits(&repo)
+            .and_then(|commits| commits.detail.as_ref())
+            .expect("detail");
+        assert_eq!(
+            detail.kind_filter,
+            Some(crate::explorer::CommitChangeKind::Added)
+        );
+        let visible = detail.visible_changes();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path, "/src/Catalog.Core/Search/ISearchIndex.cs");
+        state.toggle_repo_commit_kind_filter(&repo, crate::explorer::CommitChangeKind::Added);
+        assert_eq!(
+            state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .map(|detail| detail.visible_changes().len()),
+            Some(8)
+        );
+
+        *state.repo_commit_detail_filter_mut(&repo) = TextEdit::new("search");
+        let detail = state
+            .repo_commits(&repo)
+            .and_then(|commits| commits.detail.as_ref())
+            .expect("detail");
+        assert_eq!(detail.visible_changes().len(), 4);
+        assert!(detail.has_file_filter());
+        state.toggle_repo_commit_kind_filter(&repo, crate::explorer::CommitChangeKind::Edited);
+        assert_eq!(
+            state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .map(|detail| detail.visible_changes().len()),
+            Some(1),
+            "text and kind filters combine"
+        );
+        assert!(state.clear_repo_commit_file_filters(&repo));
+        assert_eq!(
+            state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .map(|detail| detail.visible_changes().len()),
+            Some(8)
+        );
+        assert!(!state.clear_repo_commit_file_filters(&repo));
+
+        let commits = state.repo_commits(&repo).expect("commits");
+        let first = commits.detail.as_ref().expect("detail").id.clone();
+        assert!(!commits.can_step_detail(-1));
+        assert!(commits.can_step_detail(1));
+        assert!(state.step_repo_commit(&repo, 1));
+        let commits = state.repo_commits(&repo).expect("commits");
+        let second = commits.detail.as_ref().expect("detail").id.clone();
+        assert_ne!(second, first);
+        assert!(commits.can_step_detail(-1));
+        assert!(state.step_repo_commit(&repo, -1));
+        assert_eq!(
+            state
+                .repo_commits(&repo)
+                .and_then(|commits| commits.detail.as_ref())
+                .map(|detail| detail.id.clone()),
+            Some(first)
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn branch_policy_details_and_popover_are_accurate_and_escape_closes() {
+        let mut state = State::init();
+        crate::fixtures::repository_branches(&mut state);
+        let repo = state.selected_repo_ref().cloned().expect("fixture repo");
+        assert!(state.branch_is_protected(&repo.org_url, &repo.project, &repo.name, "main"));
+        let main = state.branch_policy_details(&repo.org_url, &repo.project, &repo.name, "main");
+        assert_eq!(main.len(), 2);
+        assert!(
+            main.iter()
+                .all(|scope| scope.match_label() == "Exact match")
+        );
+        assert!(
+            main.iter()
+                .any(|scope| scope.policy_label() == "Build: Catalog CI")
+        );
+        assert!(main.iter().any(|scope| {
+            scope.match_label() == "Exact match" && scope.pattern_label() == "main"
+        }));
+        let release =
+            state.branch_policy_details(&repo.org_url, &repo.project, &repo.name, "release/2.4");
+        assert_eq!(release.len(), 2);
+        assert!(
+            release
+                .iter()
+                .all(|scope| scope.match_label() == "Wildcard")
+        );
+        assert!(
+            release
+                .iter()
+                .all(|scope| scope.pattern_label() == "release/*")
+        );
+        assert!(
+            state
+                .branch_policy_details(
+                    &repo.org_url,
+                    &repo.project,
+                    &repo.name,
+                    "feature/catalog-cache"
+                )
+                .is_empty(),
+            "unprotected branches have no policy details"
+        );
+        assert!(!state.branch_is_protected(
+            &repo.org_url,
+            &repo.project,
+            &repo.name,
+            "feature/catalog-cache"
+        ));
+        let url =
+            state.branch_policies_url(&repo.org_url, &repo.project, &repo.name, "release/2.4");
+        assert_eq!(
+            url,
+            "https://dev.azure.com/contoso/Platform/_settings/repositories?_a=policies&repositoryId=repo-catalog&refs=release%2F2.4"
+        );
+        assert!(state.repo_branch_policy_popover.is_none());
+        let repo_scope = state.repo_scope_key(&repo.org_url, &repo.project, &repo.name);
+        state.toggle_branch_policy_popover(&repo_scope, "repo-branch-policy-main", "main", true);
+        assert!(
+            state
+                .repo_branch_policy_popover
+                .as_ref()
+                .is_some_and(|popover| popover.branch == "main"
+                    && popover.is_default
+                    && popover.repo_key == repo_scope)
+        );
+        state.toggle_branch_policy_popover(&repo_scope, "repo-branch-policy-main", "main", true);
+        assert!(state.repo_branch_policy_popover.is_none());
+        state.toggle_branch_policy_popover(&repo_scope, "repo-branch-policy-main", "main", true);
+        assert!(state.close_branch_policy_popover());
+        assert!(!state.close_branch_policy_popover());
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn branch_cache_round_trips_policy_details_for_picker_popovers() {
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        let repo = state.selected_repo_ref().cloned().expect("fixture repo");
+        let key = branch_key(&repo.org_url, &repo.project, &repo.name);
+        let scopes = crate::fixtures::branch_policy_scopes_for_test(&repo.id, &repo.name);
+        assert!(state.apply(Msg::RepoBranches {
+            key: key.clone(),
+            result: Ok(BranchLoad {
+                branches: vec!["main".into(), "release/7.2".into(), "feature/x".into()],
+                commits: HashMap::new(),
+                protected: vec!["main".into(), "release/7.2".into()],
+                protection_loaded: true,
+                policy_scopes: scopes,
+            }),
+        }));
+        let branch = state.repo_branches.get(&key).expect("branch state");
+        assert_eq!(branch.policy_scopes.len(), 4);
+        let cached = state
+            .db
+            .cache_get(&branch_cache_key(&key))
+            .expect("cache read")
+            .expect("branch cache row");
+        let parsed: BranchCache = serde_json::from_str(&cached).expect("branch cache");
+        assert_eq!(parsed.policy_scopes.len(), 4);
+
+        state.repo_branches.remove(&key);
+        state.hydrate_repo_branches_from_cache(&repo.org_url, &repo.project, &repo.name);
+        let restored = state
+            .repo_branches
+            .get(&key)
+            .expect("hydrated branch state");
+        assert_eq!(restored.policy_scopes.len(), 4);
+        assert!(restored.is_protected("main"));
+        assert!(
+            state
+                .branch_policy_details(&repo.org_url, &repo.project, &repo.name, "main")
+                .iter()
+                .any(|scope| scope.policy_label() == "Build: Catalog CI")
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
     #[test]
     fn diff_columns_bounds_respect_min_pane_width_and_ratio_range() {
         let (lo, hi) = diff_columns_bounds(1000.0);

@@ -209,14 +209,76 @@ pub struct RepoTag {
 
 /// One branch-policy scope from Azure DevOps' Git policy configuration list. Enabled policy
 /// configurations scoped to a branch mark that branch as protected in the branch pickers.
+/// The policy name/kind travel with the scope so branch picker popovers can explain which
+/// validations protect a branch, not just that some policy does.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchPolicyScope {
     pub repository_id: String,
     pub ref_name: String,
     pub match_kind: String,
+    /// Human-readable policy name, for example `Build: Catalog CI`.
+    #[serde(default)]
+    pub policy_name: String,
+    /// Azure DevOps policy type display name, for example `Build` or `Required reviewers`.
+    #[serde(default)]
+    pub policy_kind: String,
+    /// Whether the policy blocks completion until it passes.
+    #[serde(default)]
+    pub is_blocking: bool,
 }
 
 impl BranchPolicyScope {
+    /// The policy name shown to the user, falling back to the kind when no custom name exists.
+    pub fn policy_label(&self) -> String {
+        let name = self.policy_name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        let kind = self.policy_kind.trim();
+        if !kind.is_empty() {
+            return kind.to_string();
+        }
+        "Branch policy".into()
+    }
+
+    /// The branch pattern this scope matches, with `refs/heads/` removed and Prefix scopes
+    /// rendered as their effective wildcard (`release/` → `release/*`).
+    pub fn pattern_label(&self) -> String {
+        let kind = self.match_kind.trim().to_ascii_lowercase();
+        if kind == "defaultbranch" {
+            return "Default branch".into();
+        }
+        let raw = self.ref_name.trim();
+        let branch = raw
+            .strip_prefix("refs/heads/")
+            .or_else(|| raw.strip_prefix("refs/"))
+            .unwrap_or(raw)
+            .trim_start_matches('/');
+        if kind == "prefix" && !branch.contains(['*', '?']) {
+            format!("{branch}*")
+        } else {
+            branch.to_string()
+        }
+    }
+
+    /// Whether this scope follows the repository default branch.
+    pub fn is_default_branch(&self) -> bool {
+        self.match_kind.trim().eq_ignore_ascii_case("defaultbranch")
+    }
+
+    /// Whether the scope is an exact branch, a wildcard/prefix pattern, or the default branch.
+    pub fn match_label(&self) -> &'static str {
+        if self.is_default_branch() {
+            "Default branch"
+        } else if self.match_kind.trim().eq_ignore_ascii_case("prefix")
+            || self.ref_name.contains(['*', '?'])
+        {
+            "Wildcard"
+        } else {
+            "Exact match"
+        }
+    }
+
     /// Whether this scope applies to `branch` in the repository. Project-wide scopes have an
     /// empty repository id; `DefaultBranch` follows the repository's default branch.
     pub fn applies_to(&self, repository_id: &str, default_branch: &str, branch: &str) -> bool {
@@ -1866,6 +1928,33 @@ pub fn repo_web_url(org_url: &str, project: &str, repo: &str) -> String {
     )
 }
 
+/// The Azure DevOps web page for a repository's branch policies, focused on one branch when
+/// provided. Repository ids select the repository's settings page; without one the project's
+/// repositories settings page opens with the branch filter applied.
+pub fn repo_branch_policies_web_url(
+    org_url: &str,
+    project: &str,
+    repository_id: &str,
+    branch: &str,
+) -> String {
+    let mut url = format!(
+        "{}/{}/_settings/repositories?_a=policies",
+        org_url.trim_end_matches('/'),
+        encode_component(project.trim())
+    );
+    let repository_id = repository_id.trim();
+    if !repository_id.is_empty() {
+        url.push_str("&repositoryId=");
+        url.push_str(&encode_component(repository_id));
+    }
+    let branch = branch.trim().trim_start_matches("refs/heads/");
+    if !branch.is_empty() {
+        url.push_str("&refs=");
+        url.push_str(&encode_component(branch));
+    }
+    url
+}
+
 /// The Azure DevOps web page for one commit in a repository.
 pub fn repo_commit_web_url(org_url: &str, project: &str, repo: &str, commit: &str) -> String {
     format!(
@@ -2408,31 +2497,37 @@ mod tests {
                 repository_id: "repo-1".into(),
                 ref_name: "refs/heads/release/".into(),
                 match_kind: "Prefix".into(),
+                ..BranchPolicyScope::default()
             },
             BranchPolicyScope {
                 repository_id: "repo-1".into(),
                 ref_name: "refs/heads/hotfix".into(),
                 match_kind: "Exact".into(),
+                ..BranchPolicyScope::default()
             },
             BranchPolicyScope {
                 repository_id: String::new(),
                 ref_name: String::new(),
                 match_kind: "DefaultBranch".into(),
+                ..BranchPolicyScope::default()
             },
             BranchPolicyScope {
                 repository_id: "other-repo".into(),
                 ref_name: "refs/heads/other".into(),
                 match_kind: "Exact".into(),
+                ..BranchPolicyScope::default()
             },
             BranchPolicyScope {
                 repository_id: "repo-1".into(),
                 ref_name: "refs/heads/rc/*".into(),
                 match_kind: "Prefix".into(),
+                ..BranchPolicyScope::default()
             },
             BranchPolicyScope {
                 repository_id: "repo-1".into(),
                 ref_name: "rc/*".into(),
                 match_kind: "Prefix".into(),
+                ..BranchPolicyScope::default()
             },
         ];
         assert!(scopes[0].applies_to("repo-1", "main", "release/7.2"));
@@ -2461,6 +2556,65 @@ mod tests {
                 "release/7.2".to_string(),
                 "rc/2.58".to_string()
             ]
+        );
+
+        // Policy detail labels travel with each scope for the branch-policy popover.
+        let main_scope = BranchPolicyScope {
+            repository_id: "repo-1".into(),
+            ref_name: "refs/heads/main".into(),
+            match_kind: "Exact".into(),
+            policy_name: "Build: Catalog CI".into(),
+            policy_kind: "Build".into(),
+            is_blocking: true,
+        };
+        assert_eq!(main_scope.policy_label(), "Build: Catalog CI");
+        assert_eq!(main_scope.match_label(), "Exact match");
+        assert_eq!(main_scope.pattern_label(), "main");
+        let prefix_scope = BranchPolicyScope {
+            repository_id: "repo-1".into(),
+            ref_name: "refs/heads/release/".into(),
+            match_kind: "Prefix".into(),
+            ..BranchPolicyScope::default()
+        };
+        assert_eq!(prefix_scope.match_label(), "Wildcard");
+        assert_eq!(prefix_scope.pattern_label(), "release/*");
+        assert_eq!(prefix_scope.policy_label(), "Branch policy");
+        let default_scope = BranchPolicyScope {
+            match_kind: "DefaultBranch".into(),
+            policy_kind: "Required reviewers".into(),
+            ..BranchPolicyScope::default()
+        };
+        assert_eq!(default_scope.match_label(), "Default branch");
+        assert!(default_scope.is_default_branch());
+        assert_eq!(default_scope.policy_label(), "Required reviewers");
+        let wildcard_scope = BranchPolicyScope {
+            ref_name: "refs/heads/rc/*".into(),
+            match_kind: "Exact".into(),
+            ..BranchPolicyScope::default()
+        };
+        assert_eq!(wildcard_scope.pattern_label(), "rc/*");
+        assert_eq!(wildcard_scope.match_label(), "Wildcard");
+    }
+
+    #[test]
+    fn branch_policies_web_url_selects_repo_and_branch() {
+        assert_eq!(
+            repo_branch_policies_web_url(
+                "https://dev.azure.com/contoso/",
+                "Platform",
+                "repo-catalog",
+                "release/7.2"
+            ),
+            "https://dev.azure.com/contoso/Platform/_settings/repositories?_a=policies&repositoryId=repo-catalog&refs=release%2F7.2"
+        );
+        assert_eq!(
+            repo_branch_policies_web_url(
+                "https://dev.azure.com/contoso",
+                "Platform",
+                "",
+                "refs/heads/main"
+            ),
+            "https://dev.azure.com/contoso/Platform/_settings/repositories?_a=policies&refs=main"
         );
     }
     #[test]

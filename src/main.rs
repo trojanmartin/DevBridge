@@ -143,8 +143,24 @@ fn main() {
             ("repos-detail", fixtures::repositories),
             ("repository-files", fixtures::repository_files),
             (
+                "repository-files-tree-collapsed",
+                fixtures::repository_files_tree_collapsed,
+            ),
+            (
+                "repository-files-tree-resized",
+                fixtures::repository_files_tree_resized,
+            ),
+            (
+                "repository-files-tree-filtered",
+                fixtures::repository_files_tree_filtered,
+            ),
+            (
                 "repository-branch-picker",
                 fixtures::repository_branch_picker,
+            ),
+            (
+                "repository-branch-picker-policy",
+                fixtures::repository_branch_picker_policy,
             ),
             ("pull-requests-filters", fixtures::pull_requests_filters),
             ("repo-file-edit", fixtures::repo_file_edit),
@@ -173,6 +189,18 @@ fn main() {
             ("repo-delete-tag", fixtures::repo_delete_tag),
             ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
+            (
+                "repository-commits-files-filtered",
+                fixtures::repository_commits_files_filtered,
+            ),
+            (
+                "repository-commits-kind-filtered",
+                fixtures::repository_commits_kind_filtered,
+            ),
+            (
+                "repository-commits-list-collapsed",
+                fixtures::repository_commits_list_collapsed,
+            ),
             ("repository-commit-diff", fixtures::repository_commit_diff),
             (
                 "repository-commit-diff-split",
@@ -223,6 +251,14 @@ fn main() {
                 fixtures::repository_commit_diff_error,
             ),
             ("repository-branches", fixtures::repository_branches),
+            (
+                "repository-branch-policy-popover",
+                fixtures::repository_branch_policy_popover,
+            ),
+            (
+                "repository-branch-policy-wildcard",
+                fixtures::repository_branch_policy_wildcard,
+            ),
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
             ("repository-prs-detail", fixtures::repository_prs_detail),
@@ -2600,8 +2636,24 @@ mod tests {
             ("sidebar-reordered", fixtures::sidebar_reordered),
             ("repository-files", fixtures::repository_files),
             (
+                "repository-files-tree-collapsed",
+                fixtures::repository_files_tree_collapsed,
+            ),
+            (
+                "repository-files-tree-resized",
+                fixtures::repository_files_tree_resized,
+            ),
+            (
+                "repository-files-tree-filtered",
+                fixtures::repository_files_tree_filtered,
+            ),
+            (
                 "repository-branch-picker",
                 fixtures::repository_branch_picker,
+            ),
+            (
+                "repository-branch-picker-policy",
+                fixtures::repository_branch_picker_policy,
             ),
             ("pull-requests-filters", fixtures::pull_requests_filters),
             ("repo-file-edit", fixtures::repo_file_edit),
@@ -2630,6 +2682,18 @@ mod tests {
             ("repo-delete-tag", fixtures::repo_delete_tag),
             ("repo-create-error", fixtures::repo_create_error),
             ("repository-commits", fixtures::repository_commits),
+            (
+                "repository-commits-files-filtered",
+                fixtures::repository_commits_files_filtered,
+            ),
+            (
+                "repository-commits-kind-filtered",
+                fixtures::repository_commits_kind_filtered,
+            ),
+            (
+                "repository-commits-list-collapsed",
+                fixtures::repository_commits_list_collapsed,
+            ),
             ("repository-commit-diff", fixtures::repository_commit_diff),
             (
                 "repository-commit-diff-split",
@@ -2680,6 +2744,14 @@ mod tests {
                 fixtures::repository_commit_diff_error,
             ),
             ("repository-branches", fixtures::repository_branches),
+            (
+                "repository-branch-policy-popover",
+                fixtures::repository_branch_policy_popover,
+            ),
+            (
+                "repository-branch-policy-wildcard",
+                fixtures::repository_branch_policy_wildcard,
+            ),
             ("repository-prs", fixtures::repository_prs),
             ("pr-create", fixtures::pr_create),
             ("repository-prs-detail", fixtures::repository_prs_detail),
@@ -29536,6 +29608,7 @@ mod tests {
                         commits: std::collections::HashMap::new(),
                         protected: vec!["main".into(), "release/7.2".into()],
                         protection_loaded: true,
+                        policy_scopes: Vec::new(),
                     }),
                 }));
             });
@@ -30896,6 +30969,7 @@ mod tests {
                         commits: std::collections::HashMap::new(),
                         protected: vec!["release/7.2".into()],
                         protection_loaded: true,
+                        policy_scopes: Vec::new(),
                     }),
                 }));
             });
@@ -46279,6 +46353,1268 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(
             confirm[0] + confirm[2] <= keep[0] + 0.5,
             "Cancel run sits left of Keep running in modal {cancel_run:?}"
+        );
+    }
+
+    #[test]
+    fn repository_file_tree_pane_resizes_collapses_resets_and_persists() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.state.repo_tree_width,
+                state::REPO_TREE_WIDTH_DEFAULT
+            );
+            assert_eq!(
+                element_role(&runtime, "repo-explorer-splitter"),
+                Some("separator")
+            );
+            assert!(element_label(&runtime, "repo-explorer-splitter").is_some());
+            assert!(
+                runtime.find("repo-explorer-reset-width").is_none(),
+                "reset appears only once the tree leaves its default width at {size:?}"
+            );
+            let tree = keyed_rect(&runtime, "repo-explorer-tree");
+            let preview = keyed_rect(&runtime, "repo-explorer-preview");
+            let card = keyed_rect(&runtime, "repo-explorer");
+            let default_width = if size.0 <= 1040.0 {
+                state::REPO_TREE_WIDTH_COMPACT_DEFAULT
+            } else {
+                state::REPO_TREE_WIDTH_DEFAULT
+            };
+            assert!(
+                (tree[2] - default_width).abs() <= 2.0,
+                "the tree keeps its responsive default width at {size:?}: {tree:?} vs {default_width}"
+            );
+            assert!(!runtime.state.repo_tree_width_explicit);
+            assert!(
+                preview[0] >= tree[0] + tree[2] - 0.5,
+                "the preview starts after the tree at {size:?}: {preview:?} after {tree:?}"
+            );
+            assert!(
+                (tree[3] - preview[3]).abs() <= 1.5,
+                "tree and preview share the pane height at {size:?}"
+            );
+            assert!(
+                preview[0] + preview[2] <= card[0] + card[2] + 0.5,
+                "the split never overflows the card at {size:?}: {preview:?} in {card:?}"
+            );
+
+            drag_splitter_by(&mut runtime, "repo-explorer-splitter", 44.0);
+            settle(&mut runtime);
+            let widened = runtime.state.repo_tree_width;
+            assert!(
+                widened > default_width + 20.0,
+                "dragging right widens the tree at {size:?}: {widened} vs {default_width}"
+            );
+            assert_eq!(saved_pref(&runtime, "repo_tree_width"), Some(widened));
+            let tree = keyed_rect(&runtime, "repo-explorer-tree");
+            assert!(
+                (tree[2] - widened).abs() <= 1.5,
+                "the drawn tree follows the dragged width at {size:?}: {tree:?} vs {widened}"
+            );
+            assert!(
+                runtime.find("repo-explorer-reset-width").is_some(),
+                "reset appears once the tree leaves its default width"
+            );
+
+            // Collapse the tree to its rail and reopen at the persisted width.
+            click(&mut runtime, "repo-explorer-tree-hide");
+            assert!(runtime.state.repo_tree_collapsed, "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("repo_tree_collapsed")
+                    .unwrap()
+                    .as_deref(),
+                Some("1")
+            );
+            assert!(runtime.find("repo-explorer-tree").is_none(), "{size:?}");
+            assert!(
+                runtime.find("repo-explorer-tree-rail").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.find("repo-explorer-preview").is_some(), "{size:?}");
+            assert!(runtime.find("repo-explorer-splitter").is_none(), "{size:?}");
+            click(&mut runtime, "repo-explorer-tree-rail");
+            assert!(!runtime.state.repo_tree_collapsed, "{size:?}");
+            settle(&mut runtime);
+            assert!(runtime.find("repo-explorer-tree").is_some(), "{size:?}");
+            assert!(
+                (keyed_rect(&runtime, "repo-explorer-tree")[2] - widened).abs() <= 1.5,
+                "reopening restores the dragged tree width at {size:?}"
+            );
+
+            click(&mut runtime, "repo-explorer-reset-width");
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.state.repo_tree_width,
+                state::REPO_TREE_WIDTH_DEFAULT
+            );
+            assert!(!runtime.state.repo_tree_width_explicit);
+            assert_eq!(
+                saved_pref(&runtime, "repo_tree_width"),
+                None,
+                "reset clears the persisted override to the responsive default"
+            );
+            assert!(
+                runtime.find("repo-explorer-reset-width").is_none(),
+                "reset hides again at the responsive default"
+            );
+
+            runtime.update(|_, tx| tx.focus("repo-explorer-splitter", false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Right));
+            let stepped = runtime.state.repo_tree_width;
+            assert!(
+                stepped > default_width,
+                "Right steps the focused tree divider at {size:?}: {stepped} vs {default_width}"
+            );
+            assert_eq!(saved_pref(&runtime, "repo_tree_width"), Some(stepped));
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.state.repo_tree_width,
+                state::REPO_TREE_WIDTH_DEFAULT,
+                "Enter on the focused divider resets the width at {size:?}"
+            );
+            assert!(!runtime.state.repo_tree_width_explicit);
+            assert_eq!(saved_pref(&runtime, "repo_tree_width"), None);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        // Wide clamp: dragging past the bounds stops at the persisted limits and keeps the
+        // preview inside the workspace.
+        let mut wide = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut wide);
+        drag_splitter_by(&mut wide, "repo-explorer-splitter", -2000.0);
+        settle(&mut wide);
+        assert_eq!(wide.state.repo_tree_width, state::REPO_TREE_WIDTH_MIN);
+        assert_eq!(
+            saved_pref(&wide, "repo_tree_width"),
+            Some(state::REPO_TREE_WIDTH_MIN)
+        );
+        drag_splitter_by(&mut wide, "repo-explorer-splitter", 2000.0);
+        settle(&mut wide);
+        let maxed = wide.state.repo_tree_width;
+        assert!(
+            (maxed - state::REPO_TREE_WIDTH_MAX).abs() <= 0.1,
+            "dragging right stops at the max width: {maxed}"
+        );
+        assert_eq!(saved_pref(&wide, "repo_tree_width"), Some(maxed));
+        let preview = keyed_rect(&wide, "repo-explorer-preview");
+        let card = keyed_rect(&wide, "repo-explorer");
+        assert!(
+            preview[0] + preview[2] <= card[0] + card[2] + 0.5,
+            "the clamped preview never overflows the card: {preview:?} in {card:?}"
+        );
+    }
+
+    #[test]
+    fn repository_file_tree_controls_collapse_expand_clear_and_filter() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            settle(&mut runtime);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            assert!(!element_info(&runtime, "repo-explorer-collapse-all").disabled);
+
+            click(&mut runtime, "repo-explorer-collapse-all");
+            settle(&mut runtime);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert!(
+                explorer.expanded.is_empty(),
+                "collapse-all clears expanded at {size:?}"
+            );
+            assert!(
+                runtime
+                    .find("repo-explorer-folder-/src/Catalog.Api")
+                    .is_none(),
+                "collapsed folders hide their children at {size:?}"
+            );
+            assert!(
+                runtime
+                    .find("repo-explorer-file-/src/Catalog.Api/Startup.cs")
+                    .is_none(),
+                "the selected nested file row hides until its folder expands again at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-preview-text").is_some(),
+                "collapsing all keeps the selected file preview at {size:?}"
+            );
+            assert!(element_info(&runtime, "repo-explorer-collapse-all").disabled);
+            assert!(!element_info(&runtime, "repo-explorer-expand-all").disabled);
+
+            click(&mut runtime, "repo-explorer-expand-all");
+            settle(&mut runtime);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            for loaded in [
+                "/assets",
+                "/.github",
+                "/.github/workflows",
+                "/docs",
+                "/src",
+                "/src/Catalog.Api",
+            ] {
+                assert!(explorer.is_expanded(loaded), "{loaded} expands at {size:?}");
+            }
+            assert!(
+                !explorer.is_expanded("/src/Catalog.Core"),
+                "expand-all stays lazy and never opens unloaded folders at {size:?}"
+            );
+            assert!(element_info(&runtime, "repo-explorer-expand-all").disabled);
+            assert!(
+                runtime.find("repo-explorer-folder-/src").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-file-/README.md").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "tree expand/collapse controls start no worker at {size:?}"
+            );
+
+            // Clearing the selection returns to the README landing while keeping expansion.
+            assert!(
+                runtime.find("repo-explorer-clear-selection").is_some(),
+                "{size:?}"
+            );
+            click(&mut runtime, "repo-explorer-clear-selection");
+            settle(&mut runtime);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert!(explorer.selected.is_none(), "clear selection at {size:?}");
+            assert!(runtime.find("repo-readme").is_some(), "{size:?}");
+            assert!(
+                runtime.find("repo-explorer-clear-selection").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                explorer.is_expanded("/src"),
+                "clear keeps tree expansion at {size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "clearing the selection with a loaded README starts no worker at {size:?}"
+            );
+
+            // Selecting a folder and clearing again works for folder state too.
+            click(&mut runtime, "repo-explorer-folder-/docs");
+            settle(&mut runtime);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert!(explorer.selected_is_folder, "{size:?}");
+            assert_eq!(explorer.selected.as_deref(), Some("/docs"), "{size:?}");
+            click(&mut runtime, "repo-explorer-clear-selection");
+            settle(&mut runtime);
+            let explorer = runtime.state.repo_explorer(&repo).expect("explorer");
+            assert!(
+                explorer.selected.is_none() && !explorer.selected_is_folder,
+                "{size:?}"
+            );
+            assert!(runtime.find("repo-readme").is_some(), "{size:?}");
+        }
+
+        // The filtered scene keeps matching entries and controls at both sizes without work.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_files_tree_filtered, size);
+            assert!(
+                runtime.find("repo-explorer-tree-controls").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-collapse-all").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-clear-selection").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-file-/README.md").is_none(),
+                "the filter hides non-matching files at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-folder-/src").is_some(),
+                "matching folders stay visible at {size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_history_panes_resize_collapse_reset_and_step_commits() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let compact = size.0 <= 1040.0;
+            let mut runtime = render_sized(fixtures::repository_commits, size);
+            settle(&mut runtime);
+            assert_eq!(
+                element_role(&runtime, "repo-history-splitter"),
+                Some("separator")
+            );
+            assert!(element_label(&runtime, "repo-history-splitter").is_some());
+            let card = keyed_rect(&runtime, "repo-commits");
+            let list = keyed_rect(&runtime, "repo-commits-list-scroll");
+            let detail = keyed_rect(&runtime, "repo-commit-detail");
+            assert!(list[1] >= card[1] - 1.0 && list[1] + list[3] <= card[1] + card[3] + 1.0);
+            assert!(detail[1] + detail[3] <= card[1] + card[3] + 1.0);
+            if compact {
+                assert!(
+                    detail[1] >= list[1] + list[3] - 1.5,
+                    "compact splits the list above the detail: {list:?} vs {detail:?}"
+                );
+            } else {
+                assert!(
+                    detail[0] >= list[0] + list[2] - 1.0,
+                    "wide splits the list beside the detail: {list:?} vs {detail:?}"
+                );
+            }
+
+            // Drag the divider along its axis and check persistence and the measured ratio.
+            let handle = keyed_rect(&runtime, "repo-history-splitter");
+            let (hx, hy) = (handle[0] + handle[2] / 2.0, handle[1] + handle[3] / 2.0);
+            let delta = if compact { 26.0 } else { 48.0 };
+            runtime.pointer_down(hx, hy);
+            runtime.pointer_move(hx, hy + delta);
+            if compact {
+                runtime.pointer_up(hx, hy + delta);
+            } else {
+                runtime.pointer_move(hx + delta, hy);
+                runtime.pointer_up(hx + delta, hy);
+            }
+            settle(&mut runtime);
+            if compact {
+                let ratio = runtime.state.repo_history_compact_ratio;
+                assert!(
+                    ratio > state::REPO_HISTORY_COMPACT_RATIO_DEFAULT + 0.02,
+                    "dragging down grows the compact list: {ratio}"
+                );
+                assert_eq!(
+                    saved_pref(&runtime, "repo_history_compact_ratio"),
+                    Some(ratio)
+                );
+            } else {
+                let width = runtime.state.repo_history_width;
+                assert!(
+                    width > state::REPO_HISTORY_WIDTH_DEFAULT + 20.0,
+                    "dragging right widens the wide history list: {width}"
+                );
+                assert_eq!(saved_pref(&runtime, "repo_history_width"), Some(width));
+                let list = keyed_rect(&runtime, "repo-commits-list-scroll");
+                assert!(
+                    (list[2] - width).abs() <= 1.5,
+                    "the drawn list follows the dragged widen: {list:?} vs {width}"
+                );
+            }
+
+            // Collapse the list to its rail and reopen at the dragged size.
+            click(&mut runtime, "repo-history-list-hide");
+            settle(&mut runtime);
+            assert!(runtime.state.repo_history_collapsed, "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("repo_history_collapsed")
+                    .unwrap()
+                    .as_deref(),
+                Some("1")
+            );
+            assert!(
+                runtime.find("repo-commits-list-scroll").is_none(),
+                "{size:?}"
+            );
+            assert!(runtime.find("repo-history-rail").is_some(), "{size:?}");
+            assert!(runtime.find("repo-commit-detail").is_some(), "{size:?}");
+            click(&mut runtime, "repo-history-rail");
+            settle(&mut runtime);
+            assert!(!runtime.state.repo_history_collapsed, "{size:?}");
+            assert!(
+                runtime.find("repo-commits-list-scroll").is_some(),
+                "{size:?}"
+            );
+            if compact {
+                assert!(
+                    runtime.state.repo_history_compact_ratio
+                        > state::REPO_HISTORY_COMPACT_RATIO_DEFAULT + 0.02
+                );
+            } else {
+                assert!(
+                    runtime.state.repo_history_width > state::REPO_HISTORY_WIDTH_DEFAULT + 20.0
+                );
+            }
+
+            click(&mut runtime, "repo-history-reset-size");
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.state.repo_history_width,
+                state::REPO_HISTORY_WIDTH_DEFAULT
+            );
+            assert_eq!(
+                runtime.state.repo_history_compact_ratio,
+                state::REPO_HISTORY_COMPACT_RATIO_DEFAULT
+            );
+            assert_eq!(
+                saved_pref(&runtime, "repo_history_width"),
+                Some(state::REPO_HISTORY_WIDTH_DEFAULT)
+            );
+            assert_eq!(
+                saved_pref(&runtime, "repo_history_compact_ratio"),
+                Some(state::REPO_HISTORY_COMPACT_RATIO_DEFAULT)
+            );
+
+            runtime.update(|_, tx| tx.focus("repo-history-splitter", false));
+            runtime.frame(1.0 / 60.0);
+            press(
+                &mut runtime,
+                plain_key(if compact {
+                    rune::Key::Down
+                } else {
+                    rune::Key::Right
+                }),
+            );
+            if compact {
+                assert!(
+                    runtime.state.repo_history_compact_ratio
+                        > state::REPO_HISTORY_COMPACT_RATIO_DEFAULT,
+                    "Down steps the focused compact history divider at {size:?}: {}",
+                    runtime.state.repo_history_compact_ratio
+                );
+            } else {
+                assert!(
+                    runtime.state.repo_history_width > state::REPO_HISTORY_WIDTH_DEFAULT,
+                    "Right steps the focused wide history divider at {size:?}: {}",
+                    runtime.state.repo_history_width
+                );
+            }
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.state.repo_history_width,
+                state::REPO_HISTORY_WIDTH_DEFAULT,
+                "Enter resets the history width at {size:?}"
+            );
+            assert_eq!(
+                runtime.state.repo_history_compact_ratio,
+                state::REPO_HISTORY_COMPACT_RATIO_DEFAULT
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        // Step through adjacent commits from the detail header without leaving History.
+        let mut runtime = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        let ids: Vec<String> = runtime
+            .state
+            .repo_commits(&repo)
+            .expect("commits")
+            .commits
+            .iter()
+            .map(|commit| commit.id.clone())
+            .collect();
+        assert!(element_info(&runtime, "repo-commit-newer").disabled);
+        click(&mut runtime, "repo-commit-older");
+        let commits = runtime.state.repo_commits(&repo).expect("commits");
+        assert_eq!(commits.selected.as_deref(), Some(ids[1].as_str()));
+        assert_eq!(
+            commits.detail.as_ref().map(|detail| detail.id.as_str()),
+            Some(ids[1].as_str())
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+        click(&mut runtime, "repo-commit-newer");
+        let commits = runtime.state.repo_commits(&repo).expect("commits");
+        assert_eq!(commits.selected.as_deref(), Some(ids[0].as_str()));
+        assert_eq!(
+            commits.detail.as_ref().map(|detail| detail.id.as_str()),
+            Some(ids[0].as_str())
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn repository_commit_changed_files_summary_and_filter_work() {
+        fn clear_commit_filters(
+            runtime: &mut Runtime<State>,
+            size: (f32, f32),
+            repo: &crate::model::Repo,
+        ) {
+            if size.0 <= 1040.0 {
+                // The compact detail scrolls its filter row into view only when the user scrolls;
+                // exercise the same state action the clear button invokes.
+                runtime.update(|state, _| {
+                    state.clear_repo_commit_file_filters(repo);
+                });
+                runtime.frame(1.0 / 60.0);
+                return;
+            }
+            runtime.update(|_, tx| tx.scroll_into_view("repo-commit-file-filter"));
+            settle(runtime);
+            assert!(
+                runtime.elements().iter().any(|element| element
+                    .path
+                    .ends_with("repo-commit-file-filter/action")
+                    && element.label.as_deref() == Some("Clear changed-file filters")),
+                "the filter field owns the single clear affordance"
+            );
+            click(runtime, "repo-commit-file-filter/action");
+            settle(runtime);
+        }
+        fn reveal_commit_filter(runtime: &mut Runtime<State>) {
+            for _ in 0..8 {
+                let detail = keyed_rect(runtime, "repo-commit-detail");
+                let field = keyed_rect(runtime, "repo-commit-file-filter");
+                if field[1] >= detail[1] && field[1] + field[3] <= detail[1] + detail[3] + 0.5 {
+                    return;
+                }
+                let x = detail[0] + detail[2] / 2.0;
+                let y = detail[1] + detail[3] / 2.0;
+                runtime.wheel(x, y, -120.0);
+                settle(runtime);
+            }
+        }
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_commits, size);
+            settle(&mut runtime);
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let filter_width = keyed_rect(&runtime, "repo-commit-file-filter")[2];
+            assert!(
+                runtime.find("repo-commit-change-summary").is_some(),
+                "{size:?}"
+            );
+            for kind in ["added", "edited", "renamed", "deleted"] {
+                assert!(
+                    runtime.find(&format!("repo-commit-kind-{kind}")).is_some(),
+                    "{kind} summary badge renders at {size:?}"
+                );
+            }
+            assert!(has_text(&runtime, "Added 1"), "{size:?}");
+            assert!(has_text(&runtime, "Edited 5"), "{size:?}");
+            assert!(has_text(&runtime, "Renamed 1"), "{size:?}");
+            assert!(has_text(&runtime, "Deleted 1"), "{size:?}");
+            assert!(
+                text_in_keyed_row(
+                    &runtime,
+                    "from /src/Catalog.Core/Search/PagedSearch.cs",
+                    "repo-commit-file-/src/Catalog.Core/Search/SearchPage.cs"
+                ),
+                "renamed row keeps its original path at {size:?}"
+            );
+
+            click(&mut runtime, "repo-commit-kind-added");
+            settle(&mut runtime);
+            let detail = runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .expect("detail");
+            assert_eq!(
+                detail.kind_filter,
+                Some(crate::explorer::CommitChangeKind::Added),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "repo-commit-changes-count").as_deref(),
+                Some("1 of 8"),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find("repo-commit-file-/src/Catalog.Core/Search/ISearchIndex.cs")
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find("repo-commit-file-/src/Catalog.Api/Controllers/SearchController.cs")
+                    .is_none(),
+                "kind filter narrows the rows at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-commit-file-filter-clear-all").is_none(),
+                "no duplicate Clear filters action shifts the field at {size:?}"
+            );
+            assert!(
+                (keyed_rect(&runtime, "repo-commit-file-filter")[2] - filter_width).abs() <= 0.5,
+                "the filter field keeps its width when a kind filter is active at {size:?}"
+            );
+
+            click(&mut runtime, "repo-commit-kind-added");
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .repo_commits(&repo)
+                    .and_then(|state| state.detail.as_ref())
+                    .is_some_and(|detail| detail.kind_filter.is_none()),
+                "clicking the active badge clears the kind filter at {size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "repo-commit-changes-count").as_deref(),
+                Some("8"),
+                "{size:?}"
+            );
+
+            reveal_commit_filter(&mut runtime);
+            runtime.update(|_, tx| tx.focus("repo-commit-file-filter", false));
+            runtime.frame(1.0 / 60.0);
+            type_text(&mut runtime, "search");
+            settle(&mut runtime);
+            let detail = runtime
+                .state
+                .repo_commits(&repo)
+                .and_then(|state| state.detail.as_ref())
+                .expect("detail");
+            assert_eq!(detail.file_filter.text, "search", "{size:?}");
+            assert_eq!(detail.visible_changes().len(), 4, "{size:?}");
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.path.ends_with("repo-commit-file-filter/action")
+                        && element.label.as_deref() == Some("Clear changed-file filters")
+                }),
+                "the single clear affordance has an explicit accessible label at {size:?}"
+            );
+            assert!(
+                (keyed_rect(&runtime, "repo-commit-file-filter")[2] - filter_width).abs() <= 0.5,
+                "the filter field keeps its width while filtering at {size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "repo-commit-changes-count").as_deref(),
+                Some("4 of 8"),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find("repo-commit-file-/src/Catalog.Core/Legacy/LegacySearch.cs")
+                    .is_some(),
+                "renamed/deleted files matching path stay visible at {size:?}"
+            );
+
+            clear_commit_filters(&mut runtime, size, &repo);
+            assert_eq!(
+                runtime
+                    .state
+                    .repo_commits(&repo)
+                    .and_then(|state| state.detail.as_ref())
+                    .map(|detail| detail.visible_changes().len()),
+                Some(8),
+                "{size:?}"
+            );
+
+            reveal_commit_filter(&mut runtime);
+            runtime.update(|_, tx| tx.focus("repo-commit-file-filter", false));
+            runtime.frame(1.0 / 60.0);
+            type_text(&mut runtime, "zzzz-no-match");
+            settle(&mut runtime);
+            assert!(
+                runtime.find("repo-commit-files-filter-empty").is_some(),
+                "an empty filter explains and offers clear at {size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "repo-commit-changes-count").as_deref(),
+                Some("0 of 8"),
+                "{size:?}"
+            );
+            clear_commit_filters(&mut runtime, size, &repo);
+            assert!(
+                runtime
+                    .find("repo-commit-file-/src/Catalog.Api/Controllers/SearchController.cs")
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "changed-file filtering starts no worker at {size:?}"
+            );
+            if size.0 <= 1040.0 {
+                let card = keyed_rect(&runtime, "repo-commits");
+                let detail = keyed_rect(&runtime, "repo-commit-detail");
+                assert!(
+                    detail[0] >= card[0] - 1.0 && detail[0] + detail[2] <= card[0] + card[2] + 1.0,
+                    "filtered detail stays inside the card at {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_branch_policy_badges_open_popover_with_details_and_link() {
+        // Popover scene: exact policies on main.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::repository_branch_policy_popover, size);
+            assert!(runtime.find("branch-policy-popover").is_some(), "{size:?}");
+            assert_eq!(
+                element_role(&runtime, "branch-policy-popover"),
+                Some("dialog"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_label(&runtime, "branch-policy-popover").as_deref(),
+                Some("Branch policies for main")
+            );
+            assert!(has_text(&runtime, "Build: Catalog CI"), "{size:?}");
+            assert!(
+                has_text(&runtime, "Require a minimum number of reviewers"),
+                "{size:?}"
+            );
+            assert!(runtime.find("branch-policy-summary").is_none());
+            assert!(
+                text_in_keyed_row(&runtime, "Exact match", "branch-policy-item-0")
+                    && text_in_keyed_row(&runtime, "main", "branch-policy-item-0"),
+                "each policy shows match type and pattern in separate spans at {size:?}"
+            );
+            assert!(
+                text_in_keyed_row(&runtime, "Blocking", "branch-policy-item-0"),
+                "{size:?}"
+            );
+            assert!(has_text(&runtime, "Open branch policies in Azure DevOps"));
+            let popover = keyed_rect(&runtime, "branch-policy-popover");
+            let shell = keyed_rect(&runtime, "shell");
+            assert!(
+                popover[0] >= shell[0] - 0.5
+                    && popover[1] >= shell[1] - 0.5
+                    && popover[0] + popover[2] <= shell[0] + shell[2] + 0.5
+                    && popover[1] + popover[3] <= shell[1] + shell[3] + 0.5,
+                "the policy popover fits the window at {size:?}: {popover:?} in {shell:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        // Wildcard policies on release/2.4.
+        let wildcard = render_sized(fixtures::repository_branch_policy_wildcard, (1360.0, 860.0));
+        assert!(has_text(&wildcard, "Wildcard"));
+        assert!(has_text(&wildcard, "release/*"));
+        assert!(has_text(&wildcard, "Build: Release validation"));
+        assert!(has_text(&wildcard, "Check for linked work items"));
+        assert!(
+            text_in_keyed_row(&wildcard, "Wildcard", "branch-policy-item-0")
+                && text_in_keyed_row(&wildcard, "release/*", "branch-policy-item-0"),
+            "wildcard patterns render as separate spans"
+        );
+        assert!(has_text(&wildcard, "Blocking") && has_text(&wildcard, "Optional"));
+
+        // Badge interaction: click, keyboard, Escape, and the explicit browser action.
+        let mut runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        settle(&mut runtime);
+        assert!(runtime.state.repo_branch_policy_popover.is_none());
+        assert!(
+            runtime
+                .find("repo-branch-policy-feature/catalog-cache")
+                .is_none(),
+            "unprotected branches carry no policy badge"
+        );
+        assert_eq!(
+            element_label(&runtime, "repo-branch-policy-main").as_deref(),
+            Some("Branch policies for main")
+        );
+        click(&mut runtime, "repo-branch-policy-main");
+        assert!(
+            runtime
+                .state
+                .repo_branch_policy_popover
+                .as_ref()
+                .is_some_and(|popover| popover.branch == "main" && popover.is_default)
+        );
+        assert!(runtime.find("branch-policy-popover").is_some());
+        assert!(has_text(&runtime, "Exact match"));
+        click(&mut runtime, "repo-branch-policy-main");
+        assert!(runtime.state.repo_branch_policy_popover.is_none());
+        assert!(runtime.find("branch-policy-popover").is_none());
+
+        runtime.update(|_, tx| tx.focus("repo-branch-policy-release/2.4", false));
+        runtime.frame(1.0 / 60.0);
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        settle(&mut runtime);
+        assert!(
+            runtime
+                .state
+                .repo_branch_policy_popover
+                .as_ref()
+                .is_some_and(|popover| popover.branch == "release/2.4"),
+            "Enter on a focused protected badge opens the popover"
+        );
+        assert!(has_text(&runtime, "Wildcard"));
+        assert!(has_text(&runtime, "release/*"));
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        settle(&mut runtime);
+        assert!(runtime.state.repo_branch_policy_popover.is_none());
+        assert_eq!(
+            runtime.state.repo_files_view,
+            state::RepoFilesView::Refs,
+            "Escape closes the popover before leaving Refs"
+        );
+
+        click(&mut runtime, "repo-branch-policy-main");
+        let urls = click_and_take_urls(&mut runtime, "branch-policy-open");
+        assert_eq!(urls.len(), 1, "the action opens exactly one browser link");
+        assert!(
+            urls[0].starts_with(
+                "https://dev.azure.com/contoso/Platform/_settings/repositories?_a=policies&repositoryId=repo-catalog&refs=main"
+            ),
+            "the policies link selects the repository and branch: {urls:?}"
+        );
+        assert!(
+            urls[0].contains("devbridge=web"),
+            "ADO links force the browser: {urls:?}"
+        );
+        assert!(
+            runtime.state.repo_branch_policy_popover.is_none(),
+            "opening Azure DevOps closes the popover"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+
+        // Header badge in Browse: opens details without opening the ref picker.
+        let mut header = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut header);
+        let repo = header.state.selected_repo_ref().expect("repo").clone();
+        assert_eq!(
+            element_role(&header, "repo-explorer-ref-toggle-policy"),
+            Some("button")
+        );
+        click(&mut header, "repo-explorer-ref-toggle-policy");
+        assert!(
+            header.state.repo_branch_policy_popover.is_some(),
+            "the header protected badge opens the policy popover"
+        );
+        assert!(
+            !header
+                .state
+                .repo_explorer(&repo)
+                .expect("explorer")
+                .picker_open,
+            "opening policy details does not also open the branch picker"
+        );
+        assert!(header.find("branch-policy-popover").is_some());
+        assert!(has_text(&header, "Exact match"));
+        press(&mut header, plain_key(rune::Key::Escape));
+        assert!(header.state.repo_branch_policy_popover.is_none());
+
+        // Picker rows: protected badges are interactive and do not choose the branch.
+        let mut picker = render_sized(fixtures::repository_branch_picker, (1360.0, 860.0));
+        settle(&mut picker);
+        let repo = picker.state.selected_repo_ref().expect("repo").clone();
+        assert!(
+            picker
+                .find("repo-explorer-branch-feature/login-redirect-policy")
+                .is_none(),
+            "unprotected picker rows omit the badge"
+        );
+        click(&mut picker, "repo-explorer-branch-release/7.2-policy");
+        assert!(
+            picker
+                .state
+                .repo_branch_policy_popover
+                .as_ref()
+                .is_some_and(|popover| popover.branch == "release/7.2")
+        );
+        assert!(
+            picker
+                .state
+                .repo_explorer(&repo)
+                .expect("explorer")
+                .picker_open,
+            "the picker stays open behind the policy popover"
+        );
+        assert_eq!(
+            picker
+                .state
+                .repo_explorer(&repo)
+                .expect("explorer")
+                .reference
+                .as_ref()
+                .map(|reference| reference.name.as_str()),
+            Some("main"),
+            "interacting with the badge does not switch the browsed branch"
+        );
+        assert!(has_text(&picker, "Wildcard"));
+        assert!(has_text(&picker, "release/*"));
+    }
+
+    #[test]
+    fn repository_branch_policy_popover_closes_on_navigation_and_repo_switch() {
+        // Tab switches clear the popover through the same state methods the tabs and shortcuts use.
+        let mut runtime = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut runtime);
+        click(&mut runtime, "repo-explorer-ref-toggle-policy");
+        assert!(runtime.state.repo_branch_policy_popover.is_some());
+        runtime.update(|state, _| {
+            state.set_repo_files_view(state::RepoFilesView::History);
+        });
+        settle(&mut runtime);
+        assert_eq!(runtime.state.repo_files_view, state::RepoFilesView::History);
+        assert!(
+            runtime.state.repo_branch_policy_popover.is_none(),
+            "switching to History clears the Browse popover"
+        );
+        assert!(runtime.find("branch-policy-popover").is_none());
+
+        let mut refs = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        settle(&mut refs);
+        click(&mut refs, "repo-branch-policy-main");
+        assert!(refs.state.repo_branch_policy_popover.is_some());
+        refs.update(|state, _| {
+            state.set_repo_files_view(state::RepoFilesView::Browse);
+        });
+        settle(&mut refs);
+        assert_eq!(refs.state.repo_files_view, state::RepoFilesView::Browse);
+        assert!(
+            refs.state.repo_branch_policy_popover.is_none(),
+            "leaving Refs clears the policy popover"
+        );
+        assert!(refs.find("branch-policy-popover").is_none());
+
+        // Pull-request mode clears the popover.
+        let mut prs = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut prs);
+        click(&mut prs, "repo-explorer-ref-toggle-policy");
+        assert!(prs.state.repo_branch_policy_popover.is_some());
+        prs.update(|state, _| {
+            state.set_repo_mode(state::RepoMode::PullRequests);
+        });
+        settle(&mut prs);
+        assert_eq!(prs.state.repo_mode, state::RepoMode::PullRequests);
+        assert!(prs.state.repo_branch_policy_popover.is_none());
+        assert!(prs.find("branch-policy-popover").is_none());
+
+        // show_repo_files and show_repo_pull_requests clear it directly too.
+        let mut direct = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut direct);
+        click(&mut direct, "repo-explorer-ref-toggle-policy");
+        direct.update(|state, _| state.show_repo_pull_requests());
+        settle(&mut direct);
+        assert!(direct.state.repo_branch_policy_popover.is_none());
+        assert_eq!(direct.state.repo_mode, state::RepoMode::PullRequests);
+        direct.update(|state, _| state.set_repo_mode(state::RepoMode::Files));
+        settle(&mut direct);
+        click(&mut direct, "repo-explorer-ref-toggle-policy");
+        assert!(direct.state.repo_branch_policy_popover.is_some());
+        direct.update(|state, _| state.show_repo_files());
+        settle(&mut direct);
+        assert!(direct.state.repo_branch_policy_popover.is_none());
+        assert!(direct.find("branch-policy-popover").is_none());
+
+        // Switching repository clears the popover and the old repository's badge state.
+        let mut switched = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut switched);
+        let before = switched.state.selected_repo.clone().expect("selected repo");
+        click(&mut switched, "repo-explorer-ref-toggle-policy");
+        assert!(switched.state.repo_branch_policy_popover.is_some());
+        switched.update(|state, _| {
+            let gateway = state
+                .snapshots
+                .values()
+                .flat_map(|snapshot| snapshot.repos.iter())
+                .find(|repo| repo.name == "GatewayApi")
+                .cloned()
+                .expect("gateway fixture repo");
+            state.select_repo(&gateway);
+        });
+        settle(&mut switched);
+        assert_ne!(
+            switched.state.selected_repo.as_deref(),
+            Some(before.as_str())
+        );
+        assert!(switched.state.repo_branch_policy_popover.is_none());
+        assert!(switched.find("branch-policy-popover").is_none());
+
+        // A popover bound to another repository never renders on the selected repository.
+        let mut mismatched =
+            render_sized(fixtures::repository_branch_policy_popover, (1360.0, 860.0));
+        settle(&mut mismatched);
+        assert!(mismatched.find("branch-policy-popover").is_some());
+        mismatched.update(|state, _| {
+            if let Some(popover) = state.repo_branch_policy_popover.as_mut() {
+                popover.repo_key = "https://example.test|Other|other-repo".into();
+            }
+        });
+        settle(&mut mismatched);
+        assert!(
+            mismatched.find("branch-policy-popover").is_none(),
+            "a popover for another repository is not painted"
+        );
+
+        // Back and forward history restores clear the policy popover.
+        let mut history = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut history);
+        click(&mut history, "repo-files-view-history");
+        settle(&mut history);
+        click(&mut history, "repo-commits-ref-toggle-policy");
+        assert!(history.state.repo_branch_policy_popover.is_some());
+        history.update(|state, _| state.go_back());
+        settle(&mut history);
+        assert_eq!(
+            history.state.repo_files_view,
+            state::RepoFilesView::Browse,
+            "Back restores Browse"
+        );
+        assert!(
+            history.state.repo_branch_policy_popover.is_none(),
+            "Back clears the history-tab policy popover"
+        );
+        assert!(history.find("branch-policy-popover").is_none());
+
+        click(&mut history, "repo-explorer-ref-toggle-policy");
+        assert!(history.state.repo_branch_policy_popover.is_some());
+        history.update(|state, _| state.go_forward());
+        settle(&mut history);
+        assert_eq!(history.state.repo_files_view, state::RepoFilesView::History);
+        assert!(
+            history.state.repo_branch_policy_popover.is_none(),
+            "Forward clears the Browse policy popover too"
+        );
+        assert!(history.find("branch-policy-popover").is_none());
+
+        // Direct workspace navigation also clears it.
+        history.update(|state, _| {
+            state.set_repo_files_view(state::RepoFilesView::Browse);
+        });
+        settle(&mut history);
+        click(&mut history, "repo-explorer-ref-toggle-policy");
+        assert!(history.state.repo_branch_policy_popover.is_some());
+        let repo = history.state.selected_repo_ref().expect("repo").clone();
+        history.update(|state, _| {
+            state.open_repository_workspace(&repo.key(), state::RepoTab::Refs);
+        });
+        settle(&mut history);
+        assert!(
+            history.state.repo_branch_policy_popover.is_none(),
+            "open_repository_workspace clears the popover"
+        );
+        assert_eq!(history.state.repo_files_view, state::RepoFilesView::Refs);
+        assert!(history.find("branch-policy-popover").is_none());
+    }
+
+    #[test]
+    fn repository_code_search_results_survive_tree_collapse() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut state = State::init();
+            fixtures::repository_code_search(&mut state);
+            state.repo_tree_collapsed = true;
+            let runtime = render_state(state, size);
+            assert!(
+                runtime.find("repo-code-results").is_some(),
+                "Code search results keep their left pane at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-code-results-scroll").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .find("repo-code-match-/src/Catalog.Api/Startup.cs")
+                    .is_some(),
+                "Code matches stay visible when the tree was collapsed at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-explorer-tree-rail").is_none(),
+                "Code mode never shows the Names tree rail at {size:?}"
+            );
+            assert!(runtime.find("repo-explorer-tree").is_none(), "{size:?}");
+            assert!(runtime.find("repo-explorer-preview").is_some(), "{size:?}");
+            let results = keyed_rect(&runtime, "repo-code-results");
+            let preview = keyed_rect(&runtime, "repo-explorer-preview");
+            assert!(
+                results[2] >= 180.0 && preview[2] >= state::REPO_PREVIEW_MIN_WIDTH - 0.5,
+                "both panes keep usable widths at {size:?}: {results:?} {preview:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn repository_file_tree_compact_defaults_keep_preview_usable_and_path_whole() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let compact = size.0 <= 1040.0;
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            settle(&mut runtime);
+            let expected_tree = if compact {
+                state::REPO_TREE_WIDTH_COMPACT_DEFAULT
+            } else {
+                state::REPO_TREE_WIDTH_DEFAULT
+            };
+            let tree = keyed_rect(&runtime, "repo-explorer-tree");
+            let preview = keyed_rect(&runtime, "repo-explorer-preview");
+            let card = keyed_rect(&runtime, "repo-explorer");
+            assert!(
+                (tree[2] - expected_tree).abs() <= 2.0,
+                "responsive default tree width at {size:?}: {tree:?} vs {expected_tree}"
+            );
+            assert!(
+                preview[2] >= state::REPO_PREVIEW_MIN_WIDTH - 0.5,
+                "preview keeps its readable minimum at {size:?}: {preview:?}"
+            );
+            assert!(
+                preview[0] + preview[2] <= card[0] + card[2] + 0.5,
+                "preview stays inside the card at {size:?}"
+            );
+            let path = element_info(&runtime, "repo-explorer-file-path");
+            assert!(
+                !path.text_cut,
+                "the selected file path stays whole at {size:?}: {:?}",
+                path.rect
+            );
+            assert!(
+                path.rect[0] >= preview[0]
+                    && path.rect[0] + path.rect[2] <= preview[0] + preview[2] + 0.5,
+                "path stays inside the preview header at {size:?}"
+            );
+
+            // The resized fixture routes through the setter and still clamps against the preview
+            // minimum, keeping the path whole on compact layouts too.
+            let mut resized = render_sized(fixtures::repository_files_tree_resized, size);
+            settle(&mut resized);
+            let preview = keyed_rect(&resized, "repo-explorer-preview");
+            let tree = keyed_rect(&resized, "repo-explorer-tree");
+            assert!(
+                preview[2] >= state::REPO_PREVIEW_MIN_WIDTH - 1.0,
+                "resized preview keeps its minimum at {size:?}: {preview:?}"
+            );
+            if compact {
+                let expected_max = tree[2] + preview[2] - state::REPO_PREVIEW_MIN_WIDTH;
+                assert!(
+                    (tree[2] - expected_max).abs() <= 1.5,
+                    "compact tree clamps to available minus preview minimum at {size:?}: tree={tree:?} preview={preview:?}"
+                );
+            } else {
+                assert!(
+                    (tree[2] - 380.0).abs() <= 1.5,
+                    "wide resized tree honors the setter width at {size:?}: {tree:?}"
+                );
+            }
+            let path = element_info(&resized, "repo-explorer-file-path");
+            assert!(
+                !path.text_cut,
+                "resized layout keeps the file path whole at {size:?}: {:?}",
+                path.rect
+            );
+        }
+    }
+
+    #[test]
+    fn repository_new_pane_controls_have_visible_keyboard_focus_and_activation() {
+        // Collapsed tree rail.
+        let mut tree = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut tree);
+        click(&mut tree, "repo-explorer-tree-hide");
+        settle(&mut tree);
+        tree.update(|_, tx| tx.focus("repo-explorer-tree-rail", true));
+        tree.frame(1.0 / 60.0);
+        let info = element_info(&tree, "repo-explorer-tree-rail");
+        assert!(
+            info.focused && info.focus_visible,
+            "tree rail keyboard focus"
+        );
+        assert!(
+            info.hover > 0.5,
+            "tree rail paints a visible focus ring, got hover {}",
+            info.hover
+        );
+        press(&mut tree, plain_key(rune::Key::Enter));
+        settle(&mut tree);
+        assert!(!tree.state.repo_tree_collapsed);
+        assert!(tree.find("repo-explorer-tree").is_some());
+
+        // Collapsed history rail.
+        let mut history = render_sized(fixtures::repository_commits, (1360.0, 860.0));
+        settle(&mut history);
+        click(&mut history, "repo-history-list-hide");
+        settle(&mut history);
+        history.update(|_, tx| tx.focus("repo-history-rail", true));
+        history.frame(1.0 / 60.0);
+        let info = element_info(&history, "repo-history-rail");
+        assert!(
+            info.focused && info.focus_visible,
+            "history rail keyboard focus"
+        );
+        assert!(
+            info.hover > 0.5,
+            "history rail paints a visible focus ring, got hover {}",
+            info.hover
+        );
+        press(&mut history, plain_key(rune::Key::Text(" ".into())));
+        settle(&mut history);
+        assert!(!history.state.repo_history_collapsed);
+        assert!(history.find("repo-commits-list-scroll").is_some());
+
+        // Commit file diff's History action.
+        let path = "/src/Catalog.Api/Controllers/SearchController.cs";
+        let mut file = render_sized(fixtures::repository_commit_diff, (1360.0, 860.0));
+        settle(&mut file);
+        file.update(|_, tx| tx.focus("repo-commit-file-history", true));
+        file.frame(1.0 / 60.0);
+        let info = element_info(&file, "repo-commit-file-history");
+        assert!(
+            info.focused && info.focus_visible,
+            "History action keyboard focus"
+        );
+        assert!(
+            info.hover > 0.5,
+            "History action paints a visible focus ring, got hover {}",
+            info.hover
+        );
+        press(&mut file, plain_key(rune::Key::Enter));
+        settle(&mut file);
+        let repo = file.state.selected_repo_ref().expect("repo").clone();
+        assert_eq!(file.state.repo_files_view, state::RepoFilesView::History);
+        assert_eq!(
+            file.state
+                .repo_commits(&repo)
+                .and_then(|state| state.path_filter.clone())
+                .as_deref(),
+            Some(path),
+            "Enter on the focused History action opens this file's history"
+        );
+        assert!(file.state.shared.drain().is_empty());
+
+        // Sibling controls in the ref trigger: the main button opens the picker and the badge
+        // opens policy details without nesting buttons.
+        let mut header = render_sized(fixtures::repository_files, (1360.0, 860.0));
+        settle(&mut header);
+        header.update(|_, tx| tx.focus("repo-explorer-ref-toggle-button", true));
+        header.frame(1.0 / 60.0);
+        let info = element_info(&header, "repo-explorer-ref-toggle-button");
+        assert!(info.focused && info.focus_visible);
+        assert!(info.hover > 0.5, "trigger main button paints focus ring");
+        press(&mut header, plain_key(rune::Key::Enter));
+        settle(&mut header);
+        assert!(header.find("repo-explorer-ref-picker").is_some());
+        press(&mut header, plain_key(rune::Key::Escape));
+        settle(&mut header);
+        header.update(|_, tx| tx.focus("repo-explorer-ref-toggle-policy", true));
+        header.frame(1.0 / 60.0);
+        let info = element_info(&header, "repo-explorer-ref-toggle-policy");
+        assert!(info.focused && info.focus_visible);
+        assert!(info.hover > 0.5, "policy badge paints focus ring");
+        press(&mut header, plain_key(rune::Key::Enter));
+        settle(&mut header);
+        assert!(header.find("branch-policy-popover").is_some());
+        assert!(header.find("repo-explorer-ref-picker").is_none());
+
+        // Branch picker rows expose the activation button separately from the sibling badge.
+        let mut picker = render_sized(fixtures::repository_branch_picker, (1360.0, 860.0));
+        settle(&mut picker);
+        let repo = picker.state.selected_repo_ref().expect("repo").clone();
+        picker.update(|_, tx| {
+            tx.focus("repo-explorer-branch-feature/login-redirect-button", true);
+        });
+        picker.frame(1.0 / 60.0);
+        let info = element_info(
+            &picker,
+            "repo-explorer-branch-feature/login-redirect-button",
+        );
+        assert!(info.focused && info.focus_visible);
+        assert!(info.hover > 0.5, "branch row activation paints focus ring");
+        press(&mut picker, plain_key(rune::Key::Enter));
+        settle(&mut picker);
+        assert_eq!(
+            picker
+                .state
+                .repo_explorer(&repo)
+                .expect("explorer")
+                .reference
+                .as_ref()
+                .map(|reference| reference.name.as_str()),
+            Some("feature/login-redirect"),
+            "Enter on the row activation button chooses the branch"
         );
     }
 }
