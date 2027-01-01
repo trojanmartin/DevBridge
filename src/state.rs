@@ -52,7 +52,7 @@ use crate::model::{
     NewPullRequest, Org, Pipeline, PipelineApproval, PipelineQueueStatus, PipelineRun, Policy,
     PrAutoComplete, PrSeen, Project, PullRequest, Recent, Repo, RepoReadme, RepoTag, Reviewer,
     RunDetail, Snapshot, SnapshotSections, TimelineRecord, age_secs, branch_matches_search,
-    favorite_key, log_text, normalize_pipeline_folder, now_iso, protected_branches, relative_time,
+    favorite_key, log_text, normalize_pipeline_folder, now_iso, protected_branches,
     sort_tags_newest_first, strip_ref, suggested_log_file_name,
 };
 use crate::notifications::{self, AppNotification, NotificationTarget};
@@ -974,10 +974,11 @@ pub enum PaletteCommand {
     CycleTheme,
     Shortcuts,
     OpenAdoLink,
+    Attention,
 }
 
 impl PaletteCommand {
-    pub const ALL: [PaletteCommand; 11] = [
+    pub const ALL: [PaletteCommand; 12] = [
         PaletteCommand::Dashboard,
         PaletteCommand::Repositories,
         PaletteCommand::PullRequests,
@@ -989,6 +990,7 @@ impl PaletteCommand {
         PaletteCommand::CycleTheme,
         PaletteCommand::Shortcuts,
         PaletteCommand::OpenAdoLink,
+        PaletteCommand::Attention,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1004,6 +1006,7 @@ impl PaletteCommand {
             PaletteCommand::CycleTheme => "Cycle theme",
             PaletteCommand::Shortcuts => "Keyboard shortcuts",
             PaletteCommand::OpenAdoLink => "Open Azure DevOps link",
+            PaletteCommand::Attention => "Attention inbox",
         }
     }
 
@@ -1020,6 +1023,9 @@ impl PaletteCommand {
             PaletteCommand::CycleTheme => "Switch between system, light and dark",
             PaletteCommand::Shortcuts => "Show every keyboard shortcut",
             PaletteCommand::OpenAdoLink => "Jump to a pull request by pasting its URL",
+            PaletteCommand::Attention => {
+                "Review unread pull requests, failed checks, failed runs and pending approvals"
+            }
         }
     }
 
@@ -1039,6 +1045,9 @@ impl PaletteCommand {
             PaletteCommand::CycleTheme => "appearance dark light system",
             PaletteCommand::Shortcuts => "help keys",
             PaletteCommand::OpenAdoLink => "ado azure devops pr pull request url link paste open",
+            PaletteCommand::Attention => {
+                "inbox notifications unread failed checks approvals failing runs bell"
+            }
         }
     }
 
@@ -1053,8 +1062,9 @@ impl PaletteCommand {
             PaletteCommand::RefreshAll => Some("mod+r"),
             PaletteCommand::AddOrganization => Some("mod+shift+n"),
             PaletteCommand::CycleTheme => Some("mod+shift+l"),
-            PaletteCommand::Shortcuts => Some("mod+shift+/"),
+            PaletteCommand::Shortcuts => Some("?"),
             PaletteCommand::OpenAdoLink => Some("mod+l"),
+            PaletteCommand::Attention => None,
         }
     }
 
@@ -1072,6 +1082,7 @@ impl PaletteCommand {
             PaletteCommand::CycleTheme => "cycle-theme",
             PaletteCommand::Shortcuts => "shortcuts",
             PaletteCommand::OpenAdoLink => "open-ado-link",
+            PaletteCommand::Attention => "attention",
         }
     }
 }
@@ -1084,6 +1095,12 @@ pub enum PaletteItem {
     Repository(Box<Repo>),
     PullRequest(Box<PullRequest>),
     Pipeline(Box<Pipeline>),
+    Run(Box<PipelineRun>),
+    Ref {
+        repo: Box<Repo>,
+        kind: RepoRefKind,
+        name: String,
+    },
 }
 
 /// A meaningful workspace location for browser-style back and forward navigation.
@@ -6149,6 +6166,8 @@ pub struct State {
     pub merge_form: Option<MergeForm>,
     pub confirm_remove_org: Option<Org>,
     pub shortcuts_open: bool,
+    /// The topbar Attention popover. Transient; derived only from loaded state.
+    pub attention_open: bool,
     pub settings_open: bool,
     pub settings_category: SettingsCategory,
     /// Free-text filter over Settings labels, descriptions and keywords. Transient; cleared
@@ -7104,6 +7123,7 @@ impl State {
             merge_form: None,
             confirm_remove_org: None,
             shortcuts_open: false,
+            attention_open: false,
             settings_open: false,
             settings_category: SettingsCategory::General,
             settings_search: TextEdit::default(),
@@ -7945,6 +7965,7 @@ impl State {
         self.sidebar_menu = None;
         self.workspace_menu = false;
         self.sidebar_rail_repos = false;
+        self.attention_open = false;
         self.pr_presets_open = false;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
@@ -8909,6 +8930,7 @@ impl State {
         self.palette_open = false;
         self.palette_index = 0;
         self.shortcuts_open = false;
+        self.attention_open = false;
         self.pr_row_menu = None;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
@@ -10249,25 +10271,30 @@ impl State {
     }
 
     /// Unread PR activity: New first-time rows and Updated rows whose fingerprint changed
+    /// since they were last opened, newest activity first. Shared by the inbox markers and the
+    /// topbar Attention popover; independent of the display preference for row markers.
+    pub fn unread_pr_activities(&self) -> Vec<(PullRequest, PrActivityKind)> {
+        let mut activity: Vec<(PullRequest, PrActivityKind)> = self
+            .activity_prs()
+            .into_iter()
+            .filter_map(|pr| self.classify_pr(pr).map(|kind| (pr.clone(), kind)))
+            .collect();
+        activity.sort_by(|(a_pr, _), (b_pr, _)| {
+            b_pr.activity_time()
+                .cmp(a_pr.activity_time())
+                .then_with(|| b_pr.key().cmp(&a_pr.key()))
+        });
+        activity
+    }
+
+    /// Unread PR activity: New first-time rows and Updated rows whose fingerprint changed
     /// since they were last opened, newest activity first.
     #[cfg(test)]
     pub fn pr_activity(&self) -> Vec<PrActivity> {
-        let mut activity: Vec<PrActivity> = self
-            .activity_prs()
+        self.unread_pr_activities()
             .into_iter()
-            .filter_map(|pr| {
-                self.classify_pr(pr).map(|kind| PrActivity {
-                    pr: pr.clone(),
-                    kind,
-                })
-            })
-            .collect();
-        activity.sort_by(|a, b| {
-            b.pr.activity_time()
-                .cmp(a.pr.activity_time())
-                .then_with(|| b.pr.key().cmp(&a.pr.key()))
-        });
-        activity
+            .map(|(pr, kind)| PrActivity { pr, kind })
+            .collect()
     }
 
     #[cfg(test)]
@@ -10965,6 +10992,18 @@ impl State {
         self.palette_index = 0;
     }
 
+    /// Open the Attention popover. It only reads loaded state; the caller focuses its close
+    /// control so keyboard users land inside the panel.
+    pub fn open_attention(&mut self) {
+        self.attention_open = true;
+        self.close_sidebar_popovers();
+    }
+
+    /// Close the Attention popover.
+    pub fn close_attention(&mut self) {
+        self.attention_open = false;
+    }
+
     /// Open the transient Azure DevOps link form with an empty URL. The caller focuses
     /// `ado-link-input`; the form is never persisted.
     pub fn open_link_form(&mut self) {
@@ -10999,6 +11038,7 @@ impl State {
         // overlays instead of navigating behind an open Settings or command palette.
         self.settings_open = false;
         self.shortcuts_open = false;
+        self.attention_open = false;
         if self.palette_open {
             self.close_palette();
         }
@@ -12190,6 +12230,10 @@ impl State {
                     s.open_link_form();
                     tx.focus("ado-link-input", false);
                 }
+                PaletteCommand::Attention => {
+                    s.open_attention();
+                    tx.focus_when_shown("attention-close", false);
+                }
             },
             PaletteItem::Repository(repo) => {
                 s.set_screen(Screen::Repositories);
@@ -12201,6 +12245,15 @@ impl State {
                 s.set_screen(Screen::Pipelines);
                 s.select_project(pipeline.org_url.clone(), pipeline.project.clone());
                 s.select_pipeline(pipeline);
+            }
+            PaletteItem::Run(run) => {
+                s.set_screen(Screen::Pipelines);
+                s.select_project(run.org_url.clone(), run.project.clone());
+                s.select_run(run);
+            }
+            PaletteItem::Ref { repo, kind, name } => {
+                s.open_sidebar_repo(repo);
+                s.select_repo_explorer_ref(repo, *kind, name);
             }
         });
         self.close_palette();
@@ -13173,6 +13226,7 @@ impl State {
             || self.palette_open
             || self.settings_open
             || self.shortcuts_open
+            || self.attention_open
             || self.confirm_remove_org.is_some()
             || self.trigger.is_some()
             || self.confirm_cancel.is_some()
@@ -33477,31 +33531,6 @@ fn probe_pat_environment(org_url: Option<&str>) -> Environment {
         }
     }
     env
-}
-
-/// "Synced 3m ago" / "Syncing 2 projects" / "Offline, cached".
-pub fn sync_label(state: &State) -> String {
-    if state.sync.in_flight > 0 {
-        if state.sync.in_flight == 1 {
-            "Syncing…".into()
-        } else {
-            format!("Syncing {} projects…", state.sync.in_flight)
-        }
-    } else if state.sync.error.is_some() {
-        if state.sync.last_synced.is_some() {
-            "Offline, cached".into()
-        } else {
-            "Sync failed".into()
-        }
-    } else if let Some(last) = &state.sync.last_synced {
-        format!("Synced {}", relative_time(last))
-    } else if state.env_loading {
-        "Checking sign-in…".into()
-    } else if !state.ready() {
-        state.env.summary()
-    } else {
-        "Ready to sync".into()
-    }
 }
 
 /// Collect the explicit values from the trigger form: resolved YAML fields first, then optional

@@ -859,7 +859,7 @@ pub fn nav_row<S: 'static>(
         k.c.text_muted
     };
     let mut row = row()
-        .h(34.0)
+        .h(32.0)
         .px(8.0)
         .gap(10.0)
         .center_y()

@@ -38,9 +38,9 @@ use crate::state::{
     PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInboxAbandoned,
     PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
     ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory,
-    RepoPrHistoryTrack, RepoReadmeState, RepoTagState, ReviewerGroupEntry, RunLog, RunView, Screen,
-    SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice, TriggerForm,
-    TriggerParameter, UpdatePhase, WelcomeState, group_members_key,
+    RepoPrHistoryTrack, RepoReadmeState, RepoTagState, ReviewerGroupEntry, RunLog, RunPreview,
+    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
+    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState, group_members_key,
 };
 use crate::updater;
 
@@ -1069,6 +1069,8 @@ fn install(s: &mut State) {
     s.org_form = OrgForm::reset();
     s.confirm_remove_org = None;
     s.shortcuts_open = false;
+    s.attention_open = false;
+    s.pipeline_preview = None;
     s.toast = None;
     s.next_auto_refresh = None;
     s.scheme_applied = false;
@@ -6060,6 +6062,116 @@ pub fn palette_empty(s: &mut State) {
     install(s);
     s.screen = Screen::Dashboard;
     s.open_palette();
+}
+
+/// The Attention popover open over the Dashboard with unread pull requests, a failed check,
+/// failing runs and a cached pending approval. Everything is derived from loaded fixture state.
+pub fn attention(s: &mut State) {
+    pull_requests_inbox(s);
+    // Mirror the unread inbox fixture: three never-opened PRs are New, two changed after seen.
+    let new_ids = [31931, 812, 1207];
+    let seen: Vec<PullRequest> = s
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
+        .filter(|pr| !new_ids.contains(&pr.id))
+        .cloned()
+        .collect();
+    for pr in seen {
+        s.mark_pr_seen(&pr);
+    }
+    for snapshot in s.snapshots.values_mut() {
+        for pr in snapshot
+            .prs_open
+            .iter_mut()
+            .chain(snapshot.prs_merged.iter_mut())
+        {
+            match pr.id {
+                31915 => {
+                    pr.updated = ago(3);
+                    if let Some(reviewer) = pr
+                        .reviewers
+                        .iter_mut()
+                        .find(|reviewer| reviewer.unique_name == "alex@contoso.com")
+                    {
+                        reviewer.vote = 10;
+                    }
+                }
+                31944 => {
+                    pr.updated = ago(18);
+                    if let Some(reviewer) = pr
+                        .reviewers
+                        .iter_mut()
+                        .find(|reviewer| reviewer.unique_name == "alex@contoso.com")
+                    {
+                        reviewer.vote = 10;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // One cached run detail carries a pending approval so the popover shows that group too.
+    let detail = evidence_run_detail();
+    let key = detail.run.key();
+    s.pipeline_preview = Some(RunPreview {
+        key,
+        detail: Some(detail),
+        loading: false,
+        ..RunPreview::default()
+    });
+    s.screen = Screen::Dashboard;
+    s.attention_open = true;
+}
+
+/// The Attention popover when every actionable group is clear: no unread PRs, no failed checks,
+/// no failing runs and no pending approvals.
+pub fn attention_clear(s: &mut State) {
+    install(s);
+    let rows: Vec<PullRequest> = s
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.prs_open.iter().chain(snapshot.prs_merged.iter()))
+        .cloned()
+        .collect();
+    for pr in rows {
+        s.mark_pr_seen(&pr);
+    }
+    s.pr_checks.clear();
+    for snapshot in s.snapshots.values_mut() {
+        for run in &mut snapshot.runs {
+            if run.failed() {
+                run.result = "succeeded".into();
+            }
+        }
+    }
+    s.run_view = None;
+    s.pipeline_preview = None;
+    s.screen = Screen::Dashboard;
+    s.attention_open = true;
+}
+
+/// Fresh status chip: a successful recent sync.
+pub fn status_fresh(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    s.sync.last_synced = Some(ago(6));
+    s.sync.error = None;
+    s.sync.in_flight = 0;
+}
+
+/// Background sync in progress with the previous successful sync still visible.
+pub fn status_syncing(s: &mut State) {
+    install(s);
+    s.screen = Screen::Dashboard;
+    s.sync.last_synced = Some(ago(12));
+    s.sync.error = None;
+    s.sync.in_flight = 2;
+}
+
+/// Offline status with cached data: the topbar chip, banner and freshness tooltip all agree.
+pub fn status_offline(s: &mut State) {
+    error(s);
 }
 
 /// The Azure DevOps link form, pre-filled with a cached pull request URL.

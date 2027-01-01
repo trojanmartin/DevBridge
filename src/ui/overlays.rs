@@ -44,6 +44,7 @@ pub fn collect(
     s: &State,
     k: &Kit,
     viewport_height: f32,
+    attention_digest: &crate::attention::AttentionDigest,
     out: &mut Vec<El>,
     popover_layers: &mut Vec<El>,
 ) {
@@ -162,6 +163,9 @@ pub fn collect(
     }
     if s.sidebar_rail_repos {
         out.push(super::sidebar::rail_repos_popover(s, k));
+    }
+    if s.attention_open {
+        out.push(super::attention::panel(s, k, attention_digest));
     }
     if let Some(menu) = &s.sidebar_menu {
         out.push(sidebar_row_menu(s, k, menu));
@@ -5709,7 +5713,7 @@ fn shortcuts_modal(k: &Kit) -> El {
     let mut right = col().w(0.0).grow(1.0).min_w(0.0).gap(14.0);
     for (index, group) in super::SHORTCUT_GROUPS.iter().enumerate() {
         let group = shortcut_group(k, group);
-        if matches!(index, 0 | 3) {
+        if matches!(index, 0 | 3 | 5) {
             left = left.child(group);
         } else {
             right = right.child(group);
@@ -5738,13 +5742,13 @@ fn shortcuts_modal(k: &Kit) -> El {
         .key("shortcuts-list");
     let (hint_text, hint_detail) = if cfg!(target_os = "macos") {
         (
+            "Press ? or Esc to close.",
             "⌘ is Command. J/K work when no field is focused.",
-            "⌘ is Command. ⌥↑ and ⌥↓ work even in the page filter; J/K wait until no field has focus.",
         )
     } else {
         (
-            "Ctrl is primary. J/K work when no field is focused.",
-            "Ctrl is primary. Alt+↑ and Alt+↓ work even in the page filter; J/K wait until no field has focus.",
+            "Press ? or Esc to close.",
+            "Ctrl is the primary modifier. J/K work when no field is focused.",
         )
     };
     let hint = text(hint_text)
@@ -5758,6 +5762,11 @@ fn shortcuts_modal(k: &Kit) -> El {
     let content = col()
         .w_full()
         .gap(14.0)
+        .role("dialog")
+        .label("Keyboard shortcuts")
+        .on_mount(|_: &mut State, tx: &mut rune::Tx| {
+            tx.focus_when_shown("shortcuts-close", false);
+        })
         .child(header)
         .child(body)
         .child(hint);

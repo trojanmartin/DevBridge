@@ -5,6 +5,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod ado_link;
+mod attention;
 mod az;
 mod az_rest;
 mod backend;
@@ -382,6 +383,11 @@ fn main() {
             ("palette", fixtures::palette),
             ("palette-light", fixtures::palette_light),
             ("palette-empty", fixtures::palette_empty),
+            ("attention", fixtures::attention),
+            ("attention-clear", fixtures::attention_clear),
+            ("status-fresh", fixtures::status_fresh),
+            ("status-syncing", fixtures::status_syncing),
+            ("status-offline", fixtures::status_offline),
             ("ado-link", fixtures::ado_link),
             ("ado-link-error", fixtures::ado_link_error),
             ("ado-link-loading", fixtures::ado_link_loading),
@@ -685,6 +691,16 @@ mod tests {
             mods: rune::Mods::default(),
         });
         runtime.frame(0.0);
+    }
+    /// Real keyboards keep Shift pressed when emitting shifted punctuation such as `?` (Shift+/).
+    fn shifted_question_key() -> rune::KeyEvent {
+        rune::KeyEvent {
+            key: rune::Key::Text("?".into()),
+            mods: rune::Mods {
+                shift: true,
+                ..rune::Mods::default()
+            },
+        }
     }
     fn update_release(tag: &str) -> updater::Release {
         let version = tag.trim_start_matches(['v', 'V']);
@@ -2824,6 +2840,11 @@ mod tests {
             ("palette", fixtures::palette),
             ("palette-light", fixtures::palette_light),
             ("palette-empty", fixtures::palette_empty),
+            ("attention", fixtures::attention),
+            ("attention-clear", fixtures::attention_clear),
+            ("status-fresh", fixtures::status_fresh),
+            ("status-syncing", fixtures::status_syncing),
+            ("status-offline", fixtures::status_offline),
             ("ado-link", fixtures::ado_link),
             ("ado-link-error", fixtures::ado_link_error),
             ("ado-link-loading", fixtures::ado_link_loading),
@@ -15142,6 +15163,75 @@ mod tests {
             assert!(!runtime.state.shortcuts_open);
             assert!(runtime.find("shortcuts-modal").is_none());
         }
+    }
+    #[test]
+    fn question_mark_toggles_shortcuts_overlay_with_focus_and_help_hints() {
+        let mut runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
+        press(&mut runtime, shifted_question_key());
+        assert!(runtime.state.shortcuts_open);
+        assert!(runtime.find("shortcuts-modal").is_some());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("shortcuts-close"),
+            "opening the shortcut sheet should focus its close control"
+        );
+        for group in ui::SHORTCUT_GROUPS {
+            assert!(has_text(&runtime, group.title), "missing {}", group.title);
+        }
+        assert!(runtime.find("shortcut-row-?").is_some());
+        assert!(runtime.find("shortcut-row-mod+shift+/").is_some());
+        assert!(runtime.find("shortcut-row-mod+1").is_some());
+        assert!(runtime.find("shortcut-row-a").is_some());
+        assert!(runtime.find("shortcut-row-alt+shift+down").is_some());
+        assert!(runtime.find("shortcut-row-mod+shift+b").is_some());
+        assert!(
+            element_info(&runtime, "shortcuts-close").focusable,
+            "the close control stays keyboard reachable"
+        );
+
+        // Shift remains set on a real keyboard; closing with ? must still work.
+        press(&mut runtime, shifted_question_key());
+        assert!(!runtime.state.shortcuts_open);
+        assert!(runtime.find("shortcuts-modal").is_none());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("topbar-jump"),
+            "closing returns focus to the palette trigger"
+        );
+        assert_eq!(
+            state::PaletteCommand::Shortcuts.shortcut(),
+            Some("?"),
+            "palette command hint matches the ? shortcut"
+        );
+
+        // The Command/Ctrl+Shift+/ chord remains an alternate toggle and closes again.
+        press(&mut runtime, command_shift_key('/'));
+        assert!(runtime.state.shortcuts_open);
+        press(&mut runtime, command_shift_key('/'));
+        assert!(!runtime.state.shortcuts_open);
+
+        // A question mark typed into a field stays text; it never opens the sheet.
+        let mut typing = render(fixtures::dashboard);
+        click(&mut typing, "search");
+        press(&mut typing, shifted_question_key());
+        assert!(!typing.state.shortcuts_open);
+        assert!(typing.state.search.text.contains('?'));
+
+        // The sidebar help control advertises the ? shortcut, expanded and in the rail.
+        let help = element_info(&typing, "sidebar-shortcuts");
+        assert!(
+            help.help.as_deref().is_some_and(|tip| tip.contains("(?)")),
+            "sidebar shortcuts tooltip should mention ?: {:?}",
+            help.help
+        );
+        let rail = render_sized(fixtures::sidebar_collapsed, (1040.0, 680.0));
+        let rail_help = element_info(&rail, "sidebar-rail-shortcuts");
+        assert!(
+            rail_help
+                .help
+                .as_deref()
+                .is_some_and(|tip| tip.contains("(?)"))
+        );
     }
     #[test]
     fn settings_modal_scrolls_at_the_minimum_size() {
@@ -35608,6 +35698,647 @@ mod tests {
             panel[1] >= 0.0 && panel[1] + panel[3] <= 680.0,
             "the palette must fit the minimum window: {panel:?}"
         );
+    }
+    #[test]
+    fn topbar_exposes_search_or_jump_trigger_and_sidebar_keeps_only_local_filter() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::dashboard, size);
+            let info = element_info(&runtime, "topbar-jump");
+            assert_eq!(info.role, "button");
+            assert!(info.focusable);
+            assert!(
+                info.label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("Search or jump")),
+                "accessible trigger label: {:?}",
+                info.label
+            );
+            let hint = ui::shortcut_label("mod+k");
+            assert_eq!(
+                element_text(&runtime, "topbar-jump-hint").as_deref(),
+                Some(hint.as_str()),
+                "the trigger shows the palette shortcut at {size:?}"
+            );
+            assert!(
+                runtime.find("sidebar-jump").is_none(),
+                "the sidebar no longer duplicates the global search trigger"
+            );
+            assert!(runtime.find("sidebar-repo-filter").is_some());
+            assert!(runtime.find("rail-jump").is_none());
+
+            click(&mut runtime, "topbar-jump");
+            assert!(runtime.state.palette_open);
+            assert!(runtime.state.palette.focused);
+            assert!(runtime.find("palette-input").is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            runtime.frame(1.0 / 60.0);
+            assert!(!runtime.state.palette_open);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("topbar-jump"),
+                "Escape returns focus to the visible trigger"
+            );
+        }
+
+        let mut collapsed = render_sized(fixtures::sidebar_collapsed, (1040.0, 680.0));
+        click(&mut collapsed, "topbar-jump");
+        assert!(collapsed.state.palette_open);
+        assert!(collapsed.state.palette.focused);
+        assert!(collapsed.find("palette-input").is_some());
+    }
+    #[test]
+    fn sidebar_keeps_mobile_repositories_visible_at_the_minimum_size() {
+        let runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
+        let viewport = keyed_rect(&runtime, "sidebar-repo-scroll");
+        for key in ["repo-nav-repo-mobile-app", "repo-nav-repo-mobile-kit"] {
+            assert!(
+                runtime.presented(key).is_some(),
+                "{key} should be visible in the sidebar at 1040x680"
+            );
+            let rect = keyed_rect(&runtime, key);
+            assert!(
+                rect[1] >= viewport[1] - 0.5
+                    && rect[1] + rect[3] <= viewport[1] + viewport[3] + 0.5,
+                "{key} should sit inside the sidebar tree viewport: {rect:?} vs {viewport:?}"
+            );
+        }
+    }
+    #[test]
+    fn palette_scene_highlights_matches_and_covers_runs_branches_history() {
+        let runtime = render(fixtures::palette);
+        assert!(runtime.state.palette_open);
+        for label in [
+            "Repositories",
+            "Pull requests",
+            "Pipelines",
+            "Pipeline runs",
+            "Branches & tags",
+        ] {
+            assert!(
+                has_text(&runtime, label),
+                "palette section {label} should render"
+            );
+        }
+        assert!(
+            runtime
+                .find("palette-hit-palette-repo-repo-catalog")
+                .is_some()
+        );
+        assert!(runtime.find("palette-pr-platform-31915-2").is_some());
+        assert!(runtime.find("palette-pipeline-101-3").is_some());
+        assert!(
+            runtime.elements().iter().any(|element| element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("palette-run-platform-"))),
+            "pipeline runs should appear in the palette"
+        );
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("palette-ref-repo-catalog-branch-"))
+            }),
+            "cached branches should appear in the palette"
+        );
+        let input = element_info(&runtime, "input");
+        assert_eq!(input.role, "textbox");
+        assert!(
+            input
+                .label
+                .as_deref()
+                .is_some_and(|label| label.contains("Search or jump")),
+            "palette input has an accessible label: {:?}",
+            input.label
+        );
+        assert_eq!(element_role(&runtime, "palette-results"), Some("listbox"));
+        assert!(
+            runtime.state.shared.drain().is_empty(),
+            "opening and typing in the palette starts no worker or URL read"
+        );
+    }
+    #[test]
+    fn palette_results_snap_to_whole_rows_and_report_true_match_totals() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::palette, size);
+            let list = keyed_rect(&runtime, "palette-results");
+            let list_top = list[1];
+            let list_bottom = list[1] + list[3];
+            let rows: Vec<_> = runtime
+                .elements()
+                .into_iter()
+                .filter(|element| !element.exiting && element.role == "option")
+                .collect();
+            assert!(!rows.is_empty(), "palette rows should render at {size:?}");
+            for row in &rows {
+                let top = row.rect[1];
+                let bottom = top + row.rect[3];
+                if top >= list_top - 0.5 && top < list_bottom - 0.5 {
+                    assert!(
+                        bottom <= list_bottom + 0.5,
+                        "resting palette row is clipped at {size:?}: {row:?} in {list:?}"
+                    );
+                }
+            }
+            // Query that matches more than the visible cap: footer and section counts say
+            // "N of M" instead of pretending the capped rows are all matches.
+            runtime.update(|s, _| {
+                s.palette = rune::TextEdit::new("a");
+                s.palette_index = 0;
+            });
+            runtime.frame(1.0 / 60.0);
+            let count = element_text(&runtime, "palette-count").expect("palette footer count");
+            assert!(
+                count.contains(" of "),
+                "footer should report capped results honestly at {size:?}: {count:?}"
+            );
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("palette-section-count-"))
+                        && element
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains(" of "))
+                }),
+                "a capped section header should show N of M at {size:?}"
+            );
+        }
+    }
+    #[test]
+    fn palette_runs_and_branches_execute_through_normal_navigation() {
+        let mut runtime = render(fixtures::dashboard);
+        open_palette(&mut runtime);
+        type_in_palette(&mut runtime, "20261129.11");
+        assert!(runtime.find("palette-run-platform-3120-0").is_some());
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(!runtime.state.palette_open);
+        assert_eq!(runtime.state.screen, Screen::Pipelines);
+        let run_key = runtime
+            .state
+            .run_view
+            .as_ref()
+            .map(|view| view.key.clone())
+            .expect("the selected run detail");
+        assert!(run_key.ends_with("|3120"), "opened wrong run {run_key}");
+
+        let mut runtime = render(fixtures::dashboard);
+        open_palette(&mut runtime);
+        type_in_palette(&mut runtime, "release/7.2");
+        assert!(
+            runtime
+                .find("palette-ref-repo-catalog-branch-release-7-2-0")
+                .is_some(),
+            "branch result should be the first row"
+        );
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(!runtime.state.palette_open);
+        assert_eq!(runtime.state.screen, Screen::Repositories);
+        let repo = runtime
+            .state
+            .selected_repo_ref()
+            .expect("selected repo")
+            .clone();
+        assert_eq!(repo.name, "Catalog");
+        let explorer = runtime
+            .state
+            .repo_explorer(&repo)
+            .expect("repository explorer");
+        assert_eq!(
+            explorer.reference.as_ref().map(|r| r.name.as_str()),
+            Some("release/7.2")
+        );
+    }
+    #[test]
+    fn attention_center_counts_loaded_items_and_fits_both_sizes() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::attention, size);
+            let digest = attention::digest(&runtime.state);
+            assert_eq!(digest.total, 12);
+            let group_count = |kind: attention::AttentionKind| {
+                digest
+                    .groups
+                    .iter()
+                    .find(|group| group.kind == kind)
+                    .map_or(0, |group| group.items.len())
+            };
+            assert_eq!(
+                group_count(attention::AttentionKind::FailedCheck),
+                1,
+                "one failed build check in the fixture"
+            );
+            assert_eq!(
+                group_count(attention::AttentionKind::FailingRun),
+                runtime
+                    .state
+                    .all_runs()
+                    .iter()
+                    .filter(|run| run.failed())
+                    .count(),
+                "failing run count matches loaded failed runs"
+            );
+            assert_eq!(group_count(attention::AttentionKind::PendingApproval), 1);
+            assert_eq!(
+                group_count(attention::AttentionKind::UnreadPr),
+                runtime.state.unread_pr_activities().len(),
+                "unread count matches the loaded unread PRs"
+            );
+            assert_eq!(
+                digest.total,
+                digest
+                    .groups
+                    .iter()
+                    .map(|group| group.items.len())
+                    .sum::<usize>()
+            );
+            assert_eq!(
+                element_text(&runtime, "attention-count").as_deref(),
+                Some("12")
+            );
+            let button = element_info(&runtime, "attention-button");
+            assert_eq!(button.role, "button");
+            assert!(
+                button
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("Attention: 12 items")),
+                "button label: {:?}",
+                button.label
+            );
+            assert_eq!(element_role(&runtime, "attention-panel"), Some("dialog"));
+            for key in [
+                "attention-panel",
+                "attention-close",
+                "attention-group-failed-check",
+                "attention-group-failing-run",
+                "attention-group-pending-approval",
+                "attention-group-unread-pr",
+                "attention-group-count-failed-check",
+            ] {
+                assert!(
+                    runtime.find(key).is_some(),
+                    "{key} should render at {size:?}"
+                );
+            }
+            let panel = keyed_rect(&runtime, "attention-panel");
+            assert!(
+                panel[0] >= 0.0
+                    && panel[1] >= 0.0
+                    && panel[0] + panel[2] <= size.0
+                    && panel[1] + panel[3] <= size.1,
+                "attention panel fits {size:?}: {panel:?}"
+            );
+            assert!(runtime.find("attention-empty").is_none());
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "rendering the attention center starts no work"
+            );
+        }
+    }
+    #[test]
+    fn attention_center_empty_state_hides_the_badge_and_explains_clear_state() {
+        let runtime = render_sized(fixtures::attention_clear, (1040.0, 680.0));
+        assert_eq!(attention::digest(&runtime.state).total, 0);
+        assert!(runtime.find("attention-count").is_none());
+        assert!(runtime.find("attention-empty").is_some());
+        assert_eq!(
+            element_text(&runtime, "attention-title").as_deref(),
+            Some("Attention")
+        );
+        assert!(runtime.find("attention-total").is_none());
+        assert!(has_text(&runtime, "You're all caught up"));
+        assert!(!has_text(&runtime, "Failed checks"));
+        let panel = keyed_rect(&runtime, "attention-panel");
+        assert!(panel[0] >= 0.0 && panel[1] + panel[3] <= 680.0);
+        let info = element_info(&runtime, "attention-button");
+        assert!(
+            info.label
+                .as_deref()
+                .is_some_and(|label| label == "Attention: nothing needs attention")
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn attention_rows_click_through_to_the_exact_pr_run_and_approval() {
+        let mut runtime = render_sized(fixtures::attention, (1360.0, 860.0));
+        let digest = attention::digest(&runtime.state);
+        let check = digest
+            .groups
+            .iter()
+            .find(|group| group.kind == attention::AttentionKind::FailedCheck)
+            .and_then(|group| group.items.first())
+            .cloned()
+            .expect("failed check item");
+        let expected_pr = match &check.target {
+            attention::AttentionTarget::PullRequest(pr) => pr.key(),
+            _ => panic!("failed check targets a pull request"),
+        };
+        click(&mut runtime, &check.key);
+        assert!(!runtime.state.attention_open);
+        assert_eq!(runtime.state.screen, Screen::PullRequests);
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some(expected_pr.as_str())
+        );
+        assert!(runtime.find("pr-detail").is_some());
+        let after = attention::digest(&runtime.state);
+        let unread_before = digest
+            .groups
+            .iter()
+            .find(|group| group.kind == attention::AttentionKind::UnreadPr)
+            .map_or(0, |group| group.items.len());
+        let unread_after = after
+            .groups
+            .iter()
+            .find(|group| group.kind == attention::AttentionKind::UnreadPr)
+            .map_or(0, |group| group.items.len());
+        assert_eq!(
+            unread_after + 1,
+            unread_before,
+            "opening the pull request marks its activity read"
+        );
+        assert_eq!(after.total, digest.total - 1);
+        assert!(
+            after
+                .groups
+                .iter()
+                .any(|group| group.kind == attention::AttentionKind::FailedCheck),
+            "the still-failing loaded check remains actionable until checks refresh"
+        );
+
+        let mut runtime = render_sized(fixtures::attention, (1360.0, 860.0));
+        let digest = attention::digest(&runtime.state);
+        let run_item = digest
+            .groups
+            .iter()
+            .find(|group| group.kind == attention::AttentionKind::FailingRun)
+            .and_then(|group| group.items.first())
+            .cloned()
+            .expect("failing run item");
+        let expected_run = match &run_item.target {
+            attention::AttentionTarget::Run { run, .. } => run.key(),
+            _ => panic!("failing run targets a run"),
+        };
+        click(&mut runtime, &run_item.key);
+        assert!(!runtime.state.attention_open);
+        assert_eq!(runtime.state.screen, Screen::Pipelines);
+        assert_eq!(
+            runtime
+                .state
+                .run_view
+                .as_ref()
+                .map(|view| view.key.as_str()),
+            Some(expected_run.as_str())
+        );
+        assert_eq!(runtime.state.run_detail_tab, state::RunDetailTab::Timeline);
+
+        // Pending approvals are lower in the scrollable panel; activating the row's target uses
+        // the same path and lands on the exact run's Evidence tab.
+        let mut state = State::init();
+        fixtures::attention(&mut state);
+        let digest = attention::digest(&state);
+        let approval = digest
+            .groups
+            .iter()
+            .find(|group| group.kind == attention::AttentionKind::PendingApproval)
+            .and_then(|group| group.items.first())
+            .cloned()
+            .expect("approval item");
+        let expected_run = match &approval.target {
+            attention::AttentionTarget::Run { run, evidence } => {
+                assert!(*evidence);
+                run.key()
+            }
+            _ => panic!("approval targets a run"),
+        };
+        attention::activate(&mut state, &approval.target);
+        assert!(!state.attention_open);
+        assert_eq!(state.screen, Screen::Pipelines);
+        assert_eq!(
+            state.run_view.as_ref().map(|view| view.key.as_str()),
+            Some(expected_run.as_str())
+        );
+        assert_eq!(state.run_detail_tab, state::RunDetailTab::Evidence);
+    }
+    #[test]
+    fn attention_popover_makes_scroll_and_view_all_affordances_visible() {
+        let mut runtime = render_sized(fixtures::attention, (1040.0, 680.0));
+        assert!(runtime.find("attention-list").is_some());
+        for key in ["attention-view-pull-requests", "attention-view-pipelines"] {
+            assert!(
+                runtime.find(key).is_some(),
+                "{key} footer action is visible"
+            );
+        }
+        let unread = attention::digest(&runtime.state)
+            .groups
+            .iter()
+            .find(|group| group.kind == attention::AttentionKind::UnreadPr)
+            .and_then(|group| group.items.first())
+            .cloned()
+            .expect("unread PR row");
+        let expected_pr = match &unread.target {
+            attention::AttentionTarget::PullRequest(pr) => pr.key(),
+            _ => panic!("unread rows target a pull request"),
+        };
+        let list = keyed_rect(&runtime, "attention-list");
+        let point = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
+        let mut target_point = None;
+        for _ in 0..50 {
+            if let Some((rect, _)) = runtime.presented(&unread.key) {
+                let x = (rect[0] + rect[2] / 2.0).clamp(1.0, 1039.0);
+                let top = rect[1].max(list[1] + 1.0);
+                let bottom = (rect[1] + rect[3]).min(list[1] + list[3] - 1.0);
+                if bottom > top {
+                    let y = (top + 8.0).min(bottom - 1.0);
+                    if runtime
+                        .element_at_with(x, y, rune::Pick::new().interactive(true))
+                        .is_some_and(|picked| picked.key() == Some(unread.key.as_str()))
+                    {
+                        target_point = Some((x, y));
+                        break;
+                    }
+                }
+            }
+            runtime.pointer_move(point.0, point.1);
+            runtime.wheel(point.0, point.1, -140.0);
+            runtime.frame(1.0 / 60.0);
+        }
+        let (x, y) = target_point.expect("unread PR row should be reachable by scrolling");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.attention_open);
+        assert_eq!(runtime.state.screen, Screen::PullRequests);
+        assert_eq!(
+            runtime.state.selected_pr.as_deref(),
+            Some(expected_pr.as_str())
+        );
+        assert!(runtime.find("pr-detail").is_some());
+
+        let mut inbox = render_sized(fixtures::attention, (1040.0, 680.0));
+        click(&mut inbox, "attention-view-pull-requests");
+        assert!(!inbox.state.attention_open);
+        assert_eq!(inbox.state.screen, Screen::PullRequests);
+        assert!(inbox.state.selected_pr.is_none());
+
+        let mut pipelines = render_sized(fixtures::attention, (1040.0, 680.0));
+        click(&mut pipelines, "attention-view-pipelines");
+        assert!(!pipelines.state.attention_open);
+        assert_eq!(pipelines.state.screen, Screen::Pipelines);
+    }
+    #[test]
+    fn attention_button_keyboard_toggles_focus_and_blocks_global_shortcuts() {
+        let mut runtime = render_sized(fixtures::dashboard, (1040.0, 680.0));
+        let closed = element_info(&runtime, "attention-button");
+        assert!(closed.focusable, "the closed bell is keyboard reachable");
+        assert!(runtime.find("attention-panel").is_none());
+        click(&mut runtime, "attention-button");
+        settle(&mut runtime);
+        assert!(runtime.state.attention_open);
+        assert!(runtime.find("attention-panel").is_some());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("attention-close"),
+            "opening the popover focuses its close control"
+        );
+        // Global navigation waits while the popover owns the keyboard.
+        press(&mut runtime, command_key('2'));
+        assert_eq!(runtime.state.screen, Screen::Dashboard);
+        assert!(runtime.state.attention_open);
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(!runtime.state.attention_open);
+        assert!(runtime.find("attention-panel").is_none());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("attention-button"),
+            "Escape returns focus to the bell"
+        );
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn status_chip_reports_fresh_syncing_and_offline_states_honestly() {
+        let fresh = render_sized(fixtures::status_fresh, (1040.0, 680.0));
+        let fresh_label = element_text(&fresh, "sync-status-label").expect("fresh label");
+        assert!(fresh_label.starts_with("Synced "), "{fresh_label}");
+        assert!(!fresh_label.contains("Offline"));
+        let fresh_info = element_info(&fresh, "sync-status");
+        assert_eq!(fresh_info.role, "status");
+        assert!(
+            fresh_info
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("Last successful sync")),
+            "fresh tooltip: {:?}",
+            fresh_info.help
+        );
+
+        let syncing = render_sized(fixtures::status_syncing, (1040.0, 680.0));
+        let syncing_label = element_text(&syncing, "sync-status-label").expect("syncing label");
+        assert_eq!(syncing_label, "Syncing 2 projects…");
+        assert!(disabled(&syncing, "topbar-refresh"));
+        let refresh_help = element_info(&syncing, "topbar-refresh")
+            .help
+            .unwrap_or_default();
+        assert!(
+            refresh_help.contains("Refreshing"),
+            "busy refresh tooltip: {refresh_help}"
+        );
+        let syncing_help = element_info(&syncing, "sync-status")
+            .help
+            .unwrap_or_default();
+        assert!(
+            syncing_help.contains("Last successful sync"),
+            "busy status keeps the last sync age: {syncing_help}"
+        );
+
+        let offline = render_sized(fixtures::status_offline, (1040.0, 680.0));
+        let offline_label = element_text(&offline, "sync-status-label").expect("offline label");
+        assert_eq!(
+            offline_label, "Offline",
+            "offline label must state the failure"
+        );
+        let offline_cache =
+            element_text(&offline, "sync-status-secondary").expect("offline cache age");
+        assert!(
+            offline_cache.starts_with("Cached "),
+            "offline status must show cache age in a separate span: {offline_cache}"
+        );
+        assert!(
+            !offline_label.starts_with("Synced") && !offline_label.contains('·'),
+            "offline label must not claim freshness or join words"
+        );
+        let offline_help = element_info(&offline, "sync-status")
+            .help
+            .unwrap_or_default();
+        assert!(offline_help.contains("Showing cached data"));
+        assert!(offline_help.contains("unreachable"));
+        assert!(!disabled(&offline, "topbar-refresh"));
+        assert!(
+            offline.state.shared.drain().is_empty(),
+            "status rendering never starts work"
+        );
+    }
+    #[test]
+    fn manual_refresh_from_offline_queues_work_and_shows_busy_state() {
+        let mut state = State::init();
+        fixtures::status_offline(&mut state);
+        let (tx, rx) = std::sync::mpsc::channel::<state::RefreshJob>();
+        state.refresh_tx = Some(tx);
+        let mut runtime = render_state(state, (1360.0, 860.0));
+        assert_eq!(
+            element_text(&runtime, "sync-status-label").as_deref(),
+            Some("Offline")
+        );
+        assert!(
+            element_text(&runtime, "sync-status-secondary")
+                .as_deref()
+                .is_some_and(|label| label.starts_with("Cached "))
+        );
+        click(&mut runtime, "topbar-refresh");
+        let queued = rx.try_iter().count();
+        assert!(queued > 0, "manual refresh should queue project jobs");
+        assert_eq!(runtime.state.sync.in_flight, queued);
+        assert!(runtime.state.sync.error.is_none());
+        settle(&mut runtime);
+        let label = element_text(&runtime, "sync-status-label").unwrap_or_default();
+        assert!(
+            label.starts_with("Syncing "),
+            "busy label after manual refresh: {label}"
+        );
+        assert!(disabled(&runtime, "topbar-refresh"));
+        assert!(runtime.state.shared.drain().is_empty());
+    }
+    #[test]
+    fn navigation_overlays_fit_text_scales_and_start_no_work() {
+        for scale in [1.0, 1.25] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for (name, scene) in [
+                    ("attention", fixtures::attention as fn(&mut State)),
+                    ("attention-clear", fixtures::attention_clear),
+                    ("palette", fixtures::palette),
+                    ("palette-empty", fixtures::palette_empty),
+                    ("shortcuts", fixtures::shortcuts),
+                    ("status-offline", fixtures::status_offline),
+                ] {
+                    let runtime = render_a11y(scene, size, scale, false, state::ThemeChoice::Dark);
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "{name} clips text at {scale}x {size:?}: {problems:#?}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{name} at {scale}x {size:?} starts no work while rendering"
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn platform_releases_is_primary_navigation_four() {

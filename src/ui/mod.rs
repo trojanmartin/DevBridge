@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+mod attention;
 mod components;
 mod conflicts;
 mod dashboard;
@@ -20,16 +21,18 @@ mod repos;
 mod settings;
 mod setup;
 mod sidebar;
+mod status;
 mod welcome;
 
 use rune::{Chord, Cursor, Cx, El, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
 
 use crate::icons;
 use crate::model::Favorite;
-use crate::state::{DiffView, PrTab, RepoFilesView, RepoMode, RepoTab, Screen, State, sync_label};
+use crate::state::{
+    DiffView, PrTab, RepoFilesView, RepoMode, RepoTab, SIDEBAR_RAIL_WIDTH, SIDEBAR_SPLITTER_WIDTH,
+    Screen, State,
+};
 use components::*;
 #[cfg(test)]
 pub(crate) use components::{LOOK_UP_MENU_ID, TRANSLATE_MENU_ID};
@@ -164,16 +167,26 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layers = Vec::new();
     let mut popover_layers = Vec::new();
 
+    let attention_digest = crate::attention::digest(s);
     let base = if s.screen == Screen::Setup {
         setup::view(s, cx, &k)
     } else {
-        shell(s, cx, &k, compact, viewport_height, &mut layers)
+        shell(
+            s,
+            cx,
+            &k,
+            compact,
+            viewport_height,
+            &attention_digest,
+            &mut layers,
+        )
     };
 
     overlays::collect(
         s,
         &k,
         cx.window_height(),
+        &attention_digest,
         &mut overlays,
         &mut popover_layers,
     );
@@ -535,6 +548,7 @@ fn shell(
     k: &Kit,
     compact: bool,
     viewport_height: f32,
+    attention_digest: &crate::attention::AttentionDigest,
     layers: &mut Vec<El>,
 ) -> El {
     let mut shell = row().w_full().h_full().fill(k.c.page);
@@ -552,7 +566,7 @@ fn shell(
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .child(topbar(s, cx, k, compact))
+            .child(topbar(s, cx, k, compact, attention_digest))
             .child(content(s, k, compact, viewport_height, layers)),
     )
 }
@@ -1081,45 +1095,14 @@ fn topbar_breadcrumb(s: &State, k: &Kit, selectable_pr: bool) -> El {
     row
 }
 
-fn sync_error_rendered_by_banner(s: &State, compact: bool) -> bool {
-    if s.sync.error.is_none() {
-        return false;
-    }
-    match s.screen {
-        Screen::Dashboard => !s.selected_projects().is_empty(),
-        Screen::PullRequests | Screen::Repositories => {
-            !(s.diff_view_open() || s.conflicts_view_open())
-        }
-        Screen::Pipelines => {
-            if s.run_view.is_some() || (s.pipeline_detail_open && s.selected_pipeline.is_some()) {
-                return false;
-            }
-            if compact && s.pipeline_inspector_open {
-                let selected_visible = s
-                    .selected_pipeline_run
-                    .as_deref()
-                    .is_some_and(|key| s.all_runs().iter().any(|run| run.key() == key));
-                if selected_visible {
-                    return false;
-                }
-            }
-            true
-        }
-        Screen::Releases | Screen::Setup => false,
-    }
-}
-
-fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
+fn topbar(
+    s: &State,
+    cx: &rune::Cx<State>,
+    k: &Kit,
+    _compact: bool,
+    attention_digest: &crate::attention::AttentionDigest,
+) -> El {
     let trailing_inset = cx.chrome_insets().trailing;
-    // Keep the topbar quiet while a normal sync is settled. Offline sync errors belong to the
-    // content banner where one is rendered, and stay in the topbar on surfaces without it.
-    let sync_text = sync_label(s);
-    let banner_owns_error = sync_error_rendered_by_banner(s, compact);
-    let show_sync_status = if s.sync.error.is_some() {
-        !banner_owns_error
-    } else {
-        s.env_loading || !s.ready()
-    };
     let refresh_disabled = if s.selected_pr.is_some() {
         s.backend.is_none()
     } else if s.screen == Screen::Releases {
@@ -1131,37 +1114,26 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
         .then(|| s.selected_repo_ref().cloned())
         .flatten();
 
-    let mut rights = row().gap(6.0).center_y();
-    if s.sync.in_flight > 0 {
-        rights = rights.child(Spinner::new().size(12.0).color(k.c.icon_accent).build(k));
-    }
-    if show_sync_status {
-        rights = rights.child(
-            text(sync_text.clone())
-                .font(k.ty.small)
-                .color(if s.sync.error.is_some() {
-                    k.c.danger.fg
-                } else {
-                    k.c.text_faint
-                })
-                .max_w(260.0)
-                .truncate()
-                .help(sync_text),
-        );
-    }
+    let mut rights = row().gap(4.0).center_y();
+    rights = rights
+        .child(attention::button(s, k, attention_digest))
+        .child(status::chip(s, k));
+    let refresh_help = if s.sync.in_flight > 0 {
+        format!("Refreshing… ({})", shortcut_label("mod+r"))
+    } else if s.diff_view_open() {
+        format!(
+            "Reload comments and the selected file ({})",
+            shortcut_label("mod+r")
+        )
+    } else {
+        format!("Refresh the current view ({})", shortcut_label("mod+r"))
+    };
     rights = rights.child(
         IconButton::new(&icons::REFRESH)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .disabled(refresh_disabled)
-            .help(if s.diff_view_open() {
-                format!(
-                    "Reload comments and the selected file ({})",
-                    shortcut_label("mod+r")
-                )
-            } else {
-                format!("Refresh the current view ({})", shortcut_label("mod+r"))
-            })
+            .help(refresh_help)
             .on_press(|s: &mut State| s.refresh_current())
             .build(k)
             .key("topbar-refresh"),
@@ -1291,9 +1263,97 @@ fn topbar(s: &State, cx: &rune::Cx<State>, k: &Kit, compact: bool) -> El {
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(history)
+        .child(topbar_jump(s, cx, k))
         .child(title_block)
         .child(rights)
         .child(repository_actions)
+}
+
+/// The visible command-palette trigger in the topbar. It stays text-full whenever the content
+/// column has room, compacts on narrow/widest-sidebar layouts, and never duplicates the
+/// sidebar's repository filter.
+fn topbar_jump(s: &State, cx: &rune::Cx<State>, k: &Kit) -> El {
+    let sidebar = if s.sidebar_collapsed {
+        SIDEBAR_RAIL_WIDTH
+    } else {
+        s.sidebar_width + SIDEBAR_SPLITTER_WIDTH
+    };
+    let available = cx.window_width() - sidebar - 48.0;
+    let (label, width, show_hint) = if available >= 720.0 {
+        ("Search or jump…", 188.0, true)
+    } else if available >= 590.0 {
+        ("Jump…", 112.0, true)
+    } else {
+        ("Search or jump…", 32.0, false)
+    };
+    let full_label = "Search or jump…";
+    let help = format!(
+        "Search or jump to repositories, pull requests, branches, runs and commands ({})",
+        shortcut_label("mod+k")
+    );
+    let mut content = row()
+        .w(width)
+        .min_h(k.text_size(28.0))
+        .px(8.0)
+        .py(3.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_base)
+        .cursor(rune::Cursor::Text)
+        .child(icon(&icons::SEARCH, 14.0).color(k.c.icon_faint));
+    if width > 40.0 {
+        content = content.child(
+            text(label)
+                .font(k.ty.ui)
+                .color(k.c.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(full_label),
+        );
+    }
+    if show_hint {
+        content = content.child(
+            row()
+                .min_h(k.text_size(20.0))
+                .px(5.0)
+                .py(2.0)
+                .center()
+                .radius(k.radius.sm)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text(shortcut_label("mod+k"))
+                        .key("topbar-jump-hint")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    k.interactive(content)
+        .key("topbar-jump")
+        .role("button")
+        .label(full_label)
+        .help(help)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .no_focus_ring()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.open_palette();
+            tx.focus("palette-input", false);
+        })
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                s.open_palette();
+                tx.focus("palette-input", false);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 /// Whether the current content surface mounts the shared page filter. Filters live inside each
@@ -1429,47 +1489,26 @@ pub struct ShortcutGroup {
 /// presents them.
 pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
-        title: "Pull requests & lists",
+        title: "Global",
         shortcuts: &[
+            ("mod+k", "Command palette: search or jump to anything"),
+            ("mod+f", "Find in the open file, or focus the page filter"),
             (
-                "alt+up",
-                "Previous pull request, diff file, or reorder the focused sidebar row up",
+                "/",
+                "Focus the page filter, or the sidebar repository filter when the page has none",
             ),
+            ("mod+r", "Refresh the current view"),
+            ("mod+,", "Settings"),
+            ("mod+b", "Collapse or expand the sidebar"),
+            ("mod+l", "Open Azure DevOps link"),
+            ("mod+shift+n", "Add organization"),
+            ("mod+shift+l", "Cycle theme"),
+            ("?", "Keyboard shortcuts"),
+            ("mod+shift+/", "Keyboard shortcuts (alternate)"),
             (
-                "alt+down",
-                "Next pull request, diff file, or reorder the focused sidebar row down",
+                "escape",
+                "Dismiss the topmost overlay, clear search, or leave a detail",
             ),
-            ("up", "Previous repository file, pipeline, or sidebar row"),
-            ("down", "Next repository file, pipeline, or sidebar row"),
-            (
-                "left",
-                "Collapse the selected repository folder or pipeline section, or leave a sidebar repository for its project",
-            ),
-            (
-                "right",
-                "Expand or open the selected repository folder or pipeline section, or reveal a sidebar project's repositories",
-            ),
-            (
-                "Enter",
-                "Open the focused pull request, repository file/folder, or sidebar row (no field)",
-            ),
-            ("k", "Previous pull request (no field)"),
-            ("j", "Next pull request (no field)"),
-            ("a", "Approve the focused pull request (no field)"),
-            ("m", "More actions for the focused pull request (no field)"),
-            (
-                "v",
-                "View selected pull request changes, or mark the selected changed file viewed in the diff viewer (no field)",
-            ),
-            (
-                "alt+shift+up",
-                "Previous diff change in this file, or previous file at its first change",
-            ),
-            (
-                "alt+shift+down",
-                "Next diff change in this file, or next file at its last change",
-            ),
-            ("n", "Next unreviewed diff file (no field)"),
         ],
     },
     ShortcutGroup {
@@ -1479,47 +1518,85 @@ pub static SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("mod+2", "Pull requests"),
             ("mod+3", "Pipelines"),
             ("mod+4", "Platform releases"),
+            ("mod+[", "Back"),
+            ("mod+]", "Forward"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Pull requests & inbox",
+        shortcuts: &[
+            (
+                "alt+up",
+                "Previous pull request or diff file, or reorder the focused sidebar row up",
+            ),
+            (
+                "alt+down",
+                "Next pull request or diff file, or reorder the focused sidebar row down",
+            ),
+            ("j", "Next pull request or pipeline run (no field)"),
+            ("k", "Previous pull request or pipeline run (no field)"),
+            (
+                "Enter",
+                "Open the focused pull request, file, pipeline or sidebar row (no field)",
+            ),
+            ("a", "Approve the focused pull request (no field)"),
+            ("m", "More actions for the focused pull request (no field)"),
+            (
+                "v",
+                "View selected pull request changes, or mark the selected changed file viewed",
+            ),
+        ],
+    },
+    ShortcutGroup {
+        title: "Pipelines",
+        shortcuts: &[
+            ("up", "Previous pipeline run, repository or sidebar row"),
+            ("down", "Next pipeline run, repository or sidebar row"),
+            (
+                "left",
+                "Collapse a pipeline project or folder, or step back from a run",
+            ),
+            (
+                "right",
+                "Expand a pipeline project or folder, or open its runs",
+            ),
+        ],
+    },
+    ShortcutGroup {
+        title: "Diff & images",
+        shortcuts: &[
+            (
+                "alt+shift+up",
+                "Previous diff change in this file, or previous file at its first change",
+            ),
+            (
+                "alt+shift+down",
+                "Next diff change in this file, or next file at its last change",
+            ),
+            ("n", "Next unreviewed diff file (no field)"),
+            ("1", "Image comparison: side by side"),
+            ("3", "Image comparison: split wipe"),
+            ("=", "Image comparison: zoom in"),
+            ("-", "Image comparison: zoom out"),
+            ("0", "Image comparison: fit"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Repositories & files",
+        shortcuts: &[
             ("mod+shift+f", "Repository files (Browse)"),
             ("mod+shift+k", "Repository file history"),
             ("mod+shift+b", "Repository branches and tags (Refs)"),
             ("mod+shift+p", "Repository pull requests"),
-            ("mod+[", "Back"),
-            ("mod+]", "Forward"),
-            ("mod+k", "Command palette"),
-            ("mod+l", "Open Azure DevOps link"),
-            ("mod+,", "Settings"),
-        ],
-    },
-    ShortcutGroup {
-        title: "Search & general",
-        shortcuts: &[
             (
-                "mod+f",
-                "Find in the open file, or focus the page search when no file viewer is showing",
+                "mod+s",
+                "Save the in-place file edit and open Commit changes",
             ),
             (
-                "/",
-                "Focus the page search, or the sidebar repository filter when the page has none",
+                "Home",
+                "First row in the sidebar tree (sidebar tree focused)",
             ),
-            ("mod+r", "Refresh"),
-            ("mod+b", "Collapse or expand the sidebar"),
-            ("mod+shift+l", "Cycle theme"),
-            ("mod+shift+n", "Add organization"),
-            ("mod+shift+/", "Keyboard shortcuts"),
-            (
-                "escape",
-                "Close file find, fit a zoomed image, leave pipeline detail, close the diff file drawer, or clear search",
-            ),
-        ],
-    },
-    ShortcutGroup {
-        title: "Image comparison",
-        shortcuts: &[
-            ("1", "Pull request image comparison: side by side"),
-            ("3", "Pull request image comparison: split wipe"),
-            ("=", "Pull request image comparison: zoom in"),
-            ("-", "Pull request image comparison: zoom out"),
-            ("0", "Pull request image comparison: fit"),
+            ("End", "Last row in the sidebar tree (sidebar tree focused)"),
         ],
     },
 ];
@@ -1687,6 +1764,15 @@ pub fn shortcut_label(chord: &str) -> String {
         .unwrap_or_else(|_| chord.to_string())
 }
 
+/// Whether a key event is a typed question mark. Real keyboards report Shift as still pressed for
+/// shifted punctuation on `Key::Text("?")`, so Shift is allowed while Command/Ctrl/Alt are not.
+fn is_question_mark_key(ev: &KeyEvent) -> bool {
+    matches!(&ev.key, rune::Key::Text(text) if text == "?")
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+}
+
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     static NAV: [LazyLock<Chord>; 4] = [
         LazyLock::new(|| Chord::parse("mod+1").expect("valid chord")),
@@ -1709,12 +1795,22 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // case where focus was lost or a key bubbled through.
     if s.palette_open {
         match ev.key {
-            rune::Key::Escape => s.close_palette(),
+            rune::Key::Escape => palette::dismiss(s, tx),
             rune::Key::Up => palette::move_selection(s, -1, tx),
             rune::Key::Down => palette::move_selection(s, 1, tx),
             rune::Key::Enter => palette::execute_selected(s, tx),
-            _ if PALETTE.matches_tx(ev, tx) => s.close_palette(),
+            _ if PALETTE.matches_tx(ev, tx) => palette::dismiss(s, tx),
             _ => {}
+        }
+        return true;
+    }
+
+    // The Attention popover is modal to the keyboard: Escape closes it and focus returns to the
+    // bell, while other workspace shortcuts wait until it is dismissed.
+    if s.attention_open {
+        if ev.key == rune::Key::Escape {
+            s.close_attention();
+            tx.focus("attention-button", false);
         }
         return true;
     }
@@ -2123,7 +2219,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if !pr_nav_blocked(s) && HELP.matches_tx(ev, tx) {
-        s.shortcuts_open = !s.shortcuts_open;
+        s.shortcuts_open = true;
+        tx.focus_when_shown("shortcuts-close", false);
+        return true;
+    }
+    if !pr_nav_blocked(s) && !tx.text_focused() && is_question_mark_key(ev) {
+        s.shortcuts_open = true;
+        tx.focus_when_shown("shortcuts-close", false);
         return true;
     }
     if !pr_nav_blocked(s) && SETTINGS.matches_tx(ev, tx) {
@@ -2139,8 +2241,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.shortcuts_open {
-        if ev.key == rune::Key::Escape {
+        if ev.key == rune::Key::Escape || is_question_mark_key(ev) || HELP.matches_tx(ev, tx) {
             s.shortcuts_open = false;
+            tx.focus_when_shown("topbar-jump", false);
             return true;
         }
         return false;

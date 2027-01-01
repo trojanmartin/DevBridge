@@ -109,7 +109,7 @@ fn filter_field(s: &State, k: &Kit) -> El {
                 if s.sidebar_width < 240.0 {
                     "Filter…"
                 } else {
-                    "Repositories…"
+                    "Filter repos…"
                 },
                 k.c.text_faint,
             )
@@ -118,7 +118,7 @@ fn filter_field(s: &State, k: &Kit) -> El {
 }
 
 fn primary_nav(s: &State, k: &Kit) -> El {
-    let mut nav = col().w_full().px(10.0).gap(2.0).pt(6.0).pb(8.0);
+    let mut nav = col().w_full().px(10.0).gap(1.0).pt(4.0).pb(4.0);
     for (screen, chord) in [
         (Screen::Dashboard, "mod+1"),
         (Screen::PullRequests, "mod+2"),
@@ -156,7 +156,7 @@ fn tree(s: &State, k: &Kit) -> El {
     let views = s.sidebar_view();
     let empty_scope = unfiltered_repo_empty(s, &views);
     let pinned = s.sidebar_pinned_pipelines();
-    let mut body = col().w_full().padding(10.0).gap(2.0);
+    let mut body = col().w_full().px(10.0).pt(6.0).pb(8.0).gap(2.0);
     if !pinned.is_empty() {
         body = body.child(pinned_pipelines(k, &pinned, "sidebar-favourite", false));
     }
@@ -853,7 +853,7 @@ fn pinned_pipelines(
 fn workspace_summary(s: &State, k: &Kit) -> El {
     row()
         .w_full()
-        .h(34.0)
+        .h(32.0)
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -913,8 +913,8 @@ fn footer(s: &State, k: &Kit) -> El {
     let theme_icon = if k.dark { &icons::MOON } else { &icons::SUN };
     let mut footer = col()
         .w_full()
-        .pt(6.0)
-        .pb(8.0)
+        .pt(4.0)
+        .pb(6.0)
         .gap(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(
@@ -944,9 +944,10 @@ fn footer(s: &State, k: &Kit) -> El {
                     IconButton::new(&icons::KEYBOARD)
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .help("Keyboard shortcuts")
+                        .help("Keyboard shortcuts (?)")
                         .on_press(|s: &mut State| s.shortcuts_open = true)
-                        .build(k),
+                        .build(k)
+                        .key("sidebar-shortcuts"),
                 )
                 .child(el().grow(1.0)),
         );
@@ -1130,7 +1131,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                 IconButton::new(&icons::KEYBOARD)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .help("Keyboard shortcuts")
+                    .help("Keyboard shortcuts (?)")
                     .on_press(|s: &mut State| s.shortcuts_open = true)
                     .build(k)
                     .key("sidebar-rail-shortcuts"),
