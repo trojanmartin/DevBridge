@@ -459,6 +459,13 @@ fn main() {
             ("ado-link-loading", fixtures::ado_link_loading),
             ("ado-link-light", fixtures::ado_link_light),
             ("loading", fixtures::loading),
+            ("compact-inbox", fixtures::compact_inbox),
+            ("compact-dashboard", fixtures::compact_dashboard),
+            ("compact-settings", fixtures::compact_settings),
+            ("loading-inbox", fixtures::loading_inbox),
+            ("loading-repository", fixtures::loading_repository),
+            ("pr-inbox-empty", fixtures::pr_inbox_empty),
+            ("toast-undo", fixtures::toast_undo),
             ("live", fixtures::live),
             ("live-dashboard", fixtures::live_dashboard),
             ("live-repositories", fixtures::live_repositories),
@@ -2982,6 +2989,13 @@ mod tests {
             ("ado-link-loading", fixtures::ado_link_loading),
             ("ado-link-light", fixtures::ado_link_light),
             ("loading", fixtures::loading),
+            ("compact-inbox", fixtures::compact_inbox),
+            ("compact-dashboard", fixtures::compact_dashboard),
+            ("compact-settings", fixtures::compact_settings),
+            ("loading-inbox", fixtures::loading_inbox),
+            ("loading-repository", fixtures::loading_repository),
+            ("pr-inbox-empty", fixtures::pr_inbox_empty),
+            ("toast-undo", fixtures::toast_undo),
         ] {
             let runtime = render(scene);
             assert!(
@@ -5795,7 +5809,14 @@ mod tests {
                 "{size:?}"
             );
 
-            click(&mut runtime, "pr-filter-clear-all");
+            let clear_key = if runtime.find("pr-filter-clear-all").is_some() {
+                "pr-filter-clear-all"
+            } else if runtime.find("pr-empty-clear-filters").is_some() {
+                "pr-empty-clear-filters"
+            } else {
+                "pr-followed-empty-clear"
+            };
+            click(&mut runtime, clear_key);
             assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
             assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
@@ -50581,5 +50602,1119 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
         }
+    }
+    #[test]
+    fn density_preference_persists_and_switches_from_settings_and_palette() {
+        let mut state = State::init();
+        assert_eq!(state.density, state::Density::Comfortable);
+        for choice in state::Density::ALL {
+            assert_eq!(state::Density::parse(choice.as_str()), choice);
+        }
+        assert_eq!(
+            state::Density::parse("unknown"),
+            state::Density::Comfortable,
+            "unknown stored density falls back to comfortable"
+        );
+
+        state.set_density(state::Density::Compact);
+        assert_eq!(state.density, state::Density::Compact);
+        assert_eq!(
+            state.db.pref("density").unwrap().as_deref(),
+            Some("compact")
+        );
+        state.toggle_density();
+        assert_eq!(state.density, state::Density::Comfortable);
+        assert_eq!(
+            state.db.pref("density").unwrap().as_deref(),
+            Some("comfortable")
+        );
+
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::settings, size);
+            let a11y = runtime.accessibility_json();
+            let group =
+                a11y_find(&a11y, "settings-density").expect("density radiogroup in a11y tree");
+            assert_eq!(group["role"], "radio-group", "{size:?}");
+            assert_eq!(group["name"], "Row density", "{size:?}");
+            assert!(
+                keyed_rect(&runtime, "settings-density")[3] >= 28.0,
+                "{size:?}"
+            );
+            for choice in state::Density::ALL {
+                let key = format!("settings-density-{}", choice.as_str());
+                assert!(
+                    runtime.find(&key).is_some(),
+                    "{size:?} Settings exposes row density choice {key}"
+                );
+                assert_eq!(element_role(&runtime, &key), Some("radio"), "{size:?}");
+                assert_eq!(
+                    element_label(&runtime, &key).as_deref(),
+                    Some(choice.label()),
+                    "{size:?}"
+                );
+                assert!(
+                    keyed_rect(&runtime, &key)[3] >= 32.0,
+                    "{size:?} density radio keeps a 32pt target"
+                );
+                assert!(
+                    a11y_states(&a11y, &key)
+                        .iter()
+                        .any(|state| state == "checked")
+                        == (choice == state::Density::Comfortable),
+                    "{size:?} checked state reflects the current density"
+                );
+            }
+            // Arrow keys rove inside the radiogroup and activate the next radio.
+            runtime.update(|_, tx| tx.focus("settings-density-comfortable", false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("settings-density-comfortable"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Right));
+            assert_eq!(runtime.state.density, state::Density::Compact, "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("settings-density-compact"),
+                "{size:?} Right moves focus and selects the next density"
+            );
+            press(&mut runtime, plain_key(rune::Key::Left));
+            assert_eq!(
+                runtime.state.density,
+                state::Density::Comfortable,
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("settings-density-comfortable"),
+                "{size:?} Left returns to the previous density"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+            click(&mut runtime, "settings-density-compact");
+            assert_eq!(runtime.state.density, state::Density::Compact, "{size:?}");
+            assert_eq!(
+                runtime.state.db.pref("density").unwrap().as_deref(),
+                Some("compact"),
+                "{size:?} compact density persists across restarts"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} density changes start no worker work"
+            );
+            runtime.frame(0.0);
+            assert!(
+                runtime.find("settings-density-hint").is_none(),
+                "{size:?} density explanation stays in the tooltip, not a visible sublabel"
+            );
+            assert!(
+                element_info(&runtime, "settings-density-compact")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("Tighter rows")),
+                "{size:?} compact density tooltip carries the secondary explanation"
+            );
+            click(&mut runtime, "settings-density-comfortable");
+            assert_eq!(
+                runtime.state.db.pref("density").unwrap().as_deref(),
+                Some("comfortable"),
+                "{size:?}"
+            );
+            // The command palette offers the same density toggle without writing any session.
+            runtime.update(|s, tx| {
+                s.execute_palette_item(
+                    &state::PaletteItem::Command(state::PaletteCommand::ToggleDensity),
+                    tx,
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.density, state::Density::Compact, "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    fn compact_inbox_rows_fit(size: (f32, f32)) {
+        let comfortable = render_sized(fixtures::pull_requests_inbox, size);
+        let compact = render_sized(fixtures::compact_inbox, size);
+        let pr = ui::prs::visible_prs(&compact.state)[0].clone();
+        let row_key = ui::prs::pr_row_key(&pr);
+        let comfortable_h = keyed_rect(&comfortable, &row_key)[3];
+        let compact_h = keyed_rect(&compact, &row_key)[3];
+        assert!(
+            compact_h + 4.0 <= comfortable_h,
+            "{size:?} compact PR rows should be shorter: {compact_h} vs {comfortable_h}"
+        );
+        assert!(
+            compact_h >= 44.0,
+            "{size:?} compact PR rows keep a comfortable hit target: {compact_h}"
+        );
+        assert!(
+            compact_h >= state::Density::MIN_INTERACTIVE_ROW,
+            "{size:?} compact PR rows keep a pointer target: {compact_h}"
+        );
+        for key in [
+            "pr-inbox-list",
+            "pr-table-header",
+            "search",
+            "pr-following-filter",
+        ] {
+            assert!(
+                compact.find(key).is_some(),
+                "{size:?} compact inbox keeps {key}"
+            );
+        }
+        assert!(
+            text_fit_problems(&compact).is_empty(),
+            "{size:?} compact inbox text fits: {:?}",
+            text_fit_problems(&compact)
+        );
+        assert!(compact.state.shared.drain().is_empty(), "{size:?}");
+    }
+
+    fn compact_history_rows_fit(size: (f32, f32)) {
+        let mut history = State::init();
+        fixtures::repository_commits(&mut history);
+        let history_comfortable = render_state(history, size);
+        let mut history = State::init();
+        fixtures::repository_commits(&mut history);
+        history.density = state::Density::Compact;
+        let history_compact = render_state(history, size);
+        let commit_key = "repo-commit-9f2c4e1a7b8d3c5f6a0e2d4b8c1f3a5e7d9b0c2a";
+        let history_comfortable_h = keyed_rect(&history_comfortable, commit_key)[3];
+        let history_compact_h = keyed_rect(&history_compact, commit_key)[3];
+        assert!(
+            history_compact_h < history_comfortable_h,
+            "{size:?} compact commit rows are shorter: {history_compact_h} vs {history_comfortable_h}"
+        );
+        assert!(
+            history_compact_h >= state::Density::MIN_INTERACTIVE_ROW,
+            "{size:?} compact commit rows keep a pointer target: {history_compact_h}"
+        );
+        assert!(
+            text_fit_problems(&history_compact).is_empty(),
+            "{size:?} compact history text fits: {:?}",
+            text_fit_problems(&history_compact)
+        );
+    }
+
+    fn compact_dashboard_rows_fit(size: (f32, f32)) {
+        let dash_comfortable = render_sized(fixtures::dashboard, size);
+        let dash_compact = render_sized(fixtures::compact_dashboard, size);
+        let release_key = "dashboard-release-2.10.0";
+        let dash_comfortable_h = keyed_rect(&dash_comfortable, release_key)[3];
+        let dash_compact_h = keyed_rect(&dash_compact, release_key)[3];
+        assert!(
+            dash_compact_h < dash_comfortable_h,
+            "{size:?} compact dashboard rows are shorter: {dash_compact_h} vs {dash_comfortable_h}"
+        );
+        assert!(
+            text_fit_problems(&dash_compact).is_empty(),
+            "{size:?} compact dashboard text fits: {:?}",
+            text_fit_problems(&dash_compact)
+        );
+        assert!(dash_compact.state.shared.drain().is_empty(), "{size:?}");
+    }
+
+    fn compact_repository_tree_targets(size: (f32, f32)) {
+        let mut files = State::init();
+        fixtures::repository_files(&mut files);
+        files.density = state::Density::Compact;
+        let files_compact = render_state(files, size);
+        let tree_rows: Vec<_> = keyed_prefix_elements(&files_compact, "repo-explorer-")
+            .into_iter()
+            .filter(|element| {
+                element.key.as_deref().is_some_and(|key| {
+                    key.starts_with("repo-explorer-file-/")
+                        || key.starts_with("repo-explorer-folder-/")
+                })
+            })
+            .collect();
+        assert!(
+            !tree_rows.is_empty(),
+            "{size:?} compact repository tree rows exist"
+        );
+        for row in &tree_rows {
+            assert!(
+                row.rect[3] >= state::Density::MIN_INTERACTIVE_ROW,
+                "{size:?} compact tree row {} is {}pt",
+                row.key.as_deref().unwrap_or_default(),
+                row.rect[3]
+            );
+        }
+        assert!(
+            text_fit_problems(&files_compact).is_empty(),
+            "{size:?} compact repository files text fits: {:?}",
+            text_fit_problems(&files_compact)
+        );
+    }
+
+    fn compact_pipeline_release_targets(size: (f32, f32)) {
+        let mut pipelines = State::init();
+        fixtures::pipelines_overview(&mut pipelines);
+        pipelines.density = state::Density::Compact;
+        let mut pipelines_compact = render_state(pipelines, size);
+        let has_tree_rows = |runtime: &Runtime<State>| {
+            keyed_prefix_elements(runtime, "pipeline-tree-")
+                .into_iter()
+                .any(|element| {
+                    element.key.as_deref().is_some_and(|key| {
+                        (key.starts_with("pipeline-tree-pipeline-")
+                            || key.starts_with("pipeline-tree-folder-"))
+                            && !key.contains("-toggle-")
+                            && !key.contains("-label-")
+                            && !key.contains("-count-")
+                    })
+                })
+        };
+        if !has_tree_rows(&pipelines_compact)
+            && pipelines_compact
+                .find("pipeline-compact-tree-toggle")
+                .is_some()
+        {
+            click(&mut pipelines_compact, "pipeline-compact-tree-toggle");
+        }
+        let pipeline_rows: Vec<_> = keyed_prefix_elements(&pipelines_compact, "pipeline-tree-")
+            .into_iter()
+            .filter(|element| {
+                element.key.as_deref().is_some_and(|key| {
+                    (key.starts_with("pipeline-tree-pipeline-")
+                        || key.starts_with("pipeline-tree-folder-"))
+                        && !key.contains("-toggle-")
+                        && !key.contains("-label-")
+                        && !key.contains("-count-")
+                })
+            })
+            .collect();
+        assert!(
+            !pipeline_rows.is_empty(),
+            "{size:?} compact pipeline tree rows exist"
+        );
+        for row in &pipeline_rows {
+            assert!(
+                row.rect[3] >= state::Density::MIN_INTERACTIVE_ROW,
+                "{size:?} compact pipeline tree row {} is {}pt",
+                row.key.as_deref().unwrap_or_default(),
+                row.rect[3]
+            );
+        }
+        let mut releases = State::init();
+        fixtures::releases(&mut releases);
+        releases.density = state::Density::Compact;
+        let releases_compact = render_state(releases, size);
+        assert!(
+            keyed_rect(&releases_compact, "release-2.10.0")[3]
+                >= state::Density::MIN_INTERACTIVE_ROW,
+            "{size:?} compact release rows keep a pointer target"
+        );
+    }
+
+    fn compact_settings_fit(size: (f32, f32)) {
+        let settings_compact = render_sized(fixtures::compact_settings, size);
+        assert!(
+            settings_compact.find("settings-density").is_some(),
+            "{size:?}"
+        );
+        assert!(
+            text_fit_problems(&settings_compact).is_empty(),
+            "{size:?} compact settings text fits: {:?}",
+            text_fit_problems(&settings_compact)
+        );
+    }
+
+    #[test]
+    fn compact_density_tightens_rows_at_both_sizes_without_clipping() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            compact_inbox_rows_fit(size);
+            compact_history_rows_fit(size);
+            compact_dashboard_rows_fit(size);
+            compact_repository_tree_targets(size);
+            compact_pipeline_release_targets(size);
+            compact_settings_fit(size);
+        }
+    }
+
+    #[test]
+    fn loading_skeletons_render_without_worker_work_and_survive_reduced_motion() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::loading_inbox, size);
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.role == "status"
+                        && element
+                            .label
+                            .as_deref()
+                            .is_some_and(|label| label.contains("Loading pull requests"))
+                }),
+                "{size:?} list skeleton exposes a labeled status role"
+            );
+            let in_flight = runtime.state.sync.in_flight;
+            settle(&mut runtime);
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} rendering skeletons starts no worker work"
+            );
+            assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+            assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
+
+            let mut repo = render_sized(fixtures::loading_repository, size);
+            assert!(repo.find("repo-explorer").is_some(), "{size:?}");
+            assert!(
+                repo.elements().iter().any(|element| {
+                    element.role == "status"
+                        && element
+                            .label
+                            .as_deref()
+                            .is_some_and(|label| label.contains("Loading"))
+                }),
+                "{size:?} repository skeleton is labeled"
+            );
+            settle(&mut repo);
+            assert!(repo.state.shared.drain().is_empty(), "{size:?}");
+            assert!(
+                text_fit_problems(&repo).is_empty(),
+                "{size:?} repository skeleton text fits: {:?}",
+                text_fit_problems(&repo)
+            );
+        }
+
+        let mut reduced = render_sized(fixtures::loading_inbox, (1360.0, 860.0));
+        reduced.set_system_reduced_motion(true);
+        reduced.frame(0.0);
+        for _ in 0..12 {
+            reduced.frame(1.0 / 60.0);
+        }
+        assert!(reduced.elements().iter().any(|element| {
+            element.role == "status"
+                && element
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("Loading pull requests"))
+        }));
+        assert!(reduced.state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn empty_and_error_states_offer_clear_actions_and_copyable_details() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_inbox_empty, size);
+            assert!(
+                has_text(&runtime, "No pull requests match your filters"),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-empty-clear-filters").is_some(), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-clear-all").is_none(),
+                "{size:?} the empty state owns the single clear-filters CTA"
+            );
+            assert!(
+                !has_text_containing(&runtime, "Active filters"),
+                "{size:?} the empty state does not repeat the visible filters"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            click(&mut runtime, "pr-empty-clear-filters");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.text == "Cleared pull request filters"),
+                "{size:?} clearing filters offers Undo"
+            );
+            assert!(runtime.find("toast-undo").is_some(), "{size:?}");
+            assert!(!ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
+            click(&mut runtime, "toast-undo");
+            assert_eq!(
+                runtime.state.pr_authors,
+                vec!["nobody@example.com".to_string()],
+                "{size:?} Undo restores the cleared filters"
+            );
+            assert!(
+                runtime.state.toast.is_none(),
+                "{size:?} Undo dismisses the toast"
+            );
+
+            let mut releases = render_sized(fixtures::releases_error, size);
+            assert!(releases.find("releases-error").is_some(), "{size:?}");
+            assert!(releases.find("releases-retry").is_some(), "{size:?}");
+            assert!(releases.find("releases-copy-details").is_some(), "{size:?}");
+            assert!(
+                has_text(&releases, "Cannot reach ReleaseTracker"),
+                "{size:?}"
+            );
+            assert!(
+                !has_text_containing(&releases, "release-tracker.example.com")
+                    && !has_text_containing(&releases, "took too long"),
+                "{size:?} raw error details stay out of the visible page"
+            );
+            assert!(
+                element_info(&releases, "releases-copy-details")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("release-tracker.example.com")),
+                "{size:?} raw details remain available in the Copy details tooltip"
+            );
+            assert!(
+                text_fit_problems(&releases).is_empty(),
+                "{size:?} releases error text fits: {:?}",
+                text_fit_problems(&releases)
+            );
+            let clipboard = rune::clipboard::memory();
+            releases.use_clipboard(&clipboard);
+            click(&mut releases, "releases-copy-details");
+            let copied = clipboard.content().expect("error details copied");
+            assert!(
+                copied.text().contains("release-tracker.example.com"),
+                "{size:?} Copy details copies the concise error details"
+            );
+            assert!(releases.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn toast_undo_lifecycle_pauses_on_hover_focus_and_times_out() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::toast_undo, size);
+            let pr = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .next()
+                .cloned()
+                .expect("fixture PR");
+            assert!(runtime.state.is_pr_followed(&pr), "{size:?}");
+            assert!(runtime.find("toast").is_some(), "{size:?}");
+            assert!(runtime.find("toast-undo").is_some(), "{size:?}");
+            assert!(runtime.find("toast-close").is_some(), "{size:?}");
+            assert_eq!(
+                element_role(&runtime, "toast-undo"),
+                Some("button"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_label(&runtime, "toast-undo").as_deref(),
+                Some("Undo"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_role(&runtime, "toast-close"),
+                Some("button"),
+                "{size:?}"
+            );
+            // Only one toast is ever mounted, so repeated actions cannot stack or spam.
+            runtime.update(|s, _| s.toast("Second message", false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime
+                    .elements()
+                    .iter()
+                    .filter(|element| element.key.as_deref() == Some("toast") && !element.exiting)
+                    .count(),
+                1,
+                "{size:?} at most one toast is mounted"
+            );
+            runtime.update(|s, _| {
+                if let Some(pr) = s.all_open_prs().into_iter().next().cloned() {
+                    s.toggle_pr_follow(&pr);
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.toast.is_some(), "{size:?}");
+            runtime.state.last_poll = 10.0;
+            runtime.update(|s, _| s.set_toast_hover(true));
+            runtime.update(|s, tx| {
+                s.poll(10.0, tx);
+            });
+            assert!(
+                runtime.state.toast.is_some(),
+                "{size:?} hover pauses dismissal"
+            );
+            runtime.update(|s, tx| {
+                s.poll(40.0, tx);
+            });
+            assert!(
+                runtime.state.toast.is_some(),
+                "{size:?} paused toast never expires"
+            );
+            runtime.update(|s, _| s.set_toast_hover(false));
+            runtime.update(|s, tx| {
+                s.poll(40.0, tx);
+            });
+            assert!(
+                runtime.state.toast.is_some(),
+                "{size:?} resumed toast keeps its time"
+            );
+            runtime.update(|s, _| s.set_toast_focus(true));
+            runtime.update(|s, tx| {
+                s.poll(100.0, tx);
+            });
+            assert!(
+                runtime.state.toast.is_some(),
+                "{size:?} focus pauses dismissal"
+            );
+            runtime.update(|s, _| s.set_toast_focus(false));
+            runtime.update(|s, tx| {
+                s.poll(110.0, tx);
+            });
+            assert!(
+                runtime.state.toast.is_none(),
+                "{size:?} unpaused toast expires"
+            );
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("toast").is_none(), "{size:?}");
+
+            // The sample toast's Undo restores the followed marker and local SQLite row.
+            runtime.update(|s, _| s.toast = None);
+            runtime.frame(1.0 / 60.0);
+            runtime.update(|s, _| s.toggle_pr_follow(&pr));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.is_pr_followed(&pr), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.undo.is_some())
+            );
+            click(&mut runtime, "toast-undo");
+            assert!(
+                !runtime.state.is_pr_followed(&pr),
+                "{size:?} Undo unfollows the PR"
+            );
+            assert!(
+                runtime.state.db.load_followed_prs().unwrap().is_empty(),
+                "{size:?}"
+            );
+            assert!(runtime.state.toast.is_none(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} Undo is local only"
+            );
+        }
+
+        // Pin/unpin shares the same safe Undo path and restores the original list position.
+        let mut state = State::init();
+        fixtures::dashboard(&mut state);
+        let existing = state.favorites[0].clone();
+        state.toggle_favorite(
+            &existing.kind,
+            &existing.org_url,
+            &existing.project,
+            &existing.item_id,
+            &existing.name,
+        );
+        assert!(!state.is_favorite(
+            &existing.kind,
+            &existing.org_url,
+            &existing.project,
+            &existing.item_id
+        ));
+        assert!(state.undo_toast());
+        assert!(state.is_favorite(
+            &existing.kind,
+            &existing.org_url,
+            &existing.project,
+            &existing.item_id
+        ));
+        assert_eq!(state.favorites[0].key(), existing.key());
+    }
+
+    #[test]
+    fn shared_actions_are_keyboard_reachable_and_labeled() {
+        let mut runtime = render_sized(fixtures::pull_requests_filters, (1040.0, 680.0));
+        assert_eq!(
+            element_role(&runtime, "pr-filter-clear-all"),
+            Some("button")
+        );
+        assert_eq!(
+            element_label(&runtime, "pr-filter-clear-all").as_deref(),
+            Some("Clear all pull request filters")
+        );
+        runtime.update(|_, tx| tx.focus("pr-filter-clear-all", false));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.presented_focus_key(), Some("pr-filter-clear-all"));
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(
+            runtime.state.pr_projects.is_empty(),
+            "Enter activates shared text_action"
+        );
+        assert!(runtime.state.pr_repos.is_empty());
+        assert!(
+            runtime
+                .state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.undo.is_some())
+        );
+        assert!(runtime.find("toast-undo").is_some());
+
+        // Icon-only actions carry a role, label and tooltip and open on the keyboard.
+        let mut pipeline = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
+        let toggle = keyed_prefix_elements(&pipeline, "pipeline-tree-folder-toggle-")
+            .into_iter()
+            .find(|element| element.key.is_some())
+            .expect("folder toggle icon action");
+        let toggle_key = toggle.key.clone().unwrap();
+        assert_eq!(toggle.role, "button");
+        assert!(
+            toggle
+                .label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty())
+        );
+        pipeline.update(|_, tx| tx.focus(&toggle_key, false));
+        pipeline.frame(1.0 / 60.0);
+        assert_eq!(pipeline.presented_focus_key(), Some(toggle_key.as_str()));
+
+        // Dismissing a toast is reachable by keyboard and clears it without touching state.
+        let mut toast = render_sized(fixtures::toast_undo, (1360.0, 860.0));
+        toast.update(|_, tx| tx.focus("toast-close", false));
+        toast.frame(1.0 / 60.0);
+        assert_eq!(toast.presented_focus_key(), Some("toast-close"));
+        press(&mut toast, plain_key(rune::Key::Enter));
+        assert!(toast.state.toast.is_none());
+    }
+    #[test]
+    fn pipeline_clear_filter_keeps_facets_and_undo_restores_text() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines_overview, size);
+            let folder = Some("Services".to_string());
+            runtime.update(|s, _| {
+                s.pipeline_filter = rune::TextEdit::new("no-such-pipeline");
+                s.search = rune::TextEdit::new("no-such-run");
+                s.pipeline_project = Some("contoso|Platform".into());
+                s.pipeline_folder = folder.clone();
+                s.pipeline_status = state::PipelineStatusFilter::Failed;
+                s.pipeline_mine_only = true;
+                s.pipeline_recent_only = true;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pipeline-filter-clear").is_some(),
+                "{size:?} the empty filter result offers Clear filter"
+            );
+            click(&mut runtime, "pipeline-filter-clear");
+            assert_eq!(runtime.state.pipeline_filter.text, "", "{size:?}");
+            assert_eq!(runtime.state.search.text, "", "{size:?}");
+            assert_eq!(
+                runtime.state.pipeline_project.as_deref(),
+                Some("contoso|Platform"),
+                "{size:?} Clear filter keeps the project facet"
+            );
+            assert_eq!(
+                runtime.state.pipeline_folder, folder,
+                "{size:?} keeps folder"
+            );
+            assert_eq!(
+                runtime.state.pipeline_status,
+                state::PipelineStatusFilter::Failed,
+                "{size:?} keeps status"
+            );
+            assert!(runtime.state.pipeline_mine_only, "{size:?} keeps mine");
+            assert!(runtime.state.pipeline_recent_only, "{size:?} keeps recent");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.text == "Cleared pipeline filter"),
+                "{size:?} text clear offers Undo"
+            );
+            assert!(runtime.find("toast-undo").is_some(), "{size:?}");
+            click(&mut runtime, "toast-undo");
+            assert_eq!(
+                runtime.state.pipeline_filter.text, "no-such-pipeline",
+                "{size:?} Undo restores the text filter"
+            );
+            assert_eq!(
+                runtime.state.search.text, "no-such-run",
+                "{size:?} Undo restores the page search"
+            );
+            assert_eq!(
+                runtime.state.pipeline_project.as_deref(),
+                Some("contoso|Platform"),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.state.pipeline_status,
+                state::PipelineStatusFilter::Failed
+            );
+            assert!(runtime.state.pipeline_mine_only && runtime.state.pipeline_recent_only);
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        // Full Reset still clears every facet.
+        let mut state = State::init();
+        fixtures::pipelines_overview(&mut state);
+        state.pipeline_filter = rune::TextEdit::new("Gateway");
+        state.search = rune::TextEdit::new("Gateway");
+        state.pipeline_project = Some("contoso|Platform".into());
+        state.pipeline_folder = Some("Services".into());
+        state.pipeline_status = state::PipelineStatusFilter::Failed;
+        state.pipeline_mine_only = true;
+        state.pipeline_recent_only = true;
+        state.clear_pipeline_filters();
+        assert!(state.pipeline_filter.text.is_empty());
+        assert!(state.search.text.is_empty());
+        assert!(state.pipeline_project.is_none());
+        assert!(state.pipeline_folder.is_none());
+        assert_eq!(state.pipeline_status, state::PipelineStatusFilter::All);
+        assert!(!state.pipeline_mine_only && !state.pipeline_recent_only);
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text == "Cleared pipeline filters")
+        );
+    }
+
+    #[test]
+    fn error_states_share_action_order_and_compact_dashboard_error() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Full error state: Retry before Copy details, one concise message, no repeated
+            // instruction and no stacked no-match empty state when a filter is active.
+            let mut releases = render_sized(fixtures::releases_error, size);
+            assert!(releases.find("releases-error").is_some(), "{size:?}");
+            assert_eq!(
+                releases
+                    .elements()
+                    .iter()
+                    .filter(|element| element.key.as_deref() == Some("releases-error"))
+                    .count(),
+                1,
+                "{size:?}"
+            );
+            let retry = keyed_rect(&releases, "releases-retry");
+            let copy = keyed_rect(&releases, "releases-copy-details");
+            assert!(
+                retry[0] < copy[0],
+                "{size:?} Retry sits left of Copy details in an error state"
+            );
+            assert!(
+                !has_text(
+                    &releases,
+                    "Check the ReleaseTracker URL and network connection."
+                ),
+                "{size:?} the summary does not repeat the details instruction"
+            );
+            releases.update(|s, _| {
+                s.search = rune::TextEdit::new("no-such-release");
+            });
+            releases.frame(1.0 / 60.0);
+            assert!(releases.find("releases-error").is_some(), "{size:?}");
+            assert!(
+                !has_text(&releases, "No releases match this filter"),
+                "{size:?} the error state suppresses the no-match empty state"
+            );
+
+            // Dashboard releases error uses the compact inline banner with one keyed node.
+            let mut dashboard = render_sized(fixtures::dashboard, size);
+            dashboard.update(|s, _| {
+                s.releases.releases.clear();
+                s.releases.jira_references.clear();
+                s.releases.error =
+                    Some("ReleaseTracker request timed out at https://release-tracker.example.com/api/releases".into());
+            });
+            dashboard.frame(1.0 / 60.0);
+            assert!(
+                !has_text_containing(&dashboard, "release-tracker.example.com")
+                    && !has_text_containing(&dashboard, "timed out at"),
+                "{size:?} the inline dashboard error does not show the raw details wall"
+            );
+            assert!(
+                element_info(&dashboard, "dashboard-releases-copy-details")
+                    .help
+                    .as_deref()
+                    .is_some_and(|help| help.contains("timed out at")),
+                "{size:?} inline error details remain in the Copy details tooltip"
+            );
+            assert_eq!(
+                dashboard
+                    .elements()
+                    .iter()
+                    .filter(|element| {
+                        element.key.as_deref() == Some("dashboard-releases-error")
+                            && !element.exiting
+                    })
+                    .count(),
+                1,
+                "{size:?} Dashboard releases error has exactly one keyed node"
+            );
+            assert!(
+                dashboard.find("dashboard-releases-retry").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                dashboard.find("dashboard-releases-copy-details").is_some(),
+                "{size:?}"
+            );
+            let dash_retry = keyed_rect(&dashboard, "dashboard-releases-retry");
+            let dash_copy = keyed_rect(&dashboard, "dashboard-releases-copy-details");
+            assert!(
+                dash_retry[0] < dash_copy[0],
+                "{size:?} inline error banner uses the same Retry then Copy order"
+            );
+            assert!(
+                keyed_rect(&dashboard, "dashboard-releases-error")[3] < 140.0,
+                "{size:?} the inline dashboard error stays compact"
+            );
+            assert!(
+                text_fit_problems(&dashboard).is_empty(),
+                "{size:?} dashboard inline error text fits: {:?}",
+                text_fit_problems(&dashboard)
+            );
+
+            // Offline cached-data banner shares the same action order.
+            let offline = render_sized(fixtures::error, size);
+            assert!(
+                has_text(&offline, "Azure DevOps is unreachable"),
+                "{size:?} the offline banner keeps one concise reason"
+            );
+            assert!(
+                !has_text_containing(&offline, "Showing cached data."),
+                "{size:?} the offline reason does not repeat the banner title"
+            );
+            let offline_retry = keyed_rect(&offline, "offline-banner-retry");
+            let offline_copy = keyed_rect(&offline, "offline-banner-copy-details");
+            assert!(
+                offline_retry[0] < offline_copy[0],
+                "{size:?} offline banner uses the same Retry then Copy order"
+            );
+            assert!(offline.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn toast_is_hit_testable_selectable_announced_and_wraps_long_errors() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::toast_undo, size);
+            let message = runtime.state.toast.as_ref().expect("toast").text.clone();
+            let toast_rect = keyed_rect(&runtime, "toast");
+            assert!(
+                toast_rect[2] <= 460.5 && toast_rect[3] > 0.0,
+                "{size:?} toast card has a bounded visible rect: {toast_rect:?}"
+            );
+            // The card is present and labelled in the accessibility tree (not inert).
+            let a11y = runtime.accessibility_json();
+            let node = a11y_find(&a11y, "toast").expect("toast is in the a11y tree");
+            assert_eq!(node["role"], "status", "{size:?}");
+            assert_eq!(node["name"], message, "{size:?}");
+            assert!(
+                a11y_find(&a11y, "toast-undo").is_some(),
+                "{size:?} Undo is exposed to a11y"
+            );
+            assert!(
+                a11y_find(&a11y, "toast-message").is_some(),
+                "{size:?} selectable message is exposed to a11y"
+            );
+
+            // Hovering the card itself pauses the countdown, not only the buttons.
+            runtime.pointer_move(
+                toast_rect[0] + toast_rect[2] / 2.0,
+                toast_rect[1] + toast_rect[3] / 2.0,
+            );
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.paused_hover),
+                "{size:?} hovering the card pauses the toast"
+            );
+            runtime.update(|s, tx| {
+                s.poll(40.0, tx);
+            });
+            assert!(
+                runtime.state.toast.is_some(),
+                "{size:?} hover-paused toast survives"
+            );
+            runtime.pointer_move(4.0, 4.0);
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.paused_hover),
+                "{size:?} leaving the card resumes the toast"
+            );
+
+            // A click inside the visible card does not reach the PR row underneath; a click
+            // outside the card still reaches page controls.
+            let msg_rect = keyed_rect(&runtime, "toast-message");
+            let msg_point = (
+                msg_rect[0] + msg_rect[2] / 2.0,
+                msg_rect[1] + msg_rect[3] / 2.0,
+            );
+            assert!(
+                runtime
+                    .element_at_with(
+                        msg_point.0,
+                        msg_point.1,
+                        rune::Pick::new().interactive(true)
+                    )
+                    .and_then(|picked| picked.key().map(str::to_owned))
+                    .is_some_and(|key| key == "toast" || key == "toast-message"),
+                "{size:?} the toast card is the top hit target inside its rect"
+            );
+            runtime.pointer_move(msg_point.0, msg_point.1);
+            runtime.pointer_down(msg_point.0, msg_point.1);
+            runtime.pointer_up(msg_point.0, msg_point.1);
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.selected_pr.is_none(),
+                "{size:?} no click-through"
+            );
+            assert!(runtime.state.toast.is_some(), "{size:?}");
+            click(&mut runtime, "search");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("search"),
+                "{size:?} clicks outside the toast still reach the page"
+            );
+            assert!(runtime.state.toast.is_some(), "{size:?}");
+
+            // Long error toast wraps without line-clamp truncation and offers Copy details.
+            let long = "ReleaseTracker could not be reached because the request timed out after 30 seconds. \
+                        Check the configured ReleaseTracker URL, the network connection and any proxy \
+                        in front of release-tracker.example.com, then retry the refresh.";
+            runtime.update(|s, _| s.toast(long.to_string(), true));
+            settle(&mut runtime);
+            let message_info = element_info(&runtime, "toast-message");
+            assert_eq!(message_info.text.as_deref(), Some(long), "{size:?}");
+            assert!(
+                !message_info.truncate,
+                "{size:?} long error text is not truncated"
+            );
+            assert!(
+                keyed_rect(&runtime, "toast")[3] > 64.0,
+                "{size:?} long error toast grows to wrap"
+            );
+            assert!(runtime.find("toast-copy-details").is_some(), "{size:?}");
+            let long_a11y = runtime.accessibility_json();
+            let long_node = a11y_find(&long_a11y, "toast").expect("error toast in a11y");
+            assert_eq!(long_node["role"], "alert", "{size:?}");
+            assert_eq!(long_node["name"], long, "{size:?}");
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            click(&mut runtime, "toast-copy-details");
+            settle(&mut runtime);
+            assert_eq!(
+                clipboard.content().expect("copied error details").text(),
+                long,
+                "{size:?} Copy details copies the full toast message"
+            );
+        }
+    }
+
+    #[test]
+    fn toast_poll_announces_and_undo_close_restore_focus() {
+        for (action_key, undo) in [("toast-undo", true), ("toast-close", false)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
+            runtime.update(|_, tx| tx.focus("search", false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.presented_focus_key(), Some("search"));
+            let pr = runtime
+                .state
+                .all_open_prs()
+                .into_iter()
+                .next()
+                .cloned()
+                .expect("fixture PR");
+            runtime.update(|s, _| s.toggle_pr_follow(&pr));
+            runtime.frame(1.0 / 60.0);
+            let mut announced = Vec::new();
+            runtime.update(|s, tx| {
+                s.poll(2.0, tx);
+                announced = tx
+                    .requested()
+                    .announcements()
+                    .map(|(text, region)| (text.to_string(), region))
+                    .collect();
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                announced.iter().any(|(text, region)| text
+                    .contains(&format!("Following #{}", pr.id))
+                    && *region == rune::LiveRegion::Polite),
+                "the toast is announced through Tx: {announced:?}"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.announced),
+                "toast tracks its queued announcement"
+            );
+            runtime.update(|_, tx| tx.focus(action_key, false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.presented_focus_key(), Some(action_key));
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(
+                runtime.state.toast.is_none(),
+                "{action_key} dismisses the toast"
+            );
+            assert_eq!(
+                runtime.state.is_pr_followed(&pr),
+                !undo,
+                "Undo reverses only the follow action"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("search"),
+                "{action_key} restores focus to the control focused before the toast"
+            );
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+
+        // Error toast announcements are assertive.
+        let mut runtime = render_sized(fixtures::pull_requests_inbox, (1360.0, 860.0));
+        runtime.update(|s, _| s.toast("Something failed", true));
+        runtime.frame(1.0 / 60.0);
+        let mut announced = Vec::new();
+        runtime.update(|s, tx| {
+            s.poll(3.0, tx);
+            announced = tx
+                .requested()
+                .announcements()
+                .map(|(text, region)| (text.to_string(), region))
+                .collect();
+        });
+        assert!(
+            announced
+                .iter()
+                .any(|(text, region)| text == "Something failed"
+                    && *region == rune::LiveRegion::Assertive),
+            "error toasts announce assertively: {announced:?}"
+        );
+    }
+    #[test]
+    fn empty_and_error_copy_stays_concise() {
+        let releases = render_sized(fixtures::releases_empty, (1360.0, 860.0));
+        assert!(has_text(&releases, "No platform releases"));
+        assert!(has_text(&releases, "Refresh releases"));
+        assert!(
+            !has_text_containing(&releases, "Versioned platform releases"),
+            "empty state keeps one short line"
+        );
+        assert!(releases.state.shared.drain().is_empty());
+
+        let pr = render_sized(fixtures::pr_inbox_empty, (1360.0, 860.0));
+        assert!(has_text(&pr, "No pull requests match your filters"));
+        assert!(!has_text_containing(
+            &pr,
+            "Clear them to see every pull request"
+        ));
+        assert!(pr.find("pr-empty-clear-filters").is_some());
+        assert!(pr.find("pr-filter-clear-all").is_none());
+
+        // Toast uses one message row and actions, without a decorative leading icon.
+        let toast = render_sized(fixtures::toast_undo, (1360.0, 860.0));
+        assert_eq!(element_role(&toast, "toast"), Some("status"));
+        assert!(toast.find("toast-message").is_some());
+        assert!(toast.find("toast-undo").is_some());
+        assert!(toast.find("toast-close").is_some());
     }
 }

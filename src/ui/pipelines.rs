@@ -246,27 +246,22 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
     );
 
     if let Some(error) = &view.error {
-        page = page.child(banner(
+        page = page.child(error_banner(
             k,
-            Tone::Danger,
+            "run-error",
             "Could not load run",
             error,
-            Some(
-                Button::new("Retry")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut State| s.reload_run())
-                    .build(k),
-            ),
+            |s: &mut State| s.reload_run(),
         ));
     }
     if let Some(detail) = detail {
         if let Some(error) = &detail.error {
-            page = page.child(banner(
+            page = page.child(error_banner(
                 k,
-                Tone::Warning,
+                "run-timeline-error",
                 "Timeline unavailable",
                 error,
-                None,
+                |s: &mut State| s.reload_run(),
             ));
         }
         page =

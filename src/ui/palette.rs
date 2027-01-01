@@ -121,7 +121,7 @@ pub fn ranked(s: &State) -> Ranked {
         let group_total = items.len();
         if query.is_empty() && group != Group::Commands {
             items.truncate(EMPTY_GROUP_LIMIT);
-        } else {
+        } else if group != Group::Commands {
             items.truncate(MAX_PER_GROUP);
         }
         let room = MAX_RESULTS.saturating_sub(visible);
@@ -846,6 +846,7 @@ fn item_icon(item: &PaletteItem) -> &'static Icon {
             PaletteCommand::RefreshAll => &icons::REFRESH,
             PaletteCommand::AddOrganization => &icons::PLUS,
             PaletteCommand::CycleTheme => &icons::SUN,
+            PaletteCommand::ToggleDensity => &icons::DIFF,
             PaletteCommand::Shortcuts => &icons::KEYBOARD,
             PaletteCommand::OpenAdoLink => &icons::LINK,
             PaletteCommand::Attention => &icons::BELL,

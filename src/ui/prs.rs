@@ -19,8 +19,8 @@ use crate::model::{
     relative_time,
 };
 use crate::state::{
-    CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrTab, PrView, Screen,
-    State,
+    CommentComposer, Density, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrTab, PrView,
+    Screen, State,
 };
 
 /// Option id for a filter combobox's "all" row. Filter values never use it.
@@ -1949,7 +1949,8 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         && s.pr_target_branch.trim().is_empty()
     {
         page = page.child(
-            loading_state(k, "Loading pull requests from Azure DevOps…").key("pr-inbox-loading"),
+            loading_list_state(k, "Loading pull requests from Azure DevOps…", 5, s.density)
+                .key("pr-inbox-loading"),
         );
         return page;
     }
@@ -1963,7 +1964,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     k,
                     &icons::BELL,
                     "No followed pull requests",
-                    "Follow a pull request from its ⋯ menu or its detail header to keep it here.",
+                    "Follow a pull request to keep it here.",
                     Some(
                         Button::new("Show all pull requests")
                             .variant(ButtonVariant::Outline)
@@ -1975,18 +1976,10 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 )),
             );
         } else if active_filters > 0 || has_query {
-            let (title, description, action_label) = if active_filters > 0 {
-                (
-                    "No pull requests match your filters",
-                    "Change or clear the filters to see more pull requests.",
-                    "Clear filters",
-                )
+            let (title, action_label) = if active_filters > 0 {
+                ("No pull requests match your filters", "Clear filters")
             } else {
-                (
-                    "No pull requests match your search",
-                    "Change or clear the search to see more pull requests.",
-                    "Clear search",
-                )
+                ("No pull requests match your search", "Clear search")
             };
             let clear_key = if s.pr_followed_only {
                 "pr-followed-empty-clear"
@@ -1998,7 +1991,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     k,
                     &icons::PULL_REQUEST,
                     title,
-                    description,
+                    "",
                     Some(
                         Button::new(action_label)
                             .variant(ButtonVariant::Outline)
@@ -2013,16 +2006,25 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 )),
             );
         } else {
-            let title = match s.pr_view {
-                PrView::Open => "No open pull requests",
-                PrView::Merged => "No merged pull requests",
-                PrView::Abandoned => "No abandoned pull requests",
+            let (title, description) = match s.pr_view {
+                PrView::Open => (
+                    "No open pull requests",
+                    "Pull requests in synced repositories appear here.",
+                ),
+                PrView::Merged => (
+                    "No merged pull requests",
+                    "Merged pull requests appear here.",
+                ),
+                PrView::Abandoned => (
+                    "No abandoned pull requests",
+                    "Abandoned pull requests appear here.",
+                ),
             };
             page = page.child(padded_card(k).child(empty_state(
                 k,
                 &icons::PULL_REQUEST,
                 title,
-                "Try another view.",
+                description,
                 None,
             )));
         }
@@ -2050,12 +2052,13 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         },
         |s: &mut State| s.toggle_pr_select_all_visible(),
     );
+    let header_h = s.density.row_h(PR_TABLE_HEADER_H, 26.0);
     let mut header = row()
         .key("pr-table-header")
         .w_full()
-        .h(PR_TABLE_HEADER_H)
-        .px(12.0)
-        .gap(10.0)
+        .h(header_h)
+        .px(s.density.pad(12.0, 10.0))
+        .gap(s.density.pad(10.0, 8.0))
         .center_y()
         .sticky_top(0.0)
         .fill(k.c.bg_base)
@@ -2097,9 +2100,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .map(|rect| rect[3])
             .filter(|height| height.is_finite() && *height > 0.0)
             .unwrap_or(PR_BULK_BAR_FALLBACK_H);
-        PR_TABLE_HEADER_H + measured
+        header_h + measured
     } else {
-        PR_TABLE_HEADER_H
+        header_h
     };
     // The header select-all is outside the roving list focus group, so initial focus and Up/Down
     // still land on the first PR row while the checkbox remains a normal Tab stop.
@@ -2115,6 +2118,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         if s.pr_group != PrGroup::None && current_group.as_deref() != Some(key.as_str()) {
             rows = rows.child(pr_group_header(
                 k,
+                s.density,
                 pr,
                 s.pr_group,
                 &key,
@@ -2380,7 +2384,7 @@ fn pr_bulk_bar(s: &State, k: &Kit, selected: &[&PullRequest]) -> El {
         .gap(4.0)
         .px(10.0)
         .py(7.0)
-        .sticky_top(PR_TABLE_HEADER_H)
+        .sticky_top(s.density.row_h(PR_TABLE_HEADER_H, 26.0))
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.bg_accent.alpha(0.45))
         // Opaque tint so scrolling rows and group headers never show through the stuck bar.
         .fill(opaque_over(k.c.bg_base, k.c.bg_accent.alpha(0.12)))
@@ -2507,6 +2511,7 @@ pub(crate) fn activity_tone(kind: PrActivityKind) -> Tone {
 
 fn pr_group_header(
     k: &Kit,
+    density: Density,
     pr: &PullRequest,
     mode: PrGroup,
     group_key: &str,
@@ -2528,9 +2533,9 @@ fn pr_group_header(
     let mut header = row()
         .key(format!("pr-group-{group_key}"))
         .w_full()
-        .h(36.0)
-        .px(12.0)
-        .gap(8.0)
+        .h(density.row_h(36.0, 30.0))
+        .px(density.pad(12.0, 10.0))
+        .gap(density.pad(8.0, 6.0))
         .center_y()
         .fill(k.c.layer_01)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
@@ -3408,10 +3413,13 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
     });
     let mut row = row()
         .w_full()
-        .min_h(if compact { 72.0 } else { 64.0 })
-        .py(8.0)
-        .px(12.0)
-        .gap(8.0)
+        .min_h(s.density.interactive_row(
+            if compact { 72.0 } else { 64.0 },
+            if compact { 58.0 } else { 52.0 },
+        ))
+        .py(s.density.pad(8.0, 5.0))
+        .px(s.density.pad(12.0, 10.0))
+        .gap(s.density.pad(8.0, 6.0))
         .center_y()
         .hover_group()
         .hover_fill(k.c.layer_02)
@@ -4323,12 +4331,13 @@ fn pr_commits_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
         );
     let Some(state) = state else {
         return card.child(
-            row()
+            col()
+                .w_full()
                 .key("pr-commits-loading")
-                .gap(8.0)
-                .center_y()
-                .child(Spinner::new().size(13.0).build(k))
-                .child(text("Loading commits…").font(k.ty.ui).color(k.c.text_muted)),
+                .role("status")
+                .label("Loading commits…")
+                .help("Loading commits…")
+                .child(skeleton_lines(k, &[0.52, 0.74, 0.38])),
         );
     };
     if let Some(error) = &state.error {
@@ -4431,12 +4440,13 @@ fn pr_updates_view(s: &State, k: &Kit, pr: &PullRequest) -> El {
         );
     let Some(state) = state else {
         return card.child(
-            row()
+            col()
+                .w_full()
                 .key("pr-updates-loading")
-                .gap(8.0)
-                .center_y()
-                .child(Spinner::new().size(13.0).build(k))
-                .child(text("Loading updates…").font(k.ty.ui).color(k.c.text_muted)),
+                .role("status")
+                .label("Loading updates…")
+                .help("Loading updates…")
+                .child(skeleton_lines(k, &[0.48, 0.70, 0.33])),
         );
     };
     if let Some(error) = &state.error {
@@ -7415,12 +7425,15 @@ fn checks_panel(s: &State, k: &Kit, pr: &PullRequest) -> El {
     panel = panel.child(header);
     match s.pr_detail.as_ref().filter(|detail| detail.key == pr.key()) {
         Some(detail) if detail.loading && detail.policies.is_empty() => {
-            panel = panel.child(selectable_text(
-                k,
-                text("Loading policy evaluations…")
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted),
-            ));
+            panel = panel.child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .role("status")
+                    .label("Loading policy evaluations…")
+                    .help("Loading policy evaluations…")
+                    .child(skeleton_lines(k, &[0.46, 0.68])),
+            );
         }
         Some(detail) => {
             if let Some(error) = &detail.error {

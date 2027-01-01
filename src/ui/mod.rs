@@ -207,6 +207,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     for layer in popover_layers {
         root = root.child(layer);
     }
+    // Reduce Motion: spinners/skeletons already hold a calm pose and kit transitions fade, while
+    // this root switch keeps every authored enter/exit transition instant as well.
+    if cx.system_reduced_motion() {
+        root = root.instant_changes();
+    }
     // A fresh key per focus request remounts this zero-size marker, whose on_mount hands focus to
     // the group recorded by the navigation action. Layout callbacks only run when the root's box
     // changes, so they cannot carry every in-place context change (a different PR, a loaded run).

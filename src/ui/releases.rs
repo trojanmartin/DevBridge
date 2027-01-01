@@ -340,17 +340,12 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
 
     if let Some(error) = &s.releases.error {
         if releases.is_empty() {
-            page = page.child(banner(
+            page = page.child(error_state(
                 k,
-                Tone::Danger,
+                "releases-error",
                 "Cannot reach ReleaseTracker",
-                error,
-                Some(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut State| s.refresh_releases())
-                        .build(k),
-                ),
+                Some(error),
+                |s: &mut State| s.refresh_releases(),
             ));
         } else {
             page = page.child(offline_banner(k, error, |s: &mut State| {
@@ -359,29 +354,34 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
         }
     }
     if let Some(error) = &s.releases.jira_refs_error {
-        page = page.child(banner(
+        page = page.child(error_banner(
             k,
-            Tone::Warning,
+            "releases-jira-refs-error",
             "Could not load Jira release items",
             error,
-            Some(
-                Button::new("Retry")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut State| s.load_release_jira_refs())
-                    .build(k),
-            ),
+            |s: &mut State| s.load_release_jira_refs(),
         ));
     }
 
     if releases.is_empty() {
+        if s.releases.error.is_some() && !s.releases.loading {
+            // The full error state above already owns the page with Retry and Copy details;
+            // suppress loading, no-match and empty states even when a filter is active.
+            return page;
+        }
         if s.releases.loading {
-            page = page.child(loading_state(k, "Loading platform releases…"));
+            page = page.child(loading_list_state(
+                k,
+                "Loading platform releases…",
+                5,
+                s.density,
+            ));
         } else if !query.is_empty() {
             page = page.child(empty_state(
                 k,
                 &icons::SEARCH,
                 "No releases match this filter",
-                "Clear the filter to see all platform releases.",
+                "",
                 Some(
                     Button::new("Clear filter")
                         .variant(ButtonVariant::Outline)
@@ -394,26 +394,12 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
                 k,
                 &icons::TAG,
                 "Connect ReleaseTracker",
-                "Set the ReleaseTracker URL in Settings to see platform releases and service evidence.",
+                "Platform releases and service evidence appear after connecting.",
                 Some(
                     Button::new("Open settings")
                         .variant(ButtonVariant::Outline)
                         .icon(&icons::SETTINGS)
                         .on_press(|s: &mut State| s.open_settings())
-                        .build(k),
-                ),
-            ));
-        } else if s.releases.error.is_none() {
-            page = page.child(empty_state(
-                k,
-                &icons::TAG,
-                "No platform releases",
-                "Versioned platform releases from ReleaseTracker will appear here.",
-                Some(
-                    Button::new("Refresh releases")
-                        .variant(ButtonVariant::Outline)
-                        .icon(&icons::REFRESH)
-                        .on_press(|s: &mut State| s.refresh_releases())
                         .build(k),
                 ),
             ));
@@ -421,13 +407,13 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
             page = page.child(empty_state(
                 k,
                 &icons::TAG,
-                "No cached releases",
-                "Set the ReleaseTracker URL in Settings, or retry when ReleaseTracker is reachable.",
+                "No platform releases",
+                "Platform releases from ReleaseTracker appear here.",
                 Some(
-                    Button::new("Open settings")
+                    Button::new("Refresh releases")
                         .variant(ButtonVariant::Outline)
-                        .icon(&icons::SETTINGS)
-                        .on_press(|s: &mut State| s.open_settings())
+                        .icon(&icons::REFRESH)
+                        .on_press(|s: &mut State| s.refresh_releases())
                         .build(k),
                 ),
             ));
@@ -440,8 +426,8 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
     list = list.child(
         row()
             .w_full()
-            .h(40.0)
-            .px(14.0)
+            .h(s.density.row_h(40.0, 32.0))
+            .px(s.density.pad(14.0, 10.0))
             .center_y()
             .gap(RELEASE_COLUMN_GAP)
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
@@ -499,8 +485,8 @@ fn overview(s: &State, k: &Kit, compact: bool) -> El {
         let changed = release.changed_services();
         let mut line = row()
             .w_full()
-            .h(58.0)
-            .px(14.0)
+            .h(s.density.interactive_row(58.0, 46.0))
+            .px(s.density.pad(14.0, 10.0))
             .gap(RELEASE_COLUMN_GAP)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)

@@ -68,6 +68,8 @@ use crate::updater::{self, Release, StagedUpdate};
 pub(crate) const DIFF_FIND_HIT_PREFIX: &str = "diff-find-hit";
 const SESSION_PREF: &str = "ui_session";
 const AUTH_METHOD_PREF: &str = "auth_method";
+/// Visual density preference: comfortable (default) or compact rows and padding.
+const DENSITY_PREF: &str = "density";
 const WELCOME_SEEN_PREF: &str = "welcome_seen";
 /// The one-time Dashboard tips shown right after onboarding finishes.
 const SETUP_TIPS_SEEN_PREF: &str = "setup_tips_seen";
@@ -1044,13 +1046,14 @@ pub enum PaletteCommand {
     RefreshAll,
     AddOrganization,
     CycleTheme,
+    ToggleDensity,
     Shortcuts,
     OpenAdoLink,
     Attention,
 }
 
 impl PaletteCommand {
-    pub const ALL: [PaletteCommand; 12] = [
+    pub const ALL: [PaletteCommand; 13] = [
         PaletteCommand::Dashboard,
         PaletteCommand::Repositories,
         PaletteCommand::PullRequests,
@@ -1060,6 +1063,7 @@ impl PaletteCommand {
         PaletteCommand::RefreshAll,
         PaletteCommand::AddOrganization,
         PaletteCommand::CycleTheme,
+        PaletteCommand::ToggleDensity,
         PaletteCommand::Shortcuts,
         PaletteCommand::OpenAdoLink,
         PaletteCommand::Attention,
@@ -1076,6 +1080,7 @@ impl PaletteCommand {
             PaletteCommand::RefreshAll => "Refresh all",
             PaletteCommand::AddOrganization => "Add organization",
             PaletteCommand::CycleTheme => "Cycle theme",
+            PaletteCommand::ToggleDensity => "Toggle compact density",
             PaletteCommand::Shortcuts => "Keyboard shortcuts",
             PaletteCommand::OpenAdoLink => "Open Azure DevOps link",
             PaletteCommand::Attention => "Attention inbox",
@@ -1093,6 +1098,7 @@ impl PaletteCommand {
             PaletteCommand::RefreshAll => "Refresh every selected project",
             PaletteCommand::AddOrganization => "Connect an Azure DevOps organization",
             PaletteCommand::CycleTheme => "Switch between system, light and dark",
+            PaletteCommand::ToggleDensity => "Switch between comfortable and compact rows",
             PaletteCommand::Shortcuts => "Show every keyboard shortcut",
             PaletteCommand::OpenAdoLink => "Jump to a pull request by pasting its URL",
             PaletteCommand::Attention => {
@@ -1115,6 +1121,7 @@ impl PaletteCommand {
             PaletteCommand::RefreshAll => "sync update reload",
             PaletteCommand::AddOrganization => "org connect workspace",
             PaletteCommand::CycleTheme => "appearance dark light system",
+            PaletteCommand::ToggleDensity => "appearance compact comfortable density rows spacing",
             PaletteCommand::Shortcuts => "help keys",
             PaletteCommand::OpenAdoLink => "ado azure devops pr pull request url link paste open",
             PaletteCommand::Attention => {
@@ -1134,6 +1141,7 @@ impl PaletteCommand {
             PaletteCommand::RefreshAll => Some("mod+r"),
             PaletteCommand::AddOrganization => Some("mod+shift+n"),
             PaletteCommand::CycleTheme => Some("mod+shift+l"),
+            PaletteCommand::ToggleDensity => None,
             PaletteCommand::Shortcuts => Some("?"),
             PaletteCommand::OpenAdoLink => Some("mod+l"),
             PaletteCommand::Attention => None,
@@ -1152,6 +1160,7 @@ impl PaletteCommand {
             PaletteCommand::RefreshAll => "refresh-all",
             PaletteCommand::AddOrganization => "add-organization",
             PaletteCommand::CycleTheme => "cycle-theme",
+            PaletteCommand::ToggleDensity => "toggle-density",
             PaletteCommand::Shortcuts => "shortcuts",
             PaletteCommand::OpenAdoLink => "open-ado-link",
             PaletteCommand::Attention => "attention",
@@ -1429,7 +1438,7 @@ impl SettingsCategory {
     pub fn keywords(self) -> &'static str {
         match self {
             SettingsCategory::General => {
-                "appearance theme system light dark text size scale font larger accessibility \
+                "appearance theme system light dark text size scale font larger accessibility density compact comfortable spacing rows \
                  startup launch restore last screen dashboard \
                  notifications desktop alerts toasts unread markers activity badges pull requests \
                  display diff diffs viewer content whole file layout unified split whitespace \
@@ -1634,6 +1643,81 @@ impl TextScaleChoice {
     }
 }
 
+/// Row and padding density for dense lists and cards. Comfortable stays the default so existing
+/// layouts keep their rhythm; compact trims vertical padding and row heights without shrinking
+/// text or below comfortable hit targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl Density {
+    pub const ALL: [Density; 2] = [Density::Comfortable, Density::Compact];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Density::Comfortable => "Comfortable",
+            Density::Compact => "Compact",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Density::Comfortable => "More breathing room between rows and cards.",
+            Density::Compact => "Tighter rows and padding to scan more items at once.",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Density::Comfortable => "comfortable",
+            Density::Compact => "compact",
+        }
+    }
+
+    pub fn parse(value: &str) -> Density {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "compact" => Density::Compact,
+            _ => Density::Comfortable,
+        }
+    }
+
+    pub fn is_compact(self) -> bool {
+        self == Density::Compact
+    }
+
+    /// Pick a comfortable or compact value. Non-finite inputs fall back to comfortable.
+    pub fn pick<T>(self, comfortable: T, compact: T) -> T {
+        if self.is_compact() {
+            compact
+        } else {
+            comfortable
+        }
+    }
+
+    /// Density-aware row height, never below the compact floor.
+    pub fn row_h(self, comfortable: f32, compact: f32) -> f32 {
+        self.pick(comfortable, compact)
+    }
+
+    /// Minimum pointer target for an interactive compact row.
+    pub const MIN_INTERACTIVE_ROW: f32 = 28.0;
+
+    /// Interactive row height: density picks the value, then clamps to a comfortable pointer
+    /// target so compact rows never drop below 28 points.
+    pub fn interactive_row(self, comfortable: f32, compact: f32) -> f32 {
+        self.pick(comfortable, compact)
+            .max(Self::MIN_INTERACTIVE_ROW)
+    }
+
+    /// Density-aware padding/gap helper with the same comfortable/compact pair as [`Self::pick`].
+    pub fn pad(self, comfortable: f32, compact: f32) -> f32 {
+        self.pick(comfortable, compact)
+    }
+}
+
 /// The status facet of the Pipelines filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PipelineStatusFilter {
@@ -1688,6 +1772,72 @@ pub struct Toast {
     pub text: String,
     pub until: f64,
     pub error: bool,
+    /// How long the toast stays before auto-dismissing, in poll-clock seconds.
+    pub duration: f64,
+    /// Remaining seconds while paused by pointer hover or keyboard focus.
+    pub remaining: f64,
+    pub paused_hover: bool,
+    pub paused_focus: bool,
+    /// Whether poll has already queued the screen-reader announcement.
+    pub announced: bool,
+    /// Whether poll has captured the focus target to restore on Undo/Close.
+    pub focus_captured: bool,
+    /// Optional safe local action that can be reversed from the toast.
+    pub undo: Option<UndoAction>,
+}
+
+impl Toast {
+    fn paused(&self) -> bool {
+        self.paused_hover || self.paused_focus
+    }
+}
+
+/// A local, reversible state change offered as **Undo** on the toast. None of these write to
+/// Azure DevOps; they only restore local state and its SQLite pref/cache rows.
+#[derive(Clone, Debug)]
+pub enum UndoAction {
+    Favorite {
+        favorite: Favorite,
+        was_favorite: bool,
+        index: Option<usize>,
+    },
+    FollowPr {
+        pr: Box<PullRequest>,
+        was_followed: bool,
+    },
+    PrInboxFilters {
+        snapshot: PrFilterSnapshot,
+    },
+    PipelineFilters {
+        snapshot: PipelineFilterSnapshot,
+    },
+    PipelineFilterText {
+        pipeline_filter: String,
+        search: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrFilterSnapshot {
+    projects: Vec<String>,
+    repos: Vec<String>,
+    authors: Vec<String>,
+    source_branch: String,
+    target_branch: String,
+    followed_only: bool,
+    search: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineFilterSnapshot {
+    pipeline_filter: String,
+    search: String,
+    project: Option<String>,
+    folder: Option<String>,
+    status: PipelineStatusFilter,
+    mine_only: bool,
+    recent_only: bool,
+    problems_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -6195,6 +6345,8 @@ pub struct State {
     pub theme: ThemeChoice,
     /// How text is scaled: follow the OS or a fixed percentage. Remembered across restarts.
     pub text_scale: TextScaleChoice,
+    /// Comfortable or compact row density. Remembered across restarts.
+    pub density: Density,
     pub scheme_applied: bool,
     pub sync: SyncState,
     pub shared: Arc<Shared>,
@@ -6684,6 +6836,8 @@ pub struct State {
     /// Monotonic request id so a late release-list reply cannot clear a newer load or retry.
     release_list_request: u64,
     pub toast: Option<Toast>,
+    /// The control focus should return to after the active toast is dismissed or undone.
+    toast_return_focus: Option<String>,
     /// Transient inline copy confirmations keyed by the copy control's stable key. The state
     /// machine only switches to "Copied" after the clipboard write completes; expiry is driven
     /// by `poll` and the app clock. In-memory only and never part of the saved session.
@@ -7165,6 +7319,12 @@ impl State {
             .flatten()
             .map(|v| TextScaleChoice::parse(&v))
             .unwrap_or(TextScaleChoice::System);
+        let density = db
+            .pref(DENSITY_PREF)
+            .ok()
+            .flatten()
+            .map(|v| Density::parse(&v))
+            .unwrap_or(Density::Comfortable);
         let startup_screen = db
             .pref("startup_screen")
             .ok()
@@ -7403,6 +7563,7 @@ impl State {
             recents,
             theme,
             text_scale,
+            density,
             scheme_applied: false,
             sync: SyncState {
                 last_synced,
@@ -7705,6 +7866,7 @@ impl State {
             release_list_deadline: None,
             release_list_request: 0,
             toast: None,
+            toast_return_focus: None,
             copy_feedback: HashMap::new(),
             last_panic: None,
             next_auto_refresh: None,
@@ -8637,6 +8799,24 @@ impl State {
         let _ = self.db.set_pref("text_scale", choice.as_str());
     }
 
+    /// Persist a density choice. The next render reads `State::density` directly, so switching
+    /// updates every density-aware list immediately without restarting or reloading data.
+    pub fn set_density(&mut self, density: Density) {
+        if self.density == density {
+            return;
+        }
+        self.density = density;
+        let _ = self.db.set_pref(DENSITY_PREF, density.as_str());
+    }
+
+    pub fn toggle_density(&mut self) {
+        let next = match self.density {
+            Density::Comfortable => Density::Compact,
+            Density::Compact => Density::Comfortable,
+        };
+        self.set_density(next);
+    }
+
     pub fn set_startup_screen(&mut self, choice: StartupScreen) {
         self.startup_screen = choice;
         let _ = self.db.set_pref("startup_screen", choice.as_str());
@@ -9284,7 +9464,154 @@ impl State {
             text: text.into(),
             until: 0.0,
             error,
+            duration: 4.0,
+            remaining: 4.0,
+            paused_hover: false,
+            paused_focus: false,
+            announced: false,
+            focus_captured: false,
+            undo: None,
         });
+    }
+
+    /// Show a toast with a safe local **Undo** action. The toast stays a little longer so the
+    /// action is reachable by keyboard; any previous toast is replaced, never stacked.
+    pub fn toast_with_undo(&mut self, text: impl Into<String>, undo: UndoAction) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            until: 0.0,
+            error: false,
+            duration: 6.0,
+            remaining: 6.0,
+            paused_hover: false,
+            paused_focus: false,
+            announced: false,
+            focus_captured: false,
+            undo: Some(undo),
+        });
+    }
+
+    /// Pause or resume the toast countdown while the pointer hovers the toast card.
+    pub fn set_toast_hover(&mut self, inside: bool) {
+        self.set_toast_pause(|toast| &mut toast.paused_hover, inside);
+    }
+
+    /// Pause or resume the toast countdown while keyboard focus is inside the toast.
+    pub fn set_toast_focus(&mut self, inside: bool) {
+        self.set_toast_pause(|toast| &mut toast.paused_focus, inside);
+    }
+
+    fn set_toast_pause(&mut self, field: impl FnOnce(&mut Toast) -> &mut bool, inside: bool) {
+        let Some(toast) = self.toast.as_mut() else {
+            return;
+        };
+        let was_paused = toast.paused();
+        let slot = field(toast);
+        if *slot == inside {
+            return;
+        }
+        *slot = inside;
+        if !was_paused && toast.paused() {
+            if toast.until > 0.0 {
+                toast.remaining = (toast.until - self.last_poll).max(0.25);
+            }
+        } else if was_paused && !toast.paused() && toast.until > 0.0 {
+            toast.remaining = toast.remaining.max(0.25);
+            toast.until = self.last_poll + toast.remaining;
+        }
+    }
+
+    /// Clear the current toast without running its undo action.
+    pub fn dismiss_toast(&mut self) {
+        self.toast = None;
+    }
+
+    /// The focused control captured when the toast appeared, consumed on Undo/Close so focus
+    /// returns to where the user was working.
+    pub fn take_toast_focus_return(&mut self) -> Option<String> {
+        self.toast_return_focus.take()
+    }
+
+    /// A stable fallback focus target for the current screen when no prior control was captured
+    /// (for example when a toast was created by the initial sync before any control had focus).
+    pub fn toast_focus_fallback(&self) -> String {
+        if self.settings_open {
+            return "settings-search".into();
+        }
+        if self.palette_open {
+            return "palette-input".into();
+        }
+        if self.diff_view.is_some() {
+            return "diff-view".into();
+        }
+        match self.screen {
+            Screen::Dashboard if self.selected_projects().is_empty() => "screen-dashboard".into(),
+            Screen::Dashboard => "dashboard-focus".into(),
+            Screen::PullRequests if self.selected_pr.is_some() => "pr-copy-branch".into(),
+            Screen::PullRequests if self.visible_prs().is_empty() => "search".into(),
+            Screen::PullRequests => "pr-inbox-list".into(),
+            Screen::Repositories => match self.repo_mode {
+                RepoMode::PullRequests => "repo-pr-list".into(),
+                RepoMode::Files => match self.repo_files_view {
+                    RepoFilesView::History => "repo-commits-list".into(),
+                    RepoFilesView::Refs => "repo-branches-list".into(),
+                    RepoFilesView::Browse => "repo-explorer-search".into(),
+                },
+            },
+            Screen::Pipelines if self.run_view.is_some() => "run-again".into(),
+            Screen::Pipelines if self.pipeline_detail_open => "pipeline-run".into(),
+            Screen::Pipelines => "pipeline-runs".into(),
+            Screen::Releases if self.selected_release.is_some() => "tab-Services".into(),
+            Screen::Releases if self.releases.releases.is_empty() => "search".into(),
+            Screen::Releases => "release-list".into(),
+            Screen::Setup => "setup".into(),
+        }
+    }
+
+    /// Run the current toast's safe local Undo action and dismiss it. Returns whether an undo
+    /// action ran; the caller may announce the result.
+    pub fn undo_toast(&mut self) -> bool {
+        let Some(toast) = self.toast.take() else {
+            return false;
+        };
+        let Some(action) = toast.undo else {
+            return false;
+        };
+        match action {
+            UndoAction::Favorite {
+                favorite,
+                was_favorite,
+                index,
+            } => {
+                self.apply_favorite(favorite, was_favorite, index);
+            }
+            UndoAction::FollowPr { pr, was_followed } => {
+                self.apply_pr_followed(&pr, was_followed);
+            }
+            UndoAction::PrInboxFilters { snapshot } => {
+                self.restore_pr_filters(snapshot);
+                self.disarm_pr_inbox_auto_load();
+                self.maybe_auto_load_inbox_pages();
+            }
+            UndoAction::PipelineFilters { snapshot } => {
+                self.pipeline_filter = TextEdit::new(snapshot.pipeline_filter);
+                self.search = TextEdit::new(snapshot.search);
+                self.pipeline_project = snapshot.project;
+                self.pipeline_folder = snapshot.folder;
+                self.pipeline_status = snapshot.status;
+                self.pipeline_mine_only = snapshot.mine_only;
+                self.pipeline_recent_only = snapshot.recent_only;
+                self.set_pipeline_problems_only(snapshot.problems_only);
+            }
+            UndoAction::PipelineFilterText {
+                pipeline_filter,
+                search,
+            } => {
+                self.pipeline_filter = TextEdit::new(pipeline_filter);
+                self.search = TextEdit::new(search);
+            }
+        }
+        true
     }
 
     /// Whether an inline copy control is in its transient "Copied" window. Render only reads
@@ -9420,6 +9747,7 @@ impl State {
         self.jira_issue_menu = None;
         self.update.modal_open = false;
         self.toast = None;
+        self.toast_return_focus = None;
         self.close_comment_menus();
         self.pending_focus = None;
         self.pending_key_focus = None;
@@ -10084,7 +10412,39 @@ impl State {
         self.run_failure_jump_pending = None;
     }
 
+    /// Clear only the page search and the pipeline name filter (the "Clear filter" action),
+    /// leaving the project, folder, status and pinned facets intact. Locally reversible through
+    /// the toast's Undo action.
+    pub fn clear_pipeline_filter_text(&mut self) {
+        let had_text =
+            !self.pipeline_filter.text.trim().is_empty() || !self.search.text.trim().is_empty();
+        let snapshot = (self.pipeline_filter.text.clone(), self.search.text.clone());
+        self.pipeline_filter = TextEdit::default();
+        self.search = TextEdit::default();
+        if had_text {
+            self.toast_with_undo(
+                "Cleared pipeline filter",
+                UndoAction::PipelineFilterText {
+                    pipeline_filter: snapshot.0,
+                    search: snapshot.1,
+                },
+            );
+        }
+    }
+
+    /// Clear every pipeline filter, including the project, folder and status facets.
     pub fn clear_pipeline_filters(&mut self) {
+        let had_filters = self.pipeline_filter_active() || !self.search.text.trim().is_empty();
+        let snapshot = PipelineFilterSnapshot {
+            pipeline_filter: self.pipeline_filter.text.clone(),
+            search: self.search.text.clone(),
+            project: self.pipeline_project.clone(),
+            folder: self.pipeline_folder.clone(),
+            status: self.pipeline_status,
+            mine_only: self.pipeline_mine_only,
+            recent_only: self.pipeline_recent_only,
+            problems_only: self.pipeline_problems_only,
+        };
         self.pipeline_filter = TextEdit::default();
         self.search = TextEdit::default();
         self.pipeline_project = None;
@@ -10093,6 +10453,12 @@ impl State {
         self.pipeline_mine_only = false;
         self.pipeline_recent_only = false;
         self.set_pipeline_problems_only(false);
+        if had_filters {
+            self.toast_with_undo(
+                "Cleared pipeline filters",
+                UndoAction::PipelineFilters { snapshot },
+            );
+        }
     }
 
     pub fn pipeline_filter_active(&self) -> bool {
@@ -11971,11 +12337,7 @@ impl State {
         self.pr_source_branch.clear();
         self.pr_target_branch.clear();
         self.pr_followed_only = false;
-        self.pr_project_filter.close();
-        self.pr_repo_filter.close();
-        self.pr_author_filter.close();
-        self.pr_source_branch_filter.close();
-        self.pr_target_branch_filter.close();
+        self.reset_pr_filter_popovers();
     }
 
     /// Replace the selected inbox projects. Filtering is local-only; an active filter resumes
@@ -12094,14 +12456,56 @@ impl State {
         self.repo_pr_sort_direction = self.repo_pr_sort_direction.toggled();
     }
 
+    fn pr_filter_snapshot(&self) -> PrFilterSnapshot {
+        PrFilterSnapshot {
+            projects: self.pr_projects.clone(),
+            repos: self.pr_repos.clone(),
+            authors: self.pr_authors.clone(),
+            source_branch: self.pr_source_branch.clone(),
+            target_branch: self.pr_target_branch.clone(),
+            followed_only: self.pr_followed_only,
+            search: self.search.text.clone(),
+        }
+    }
+
+    fn restore_pr_filters(&mut self, snapshot: PrFilterSnapshot) {
+        self.pr_projects = snapshot.projects;
+        self.pr_repos = snapshot.repos;
+        self.pr_authors = snapshot.authors;
+        self.pr_source_branch = snapshot.source_branch;
+        self.pr_target_branch = snapshot.target_branch;
+        self.pr_followed_only = snapshot.followed_only;
+        self.search = TextEdit::new(snapshot.search);
+        self.reset_pr_filter_popovers();
+    }
+
+    fn reset_pr_filter_popovers(&mut self) {
+        self.pr_project_filter.close();
+        self.pr_repo_filter.close();
+        self.pr_author_filter.close();
+        self.pr_source_branch_filter.close();
+        self.pr_target_branch_filter.close();
+    }
+
     /// Clear every global inbox filter from the summary's **Clear all** action. Sort,
-    /// grouping and the list cursor are view controls, not filters, so they stay put.
+    /// grouping and the list cursor are view controls, not filters, so they stay put. The
+    /// cleared values are locally reversible through the toast's Undo action.
     pub fn clear_pr_inbox_filters(&mut self) {
+        let snapshot = self.pr_filter_snapshot();
+        let had_filters =
+            self.pr_inbox_active_filter_count() > 0 || !self.search.text.trim().is_empty();
         self.reset_pr_filters();
         self.pr_selection_changed();
+        self.search = TextEdit::default();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
         self.request_focus(FocusTarget::PrList);
+        if had_filters {
+            self.toast_with_undo(
+                "Cleared pull request filters",
+                UndoAction::PrInboxFilters { snapshot },
+            );
+        }
     }
 
     /// Toggle the inbox's **Following** filter. This is a local filter over cached rows.
@@ -12376,7 +12780,8 @@ impl State {
     /// user action; it never writes to Azure DevOps.
     pub fn toggle_pr_follow(&mut self, pr: &PullRequest) {
         let key = pr.key();
-        let follow = !self.followed_prs.contains(&key);
+        let was_followed = self.followed_prs.contains(&key);
+        let follow = !was_followed;
         if self
             .db
             .set_pr_followed(&pr.org_url, &pr.project, pr.id, follow)
@@ -12387,10 +12792,35 @@ impl State {
         }
         if follow {
             self.followed_prs.insert(key);
-            self.toast(format!("Following #{}", pr.id), false);
         } else {
             self.followed_prs.remove(&key);
-            self.toast(format!("Stopped following #{}", pr.id), false);
+        }
+        let message = if follow {
+            format!("Following #{}", pr.id)
+        } else {
+            format!("Stopped following #{}", pr.id)
+        };
+        self.toast_with_undo(
+            message,
+            UndoAction::FollowPr {
+                pr: Box::new(pr.clone()),
+                was_followed,
+            },
+        );
+    }
+
+    fn apply_pr_followed(&mut self, pr: &PullRequest, follow: bool) {
+        let key = pr.key();
+        if self
+            .db
+            .set_pr_followed(&pr.org_url, &pr.project, pr.id, follow)
+            .is_ok()
+        {
+            if follow {
+                self.followed_prs.insert(key);
+            } else {
+                self.followed_prs.remove(&key);
+            }
         }
     }
 
@@ -13233,6 +13663,7 @@ impl State {
                 PaletteCommand::RefreshAll => s.refresh_all(),
                 PaletteCommand::AddOrganization => s.open_org_form(),
                 PaletteCommand::CycleTheme => s.cycle_theme(tx),
+                PaletteCommand::ToggleDensity => s.toggle_density(),
                 PaletteCommand::Shortcuts => s.shortcuts_open = true,
                 PaletteCommand::OpenAdoLink => {
                     s.open_link_form();
@@ -13306,29 +13737,44 @@ impl State {
         name: &str,
     ) {
         let key = favorite_key(kind, org_url, project, item_id);
-        let exists = self.favorites.iter().any(|f| f.key() == key);
-        if exists {
-            self.favorites.retain(|f| f.key() != key);
-            let fav = Favorite {
-                kind: kind.into(),
-                org_url: org_url.into(),
-                project: project.into(),
-                item_id: item_id.into(),
-                name: name.into(),
-            };
-            let _ = self.db.set_favorite(&fav, false);
-            self.toast(format!("Unpinned {name}"), false);
+        let existing = self.favorites.iter().position(|f| f.key() == key);
+        let fav = Favorite {
+            kind: kind.into(),
+            org_url: org_url.into(),
+            project: project.into(),
+            item_id: item_id.into(),
+            name: name.into(),
+        };
+        if let Some(index) = existing {
+            self.apply_favorite(fav.clone(), false, None);
+            self.toast_with_undo(
+                format!("Unpinned {name}"),
+                UndoAction::Favorite {
+                    favorite: fav,
+                    was_favorite: true,
+                    index: Some(index),
+                },
+            );
         } else {
-            let fav = Favorite {
-                kind: kind.into(),
-                org_url: org_url.into(),
-                project: project.into(),
-                item_id: item_id.into(),
-                name: name.into(),
-            };
-            let _ = self.db.set_favorite(&fav, true);
-            self.favorites.insert(0, fav);
-            self.toast(format!("Pinned {name}"), false);
+            self.apply_favorite(fav.clone(), true, Some(0));
+            self.toast_with_undo(
+                format!("Pinned {name}"),
+                UndoAction::Favorite {
+                    favorite: fav,
+                    was_favorite: false,
+                    index: None,
+                },
+            );
+        }
+    }
+
+    fn apply_favorite(&mut self, fav: Favorite, on: bool, index: Option<usize>) {
+        let key = fav.key();
+        let _ = self.db.set_favorite(&fav, on);
+        self.favorites.retain(|f| f.key() != key);
+        if on {
+            let at = index.unwrap_or(0).min(self.favorites.len());
+            self.favorites.insert(at, fav);
         }
     }
 
@@ -34569,14 +35015,52 @@ impl State {
             }
         }
 
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| !toast.focus_captured)
+        {
+            let focused = tx.focused().map(str::to_owned);
+            if let Some(toast) = self.toast.as_mut() {
+                toast.focus_captured = true;
+            }
+            if let Some(focused) = focused
+                && !focused.starts_with("toast")
+            {
+                self.toast_return_focus = Some(focused);
+            }
+        }
+        let pending_announcement = self.toast.as_mut().and_then(|toast| {
+            if toast.announced {
+                None
+            } else {
+                toast.announced = true;
+                Some((toast.text.clone(), toast.error))
+            }
+        });
+        if let Some((text, error)) = pending_announcement {
+            tx.announce(
+                text,
+                if error {
+                    rune::LiveRegion::Assertive
+                } else {
+                    rune::LiveRegion::Polite
+                },
+            );
+        }
         if let Some(toast) = &mut self.toast {
             if toast.until == 0.0 {
-                toast.until = now + 4.0;
+                toast.until = now + toast.duration;
+                toast.remaining = toast.duration;
                 tx.wake_at(toast.until);
+            } else if toast.paused() {
+                // Hover or keyboard focus holds the toast open; leaving it re-arms the
+                // remaining time from the next poll.
             } else if now >= toast.until {
                 self.toast = None;
                 changed = true;
             } else {
+                toast.remaining = (toast.until - now).max(0.0);
                 tx.wake_at(toast.until);
             }
         }

@@ -217,7 +217,7 @@ pub fn collect(
         out.push(super::prs::pr_review_sheet(s, k, pr));
     }
     if let Some(toast) = &s.toast {
-        out.push(toast_card(k, toast.text.clone(), toast.error));
+        out.push(toast_card(k, toast));
     }
     if s.palette_open {
         out.push(super::palette::modal(s, k));
@@ -6518,34 +6518,135 @@ fn whats_new_modal(s: &State, k: &Kit) -> El {
     })
 }
 
-fn toast_card(k: &Kit, message: String, error: bool) -> El {
-    let tone = if error { Tone::Danger } else { Tone::Success };
+/// Whether a captured focus target is a control that disappears with the toast action, so focus
+/// should fall back to the current screen instead of waiting for a removed key.
+fn toast_ephemeral_focus_key(key: &str) -> bool {
+    matches!(
+        key,
+        "pr-filter-clear-all"
+            | "pr-empty-clear-filters"
+            | "pipeline-filter-clear"
+            | "pipeline-filters-clear"
+    )
+}
+
+/// Restore focus after a toast action removes the toast controls.
+fn restore_toast_focus(s: &mut State, tx: &mut rune::Tx, previous: Option<String>) {
+    let target = previous
+        .filter(|key| !toast_ephemeral_focus_key(key))
+        .unwrap_or_else(|| s.toast_focus_fallback());
+    tx.focus_when_shown(target, true);
+}
+
+/// The single app toast card. It is pinned to the bottom-left and hit-testable itself (so
+/// clicks inside the card never reach content underneath), while there is no full-window layer
+/// around it, so clicks outside the card still reach the page. The message is selectable and
+/// wraps without a line clamp; long/error toasts also offer Copy details. Hover and keyboard
+/// focus pause the timer, and Undo/Close restore focus to where the user was working.
+fn toast_card(k: &Kit, toast: &crate::state::Toast) -> El {
+    let tone = if toast.error {
+        Tone::Danger
+    } else {
+        Tone::Success
+    };
     let fg = tone_fg(k, tone);
-    el().key("toast")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .inert()
-        .justify_end()
-        .items_end()
-        .padding(24.0)
-        .child(
-            row()
-                .max_w(520.0)
-                .padding(11.0)
-                .pl(13.0)
-                .gap(9.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(k.c.bg_base)
-                .border(1.0, fg.alpha(0.25))
-                .box_shadow(rune::Shadow {
-                    y: 8.0,
-                    blur: 22.0,
-                    color: Color::BLACK.alpha(0.32),
-                    ..Default::default()
+    let message = &toast.text;
+    let long = message.chars().count() > 48 || message.contains('\n');
+    let width = if long { 440.0 } else { 340.0 };
+    let has_undo = toast.undo.is_some();
+    let show_copy = toast.error || message.chars().count() > 96;
+
+    let copy_text = message.clone();
+    let mut actions = row().w_full().gap(6.0).center_y().child(el().grow(1.0));
+    if has_undo {
+        actions = actions.child(
+            Button::new("Undo")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .press_on_return(true)
+                .help("Undo this change (safe, local only)")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    let previous = s.take_toast_focus_return();
+                    if s.undo_toast() {
+                        tx.announce("Undone", rune::LiveRegion::Polite);
+                        restore_toast_focus(s, tx, previous);
+                    }
                 })
-                .child(icon(if error { &icons::ERROR } else { &icons::CHECK }, 15.0).color(fg))
-                .child(text(message).font(k.ty.ui).color(k.c.text_base).wrap()),
+                .build(k)
+                .key("toast-undo"),
+        );
+    }
+    if show_copy {
+        actions = actions.child(
+            Button::new("Copy details")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .press_on_return(true)
+                .help(if toast.error {
+                    "Copy error details"
+                } else {
+                    "Copy message"
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    let previous = s.take_toast_focus_return();
+                    s.copy_text(None, &copy_text, Some("Error details copied".into()), tx);
+                    restore_toast_focus(s, tx, previous);
+                })
+                .build(k)
+                .key("toast-copy-details"),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(&icons::CLOSE)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .press_on_return(true)
+            .help("Dismiss notification")
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                let previous = s.take_toast_focus_return();
+                s.dismiss_toast();
+                restore_toast_focus(s, tx, previous);
+            })
+            .build(k)
+            .key("toast-close"),
+    );
+
+    col()
+        .key("toast")
+        .role(if toast.error { "alert" } else { "status" })
+        .label(message.clone())
+        .live_region(if toast.error {
+            rune::LiveRegion::Assertive
+        } else {
+            rune::LiveRegion::Polite
+        })
+        .pin(Some(24.0), None, None, Some(24.0))
+        .w(width)
+        .max_w(460.0)
+        .padding(12.0)
+        .gap(10.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .border(1.0, fg.alpha(0.25))
+        .box_shadow(rune::Shadow {
+            y: 8.0,
+            blur: 22.0,
+            color: Color::BLACK.alpha(0.32),
+            ..Default::default()
+        })
+        .on_hover_change(|s: &mut State, inside, _| s.set_toast_hover(inside))
+        .on_focus_within_change(|s: &mut State, inside, _| s.set_toast_focus(inside))
+        .child(
+            selectable_text(
+                k,
+                text(message.clone())
+                    .key("toast-message")
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap(),
+            )
+            .w_full(),
         )
+        .child(actions)
 }

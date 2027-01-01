@@ -14,7 +14,7 @@ use crate::deep_links::ConfigState;
 use crate::icons;
 use crate::model::relative_time;
 use crate::state::{
-    DiffContentMode, DiffLayout, SettingsCategory, StartupScreen, State, TextScaleChoice,
+    Density, DiffContentMode, DiffLayout, SettingsCategory, StartupScreen, State, TextScaleChoice,
     ThemeChoice, UpdatePhase,
 };
 
@@ -193,7 +193,13 @@ fn general_settings(s: &State, k: &Kit) -> El {
             .child(theme_choices(k, s.theme))
             .child(divider(k))
             .child(card_title(k, "Text size"))
-            .child(text_scale_choices(k, s.text_scale)),
+            .child(text_scale_choices(k, s.text_scale))
+            .child(divider(k))
+            .child(
+                card_title(k, "Row density")
+                    .help("Compact tightens rows and padding in lists, cards and history without changing text size."),
+            )
+            .child(density_choices(s, k)),
     );
     content = content.child(diff_defaults_section(s, k));
 
@@ -521,6 +527,23 @@ fn text_scale_segment(k: &Kit, choice: TextScaleChoice, selected: bool) -> El {
         .key(format!("settings-text-scale-{}", choice.as_str()))
         .on_press(move |s: &mut State| s.set_text_scale(choice))
         .help(choice.description())
+}
+
+fn density_choices(s: &State, k: &Kit) -> El {
+    let mut group = segmented_radio_group(k, "Row density").key("settings-density");
+    for choice in Density::ALL {
+        group = group.child(
+            radio_segment(
+                k,
+                choice.label(),
+                s.density == choice,
+                format!("settings-density-{}", choice.as_str()),
+                move |s: &mut State| s.set_density(choice),
+            )
+            .help(choice.description()),
+        );
+    }
+    group
 }
 
 fn startup_choices(s: &State, k: &Kit) -> El {

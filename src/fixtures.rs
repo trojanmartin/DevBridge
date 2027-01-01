@@ -33,14 +33,15 @@ use crate::release_tracker::{
 };
 use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, ConflictBlobState, ConflictDraft, DashboardChecks,
-    DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout, DiffListMode,
-    DiffStats, DiffView, FocusTarget, MergeForm, OrgForm, PipelineParameter, PrComments,
-    PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup, PrInboxAbandoned,
-    PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView, ReleaseDetailState,
-    ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistory,
-    RepoPrHistoryTrack, RepoReadmeState, RepoTagState, ReviewerGroupEntry, RunLog, RunPreview,
-    RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep, State, SyncState, ThemeChoice,
-    TriggerForm, TriggerParameter, UpdatePhase, WelcomeState, group_members_key,
+    Density, DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout,
+    DiffListMode, DiffStats, DiffView, FocusTarget, MergeForm, OrgForm, PipelineParameter,
+    PrComments, PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup,
+    PrInboxAbandoned, PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView,
+    ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
+    RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState,
+    ReviewerGroupEntry, RunLog, RunPreview, RunView, Screen, SettingsCategory, SetupRepoGroup,
+    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
+    WelcomeState, group_members_key,
 };
 use crate::updater;
 
@@ -4446,12 +4447,14 @@ pub fn releases_empty(s: &mut State) {
 
 pub fn releases_error(s: &mut State) {
     install_releases(s);
+    s.releases.releases.clear();
+    s.releases.jira_references.clear();
+    s.releases.jira_refs_error = None;
     s.releases.error = Some(
         "ReleaseTracker took too long to respond. Check the URL and network connection. \
          (https://release-tracker.example.com/api/releases)"
             .into(),
     );
-    s.releases.jira_refs_error = Some("Jira release items could not be loaded.".into());
 }
 
 pub fn settings_release_tracker(s: &mut State) {
@@ -6720,6 +6723,82 @@ pub fn loading(s: &mut State) {
     s.sync.in_flight = 3;
     s.sync.last_synced = None;
     s.screen = Screen::Dashboard;
+}
+
+/// Compact density on the global pull-request inbox, rendered at both review sizes.
+pub fn compact_inbox(s: &mut State) {
+    pull_requests_inbox(s);
+    s.density = Density::Compact;
+}
+
+/// Compact density on the Dashboard so rows, skeletons and cards share one rhythm.
+pub fn compact_dashboard(s: &mut State) {
+    dashboard(s);
+    s.density = Density::Compact;
+}
+
+/// Settings → General with compact density selected, so the density control is visible in the
+/// Appearance card alongside the chosen compact lists.
+pub fn compact_settings(s: &mut State) {
+    settings(s);
+    s.density = Density::Compact;
+}
+
+/// The global inbox while its first page is in flight: predictable list skeleton rows.
+pub fn loading_inbox(s: &mut State) {
+    install(s);
+    s.screen = Screen::PullRequests;
+    s.pr_view = PrView::Open;
+    s.snapshots.clear();
+    s.sync.in_flight = 3;
+    s.sync.last_synced = None;
+}
+
+/// Repository Files while the explorer tree is still loading: shared detail-card skeleton.
+pub fn loading_repository(s: &mut State) {
+    repositories(s);
+    let Some(repo) = s.selected_repo_ref().cloned() else {
+        return;
+    };
+    let key = repo.key();
+    let mut explorer = RepoExplorerState::new(Some(RepoRef::new(
+        RepoRefKind::Branch,
+        repo.default_branch.clone(),
+    )));
+    explorer.dirs.insert(
+        "/".into(),
+        crate::explorer::RepoTreeDir {
+            loading: true,
+            ..Default::default()
+        },
+    );
+    s.repo_explorer.insert(key.clone(), explorer);
+    s.repo_readme.insert(
+        key.clone(),
+        RepoReadmeState {
+            key: format!("{key}|readme"),
+            request: 1,
+            loading: true,
+            readme: None,
+            readme_error: None,
+            loaded_at: None,
+        },
+    );
+}
+
+/// The pull-request inbox with an active filter that matches nothing: empty-state copy and the
+/// Clear filters action.
+pub fn pr_inbox_empty(s: &mut State) {
+    pull_requests_inbox(s);
+    s.pr_authors = vec!["nobody@example.com".into()];
+}
+
+/// A safe local follow toggle with the Undo toast visible over the inbox.
+pub fn toast_undo(s: &mut State) {
+    pull_requests_inbox(s);
+    if let Some(pr) = s.all_open_prs().into_iter().next().cloned() {
+        s.toggle_pr_follow(&pr);
+    }
 }
 
 /// Read-only live scene for development: `DEBRIDGE_LIVE=1 cargo run -- --scene live --snap live.png`.

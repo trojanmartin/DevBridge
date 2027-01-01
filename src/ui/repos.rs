@@ -23,11 +23,12 @@ use crate::explorer::{
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
 use crate::state::{
-    DiffLayout, PrActivityKind, REPO_HISTORY_COMPACT_MIN_DETAIL, REPO_HISTORY_COMPACT_MIN_LIST,
-    REPO_HISTORY_COMPACT_RATIO_DEFAULT, REPO_HISTORY_DETAIL_MIN_WIDTH, REPO_HISTORY_WIDTH_DEFAULT,
-    REPO_HISTORY_WIDTH_MAX, REPO_HISTORY_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN,
-    REPO_PREVIEW_MIN_WIDTH, REPO_TREE_WIDTH_MIN, RepoCommitMenu, RepoFilesView, RepoMode,
-    RepoPrFilter, RepoPrHistoryTrack, RepoPrStatus, RepoTab, RepoWriteKind, State,
+    Density, DiffLayout, PrActivityKind, REPO_HISTORY_COMPACT_MIN_DETAIL,
+    REPO_HISTORY_COMPACT_MIN_LIST, REPO_HISTORY_COMPACT_RATIO_DEFAULT,
+    REPO_HISTORY_DETAIL_MIN_WIDTH, REPO_HISTORY_WIDTH_DEFAULT, REPO_HISTORY_WIDTH_MAX,
+    REPO_HISTORY_WIDTH_MIN, REPO_PR_LIST_WIDTH_MAX, REPO_PR_LIST_WIDTH_MIN, REPO_PREVIEW_MIN_WIDTH,
+    REPO_TREE_WIDTH_MIN, RepoCommitMenu, RepoFilesView, RepoMode, RepoPrFilter, RepoPrHistoryTrack,
+    RepoPrStatus, RepoTab, RepoWriteKind, State,
 };
 
 pub fn view(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut Vec<El>) -> El {
@@ -195,7 +196,11 @@ fn repo_files_card(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_heig
         RepoFilesView::History => repo_history(s, k, repo, compact, viewport_height),
         RepoFilesView::Refs => repo_refs(s, k, repo, compact, viewport_height),
     };
-    padded_card(k).w_full().gap(10.0).key(key).child(body)
+    padded_card_for(k, s.density)
+        .w_full()
+        .gap(10.0)
+        .key(key)
+        .child(body)
 }
 
 /// The Browse body: the ref picker, the one search field, the file tree (or code results) and the
@@ -264,7 +269,7 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
         let ratio = (tree_width / available).clamp(0.0, 1.0);
         let left = match code_results {
             Some(state) => explorer_code_results(k, repo, state),
-            None => explorer_tree(s, k, repo, explorer),
+            None => explorer_tree(s, k, s.density, repo, explorer),
         };
         let split = SplitPane::horizontal(ratio, left, preview)
             .key("repo-explorer-split")
@@ -728,7 +733,13 @@ fn commits_ref_trigger(
     )
 }
 
-fn explorer_tree(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) -> El {
+fn explorer_tree(
+    s: &State,
+    k: &Kit,
+    density: Density,
+    repo: &Repo,
+    explorer: &RepoExplorerState,
+) -> El {
     let query = explorer.search.text.trim().to_ascii_lowercase();
     let tree = explorer.visible_rows_matching(&query);
     let root = explorer.root();
@@ -787,38 +798,29 @@ fn explorer_tree(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) 
             "No branch or tag exists to browse yet.",
         )
     } else if root.is_none() || root.is_some_and(|root| root.loading && root.entries.is_empty()) {
-        row()
+        let mut skeleton = col()
             .w_full()
-            .padding(14.0)
-            .gap(9.0)
-            .center_y()
             .key("repo-explorer-loading")
-            .child(Spinner::new().size(13.0).build(k))
-            .child(
-                text("Loading files…")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-            )
+            .role("status")
+            .label("Loading files…")
+            .help("Loading files…");
+        for _ in 0..4 {
+            skeleton = skeleton.child(skeleton_row(k, density));
+        }
+        skeleton
     } else if let Some(error) = root.and_then(|root| root.error.as_deref())
         && root.is_some_and(|root| root.entries.is_empty())
     {
-        col()
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .key("repo-explorer-error")
-            .child(banner(k, Tone::Danger, "Could not load files", error, None))
-            .child(
-                Button::new("Retry")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press({
-                        let repo = repo.clone();
-                        move |s: &mut State| s.refresh_repo_explorer(&repo)
-                    })
-                    .build(k)
-                    .key("repo-explorer-retry"),
+        col().w_full().padding(10.0).child({
+            let repo = repo.clone();
+            error_banner(
+                k,
+                "repo-explorer-error",
+                "Could not load files",
+                error,
+                move |s: &mut State| s.refresh_repo_explorer(&repo),
             )
+        })
     } else if root.is_some_and(|root| root.loaded && root.entries.is_empty()) {
         col()
             .w_full()
@@ -851,6 +853,7 @@ fn explorer_tree(s: &State, k: &Kit, repo: &Repo, explorer: &RepoExplorerState) 
         for row in &tree.rows {
             rows = rows.child(explorer_tree_row(
                 k,
+                density,
                 repo,
                 row,
                 explorer.selected.as_deref() == Some(row.path.as_str()),
@@ -1147,22 +1150,13 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
         );
     } else if let Some(error) = &state.error {
         let retry_repo = repo.clone();
-        content = content.child(
-            col()
-                .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .key("repo-code-error")
-                .child(banner(k, Tone::Danger, "Code search failed", error, None))
-                .child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| s.retry_repo_code_search(&retry_repo))
-                        .build(k)
-                        .key("repo-code-retry"),
-                ),
-        );
+        content = content.child(col().w_full().padding(12.0).child(error_banner(
+            k,
+            "repo-code-error",
+            "Code search failed",
+            error,
+            move |s: &mut State| s.retry_repo_code_search(&retry_repo),
+        )));
     } else if !ready {
         content = content.child(
             col().w_full().key("repo-code-hint").child(compact_notice(
@@ -1374,10 +1368,16 @@ fn explorer_code_result_row(
         .no_focus_ring()
 }
 
-fn explorer_tree_row(k: &Kit, repo: &Repo, item: &ExplorerRow, selected: bool) -> El {
+fn explorer_tree_row(
+    k: &Kit,
+    density: Density,
+    repo: &Repo,
+    item: &ExplorerRow,
+    selected: bool,
+) -> El {
     let mut line = row()
         .w_full()
-        .min_h(26.0)
+        .min_h(density.interactive_row(28.0, 28.0))
         .pl(6.0 + item.depth as f32 * 14.0)
         .pr(6.0)
         .gap(5.0)
@@ -1578,36 +1578,25 @@ fn repo_readme_preview(s: &State, k: &Kit, repo: &Repo) -> El {
     }
 
     let body = if readme_state.is_none() || (loading && readme.is_none()) {
-        row()
+        col()
             .w_full()
             .key("repo-readme-loading")
+            .role("status")
+            .label("Loading the readme…")
+            .help("Loading the readme…")
             .gap(8.0)
-            .center_y()
             .padding(16.0)
-            .child(Spinner::new().size(13.0).build(k))
-            .child(
-                text("Loading the readme…")
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted),
-            )
+            .child(skeleton_lines(k, &[0.52, 0.82, 0.68, 0.44]))
     } else if let Some(error) = error {
-        col().w_full().gap(8.0).padding(14.0).child(
-            banner(
+        col().w_full().gap(8.0).padding(12.0).child({
+            error_banner(
                 k,
-                Tone::Warning,
+                "repo-readme-error",
                 "Could not load the readme",
                 error,
-                Some(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.reload_repo_readme())
-                        .build(k)
-                        .key("repo-readme-retry"),
-                ),
+                |s: &mut State| s.reload_repo_readme(),
             )
-            .key("repo-readme-error"),
-        )
+        })
     } else if let Some(readme) = readme {
         let mut content = col().w_full().gap(10.0).padding(18.0);
         if readme.truncated {
@@ -2791,31 +2780,18 @@ fn repo_commits_list(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState) 
         });
     let body = if state.commits.is_empty() {
         if let Some(error) = state.error.as_deref() {
-            col()
-                .w_full()
-                .padding(10.0)
-                .gap(8.0)
-                .key("repo-commits-error")
-                .child(banner(
+            col().w_full().padding(10.0).child({
+                let repo = repo.clone();
+                error_banner(
                     k,
-                    Tone::Danger,
+                    "repo-commits-error",
                     "Could not load commits",
                     error,
-                    None,
-                ))
-                .child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press({
-                            let repo = repo.clone();
-                            move |s: &mut State| s.refresh_repo_commits(&repo)
-                        })
-                        .build(k)
-                        .key("repo-commits-retry"),
+                    move |s: &mut State| s.refresh_repo_commits(&repo),
                 )
+            })
         } else if !state.loaded {
-            loading_state(k, "Loading commits…").key("repo-commits-loading")
+            loading_list_state(k, "Loading commits…", 4, s.density).key("repo-commits-loading")
         } else {
             compact_notice(
                 k,
@@ -2919,9 +2895,10 @@ fn commit_row(s: &State, k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Op
     k.interactive(
         row()
             .w_full()
-            .px(10.0)
-            .py(6.0)
-            .gap(8.0)
+            .min_h(s.density.interactive_row(34.0, 30.0))
+            .px(s.density.pad(10.0, 8.0))
+            .py(s.density.pad(6.0, 3.0))
+            .gap(s.density.pad(8.0, 6.0))
             .center_y()
             .radius(k.radius.sm)
             .fill(if is_selected {
@@ -3137,32 +3114,17 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
         return pane.child(loading_state(k, "Loading commit…").key("repo-commit-detail-loading"));
     }
     if let Some(error) = detail.error.as_deref() {
-        return pane.child(
-            col()
-                .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .key("repo-commit-detail-error")
-                .child(banner(
-                    k,
-                    Tone::Danger,
-                    "Could not load this commit",
-                    error,
-                    None,
-                ))
-                .child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press({
-                            let repo = repo.clone();
-                            let id = detail.id.clone();
-                            move |s: &mut State| s.select_repo_commit(&repo, &id)
-                        })
-                        .build(k)
-                        .key("repo-commit-detail-retry"),
-                ),
-        );
+        return pane.child(col().w_full().padding(12.0).child({
+            let repo = repo.clone();
+            let id = detail.id.clone();
+            error_banner(
+                k,
+                "repo-commit-detail-error",
+                "Could not load this commit",
+                error,
+                move |s: &mut State| s.select_repo_commit(&repo, &id),
+            )
+        }));
     }
     let Some(commit) = detail.commit.as_ref() else {
         return pane.child(

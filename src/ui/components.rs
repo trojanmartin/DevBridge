@@ -5,7 +5,7 @@ use rune::{
     el, icon, rich, row, text,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Skeleton};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -184,21 +184,66 @@ pub fn card(k: &Kit) -> El {
         .border(1.0, k.c.border_base)
 }
 
+/// The shared card padding and gap. Compact density trims both on dense cards without changing
+/// the card's border or radius so cards stay one visual family.
+pub const CARD_PADDING: f32 = 16.0;
+pub const CARD_GAP: f32 = 12.0;
+
 pub fn padded_card(k: &Kit) -> El {
-    card(k).padding(16.0).gap(12.0)
+    card(k).padding(CARD_PADDING).gap(CARD_GAP)
+}
+
+/// Density-aware padded card for high-density lists and cards.
+pub fn padded_card_for(k: &Kit, density: crate::state::Density) -> El {
+    card(k)
+        .padding(density.pad(CARD_PADDING, 12.0))
+        .gap(density.pad(CARD_GAP, 8.0))
 }
 
 pub fn section_label(k: &Kit, label: &str) -> El {
     text(label).font(section(k)).color(k.c.text_faint)
 }
 
+/// A subtle animated skeleton bar. `rune_kit::Skeleton` pulses on the shared wall clock and
+/// holds still under reduced motion, so every loading surface uses the same motion language.
+pub fn skeleton_bar(k: &Kit, width: f32, height: f32) -> El {
+    Skeleton::new()
+        .width(width)
+        .height(height)
+        .color(k.c.layer_02)
+        .radius(k.radius.sm)
+        .build(k)
+}
+
+/// A skeleton bar filling a fraction of its row, for responsive two-line text placeholders.
+pub fn skeleton_frac(k: &Kit, height: f32, frac: f32) -> El {
+    el().w_frac(frac.clamp(0.02, 1.0)).child(
+        Skeleton::new()
+            .height(height)
+            .color(k.c.layer_02)
+            .radius(k.radius.sm)
+            .build(k),
+    )
+}
+
+/// A skeleton circle/square tile matching an avatar or row icon.
+pub fn skeleton_tile(k: &Kit, size: f32, radius: f32) -> El {
+    Skeleton::new()
+        .size(size, size)
+        .color(k.c.layer_02)
+        .radius(radius)
+        .build(k)
+}
+
 /// An indeterminate progress fill inside a loading row; `grow` is the visible share.
 pub fn loading_bar(k: &Kit, height: f32, grow: f32) -> El {
-    el().h(height)
-        .w(0.0)
-        .grow(grow)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
+    el().w(0.0).grow(grow).child(
+        Skeleton::new()
+            .height(height)
+            .color(k.c.layer_02)
+            .radius(k.radius.sm)
+            .build(k),
+    )
 }
 
 pub fn loading_line(k: &Kit, height: f32, grow: f32) -> El {
@@ -480,14 +525,29 @@ pub fn icon_action<S: 'static>(
     help: &str,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
     k.interactive(
         el().size(INLINE_TARGET, INLINE_TARGET)
             .center()
             .radius(k.radius.sm)
             .child(icon_el(i, size, color)),
     )
+    .role("button")
+    .label(help.to_string())
     .help(help)
-    .on_press(on_press)
+    .focusable(true)
+    .focus_ring(2.0, -2.0, k.c.border_focus)
+    .on_press(move |s: &mut S| pointer(s))
+    .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+        if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
+            key_press(s);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// The shared 28-point top-right close control for sheets and modal headers. Every overlay
@@ -575,6 +635,9 @@ pub fn text_action_tx<S: 'static>(
     color: Color,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) -> El {
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
     k.interactive(
         row()
             .h(INLINE_TARGET)
@@ -583,7 +646,19 @@ pub fn text_action_tx<S: 'static>(
             .radius(k.radius.sm)
             .child(text(label).font(k.ty.small_medium).color(color)),
     )
-    .on_press(on_press)
+    .role("button")
+    .label(label.to_string())
+    .focusable(true)
+    .focus_ring(2.0, -2.0, k.c.border_focus)
+    .on_press(move |s: &mut S, tx: &mut rune::Tx| pointer(s, tx))
+    .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+        if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ") {
+            key_press(s, tx);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn checkbox(k: &Kit, on: bool) -> El {
@@ -675,6 +750,11 @@ pub fn project_option<S: 'static>(
             .child(text(visibility).font(k.ty.small).color(k.c.text_faint)),
     )
     .key(format!("project-{name}"))
+    .role("checkbox")
+    .label(name.clone())
+    .checked(chosen)
+    .focusable(true)
+    .focus_ring(2.0, -2.0, k.c.border_focus)
     .on_press(on_press)
 }
 
@@ -710,13 +790,34 @@ pub fn chip<S: 'static>(
         } else {
             Color::TRANSPARENT
         })
-        .child(text(label).font(k.ty.small_medium).color(if selected {
-            k.c.text_accent
-        } else {
-            k.c.text_muted
-        }))
-        .on_press(on_press);
+        .child(
+            text(label.clone())
+                .font(k.ty.small_medium)
+                .color(if selected {
+                    k.c.text_accent
+                } else {
+                    k.c.text_muted
+                }),
+        );
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
     k.interactive(base)
+        .role("button")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(move |s: &mut S| pointer(s))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 /// A compact mutually exclusive choice for a [`segmented_compact`] group. It takes an explicit
@@ -762,6 +863,73 @@ pub fn segment_button<S: 'static>(
         .focusable(true)
         .role("tab")
         .checked(selected)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(move |s: &mut S| pointer(s))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        })
+}
+
+/// A shared single-select group with WAI-ARIA `radiogroup` semantics and roving arrow-key focus.
+/// Children use [`radio_segment`]; Rune's focus group auto-activates radios on arrow/Home/End
+/// moves and keeps one Tab stop for the group.
+pub fn segmented_radio_group(k: &Kit, label: &str) -> El {
+    segmented(k)
+        .role("radiogroup")
+        .label(label.to_string())
+        .focus_group()
+}
+
+/// One 32-point-tall radio segment with a visible focus ring, checked state and Enter/Space
+/// activation for group settings such as row density.
+pub fn radio_segment<S: 'static>(
+    k: &Kit,
+    label: impl Into<String>,
+    selected: bool,
+    key: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let label = label.into();
+    let key = key.into();
+    let base = row()
+        .h(32.0)
+        .px(12.0)
+        .center()
+        .radius(k.radius.md)
+        .fill(if selected {
+            k.c.bg_base
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(text(label.clone()).font(k.ty.ui_medium).color(if selected {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        }));
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
+    k.interactive(base)
+        .key(key)
+        .role("radio")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
         .on_press(move |s: &mut S| pointer(s))
         .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
             if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
@@ -813,9 +981,28 @@ pub fn segment_icon_button<S: 'static>(
         )
         .child(icon(glyph, 11.0).color(fg));
     if show_label {
-        base = base.child(text(label).font(k.ty.small_medium).color(fg));
+        base = base.child(text(label.clone()).font(k.ty.small_medium).color(fg));
     }
-    k.interactive(base.key(key)).on_press(on_press)
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
+    k.interactive(base.key(key))
+        .role("tab")
+        .label(label.clone())
+        .help(label)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(move |s: &mut S| pointer(s))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 /// A standalone on/off chip sized to match [`segment_button`] in a compact header.
@@ -844,13 +1031,34 @@ pub fn chip_compact<S: 'static>(
         } else {
             Color::TRANSPARENT
         })
-        .child(text(label).font(k.ty.small_medium).color(if selected {
-            k.c.text_accent
-        } else {
-            k.c.text_muted
-        }))
-        .on_press(on_press);
+        .child(
+            text(label.clone())
+                .font(k.ty.small_medium)
+                .color(if selected {
+                    k.c.text_accent
+                } else {
+                    k.c.text_muted
+                }),
+        );
+    let press = Rc::new(on_press);
+    let pointer = Rc::clone(&press);
+    let key_press = Rc::clone(&press);
     k.interactive(base)
+        .role("button")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(move |s: &mut S| pointer(s))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                key_press(s);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 /// The page-aligned container for a row of [`page_tab`] controls. A single hairline under the
@@ -917,10 +1125,13 @@ pub fn page_tab<S: 'static>(
     let node = node
         .key(key.clone())
         .label(accessible)
+        .checked(selected)
         .focusable(true)
         .role("tab")
+        .focus_ring(2.0, -2.0, k.c.border_focus)
         .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut Tx| {
-            if matches!(ev.key, rune::Key::Enter) {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
                 key_press(s);
                 true
             } else {
@@ -1001,61 +1212,189 @@ pub fn empty_state(
 ) -> El {
     let mut node = col()
         .w_full()
-        .padding(40.0)
-        .gap(10.0)
+        .padding(36.0)
+        .gap(8.0)
         .center()
-        .child(icon_tile(44.0, i, 22.0, k.c.icon_muted, k.c.layer_02))
+        .role("group")
+        .label(title.to_string())
+        .child(icon_tile(40.0, i, 20.0, k.c.icon_muted, k.c.layer_02))
         .child(
             text(title)
                 .font(k.text(ts(15.0, 600.0, 20.0)))
                 .color(k.c.text_base),
-        )
-        .child(
+        );
+    if !description.trim().is_empty() {
+        node = node.help(description.to_string()).child(
             text(description)
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
-                .max_w(380.0)
+                .max_w(360.0)
                 .center()
                 .wrap(),
         );
+    }
     if let Some(action) = action {
-        node = node.child(action.pt(6.0));
+        node = node.child(action.pt(4.0));
     }
     node
 }
 
+/// The shared card/detail loading skeleton: a calm two-line placeholder whose blocks pulse with
+/// the same reduced-motion-aware rhythm as every other loading surface.
 pub fn loading_state(k: &Kit, label: &str) -> El {
-    card(k).label(label).help(label).child(
-        row().w_full().padding(20.0).gap(12.0).center_y().child(
+    card(k)
+        .role("status")
+        .label(label.to_string())
+        .help(label.to_string())
+        .child(
+            col()
+                .w_full()
+                .padding(CARD_PADDING)
+                .gap(12.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(skeleton_tile(k, 26.0, k.radius.md))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(7.0)
+                                .child(skeleton_frac(k, 10.0, 0.42))
+                                .child(skeleton_frac(k, 10.0, 0.68)),
+                        ),
+                )
+                .child(skeleton_frac(k, 9.0, 0.86))
+                .child(skeleton_frac(k, 9.0, 0.54)),
+        )
+}
+
+/// A short stack of animated skeleton lines for inline loading inside a card that already
+/// exists (PR Commits/Updates tabs, policy cards and similar).
+pub fn skeleton_lines(k: &Kit, widths: &[f32]) -> El {
+    let mut lines = col().w_full().gap(8.0);
+    for width in widths {
+        lines = lines.child(skeleton_frac(k, 10.0, *width));
+    }
+    lines
+}
+
+/// One skeleton row matching the leading tile, two text lines and trailing slot of list rows.
+pub fn skeleton_row(k: &Kit, density: crate::state::Density) -> El {
+    row()
+        .w_full()
+        .min_h(density.row_h(56.0, 44.0))
+        .px(12.0)
+        .py(density.pad(8.0, 4.0))
+        .gap(10.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(skeleton_tile(k, 24.0, k.radius.md))
+        .child(
             col()
                 .grow(1.0)
-                .gap(7.0)
-                .child(
-                    row()
-                        .w_full()
-                        .child(
-                            el().h(10.0)
-                                .w(0.0)
-                                .grow(42.0)
-                                .radius(k.radius.sm)
-                                .fill(k.c.layer_02),
-                        )
-                        .child(el().w(0.0).grow(58.0)),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .child(
-                            el().h(10.0)
-                                .w(0.0)
-                                .grow(68.0)
-                                .radius(k.radius.sm)
-                                .fill(k.c.layer_02),
-                        )
-                        .child(el().w(0.0).grow(32.0)),
-                ),
-        ),
-    )
+                .min_w(0.0)
+                .gap(6.0)
+                .child(skeleton_frac(k, 10.0, 0.46))
+                .child(skeleton_frac(k, 8.0, 0.28)),
+        )
+        .child(skeleton_bar(k, 58.0, 18.0))
+}
+
+/// A predictable list/card loading skeleton for the inbox and list screens.
+pub fn loading_list_state(k: &Kit, label: &str, rows: usize, density: crate::state::Density) -> El {
+    let mut body = col().w_full();
+    for _ in 0..rows.max(1) {
+        body = body.child(skeleton_row(k, density));
+    }
+    card(k)
+        .w_full()
+        .role("status")
+        .label(label.to_string())
+        .help(label.to_string())
+        .child(body)
+}
+
+/// A shared error state for a missing capability or failed read: concise title, wrapped
+/// message, optional selectable details, Retry and Copy details actions. `key` prefixes every
+/// control; an existing `*-error` key keeps its `*-retry` sibling.
+/// Consistent error actions for cards, banners and full error states: primary Retry first, then
+/// Copy details when there are details to copy. Every action is Enter/Space reachable.
+pub fn error_actions<S: 'static>(
+    k: &Kit,
+    prefix: &str,
+    details: Option<String>,
+    retry: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut actions = row().gap(6.0).center_y().flex_wrap().child(
+        Button::new("Retry")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .press_on_return(true)
+            .on_press(retry)
+            .build(k)
+            .key(format!("{prefix}-retry")),
+    );
+    if let Some(details) = details.map(|text| text.trim().to_string())
+        && !details.is_empty()
+    {
+        let tooltip = details.clone();
+        actions = actions.child(
+            Button::new("Copy details")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .press_on_return(true)
+                .help(tooltip)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.copy_text(None, &details, Some("Error details copied".into()), tx);
+                })
+                .build(k)
+                .key(format!("{prefix}-copy-details")),
+        );
+    }
+    actions
+}
+
+pub fn error_state<S: 'static>(
+    k: &Kit,
+    key: &str,
+    message: &str,
+    details: Option<&str>,
+    retry: impl Fn(&mut S) + 'static,
+) -> El {
+    let prefix = key.strip_suffix("-error").unwrap_or(key);
+    let details = details.unwrap_or("").trim().to_string();
+    col()
+        .key(key)
+        .w_full()
+        .padding(36.0)
+        .gap(12.0)
+        .center()
+        .role("alert")
+        .label(message.to_string())
+        .help(message.to_string())
+        .child(icon_tile(
+            40.0,
+            &icons::ERROR,
+            20.0,
+            k.c.danger.fg,
+            k.c.danger.fg.alpha(0.12),
+        ))
+        .child(
+            text(message)
+                .font(k.text(ts(15.0, 600.0, 20.0)))
+                .color(k.c.text_base)
+                .center()
+                .wrap(),
+        )
+        .child(error_actions(
+            k,
+            prefix,
+            (!details.is_empty()).then_some(details),
+            retry,
+        ))
 }
 
 /// A changed-line marker in a source preview. Added lines belong to the pull-request source
@@ -1952,8 +2291,9 @@ fn banner_with(
     node
 }
 
-/// Strip the banner's own title from an offline error so the reason is not repeated in the body.
-fn offline_reason(error: &str) -> String {
+/// One concise visible sentence for an offline error; the raw error stays in the tooltip and
+/// Copy details action instead of becoming a wall of text on the page.
+fn offline_summary(error: &str) -> String {
     const REPEATED: &str = "showing cached data";
     let mut reason = error.trim().to_string();
     loop {
@@ -1973,28 +2313,77 @@ fn offline_reason(error: &str) -> String {
             (false, false) => format!("{before} {after}"),
         };
     }
-    if reason.is_empty() {
-        "The last sync failed.".into()
+    let mut summary = reason
+        .split_once(". ")
+        .map_or(reason.as_str(), |(first, _)| first)
+        .trim()
+        .trim_end_matches('.')
+        .to_string();
+    if summary.len() > 140 {
+        let mut cut = 137;
+        while !summary.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        summary.truncate(cut);
+        summary.push('…');
+    }
+    if summary.is_empty() {
+        "The last sync failed".into()
     } else {
-        reason
+        summary
     }
 }
 
 /// The banner shown above stale content when the last sync failed.
 pub fn offline_banner<S: 'static>(k: &Kit, error: &str, retry: impl Fn(&mut S) + 'static) -> El {
-    let reason = offline_reason(error);
-    banner(
+    let summary = offline_summary(error);
+    let actions = error_actions(k, "offline-banner", Some(error.to_string()), retry);
+    selectable_banner(
         k,
         Tone::Warning,
         "Showing cached data",
-        &reason,
-        Some(
-            Button::new("Retry")
-                .variant(ButtonVariant::Outline)
-                .on_press(retry)
-                .build(k),
-        ),
+        &summary,
+        Some(actions),
     )
+    .help(error.trim().to_string())
+}
+
+/// A compact inline error banner: one concise title, Retry and Copy details. Raw error text is
+/// kept in the Copy details tooltip instead of stacking a second paragraph on the page.
+pub fn error_banner<S: 'static>(
+    k: &Kit,
+    key: &str,
+    title: &str,
+    error: &str,
+    retry: impl Fn(&mut S) + 'static,
+) -> El {
+    let prefix = key.strip_suffix("-error").unwrap_or(key);
+    let details = error.trim().to_string();
+    let fg = k.c.danger.fg;
+    let actions = error_actions(k, prefix, (!details.is_empty()).then_some(details), retry);
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(fg.alpha(0.09))
+        .border(1.0, fg.alpha(0.22))
+        .role("alert")
+        .label(title.to_string())
+        .help(error.trim().to_string())
+        .child(icon(&icons::ERROR, 14.0).color(fg))
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(actions)
 }
 
 pub fn run_tone(run: &PipelineRun) -> Tone {

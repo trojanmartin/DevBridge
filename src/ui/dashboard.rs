@@ -9,7 +9,9 @@ use super::releases::is_rc_warning;
 use crate::icons;
 use crate::model::{Favorite, PullRequest, contains_ignore_ascii_case, relative_time};
 use crate::release_tracker::ReleaseManifest;
-use crate::state::{DASHBOARD_PR_LIMIT, DashboardChecks, PrAttention, PrView, Screen, State};
+use crate::state::{
+    DASHBOARD_PR_LIMIT, DashboardChecks, Density, PrAttention, PrView, Screen, State,
+};
 
 /// The Dashboard stays scannable even when a section has a long tail; the section footer opens
 /// the full screen when more rows exist.
@@ -37,7 +39,7 @@ pub fn view(s: &State, k: &Kit, compact: bool) -> El {
     }
 
     let query = s.search.text.trim();
-    let mut page = col().key("screen-dashboard").gap(18.0);
+    let mut page = col().key("screen-dashboard").gap(s.density.pad(18.0, 12.0));
 
     let search_help = format!(
         "Filter dashboard pull requests, releases and pinned items. Press {} to focus this field. Press {} to open the command palette.",
@@ -120,7 +122,7 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
 
     let mut section = col()
         .w_full()
-        .gap(8.0)
+        .gap(s.density.pad(8.0, 5.0))
         .key("dashboard-needs-attention")
         .child(section_heading(
             k,
@@ -130,6 +132,7 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
     if first_sync_loading && filtered_attention.is_empty() {
         section = section.child(section_loading_row(
             k,
+            s.density,
             "Loading pull requests that need attention…",
             "dashboard-attention-loading",
             28.0,
@@ -139,7 +142,7 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
         ));
     }
     for (pr, reason) in filtered_attention.iter().take(DASHBOARD_PR_LIMIT) {
-        section = section.child(attention_pull_request_row(k, pr, *reason));
+        section = section.child(attention_pull_request_row(k, s.density, pr, *reason));
     }
 
     // ReleaseTracker is optional. An unconfigured install keeps the Dashboard focused on Azure
@@ -168,10 +171,14 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
         return section;
     }
 
-    let mut releases = col().w_full().gap(2.0).key("dashboard-active-releases");
+    let mut releases = col()
+        .w_full()
+        .gap(s.density.pad(2.0, 1.0))
+        .key("dashboard-active-releases");
     if s.dashboard_releases_loading() {
         releases = releases.child(section_loading_row(
             k,
+            s.density,
             "Loading active releases…",
             "dashboard-releases-loading",
             28.0,
@@ -182,30 +189,13 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
     } else if s.releases.releases.is_empty()
         && let Some(error) = &s.releases.error
     {
-        releases = releases.child(
-            col()
-                .w_full()
-                .padding(8.0)
-                .gap(6.0)
-                .key("dashboard-releases-error")
-                .child(
-                    text("ReleaseTracker is unreachable")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text(error.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                )
-                .child(
-                    text_action(k, "Retry", k.c.text_accent, |s: &mut State| {
-                        s.refresh_releases()
-                    })
-                    .key("dashboard-releases-retry"),
-                ),
-        );
+        releases = releases.child(error_banner(
+            k,
+            "dashboard-releases-error",
+            "ReleaseTracker is unreachable",
+            error,
+            |s: &mut State| s.refresh_releases(),
+        ));
     } else if active.is_empty() {
         if !any_attention_match {
             let body = if s.releases.releases.is_empty() {
@@ -238,7 +228,7 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
         ));
     } else {
         for release in filtered_releases.iter().take(RELEASE_LIMIT) {
-            releases = releases.child(release_row(k, release));
+            releases = releases.child(release_row(k, s.density, release));
         }
         if filtered_releases.len() > RELEASE_LIMIT {
             releases = releases.child(
@@ -255,7 +245,12 @@ fn needs_attention_section(s: &State, k: &Kit, query: &str) -> El {
     section.child(releases)
 }
 
-fn attention_pull_request_row(k: &Kit, pr: &PullRequest, reason: PrAttention) -> El {
+fn attention_pull_request_row(
+    k: &Kit,
+    density: Density,
+    pr: &PullRequest,
+    reason: PrAttention,
+) -> El {
     let tone = match reason {
         PrAttention::Conflicts => Tone::Warning,
         PrAttention::BuildFailed
@@ -291,13 +286,14 @@ fn attention_pull_request_row(k: &Kit, pr: &PullRequest, reason: PrAttention) ->
         .key(format!("dashboard-attention-pr-reason-{}", pr.key()))
         .help(reason.help());
 
+    let tile = density.pick(28.0, 24.0);
     let body = row()
         .w_full()
-        .padding(8.0)
-        .gap(10.0)
+        .padding(density.pad(8.0, 5.0))
+        .gap(density.pad(10.0, 8.0))
         .center_y()
         .radius(k.radius.md)
-        .child(icon_tile(28.0, &icons::WARNING, 14.0, fg, fg.alpha(0.12)))
+        .child(icon_tile(tile, &icons::WARNING, 14.0, fg, fg.alpha(0.12)))
         .child(
             col()
                 .grow(1.0)
@@ -330,7 +326,7 @@ fn attention_pull_request_row(k: &Kit, pr: &PullRequest, reason: PrAttention) ->
     .no_focus_ring()
 }
 
-fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
+fn release_row(k: &Kit, density: Density, release: &ReleaseManifest) -> El {
     let version = release.version.clone();
     let helm = if release.platform_helm_version.is_empty() {
         "—".to_string()
@@ -396,15 +392,16 @@ fn release_row(k: &Kit, release: &ReleaseManifest) -> El {
     }
     title = title.child(warning_el);
 
+    let tile = density.pick(28.0, 24.0);
     k.interactive(
         row()
             .w_full()
-            .padding(8.0)
-            .gap(10.0)
+            .padding(density.pad(8.0, 5.0))
+            .gap(density.pad(10.0, 8.0))
             .center_y()
             .radius(k.radius.md)
             .child(icon_tile(
-                28.0,
+                tile,
                 &icons::TAG,
                 14.0,
                 k.c.icon_muted,
@@ -457,6 +454,7 @@ fn your_work_section(s: &State, k: &Kit, query: &str) -> El {
     if s.dashboard_first_sync_loading() {
         return section.child(body.child(section_loading_row(
             k,
+            s.density,
             "Loading pull requests…",
             "dashboard-my-prs-loading",
             28.0,
@@ -541,6 +539,7 @@ fn favourites_section(s: &State, k: &Kit, query: &str) -> El {
     if s.dashboard_first_sync_loading() {
         return section.child(body.child(section_loading_row(
             k,
+            s.density,
             "Loading pinned items…",
             "dashboard-favourites-loading",
             24.0,
@@ -599,11 +598,17 @@ fn favourite_row(s: &State, k: &Kit, favorite: &Favorite) -> El {
     k.interactive(
         row()
             .w_full()
-            .padding(6.0)
-            .gap(8.0)
+            .padding(s.density.pad(6.0, 4.0))
+            .gap(s.density.pad(8.0, 6.0))
             .center_y()
             .radius(k.radius.md)
-            .child(icon_tile(24.0, i, 13.0, k.c.icon_muted, k.c.layer_02))
+            .child(icon_tile(
+                s.density.pick(24.0, 22.0),
+                i,
+                13.0,
+                k.c.icon_muted,
+                k.c.layer_02,
+            ))
             .child(
                 col()
                     .grow(1.0)
@@ -781,12 +786,12 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
 
     let body = row()
         .w_full()
-        .padding(8.0)
-        .gap(10.0)
+        .padding(s.density.pad(8.0, 5.0))
+        .gap(s.density.pad(10.0, 8.0))
         .center_y()
         .radius(k.radius.md)
         .child(icon_tile(
-            28.0,
+            s.density.pick(28.0, 24.0),
             &icons::PULL_REQUEST,
             14.0,
             k.c.icon_muted,
@@ -836,8 +841,10 @@ fn my_pull_request_row(s: &State, k: &Kit, pr: &PullRequest) -> El {
 
 /// One skeleton row whose leading tile, padding, height and trailing slot mirror the final row
 /// for its section so loading and loaded layouts keep the same rhythm.
+#[allow(clippy::too_many_arguments)]
 fn section_loading_row(
     k: &Kit,
+    density: Density,
     label: &str,
     key: &str,
     tile: f32,
@@ -845,53 +852,32 @@ fn section_loading_row(
     height: f32,
     trailing: Option<f32>,
 ) -> El {
+    let tile = density.pick(tile, (tile - 2.0).max(20.0));
     let mut node = row()
         .w_full()
-        .h(height)
-        .padding(padding)
-        .gap(10.0)
+        .min_h(density.row_h(height, (height - 10.0).max(32.0)))
+        .padding(density.pad(padding, 4.0))
+        .gap(density.pad(10.0, 8.0))
         .center_y()
         .key(key)
+        .role("status")
         .label(label)
         .help(label)
-        .child(el().size(tile, tile).radius(k.radius.md).fill(k.c.layer_02))
+        .child(skeleton_tile(k, tile, k.radius.md))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(5.0)
-                .child(
-                    row()
-                        .w_full()
-                        .child(
-                            el().h(10.0)
-                                .w(0.0)
-                                .grow(45.0)
-                                .radius(k.radius.sm)
-                                .fill(k.c.layer_02),
-                        )
-                        .child(el().w(0.0).grow(55.0)),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .child(
-                            el().h(10.0)
-                                .w(0.0)
-                                .grow(30.0)
-                                .radius(k.radius.sm)
-                                .fill(k.c.layer_02),
-                        )
-                        .child(el().w(0.0).grow(70.0)),
-                ),
+                .gap(density.pad(5.0, 4.0))
+                .child(skeleton_frac(k, 10.0, 0.45))
+                .child(skeleton_frac(k, 10.0, 0.30)),
         );
     if let Some(width) = trailing {
-        node = node.child(
-            el().w(width)
-                .h(if width > 20.0 { 20.0 } else { 13.0 })
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02),
-        );
+        node = node.child(skeleton_bar(
+            k,
+            width,
+            if width > 20.0 { 20.0 } else { 13.0 },
+        ));
     }
     node
 }

@@ -22,6 +22,10 @@ regex = "1"
 similar = "3.3"
 sha2 = "0.11"
 
+[dev-dependencies]
+# Read-only Tx inspection (`Tx::announcements`) for toast announcement tests.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", features = ["test-support"] }
+
 [target.'cfg(windows)'.dependencies]
 # Reads and writes the per-user devbridge:// scheme registration.
 windows-registry = "0.101"

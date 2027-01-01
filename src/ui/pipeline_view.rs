@@ -12,7 +12,7 @@ use crate::model::{
     ApprovalDecision, Pipeline, PipelineApproval, PipelineRun, Project, RunDetail, RunOutcome,
     RunParameter, TestSummary, TimelineRecord, normalize_pipeline_folder, relative_time,
 };
-use crate::state::{PipelineStatusFilter, State, first_error_line};
+use crate::state::{Density, PipelineStatusFilter, State, first_error_line};
 
 /// The primary "what is this run building" label for a run row. PR builds show
 /// `PR #123 Title` (or `PR #123` while the title loads) as a clickable link to the PR; ordinary
@@ -177,28 +177,25 @@ fn run_list_loading(s: &State, k: &Kit) -> El {
     let mut rows = col()
         .w_full()
         .key("pipeline-runs-empty")
+        .role("status")
         .label("Loading runs…")
         .help("Fetching cached runs for the selected projects.");
     for name_grow in [42.0, 56.0, 34.0, 48.0] {
         rows = rows.child(
             row()
                 .w_full()
-                .min_h(58.0)
-                .py(7.0)
+                .min_h(s.density.interactive_row(58.0, 44.0))
+                .py(s.density.pad(7.0, 4.0))
                 .px(10.0)
                 .gap(8.0)
                 .center_y()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .child(
-                    el().w(12.0)
-                        .center()
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(k.c.layer_02)),
-                )
+                .child(el().w(12.0).center().child(skeleton_tile(k, 8.0, 4.0)))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(6.0)
+                        .gap(s.density.pad(6.0, 4.0))
                         .child(loading_line(k, 10.0, name_grow))
                         .child(loading_line(k, 8.0, name_grow * 0.66)),
                 )
@@ -207,10 +204,10 @@ fn run_list_loading(s: &State, k: &Kit) -> El {
                         .w(84.0)
                         .gap(5.0)
                         .items_end()
-                        .child(el().h(8.0).w(34.0).radius(k.radius.sm).fill(k.c.layer_02))
-                        .child(el().h(8.0).w(26.0).radius(k.radius.sm).fill(k.c.layer_02)),
+                        .child(skeleton_bar(k, 34.0, 8.0))
+                        .child(skeleton_bar(k, 26.0, 8.0)),
                 )
-                .child(el().size(24.0, 24.0).radius(k.radius.sm).fill(k.c.layer_02)),
+                .child(skeleton_tile(k, 24.0, k.radius.sm)),
         );
     }
     if let Some(action) = pipeline_clear_action(s, k) {
@@ -891,10 +888,7 @@ fn pipeline_clear_action(s: &State, k: &Kit) -> Option<El> {
         Some(
             Button::new("Clear filter")
                 .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut State| {
-                    s.pipeline_filter = rune::TextEdit::default();
-                    s.search = rune::TextEdit::default();
-                })
+                .on_press(|s: &mut State| s.clear_pipeline_filter_text())
                 .build(k)
                 .key("pipeline-filter-clear"),
         )
@@ -1320,7 +1314,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
             let selected = s.selected_pipeline.as_deref() == Some(pipeline.key().as_str());
             section = section.child(
                 k.interactive(
-                    tree_row(0)
+                    tree_row(0, s.density)
                         .fill(if selected {
                             selection_fill(k)
                         } else {
@@ -1366,7 +1360,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
     let all_key = "pipeline-tree-all";
     body = body.child(
         k.interactive(
-            tree_row(0)
+            tree_row(0, s.density)
                 .radius(k.radius.sm)
                 .fill(if all_selected {
                     selection_fill(k)
@@ -1416,7 +1410,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
             && s.pipeline_project.as_deref() == Some(key.as_str())
             && s.pipeline_folder.is_none();
         body = body.child(tree_project_header(
-            k, project, &key, &rows, collapsed, selected,
+            k, s.density, project, &key, &rows, collapsed, selected,
         ));
         if collapsed {
             continue;
@@ -1444,6 +1438,10 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
 }
 
 const TREE_ROW_HEIGHT: f32 = 32.0;
+
+fn tree_row_height(density: Density) -> f32 {
+    density.interactive_row(TREE_ROW_HEIGHT, 30.0)
+}
 const TREE_ROW_PAD_RIGHT: f32 = 8.0;
 const TREE_INDENT_STEP: f32 = 8.0;
 const TREE_BASE_INSET: f32 = 5.0;
@@ -1461,10 +1459,10 @@ fn tree_row_inset(depth: usize) -> f32 {
 
 /// Shared row shell: every tree row has the same height, right padding, gutter gap and
 /// vertical centring so only the depth inset changes from one row to the next.
-fn tree_row(depth: usize) -> El {
+fn tree_row(depth: usize, density: Density) -> El {
     row()
         .w_full()
-        .h(TREE_ROW_HEIGHT)
+        .min_h(tree_row_height(density))
         .pl(tree_row_inset(depth))
         .pr(TREE_ROW_PAD_RIGHT)
         .gap(TREE_GUTTER_GAP)
@@ -1493,6 +1491,7 @@ fn tree_icon_slot(marker: Option<El>) -> El {
 
 fn tree_project_header(
     k: &Kit,
+    density: Density,
     project: &Project,
     project_key: &str,
     rows: &[&PipelineRow<'_>],
@@ -1508,7 +1507,7 @@ fn tree_project_header(
     let summary = group_summary(count, failed, active);
     let summary_help = summary.clone();
     k.interactive(
-        tree_row(0)
+        tree_row(0, density)
             .fill(if selected {
                 selection_fill(k)
             } else {
@@ -1600,6 +1599,7 @@ fn tree_folder_groups(
                 .is_some_and(|folder| normalize_pipeline_folder(folder) == node.path);
         out = out.child(tree_folder_header(
             k,
+            s.density,
             node,
             depth,
             collapsed,
@@ -1629,7 +1629,7 @@ fn tree_pipeline_leaf(k: &Kit, s: &State, data: &PipelineRow<'_>, depth: usize) 
     let disabled = pipeline.disabled || paused;
     let selected = s.selected_pipeline.as_deref() == Some(pipeline.key().as_str());
     k.interactive(
-        tree_row(depth)
+        tree_row(depth, s.density)
             .fill(if selected {
                 selection_fill(k)
             } else {
@@ -1683,6 +1683,7 @@ fn tree_pipeline_leaf(k: &Kit, s: &State, data: &PipelineRow<'_>, depth: usize) 
 
 fn tree_folder_header(
     k: &Kit,
+    density: Density,
     node: &FolderNode,
     depth: usize,
     collapsed: bool,
@@ -1720,7 +1721,7 @@ fn tree_folder_header(
         )
         .key(format!("pipeline-tree-folder-toggle-{collapse_key}"))
     });
-    let header = tree_row(depth)
+    let header = tree_row(depth, density)
         .fill(if selected {
             selection_fill(k)
         } else {
@@ -1788,8 +1789,8 @@ fn run_list_panel(s: &State, k: &Kit, rows: &[RunRow<'_>], stretch: bool, compac
     list = list.child(
         row()
             .w_full()
-            .h(36.0)
-            .px(12.0)
+            .h(s.density.row_h(36.0, 30.0))
+            .px(s.density.pad(12.0, 10.0))
             .gap(8.0)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
@@ -1882,8 +1883,8 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
     });
     let mut content = row()
         .w_full()
-        .min_h(58.0)
-        .py(7.0)
+        .min_h(s.density.interactive_row(58.0, 46.0))
+        .py(s.density.pad(7.0, 4.0))
         .px(6.0)
         .gap(5.0)
         .center_y()
@@ -2125,13 +2126,6 @@ fn inspector_default(k: &Kit) -> El {
                 .color(k.c.text_muted)
                 .wrap(),
         )
-}
-
-fn skeleton_bar(k: &Kit, width: f32, height: f32) -> El {
-    el().w(width)
-        .h(height)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
 }
 
 /// One quiet skeleton matching the stage summary and collapsed disclosures of the briefing.
