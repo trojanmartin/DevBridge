@@ -1183,6 +1183,7 @@ fn running_run_detail() -> RunDetail {
             record.finish_time = None;
         }
     }
+    assign_timeline_times(&mut records);
     RunDetail {
         run,
         records: order_timeline(records),
@@ -1197,7 +1198,7 @@ fn failed_run_detail() -> RunDetail {
         .into_iter()
         .find(|r| r.id == 3120)
         .expect("fixture run");
-    let records = vec![
+    let mut records = vec![
         record("1", None, "Stage", "Build", "completed", "failed", 0, 0.0),
         record(
             "2",
@@ -1281,6 +1282,7 @@ fn failed_run_detail() -> RunDetail {
             9.0,
         ),
     ];
+    assign_timeline_times(&mut records);
     RunDetail {
         run,
         records: order_timeline(records),
@@ -1295,7 +1297,7 @@ fn succeeded_run_detail() -> RunDetail {
         .into_iter()
         .find(|r| r.id == 551)
         .expect("fixture run");
-    let records = vec![
+    let mut records = vec![
         record(
             "1",
             None,
@@ -1348,6 +1350,7 @@ fn succeeded_run_detail() -> RunDetail {
             5.0,
         ),
     ];
+    assign_timeline_times(&mut records);
     RunDetail {
         run,
         records: order_timeline(records),
@@ -1402,6 +1405,7 @@ fn evidence_run_detail() -> RunDetail {
         0,
         9.5,
     ));
+    assign_timeline_times(&mut detail.records);
     detail.records = order_timeline(detail.records);
     detail.approvals = vec![approval];
     detail.artifacts = vec![
@@ -1458,6 +1462,7 @@ pub fn pipelines_evidence(s: &mut State) {
         log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
         stage_overrides: std::collections::HashMap::new(),
         artifacts_expanded: false,
+        ..RunView::default()
     });
 }
 
@@ -1580,6 +1585,117 @@ pub fn pipelines_inspector_loading(s: &mut State) {
     });
 }
 
+/// Give fixture timeline records realistic staggered start/finish times so duration bars and
+/// stage spans show proportional waterfall positions instead of one identical bar per row.
+fn assign_timeline_times(records: &mut [TimelineRecord]) {
+    use std::collections::{HashMap, HashSet};
+
+    let ids: HashSet<String> = records.iter().map(|record| record.id.clone()).collect();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for record in records.iter() {
+        if let Some(parent) = record.parent.as_deref()
+            && ids.contains(parent)
+        {
+            children
+                .entry(parent.to_string())
+                .or_default()
+                .push(record.id.clone());
+        }
+    }
+    let mut leaves: Vec<(f64, String)> = records
+        .iter()
+        .filter(|record| !children.contains_key(&record.id))
+        .map(|record| (record.order, record.id.clone()))
+        .collect();
+    leaves.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut plan: Vec<(String, i64, bool)> = Vec::new();
+    for (_, id) in &leaves {
+        let Some(record) = records.iter().find(|record| &record.id == id) else {
+            continue;
+        };
+        let result = record.result.to_ascii_lowercase();
+        let skipped = matches!(result.as_str(), "abandoned" | "skipped" | "canceled");
+        let running = record.state.eq_ignore_ascii_case("inprogress");
+        let secs = if skipped {
+            0
+        } else if let Some(log_id) = record.log_id {
+            8 + log_id.rem_euclid(45)
+        } else {
+            match record.name.as_str() {
+                "Agent job 1" => 42,
+                "Agent job 2" => 31,
+                "Agent job 3" => 26,
+                _ => 12 + (record.order as i64 * 7).rem_euclid(20),
+            }
+        };
+        plan.push((id.clone(), secs, running));
+    }
+    let total: i64 = plan.iter().map(|(_, secs, _)| *secs).sum();
+    let now = Utc::now();
+    let mut cursor = now - Duration::seconds(total + 25);
+    let mut spans: HashMap<String, (chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>)> =
+        HashMap::new();
+    for (id, secs, running) in plan {
+        let start = cursor;
+        let end = if running {
+            None
+        } else {
+            cursor += Duration::seconds(secs);
+            Some(cursor)
+        };
+        spans.insert(id, (start, end));
+    }
+    fn resolve(
+        id: &str,
+        records: &[TimelineRecord],
+        children: &HashMap<String, Vec<String>>,
+        spans: &mut HashMap<String, (chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>)>,
+        now: chrono::DateTime<Utc>,
+    ) -> (chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>) {
+        if let Some(span) = spans.get(id) {
+            return *span;
+        }
+        let Some(record) = records.iter().find(|record| record.id == id) else {
+            return (now, Some(now));
+        };
+        let Some(kids) = children.get(id).filter(|kids| !kids.is_empty()) else {
+            return (now, Some(now));
+        };
+        let mut start: Option<chrono::DateTime<Utc>> = None;
+        let mut end: Option<chrono::DateTime<Utc>> = None;
+        let mut open = record.state.eq_ignore_ascii_case("inprogress");
+        for kid in kids {
+            let (kid_start, kid_end) = resolve(kid, records, children, spans, now);
+            start = Some(start.map_or(kid_start, |current| current.min(kid_start)));
+            match kid_end {
+                Some(kid_end) => {
+                    end = Some(end.map_or(kid_end, |current| current.max(kid_end)));
+                }
+                None => open = true,
+            }
+        }
+        let start = start.unwrap_or(now);
+        let end = if open {
+            None
+        } else {
+            Some(end.unwrap_or(start))
+        };
+        spans.insert(id.to_string(), (start, end));
+        (start, end)
+    }
+    for record in records.iter() {
+        let _ = resolve(&record.id, records, &children, &mut spans, now);
+    }
+    let stamp =
+        |time: chrono::DateTime<Utc>| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for record in records.iter_mut() {
+        if let Some((start, end)) = spans.get(&record.id) {
+            record.start_time = Some(stamp(*start));
+            record.finish_time = end.map(stamp);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record(
     id: &str,
@@ -1628,6 +1744,33 @@ fn log_lines() -> Vec<String> {
         "##[section]Finishing: Build solution".to_string(),
     ];
     lines.truncate(120);
+    lines
+}
+
+fn live_log_lines() -> Vec<String> {
+    let mut lines = vec![
+        "##[section]Starting: Run tests".to_string(),
+        "##[command]/usr/bin/dotnet test GatewayApi.Tests.csproj --no-build -c Release".to_string(),
+        "Test run for /agent/_work/1/s/tests/GatewayApi.Tests/bin/Release/net9.0/GatewayApi.Tests.dll (.NETCoreApp,Version=v9.0)".to_string(),
+        "A total of 1 test files matched the specified pattern.".to_string(),
+        "".to_string(),
+    ];
+    for index in 1..=26 {
+        lines.push(format!(
+            "  Passed GatewayApi.Tests.RetryPolicyTests.HonorsRetryAfterHeader_{index:02} [{} ms]",
+            18 + index * 7
+        ));
+        if index == 9 {
+            lines.push(
+                "  Still running long integration case: GatewayApi.Tests.SyncQueueTests.StreamsBatchesAcrossRestarts (waiting on fixture teardown; verbose command output kept on one long line so unwrapped logs stay readable)".to_string(),
+            );
+        }
+    }
+    lines.push(
+        "  Passed GatewayApi.Tests.SyncQueueTests.StreamsBatchesAcrossRestarts [1842 ms]"
+            .to_string(),
+    );
+    lines.push("Starting test execution, please wait...".to_string());
     lines
 }
 
@@ -4121,6 +4264,91 @@ pub fn pipelines_live(s: &mut State) {
     });
 }
 
+/// Failed run with the log viewer's line-number gutter enabled to review numbered rows and
+/// wrapping at both supported sizes.
+pub fn pipelines_log_lines(s: &mut State) {
+    pipelines(s);
+    s.run_log_line_numbers = true;
+    s.run_log_wrap = true;
+}
+
+/// Active run with its running step selected and live follow at the bottom of its cached output.
+pub fn pipelines_live_log(s: &mut State) {
+    pipelines(s);
+    let detail = running_run_detail();
+    let key = detail.run.key();
+    s.selected_pipeline = Some(format!(
+        "{}|{}|{}",
+        detail.run.org_url, detail.run.project, detail.run.pipeline_id
+    ));
+    s.selected_pipeline_run = Some(key.clone());
+    let cache_key = format!(
+        "runlog|{}|{}|{}|2000",
+        detail.run.org_url, detail.run.project, detail.run.id
+    );
+    let payload = serde_json::json!({
+        "fetched_at": crate::model::now_iso(),
+        "lines": live_log_lines(),
+    });
+    let _ = s.db.cache_put(&cache_key, &payload.to_string());
+    let mut clean = detail.clone();
+    if let Some(record) = clean.records.iter_mut().find(|record| record.id == "6") {
+        record.result = "succeeded".into();
+    }
+    s.run_view = Some(RunView {
+        key: key.clone(),
+        loading: false,
+        ..RunView::default()
+    });
+    s.apply(crate::state::Msg::RunDetail {
+        key,
+        result: Ok(clean),
+    });
+    let record = s
+        .run_view
+        .as_ref()
+        .and_then(|view| view.detail.as_ref())
+        .and_then(|detail| detail.records.iter().find(|record| record.id == "7"))
+        .cloned();
+    if let Some(record) = record {
+        s.load_log(&record);
+    }
+    if let Some(view) = s.run_view.as_mut() {
+        view.log_follow_paused = false;
+    }
+}
+
+/// Active run whose live follow was paused by scrolling up, showing the Paused indicator and
+/// Jump to latest control.
+pub fn pipelines_live_paused(s: &mut State) {
+    pipelines_live_log(s);
+    if let Some(view) = s.run_view.as_mut() {
+        view.log_follow_paused = true;
+    }
+}
+
+/// Run detail with the steps pane collapsed so the log reader spans the full width.
+pub fn pipelines_steps_collapsed(s: &mut State) {
+    pipelines(s);
+    if !s.run_timeline_collapsed {
+        s.toggle_run_timeline_collapsed();
+    }
+}
+
+/// Run detail with a wider persisted steps/log split to review the resized divider.
+pub fn pipelines_split_resized(s: &mut State) {
+    pipelines(s);
+    s.set_run_timeline_ratio(0.52);
+}
+
+/// Failed run with the steps pane's quick Failed filter active.
+pub fn pipelines_steps_filtered(s: &mut State) {
+    pipelines(s);
+    if let Some(view) = s.run_view.as_mut() {
+        view.step_failed_only = true;
+    }
+}
+
 pub fn releases(s: &mut State) {
     install_releases(s);
 }
@@ -6487,6 +6715,7 @@ pub fn live_run(s: &mut State) {
                         log: None,
                         stage_overrides: Default::default(),
                         artifacts_expanded: false,
+                        ..RunView::default()
                     });
                 }
                 Err(err) => {

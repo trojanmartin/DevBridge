@@ -278,6 +278,18 @@ fn main() {
             ("pr-activity", fixtures::pr_activity),
             ("pipelines", fixtures::pipelines),
             ("pipelines-live", fixtures::pipelines_live),
+            ("pipelines-live-log", fixtures::pipelines_live_log),
+            ("pipelines-live-paused", fixtures::pipelines_live_paused),
+            ("pipelines-log-lines", fixtures::pipelines_log_lines),
+            (
+                "pipelines-steps-collapsed",
+                fixtures::pipelines_steps_collapsed,
+            ),
+            ("pipelines-split-resized", fixtures::pipelines_split_resized),
+            (
+                "pipelines-steps-filtered",
+                fixtures::pipelines_steps_filtered,
+            ),
             ("pipelines-overview", fixtures::pipelines_overview),
             (
                 "pipelines-overview-light",
@@ -2771,6 +2783,18 @@ mod tests {
             ("pr-activity", fixtures::pr_activity),
             ("pipelines", fixtures::pipelines),
             ("pipelines-live", fixtures::pipelines_live),
+            ("pipelines-live-log", fixtures::pipelines_live_log),
+            ("pipelines-live-paused", fixtures::pipelines_live_paused),
+            ("pipelines-log-lines", fixtures::pipelines_log_lines),
+            (
+                "pipelines-steps-collapsed",
+                fixtures::pipelines_steps_collapsed,
+            ),
+            ("pipelines-split-resized", fixtures::pipelines_split_resized),
+            (
+                "pipelines-steps-filtered",
+                fixtures::pipelines_steps_filtered,
+            ),
             ("pipelines-overview", fixtures::pipelines_overview),
             (
                 "pipelines-overview-light",
@@ -13991,7 +14015,7 @@ mod tests {
             Some("Build FAILED.")
         );
 
-        click(&mut runtime, "run-log-jump-error");
+        click(&mut runtime, "run-failure-summary-jump");
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
@@ -14043,6 +14067,1094 @@ mod tests {
         assert!(runtime.find("run-log").is_some());
         assert!(runtime.find("run-failure-callout").is_some());
     }
+    #[test]
+    fn run_timeline_split_drag_keyboard_reset_collapse_and_persistence() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            settle(&mut runtime);
+            let splitter = element_info(&runtime, "run-timeline-splitter");
+            assert_eq!(splitter.role, "separator", "{size:?}");
+            assert!(splitter.focusable, "{size:?}");
+            assert!(
+                element_label(&runtime, "run-timeline-splitter").is_some(),
+                "{size:?} splitter has an accessible label"
+            );
+            let split = keyed_rect(&runtime, "run-timeline-split");
+            let available = split[2] - state::RUN_TIMELINE_SPLITTER_WIDTH;
+            let (lo, hi) = state::run_timeline_ratio_bounds(available);
+            assert!(
+                (runtime.state.run_timeline_ratio - state::RUN_TIMELINE_RATIO_DEFAULT).abs() < 1e-3,
+                "{size:?}"
+            );
+            let timeline_before = keyed_rect(&runtime, "run-timeline")[2];
+            let log_before = keyed_rect(&runtime, "run-log")[2];
+
+            drag_splitter_by(&mut runtime, "run-timeline-splitter", 64.0);
+            settle(&mut runtime);
+            let widened = runtime.state.run_timeline_ratio;
+            assert!(
+                widened > state::RUN_TIMELINE_RATIO_DEFAULT + 0.02,
+                "{size:?} dragging right widens the steps pane: {widened}"
+            );
+            assert_eq!(
+                saved_pref(&runtime, "run_timeline_ratio"),
+                Some(widened),
+                "{size:?} drag persists the split ratio"
+            );
+            let timeline_after = keyed_rect(&runtime, "run-timeline")[2];
+            let log_after = keyed_rect(&runtime, "run-log")[2];
+            assert!(
+                timeline_after > timeline_before + 8.0,
+                "{size:?} steps pane grew: {timeline_before} -> {timeline_after}"
+            );
+            assert!(
+                log_after < log_before - 8.0,
+                "{size:?} log pane gave up the width: {log_before} -> {log_after}"
+            );
+
+            // Bounds reserve both pane minimums and stay readable at compact width.
+            drag_splitter_by(&mut runtime, "run-timeline-splitter", 4000.0);
+            settle(&mut runtime);
+            assert!(
+                (runtime.state.run_timeline_ratio - hi).abs() < 1e-3,
+                "{size:?} max ratio {hi}: {}",
+                runtime.state.run_timeline_ratio
+            );
+            assert!(keyed_rect(&runtime, "run-log")[2] >= state::RUN_TIMELINE_LOG_MIN_WIDTH - 2.0);
+            drag_splitter_by(&mut runtime, "run-timeline-splitter", -4000.0);
+            settle(&mut runtime);
+            assert!(
+                (runtime.state.run_timeline_ratio - lo).abs() < 1e-3,
+                "{size:?} min ratio {lo}: {}",
+                runtime.state.run_timeline_ratio
+            );
+            assert!(
+                keyed_rect(&runtime, "run-timeline")[2]
+                    >= state::RUN_TIMELINE_STEPS_MIN_WIDTH - 2.0
+            );
+
+            // Explicit reset button restores the default and persists it.
+            click(&mut runtime, "run-timeline-split-reset");
+            settle(&mut runtime);
+            assert!(
+                (runtime.state.run_timeline_ratio - state::RUN_TIMELINE_RATIO_DEFAULT).abs() < 1e-3,
+                "{size:?} reset button restores the default"
+            );
+            assert_eq!(
+                saved_pref(&runtime, "run_timeline_ratio"),
+                Some(state::RUN_TIMELINE_RATIO_DEFAULT)
+            );
+
+            // Keyboard: focus the separator, step with arrows, coarse with Shift, Home/End, Enter.
+            runtime.update(|_, tx| tx.focus("run-timeline-splitter", false));
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("run-timeline-splitter"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Right));
+            assert!(
+                (runtime.state.run_timeline_ratio - (state::RUN_TIMELINE_RATIO_DEFAULT + 0.02))
+                    .abs()
+                    < 1e-3,
+                "{size:?} Right nudges the split"
+            );
+            press(
+                &mut runtime,
+                rune::KeyEvent {
+                    key: rune::Key::Right,
+                    mods: rune::Mods {
+                        shift: true,
+                        ..rune::Mods::default()
+                    },
+                },
+            );
+            assert!(
+                (runtime.state.run_timeline_ratio
+                    - (state::RUN_TIMELINE_RATIO_DEFAULT + 0.02 + 0.06))
+                    .abs()
+                    < 1e-3,
+                "{size:?} Shift+Right steps coarsely"
+            );
+            press(&mut runtime, plain_key(rune::Key::Home));
+            assert!((runtime.state.run_timeline_ratio - lo).abs() < 1e-3);
+            press(&mut runtime, plain_key(rune::Key::End));
+            assert!((runtime.state.run_timeline_ratio - hi).abs() < 1e-3);
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(
+                (runtime.state.run_timeline_ratio - state::RUN_TIMELINE_RATIO_DEFAULT).abs() < 1e-3,
+                "{size:?} Enter resets the focused divider"
+            );
+
+            // Double-click on the divider resets too.
+            drag_splitter_by(&mut runtime, "run-timeline-splitter", 64.0);
+            settle(&mut runtime);
+            assert!(
+                (runtime.state.run_timeline_ratio - state::RUN_TIMELINE_RATIO_DEFAULT).abs() > 0.02
+            );
+            let (hx, hy) = runtime.find("run-timeline-splitter").expect("splitter");
+            runtime.pointer_down(hx, hy);
+            runtime.pointer_up(hx, hy);
+            runtime.pointer_down(hx, hy);
+            runtime.pointer_up(hx, hy);
+            settle(&mut runtime);
+            assert!(
+                (runtime.state.run_timeline_ratio - state::RUN_TIMELINE_RATIO_DEFAULT).abs() < 1e-3,
+                "{size:?} double-click resets the split: {}",
+                runtime.state.run_timeline_ratio
+            );
+
+            // Collapse the steps pane; the log remains usable at full width.
+            click(&mut runtime, "run-timeline-steps-toggle");
+            settle(&mut runtime);
+            assert!(runtime.state.run_timeline_collapsed, "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("run_timeline_collapsed")
+                    .unwrap()
+                    .as_deref(),
+                Some("1"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("run-timeline").is_none(),
+                "{size:?} collapsed steps pane unmounts"
+            );
+            assert!(runtime.find("run-log").is_some(), "{size:?}");
+            let split_now = keyed_rect(&runtime, "run-timeline-split");
+            let log_now = keyed_rect(&runtime, "run-log");
+            assert!(
+                (log_now[2] - split_now[2]).abs() <= 2.0,
+                "{size:?} collapsed log spans the split: {log_now:?} in {split_now:?}"
+            );
+            assert!(runtime.find("run-log-text").is_some(), "{size:?}");
+            assert!(runtime.find("run-log-search").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Show steps"), "{size:?}");
+
+            click(&mut runtime, "run-timeline-steps-toggle");
+            settle(&mut runtime);
+            assert!(!runtime.state.run_timeline_collapsed, "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("run_timeline_collapsed")
+                    .unwrap()
+                    .as_deref(),
+                Some("0")
+            );
+            assert!(runtime.find("run-timeline").is_some(), "{size:?}");
+            assert!(
+                (runtime.state.run_timeline_ratio - state::RUN_TIMELINE_RATIO_DEFAULT).abs() < 1e-3
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} split interactions start no worker"
+            );
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn run_log_live_follow_pauses_on_scroll_resumes_and_updates_without_network() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines_live_log, size);
+            settle(&mut runtime);
+            assert_eq!(
+                element_text(&runtime, "run-log-live-label").as_deref(),
+                Some("Live"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "run-log-status").as_deref(),
+                Some("Running"),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-log-jump-latest").is_none(), "{size:?}");
+            assert!(runtime.find("run-log-live").is_some(), "{size:?}");
+            let scroll = keyed_rect(&runtime, "run-log-scroll");
+            let text = keyed_rect(&runtime, "run-log-text");
+            assert!(
+                text[3] > scroll[3],
+                "{size:?} live log overflows so follow and pause are meaningful: {text:?} in {scroll:?}"
+            );
+
+            runtime.update(|state, _| {
+                state
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.log.as_mut())
+                    .expect("log")
+                    .syncing = true;
+            });
+            runtime.frame(0.0);
+            assert_eq!(
+                element_text(&runtime, "run-log-live-label").as_deref(),
+                Some("Syncing"),
+                "{size:?}"
+            );
+            runtime.update(|state, _| {
+                state
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.log.as_mut())
+                    .expect("log")
+                    .syncing = false;
+            });
+            runtime.frame(0.0);
+            assert_eq!(
+                element_text(&runtime, "run-log-live-label").as_deref(),
+                Some("Live"),
+                "{size:?}"
+            );
+
+            let (cx, cy) = (scroll[0] + scroll[2] / 2.0, scroll[1] + scroll[3] / 2.0);
+            runtime.pointer_move(cx, cy);
+            for _ in 0..3 {
+                runtime.wheel(cx, cy, 140.0);
+                runtime.frame(1.0 / 60.0);
+            }
+            for _ in 0..8 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.log_follow_paused),
+                "{size:?} scrolling up pauses live follow"
+            );
+            assert_eq!(
+                element_text(&runtime, "run-log-live-label").as_deref(),
+                Some("Paused"),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-log-jump-latest").is_some(), "{size:?}");
+
+            let before_top = keyed_rect(&runtime, "run-log-text")[1];
+            runtime.update(|state, _| {
+                let view = state.run_view.as_ref().expect("run view");
+                let log = view.log.as_ref().expect("log");
+                let key = view.key.clone();
+                let record = log.record.clone();
+                let request = log.request;
+                let mut lines = log.lines.clone();
+                lines.push("  Passed GatewayApi.Tests.RetryPolicyTests.NewLiveLine".into());
+                assert!(state.apply(Msg::RunLog {
+                    key,
+                    record,
+                    request,
+                    cache_key: "live-follow-test".into(),
+                    result: Ok(lines),
+                }));
+            });
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.log_follow_paused),
+                "{size:?}"
+            );
+            assert!(
+                !runtime.state.run_log_follow_scroll_pending,
+                "{size:?} paused follow requests no scroll"
+            );
+            let paused_top = keyed_rect(&runtime, "run-log-text")[1];
+            assert!(
+                (paused_top - before_top).abs() <= 2.0,
+                "{size:?} paused output does not fight the reader: {before_top} -> {paused_top}"
+            );
+
+            runtime.update(|_, tx| tx.scroll_into_view("run-log-jump-latest"));
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            click(&mut runtime, "run-log-jump-latest");
+            runtime.update(|state, tx| {
+                state.poll(0.5, tx);
+            });
+            for _ in 0..6 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(
+                !runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.log_follow_paused),
+                "{size:?} Jump to latest resumes follow"
+            );
+            assert!(
+                !runtime.state.run_log_follow_scroll_pending,
+                "{size:?} poll consumed the follow scroll"
+            );
+            assert_eq!(
+                element_text(&runtime, "run-log-live-label").as_deref(),
+                Some("Live"),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-log-jump-latest").is_none(), "{size:?}");
+            let resumed_top = keyed_rect(&runtime, "run-log-text")[1];
+            assert!(
+                resumed_top < paused_top - 10.0,
+                "{size:?} resume scrolls to the newest lines: {paused_top} -> {resumed_top}"
+            );
+
+            // An inactive run has no Live pill and never pauses on scroll.
+            let mut inactive = render_sized(fixtures::pipelines, size);
+            settle(&mut inactive);
+            assert!(inactive.find("run-log-live").is_none(), "{size:?}");
+            assert!(inactive.find("run-log-jump-latest").is_none(), "{size:?}");
+            let card = keyed_rect(&inactive, "run-log-scroll");
+            let (ix, iy) = (card[0] + card[2] / 2.0, card[1] + card[3] / 2.0);
+            inactive.pointer_move(ix, iy);
+            inactive.wheel(ix, iy, 140.0);
+            for _ in 0..4 {
+                inactive.frame(1.0 / 60.0);
+            }
+            assert!(
+                !inactive
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.log_follow_paused)
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn run_log_tools_toggle_wrap_line_numbers_copy_and_keyboard_focus() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            settle(&mut runtime);
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            for (key, label) in [
+                ("run-log-wrap-toggle", "Wrap lines"),
+                ("run-log-line-numbers-toggle", "Line numbers"),
+            ] {
+                let info = element_info(&runtime, key);
+                assert_eq!(info.role, "button", "{size:?} {key}");
+                assert!(info.focusable, "{size:?} {key}");
+                assert_eq!(
+                    element_label(&runtime, key).as_deref(),
+                    Some(label),
+                    "{size:?} {key} has an exact accessible label"
+                );
+            }
+            assert!(
+                a11y_states(&runtime.accessibility_json(), "run-log-wrap-toggle")
+                    .iter()
+                    .any(|state| state == "checked" || state == "pressed"),
+                "{size:?} selected wrap toggle exposes its pressed state"
+            );
+            assert!(
+                !a11y_states(&runtime.accessibility_json(), "run-log-line-numbers-toggle")
+                    .iter()
+                    .any(|state| state == "checked" || state == "pressed"),
+                "{size:?} unselected line-number toggle is not pressed"
+            );
+            let card = keyed_rect(&runtime, "run-log");
+            let wrapped = keyed_rect(&runtime, "run-log-text");
+            assert!(
+                wrapped[2] <= card[2],
+                "{size:?} wrapped log stays inside the card: {wrapped:?} in {card:?}"
+            );
+
+            click(&mut runtime, "run-log-wrap-toggle");
+            settle(&mut runtime);
+            assert!(!runtime.state.run_log_wrap, "{size:?}");
+            assert_eq!(
+                runtime.state.db.pref("run_log_wrap").unwrap().as_deref(),
+                Some("0"),
+                "{size:?}"
+            );
+            let unwrapped = keyed_rect(&runtime, "run-log-text");
+            assert!(
+                unwrapped[2] > card[2],
+                "{size:?} unwrapped log uses its natural width: {unwrapped:?} in {card:?}"
+            );
+
+            runtime.update(|_, tx| tx.focus("run-log-wrap-toggle", false));
+            settle(&mut runtime);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("run-log-wrap-toggle"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+            assert!(runtime.state.run_log_wrap, "{size:?} Space toggles wrap");
+            assert_eq!(
+                runtime.state.db.pref("run_log_wrap").unwrap().as_deref(),
+                Some("1")
+            );
+
+            click(&mut runtime, "run-log-line-numbers-toggle");
+            settle(&mut runtime);
+            assert!(runtime.state.run_log_line_numbers, "{size:?}");
+            assert_eq!(
+                runtime
+                    .state
+                    .db
+                    .pref("run_log_line_numbers")
+                    .unwrap()
+                    .as_deref(),
+                Some("1")
+            );
+            assert!(runtime.find("run-log-text").is_none(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "run-log-number-0").as_deref(),
+                Some("1"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "run-log-number-1").as_deref(),
+                Some("2"),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-log-line-0").is_some(), "{size:?}");
+            assert!(runtime.find("run-log-line-17").is_some(), "{size:?}");
+
+            // Copy log copies the complete raw log, not the filtered/gutter view.
+            let raw = runtime
+                .state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .map(|log| log.lines.join("\n"))
+                .expect("log");
+            runtime.update(|state, _| {
+                let log = state
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.log.as_mut())
+                    .expect("log");
+                log.query = rune::TextEdit::new("error");
+                state.apply_run_log_filter();
+            });
+            runtime.frame(0.0);
+            click(&mut runtime, "run-log-copy");
+            for _ in 0..5 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                clipboard.text().map(|text| text.to_string()).as_deref(),
+                Some(raw.as_str()),
+                "{size:?} copy log keeps raw lines without line numbers or search filter"
+            );
+            assert!(runtime.state.copy_copied("run-log-copy"), "{size:?}");
+
+            runtime.update(|state, _| {
+                state.clear_run_log_query();
+                state.toggle_run_log_line_numbers();
+            });
+            runtime.frame(0.0);
+            assert!(!runtime.state.run_log_line_numbers);
+            assert!(runtime.find("run-log-text").is_some(), "{size:?}");
+            runtime.update(|_, tx| tx.focus("run-log-line-numbers-toggle", false));
+            settle(&mut runtime);
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(
+                runtime.state.run_log_line_numbers,
+                "{size:?} Enter toggles line numbers"
+            );
+            assert!(runtime.find("run-log-save").is_some(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn run_failure_summary_shows_excerpt_jump_and_explicit_rerun() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            settle(&mut runtime);
+            assert!(runtime.find("run-failure-summary").is_some(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "run-failure-summary-title").as_deref(),
+                Some("Build solution"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "run-failure-summary-excerpt").as_deref(),
+                Some("Build FAILED."),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_role(&runtime, "run-failure-summary-jump"),
+                Some("button"),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime
+                    .elements()
+                    .iter()
+                    .filter(|element| element.text.as_deref() == Some("Jump to error"))
+                    .count(),
+                1,
+                "{size:?} one primary Jump to error action remains"
+            );
+            assert_eq!(
+                runtime
+                    .elements()
+                    .iter()
+                    .filter(|element| element.text.as_deref() == Some("Run again"))
+                    .count(),
+                1,
+                "{size:?} one primary Run again action remains in the header"
+            );
+            assert!(
+                runtime.find("run-failure-summary-rerun").is_none(),
+                "{size:?} summary does not duplicate the header Run again action"
+            );
+
+            // Selecting another step keeps the summary and its jump still selects the failed log.
+            runtime.update(|state, _| {
+                let checkout = state
+                    .run_view
+                    .as_ref()
+                    .and_then(|view| view.detail.as_ref())
+                    .and_then(|detail| detail.records.iter().find(|record| record.id == "4"))
+                    .cloned()
+                    .expect("checkout record");
+                state.load_log(&checkout);
+            });
+            runtime.frame(0.0);
+            assert_eq!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .and_then(|view| view.log.as_ref())
+                    .map(|log| log.record.as_str()),
+                Some("4"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("run-failure-summary").is_some(),
+                "{size:?} summary survives another step selection"
+            );
+            click(&mut runtime, "run-failure-summary-jump");
+            settle(&mut runtime);
+            let log = runtime
+                .state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .expect("log");
+            assert_eq!(log.record, "6", "{size:?} jump selects the failed step");
+            assert!(
+                log.error_jump.is_some(),
+                "{size:?} jump focuses the first error line"
+            );
+            assert!(
+                runtime.find("run-log-error-jump-line").is_some(),
+                "{size:?}"
+            );
+
+            // The existing explicit Run again action opens the normal trigger dialog with no writes.
+            let run = runtime
+                .state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.detail.as_ref())
+                .map(|detail| detail.run.clone())
+                .expect("run");
+            runtime.update(|_, tx| tx.scroll_into_view("run-again"));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            click(&mut runtime, "run-again");
+            for _ in 0..2 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let form = runtime.state.trigger.as_ref().expect("trigger dialog");
+            assert_eq!(form.branch.text, run.source_branch, "{size:?}");
+            assert_eq!(form.pipeline_id, run.pipeline_id, "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.trigger.is_none(), "{size:?}");
+
+            // Errored failed log shows a concise unavailable state instead of the placeholder copy.
+            runtime.update(|state, _| {
+                if let Some(log) = state.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+                    log.loading = false;
+                    log.error = Some("Could not read log output".into());
+                }
+            });
+            runtime.frame(0.0);
+            assert_eq!(
+                element_text(&runtime, "run-failure-summary-excerpt").as_deref(),
+                Some("Could not read log output"),
+                "{size:?}"
+            );
+            assert!(
+                disabled(&runtime, "run-failure-summary-jump"),
+                "{size:?} jump disables when the failed log is errored"
+            );
+
+            let clean = render_sized(fixtures::pipelines_live_log, size);
+            assert!(
+                clean.find("run-failure-summary").is_none(),
+                "{size:?} a clean run has no failure summary"
+            );
+        }
+    }
+
+    #[test]
+    fn run_timeline_duration_bars_are_proportional_and_running_elapsed_is_visible() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            settle(&mut runtime);
+            let mut bars = Vec::new();
+            for id in ["4", "5", "6", "7"] {
+                let track = keyed_rect(&runtime, &format!("run-timeline-track-{id}"));
+                let bar = keyed_rect(&runtime, &format!("run-timeline-bar-{id}"));
+                assert!(
+                    bar[0] >= track[0] - 0.5 && bar[0] + bar[2] <= track[0] + track[2] + 0.5,
+                    "{size:?} record {id} bar sits inside its track: {bar:?} in {track:?}"
+                );
+                assert!(
+                    bar[3] >= 3.0 && bar[3] <= track[3],
+                    "{size:?} record {id} bar has thickness: {bar:?}"
+                );
+                assert!(track[2] >= 36.0, "{size:?} track stays readable");
+                bars.push(bar);
+            }
+            let checkout = bars[0][2];
+            let restore = bars[1][2];
+            assert!(checkout >= 2.0 && restore >= 2.0, "{size:?}");
+            let ratio = restore / checkout;
+            let expected = 38.0 / 23.0;
+            assert!(
+                (ratio - expected).abs() < 0.25,
+                "{size:?} bar widths follow real durations: {ratio} vs {expected}"
+            );
+            assert!(
+                bars.windows(2)
+                    .any(|pair| (pair[0][0] - pair[1][0]).abs() > 0.5),
+                "{size:?} waterfall offsets differ between sequential steps: {bars:?}"
+            );
+
+            let mut live = render_sized(fixtures::pipelines_live_log, size);
+            settle(&mut live);
+            let elapsed = element_text(&live, "run-record-duration-7").unwrap_or_default();
+            assert!(
+                !elapsed.is_empty() && elapsed.ends_with('s'),
+                "{size:?} running step shows elapsed time: {elapsed:?}"
+            );
+            assert!(live.find("run-timeline-bar-7").is_some(), "{size:?}");
+            assert!(has_text(&live, "Running"), "{size:?}");
+            assert!(
+                text_fit_problems(&live).is_empty(),
+                "{size:?} live timeline clips: {:#?}",
+                text_fit_problems(&live)
+            );
+
+            // Canceled/skipped records with no finish must not stretch the waterfall window.
+            let mut unstable = render_sized(fixtures::pipelines, size);
+            settle(&mut unstable);
+            let before: Vec<[f32; 4]> = ["4", "5", "6", "7"]
+                .iter()
+                .map(|id| keyed_rect(&unstable, &format!("run-timeline-bar-{id}")))
+                .collect();
+            unstable.update(|state, _| {
+                if let Some(detail) = state
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.detail.as_mut())
+                {
+                    for (id, result, order) in [
+                        ("cancelled-missing-finish", "canceled", 90.0),
+                        ("skipped-missing-finish", "skipped", 91.0),
+                    ] {
+                        detail.records.push(crate::model::TimelineRecord {
+                            id: id.into(),
+                            kind: "Task".into(),
+                            name: id.into(),
+                            state: "completed".into(),
+                            result: result.into(),
+                            start_time: Some("2020-01-01T00:00:00Z".into()),
+                            finish_time: None,
+                            log_id: None,
+                            order,
+                            ..crate::model::TimelineRecord::default()
+                        });
+                    }
+                    detail.records = crate::model::order_timeline(detail.records.clone());
+                }
+            });
+            unstable.frame(0.0);
+            settle(&mut unstable);
+            for (index, id) in ["4", "5", "6", "7"].iter().enumerate() {
+                let after = keyed_rect(&unstable, &format!("run-timeline-bar-{id}"));
+                assert!(
+                    (after[2] - before[index][2]).abs() <= 0.5
+                        && (after[0] - before[index][0]).abs() <= 0.5,
+                    "{size:?} missing-finish {id} must not stretch the window: {:?} -> {after:?}",
+                    before[index]
+                );
+            }
+            assert!(
+                unstable
+                    .find("run-timeline-track-cancelled-missing-finish")
+                    .is_none(),
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_step_filter_search_failed_only_and_clear_keep_log_usable() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            settle(&mut runtime);
+            let failed_toggle = element_info(&runtime, "run-step-failed-only");
+            assert_eq!(failed_toggle.role, "button", "{size:?}");
+            assert!(failed_toggle.focusable, "{size:?}");
+            assert!(runtime.find("run-step-search").is_some(), "{size:?}");
+
+            click(&mut runtime, "run-step-failed-only");
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.step_failed_only),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-record-6").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-stage-static-1").is_some(),
+                "{size:?} filtered stage shows static context"
+            );
+            assert!(
+                runtime.find("run-stage-toggle-1").is_none(),
+                "{size:?} filtered stage is not an inert collapse toggle"
+            );
+            let stage_info = element_info(&runtime, "run-stage-static-1");
+            assert!(!stage_info.focusable, "{size:?}");
+            assert_ne!(stage_info.role, "button", "{size:?}");
+            assert!(
+                runtime.find("run-record-4").is_none(),
+                "{size:?} failed filter hides succeeded steps"
+            );
+            assert!(
+                runtime.find("run-record-8").is_none(),
+                "{size:?} failed filter hides skipped stages"
+            );
+            assert!(runtime.find("run-log").is_some(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "run-log-record-name").as_deref(),
+                Some("Build solution"),
+                "{size:?}"
+            );
+
+            click(&mut runtime, "run-step-failed-only");
+            settle(&mut runtime);
+            assert!(runtime.find("run-record-4").is_some(), "{size:?}");
+
+            click(&mut runtime, "run-step-search");
+            type_text(&mut runtime, "checkout");
+            settle(&mut runtime);
+            assert_eq!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .map(|view| view.step_query.text.as_str()),
+                Some("checkout"),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-record-4").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-stage-static-1").is_some(),
+                "{size:?} ancestor stage stays visible for hierarchy"
+            );
+            assert!(runtime.find("run-stage-toggle-1").is_none(), "{size:?}");
+            assert!(
+                runtime.find("run-record-6").is_none(),
+                "{size:?} non-matching step hidden"
+            );
+            assert_eq!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .and_then(|view| view.log.as_ref())
+                    .map(|log| log.record.as_str()),
+                Some("6"),
+                "{size:?} filtering never drops the selected log"
+            );
+            assert!(runtime.find("run-log-search").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-step-search-clear").is_some(),
+                "{size:?} a scoped clear control is offered for the step filter"
+            );
+            click(&mut runtime, "run-step-search-clear");
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.step_query.text.is_empty()),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-record-6").is_some(), "{size:?}");
+            assert!(runtime.find("run-record-4").is_some(), "{size:?}");
+
+            click(&mut runtime, "run-step-search");
+            type_text(&mut runtime, "checkout-zz");
+            settle(&mut runtime);
+            assert!(runtime.find("run-step-no-match").is_some(), "{size:?}");
+            assert!(runtime.find("run-step-filter-clear").is_some(), "{size:?}");
+            click(&mut runtime, "run-step-filter-clear");
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| !view.steps_filtered()),
+                "{size:?}"
+            );
+            assert!(runtime.find("run-record-6").is_some(), "{size:?}");
+            assert!(runtime.find("run-record-4").is_some(), "{size:?}");
+            assert!(runtime.find("run-step-no-match").is_none(), "{size:?}");
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn run_log_tools_stay_inside_the_log_card_at_both_sizes_including_live_paused() {
+        for scene in [
+            ("pipelines", fixtures::pipelines as fn(&mut State)),
+            ("pipelines-live-log", fixtures::pipelines_live_log),
+            ("pipelines-live-paused", fixtures::pipelines_live_paused),
+            (
+                "pipelines-steps-collapsed",
+                fixtures::pipelines_steps_collapsed,
+            ),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized(scene.1, size);
+                settle(&mut runtime);
+                let card = keyed_rect(&runtime, "run-log");
+                let tools = keyed_rect(&runtime, "run-log-tools");
+                assert!(
+                    tools[0] >= card[0] - 0.5 && tools[0] + tools[2] <= card[0] + card[2] + 0.5,
+                    "{} {size:?} tools container stays inside log card: {tools:?} in {card:?}",
+                    scene.0
+                );
+                let mut checked = 0usize;
+                let mut checked_keys = Vec::new();
+                for element in runtime.elements() {
+                    if !element.path.contains("/run-log-tools") || element.exiting {
+                        continue;
+                    }
+                    checked += 1;
+                    if let Some(key) = element.key.clone() {
+                        checked_keys.push(key);
+                    }
+                    let rect = element.rect;
+                    assert!(
+                        rect[0] >= card[0] - 0.5
+                            && rect[0] + rect[2] <= card[0] + card[2] + 0.5
+                            && rect[1] >= card[1] - 0.5
+                            && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
+                        "{} {size:?} {} clips outside the log card: {rect:?} in {card:?}",
+                        scene.0,
+                        element.key.as_deref().unwrap_or("unkeyed")
+                    );
+                    assert!(
+                        rect[0] + rect[2] <= size.0 + 0.5,
+                        "{} {size:?} {} clips outside the window: {rect:?}",
+                        scene.0,
+                        element.key.as_deref().unwrap_or("unkeyed")
+                    );
+                }
+                for required in [
+                    "run-log-wrap-toggle",
+                    "run-log-line-numbers-toggle",
+                    "run-log-copy",
+                    "run-log-save",
+                ] {
+                    assert!(
+                        checked_keys.iter().any(|key| key == required),
+                        "{} {size:?} containment checked {required}: {checked_keys:?}",
+                        scene.0
+                    );
+                }
+                if scene.0 == "pipelines-live-paused" {
+                    assert!(
+                        checked_keys.iter().any(|key| key == "run-log-jump-latest"),
+                        "{size:?} paused jump control is contained: {checked_keys:?}"
+                    );
+                }
+                assert!(
+                    checked >= 4,
+                    "{} {size:?} checked toolbar descendants: {checked}",
+                    scene.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_step_filter_checkpoint_only_match_shows_empty_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines, size);
+            runtime.update(|state, _| {
+                if let Some(detail) = state
+                    .run_view
+                    .as_mut()
+                    .and_then(|view| view.detail.as_mut())
+                {
+                    detail.records.push(crate::model::TimelineRecord {
+                        id: "approval-checkpoint".into(),
+                        parent: Some("1".into()),
+                        kind: "Checkpoint.Approval".into(),
+                        name: "Approve production deployment".into(),
+                        state: "completed".into(),
+                        result: "succeeded".into(),
+                        ..crate::model::TimelineRecord::default()
+                    });
+                    detail.records = crate::model::order_timeline(detail.records.clone());
+                }
+                if let Some(view) = state.run_view.as_mut() {
+                    view.step_query = rune::TextEdit::new("approve production");
+                }
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("run-step-no-match").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-record-approval-checkpoint").is_none(),
+                "{size:?} checkpoints are never rendered as timeline rows"
+            );
+            assert!(
+                runtime.find("run-stage-toggle-1").is_none(),
+                "{size:?} no phantom ancestor remains for checkpoint-only match"
+            );
+        }
+    }
+
+    #[test]
+    fn numbered_log_zero_search_matches_has_no_phantom_gutter_line() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pipelines_log_lines, size);
+            runtime.update(|state, _| {
+                if let Some(log) = state.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+                    log.query = rune::TextEdit::new("no-such-log-line");
+                }
+                state.apply_run_log_filter();
+            });
+            runtime.frame(0.0);
+            assert!(runtime.find("run-log-no-matches").is_some(), "{size:?}");
+            assert!(
+                runtime.find("run-log-number-0").is_none(),
+                "{size:?} zero matches must not render a phantom line number"
+            );
+            assert!(runtime.find("run-log-line-0").is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn pipeline_run_ux_scenes_fit_both_sizes_and_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for (name, scene) in [
+                    ("pipelines", fixtures::pipelines as fn(&mut State)),
+                    ("pipelines-live-log", fixtures::pipelines_live_log),
+                    ("pipelines-live-paused", fixtures::pipelines_live_paused),
+                    ("pipelines-log-lines", fixtures::pipelines_log_lines),
+                    (
+                        "pipelines-steps-collapsed",
+                        fixtures::pipelines_steps_collapsed,
+                    ),
+                    ("pipelines-split-resized", fixtures::pipelines_split_resized),
+                    (
+                        "pipelines-steps-filtered",
+                        fixtures::pipelines_steps_filtered,
+                    ),
+                ] {
+                    let mut runtime = render_sized_theme(scene, size, theme);
+                    assert!(
+                        runtime.find("screen-run").is_some(),
+                        "{name} {theme:?} {size:?}"
+                    );
+                    assert!(
+                        runtime.find("run-log").is_some(),
+                        "{name} {theme:?} {size:?} keeps the log pane"
+                    );
+                    let problems = text_fit_problems(&runtime);
+                    assert!(
+                        problems.is_empty(),
+                        "{name} {theme:?} {size:?} clips: {problems:#?}"
+                    );
+                    assert!(
+                        runtime.state.shared.drain().is_empty(),
+                        "{name} {theme:?} {size:?} rendering starts no work"
+                    );
+                    assert!(
+                        runtime.take_url_requests().is_empty(),
+                        "{name} {theme:?} {size:?}"
+                    );
+                    match name {
+                        "pipelines-live-log" => {
+                            assert_eq!(
+                                element_text(&runtime, "run-log-live-label").as_deref(),
+                                Some("Live"),
+                                "{name} {theme:?} {size:?}"
+                            );
+                            assert!(runtime.find("run-log-jump-latest").is_none());
+                        }
+                        "pipelines-live-paused" => {
+                            assert_eq!(
+                                element_text(&runtime, "run-log-live-label").as_deref(),
+                                Some("Paused"),
+                                "{name} {theme:?} {size:?}"
+                            );
+                            assert!(runtime.find("run-log-jump-latest").is_some());
+                        }
+                        "pipelines-log-lines" => {
+                            assert!(runtime.find("run-log-number-0").is_some());
+                            assert!(runtime.find("run-log-text").is_none());
+                        }
+                        "pipelines-steps-collapsed" => {
+                            assert!(runtime.find("run-timeline").is_none());
+                            assert!(runtime.find("run-timeline-steps-toggle").is_some());
+                        }
+                        "pipelines-split-resized" => {
+                            assert!(
+                                (runtime.state.run_timeline_ratio - 0.52).abs() < 1e-3,
+                                "{name} {theme:?} {size:?}"
+                            );
+                        }
+                        "pipelines-steps-filtered" => {
+                            assert!(runtime.find("run-record-6").is_some());
+                            assert!(runtime.find("run-record-4").is_none());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn stage_less_pipelines_unwrap_the_implicit_default_stage() {
         fn stage_less_records(running: bool) -> Vec<crate::model::TimelineRecord> {
@@ -14102,10 +15214,15 @@ mod tests {
             })
         };
         let text_x = |runtime: &Runtime<State>, text: &str| {
+            let timeline = keyed_rect(runtime, "run-timeline");
             runtime
                 .elements()
                 .iter()
-                .find(|element| element.text.as_deref() == Some(text))
+                .find(|element| {
+                    element.text.as_deref() == Some(text)
+                        && element.rect[1] >= timeline[1] - 0.5
+                        && element.rect[1] + element.rect[3] <= timeline[1] + timeline[3] + 0.5
+                })
                 .unwrap_or_else(|| panic!("missing timeline text {text}"))
                 .rect[0]
         };
@@ -14648,8 +15765,11 @@ mod tests {
 
         // A stale reply for the previous record must not overwrite the current selection.
         runtime.update(|state, _| {
+            let key = state.run_view.as_ref().expect("run view").key.clone();
             assert!(state.apply(Msg::RunLog {
+                key,
                 record: "6".into(),
+                request: 0,
                 cache_key: "stale-log-key".into(),
                 result: Ok(vec!["wrong record line".into()]),
             }));

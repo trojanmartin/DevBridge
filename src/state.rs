@@ -138,6 +138,20 @@ const REPO_TREE_COLLAPSED_PREF: &str = "repo_tree_collapsed";
 const REPO_HISTORY_WIDTH_PREF: &str = "repo_history_width";
 const REPO_HISTORY_COLLAPSED_PREF: &str = "repo_history_collapsed";
 const REPO_HISTORY_COMPACT_RATIO_PREF: &str = "repo_history_compact_ratio";
+/// The run detail timeline split: the steps share of the split, persisted as a ratio with
+/// proportional bounds plus point minimums for both panes. The log reader gets the remainder.
+pub const RUN_TIMELINE_RATIO_DEFAULT: f32 = 0.37;
+pub const RUN_TIMELINE_RATIO_MIN: f32 = 0.22;
+pub const RUN_TIMELINE_RATIO_MAX: f32 = 0.58;
+pub const RUN_TIMELINE_STEPS_MIN_WIDTH: f32 = 200.0;
+pub const RUN_TIMELINE_LOG_MIN_WIDTH: f32 = 300.0;
+/// The timeline splitter's grab strip width. The visible rule sits in its centre.
+pub const RUN_TIMELINE_SPLITTER_WIDTH: f32 = 10.0;
+/// Persisted run detail layout and log viewer preferences.
+const RUN_TIMELINE_RATIO_PREF: &str = "run_timeline_ratio";
+const RUN_TIMELINE_COLLAPSED_PREF: &str = "run_timeline_collapsed";
+const RUN_LOG_WRAP_PREF: &str = "run_log_wrap";
+const RUN_LOG_LINE_NUMBERS_PREF: &str = "run_log_line_numbers";
 /// Collapsed pipeline folder paths, shared by the Pipelines overview's folder tree.
 const COLLAPSED_PIPELINE_FOLDERS_PREF: &str = "collapsed_pipeline_folders";
 /// The saved "Only problems" preset. Stored separately so it survives a restart.
@@ -4944,13 +4958,26 @@ pub struct LogSaveState {
     pub saved_path: Option<String>,
 }
 
+/// Cached per-line style flags so numbered log rendering never lowercases every line each frame.
+pub(crate) const LOG_LINE_ERROR: u8 = 1;
+pub(crate) const LOG_LINE_ERROR_BOLD: u8 = 2;
+pub(crate) const LOG_LINE_WARNING: u8 = 4;
+pub(crate) const LOG_LINE_SECTION: u8 = 8;
+pub(crate) const LOG_LINE_COMMAND: u8 = 16;
+
 #[derive(Clone, Debug, Default)]
 pub struct RunLog {
     pub record: String,
+    /// Stable request id for the currently selected/refreshed log request, guarding against
+    /// late replies for an older selection or an earlier refresh of the same record.
+    pub request: u64,
     /// The complete, unfiltered log. Search never mutates it, so clearing the query restores
     /// every line without another request.
     pub lines: Vec<String>,
     pub loading: bool,
+    /// Background refresh is in flight while the run is active. Render shows a Syncing indicator
+    /// without replacing the already loaded lines with the loading skeleton.
+    pub syncing: bool,
     pub error: Option<String>,
     /// True when the app picked this log (for example, the failed task). A user's pick wins and
     /// is never replaced by a later automatic selection.
@@ -4968,6 +4995,10 @@ pub struct RunLog {
     pub error_jump: Option<usize>,
     /// Original line indexes that matched the query, in visible order.
     matched_original: Vec<usize>,
+    /// Per-original-line style classification, recomputed only when the lines change/filter.
+    line_flags: Vec<u8>,
+    /// Per-visible-line lowercase match byte ranges, recomputed only when lines/query change.
+    visible_matches: Vec<Vec<(usize, usize)>>,
     /// Save-as-text state for the selected log; never persisted.
     pub save: LogSaveState,
 }
@@ -4995,6 +5026,32 @@ impl RunLog {
     /// The already filtered log text for `run-log-text`.
     pub fn visible_text(&self) -> &str {
         &self.visible
+    }
+
+    /// The complete raw log text for the explicit Copy log action, without line numbers or a
+    /// trailing newline. Search never changes what Copy log writes.
+    pub fn copy_text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// The visible filtered lines, recomputed from [`Self::visible`], for the line-numbered log
+    /// renderer. Each entry keeps its original zero-based line index.
+    pub fn visible_lines(&self) -> impl Iterator<Item = (usize, &str)> {
+        let searching = self.searching();
+        self.visible
+            .split('\n')
+            .enumerate()
+            .map(move |(visible_index, line)| {
+                let original = if searching {
+                    self.matched_original
+                        .get(visible_index)
+                        .copied()
+                        .unwrap_or(visible_index)
+                } else {
+                    visible_index
+                };
+                (original, line)
+            })
     }
 
     /// Matching lines; equals all lines while the query is empty.
@@ -5050,13 +5107,134 @@ impl RunLog {
         }
     }
 
+    fn classify_line(line: &str) -> u8 {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("failed") || lower.starts_with("##[error]") {
+            let mut flags = LOG_LINE_ERROR;
+            if lower.starts_with("##[error]") || lower.contains("build failed") {
+                flags |= LOG_LINE_ERROR_BOLD;
+            }
+            flags
+        } else if lower.contains("warning") || lower.starts_with("##[warning]") {
+            LOG_LINE_WARNING
+        } else if lower.starts_with("##[section]") {
+            LOG_LINE_SECTION
+        } else if lower.starts_with("##[command]") {
+            LOG_LINE_COMMAND
+        } else {
+            0
+        }
+    }
+
+    fn recompute_line_flags(&mut self) {
+        self.line_flags = self
+            .lines
+            .iter()
+            .map(|line| Self::classify_line(line))
+            .collect();
+    }
+
+    fn recompute_visible_matches(&mut self) {
+        self.visible_matches.clear();
+        let query = self.query.text.trim().to_lowercase();
+        if query.is_empty() || self.visible.is_empty() {
+            return;
+        }
+        self.visible_matches = self
+            .visible
+            .split('\n')
+            .map(|line| {
+                let lower = line.to_lowercase();
+                if lower.len() == line.len() && lower.contains(&query) {
+                    lower
+                        .match_indices(&query)
+                        .map(|(start, _)| (start, start + query.len()))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+    }
+
+    /// Style flags for one original zero-based log line.
+    pub fn line_flags_at(&self, original: usize) -> u8 {
+        self.line_flags.get(original).copied().unwrap_or(0)
+    }
+
+    /// Precomputed lowercase match ranges for one visible zero-based log line.
+    pub fn visible_match_ranges(&self, visible_index: usize) -> &[(usize, usize)] {
+        self.visible_matches
+            .get(visible_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Replace lines from a background refresh of the same selected log while preserving the
+    /// reader's search position and error-jump highlight. Active search match is reindexed when
+    /// its original line still matches, otherwise clamped to the new result set. Error jump is
+    /// kept clamped to the new line count. User-driven filter edits still call [`Self::refilter`]
+    /// and keep their existing reset behavior.
+    pub fn apply_refreshed_lines(&mut self, lines: Vec<String>) {
+        let active_original = if self.searching() {
+            self.matched_original.get(self.active_match).copied()
+        } else {
+            None
+        };
+        let active_slot = self.active_match;
+        let previous_error_jump = self.error_jump;
+        self.lines = lines;
+        self.recompute_line_flags();
+        self.error_jump = if self.lines.is_empty() {
+            None
+        } else {
+            previous_error_jump.map(|index| index.min(self.lines.len() - 1))
+        };
+        if self.searching() {
+            let query = self.query.text.trim().to_lowercase();
+            let matching: Vec<(usize, &str)> = self
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.to_lowercase().contains(&query))
+                .map(|(index, line)| (index, line.as_str()))
+                .collect();
+            self.matched = matching.len();
+            self.matched_original = matching.iter().map(|(index, _)| *index).collect();
+            self.visible = matching
+                .iter()
+                .map(|(_, line)| *line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.active_match = if self.matched == 0 {
+                0
+            } else if let Some(original) = active_original {
+                self.matched_original
+                    .iter()
+                    .position(|index| *index == original)
+                    .unwrap_or_else(|| active_slot.min(self.matched - 1))
+            } else {
+                active_slot.min(self.matched - 1)
+            };
+            self.recompute_visible_matches();
+        } else {
+            self.visible = self.lines.join("\n");
+            self.matched = self.lines.len();
+            self.matched_original = (0..self.lines.len()).collect();
+            self.active_match = 0;
+            self.visible_matches.clear();
+        }
+    }
+
     fn refilter(&mut self) {
+        self.recompute_line_flags();
         let query = self.query.text.trim();
         if query.is_empty() {
             self.visible = self.lines.join("\n");
             self.matched = self.lines.len();
             self.matched_original = (0..self.lines.len()).collect();
             self.active_match = 0;
+            self.visible_matches.clear();
             return;
         }
         let query = query.to_lowercase();
@@ -5076,6 +5254,7 @@ impl RunLog {
             .map(|(_, line)| *line)
             .collect::<Vec<_>>()
             .join("\n");
+        self.recompute_visible_matches();
     }
 }
 
@@ -5105,6 +5284,12 @@ pub struct RunView {
     pub stage_overrides: HashMap<String, bool>,
     /// Whether the run detail's artifact list shows past the initial capped rows.
     pub artifacts_expanded: bool,
+    /// Live log follow pauses automatically when the reader scrolls up; Jump to latest or
+    /// scrolling back to the bottom resumes it. Reset when another step's log is selected.
+    pub log_follow_paused: bool,
+    /// Local filters over the left steps pane. Transient per open run view.
+    pub step_query: TextEdit,
+    pub step_failed_only: bool,
 }
 
 impl RunView {
@@ -5132,6 +5317,16 @@ impl RunView {
             .get(record_id)
             .copied()
             .unwrap_or(!succeeded)
+    }
+
+    /// Whether the steps pane has an active text or failed-only filter.
+    pub fn steps_filtered(&self) -> bool {
+        self.step_failed_only || !self.step_query.text.trim().is_empty()
+    }
+
+    /// Live follow is on only while the viewed run is active and the reader has not scrolled up.
+    pub fn log_following(&self) -> bool {
+        self.active() && !self.log_follow_paused
     }
 }
 
@@ -5346,7 +5541,9 @@ pub enum Msg {
         result: Result<RunDetail, String>,
     },
     RunLog {
+        key: String,
         record: String,
+        request: u64,
         cache_key: String,
         result: Result<Vec<String>, String>,
     },
@@ -5811,6 +6008,23 @@ pub(crate) struct DiffColumnsDrag {
     pub available: f32,
 }
 
+/// A deferred failure jump tied to one exact run view, selected log record and request id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunFailureJump {
+    pub key: String,
+    pub record: String,
+    pub request: u64,
+}
+
+/// Live drag for the run detail steps/log divider. Captures the measured available width at
+/// press so pointer travel converts to the same ratio the prefs persist.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunTimelineSplitDrag {
+    pub start_x: f32,
+    pub start_ratio: f32,
+    pub available: f32,
+}
+
 /// The row whose `⋯` menu is open. The project or repository is captured so the popover keeps
 /// its labels while the row scrolls or a refresh replaces the snapshot behind it.
 #[derive(Clone, Debug)]
@@ -6115,6 +6329,13 @@ pub struct State {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub(crate) sidebar_split_drag: Option<SidebarSplitDrag>,
+    /// Persisted timeline steps/log split ratio and collapsed state.
+    pub run_timeline_ratio: f32,
+    pub run_timeline_collapsed: bool,
+    pub(crate) run_timeline_split_drag: Option<RunTimelineSplitDrag>,
+    /// Persisted log viewer presentation preferences.
+    pub run_log_wrap: bool,
+    pub run_log_line_numbers: bool,
     /// Sidebar-only collapsed project keys. Workspace uses `expanded_projects` instead.
     pub collapsed_sidebar_projects: HashSet<String>,
     /// Local, transient repository filter for the sidebar. It never changes sync selection or
@@ -6176,6 +6397,9 @@ pub struct State {
     /// Run detail Timeline / Evidence switch; user tab choices survive later polls.
     pub run_detail_tab: RunDetailTab,
     run_log_scroll_pending: bool,
+    pub(crate) run_log_follow_scroll_pending: bool,
+    run_log_request_seq: u64,
+    run_failure_jump_pending: Option<RunFailureJump>,
     run_failed_scroll_pending: Option<String>,
     /// Collapsed project sections in the Pipelines overview, keyed by `Project::key()`.
     pub collapsed_pipeline_projects: HashSet<String>,
@@ -6542,6 +6766,53 @@ pub(crate) fn load_diff_columns_ratio(db: &Store) -> f32 {
         .filter(|ratio| ratio.is_finite())
         .unwrap_or(DIFF_COLUMNS_RATIO_DEFAULT)
         .clamp(DIFF_COLUMNS_RATIO_MIN, DIFF_COLUMNS_RATIO_MAX)
+}
+
+/// Load the persisted timeline steps/log ratio with the preference clamps applied. The
+/// measured split width also enforces both panes' minimum point widths on every render and change.
+pub(crate) fn load_run_timeline_ratio(db: &Store) -> f32 {
+    db.pref(RUN_TIMELINE_RATIO_PREF)
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|ratio| ratio.is_finite())
+        .unwrap_or(RUN_TIMELINE_RATIO_DEFAULT)
+        .clamp(RUN_TIMELINE_RATIO_MIN, RUN_TIMELINE_RATIO_MAX)
+}
+
+pub(crate) fn load_run_timeline_collapsed(db: &Store) -> bool {
+    db.pref(RUN_TIMELINE_COLLAPSED_PREF)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+}
+
+/// Inclusive ratio bounds for the timeline split at `available` points. Mirrors the pane
+/// minimums so pointer drags, keyboard steps and layout clamping all agree.
+pub fn run_timeline_ratio_bounds(available: f32) -> (f32, f32) {
+    if !available.is_finite() || available <= 0.0 {
+        return (RUN_TIMELINE_RATIO_MIN, RUN_TIMELINE_RATIO_MAX);
+    }
+    let min_steps = RUN_TIMELINE_STEPS_MIN_WIDTH.max(available * RUN_TIMELINE_RATIO_MIN);
+    let min_log = RUN_TIMELINE_LOG_MIN_WIDTH.max(available * (1.0 - RUN_TIMELINE_RATIO_MAX));
+    if min_steps + min_log >= available {
+        let mid = (min_steps / (min_steps + min_log)).clamp(0.0, 1.0);
+        return (mid, mid);
+    }
+    let lo = (min_steps / available).clamp(RUN_TIMELINE_RATIO_MIN, RUN_TIMELINE_RATIO_MAX);
+    let hi = (1.0 - min_log / available).clamp(lo, RUN_TIMELINE_RATIO_MAX);
+    (lo, hi)
+}
+
+pub fn clamp_run_timeline_ratio(ratio: f32, available: f32) -> f32 {
+    let (lo, hi) = run_timeline_ratio_bounds(available);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        RUN_TIMELINE_RATIO_DEFAULT
+    };
+    ratio.clamp(lo, hi)
 }
 
 /// Point minimum for either old/new column at one measured code width: the fixed minimum pane
@@ -6989,6 +7260,11 @@ impl State {
             .flatten()
             .as_deref()
             == Some("1");
+        let run_timeline_ratio = load_run_timeline_ratio(&db);
+        let run_timeline_collapsed = load_run_timeline_collapsed(&db);
+        let run_log_wrap = db.pref(RUN_LOG_WRAP_PREF).ok().flatten().as_deref() != Some("0");
+        let run_log_line_numbers =
+            db.pref(RUN_LOG_LINE_NUMBERS_PREF).ok().flatten().as_deref() == Some("1");
         let saved_session = db
             .pref(SESSION_PREF)
             .ok()
@@ -7179,6 +7455,11 @@ impl State {
             sidebar_width,
             sidebar_collapsed,
             sidebar_split_drag: None,
+            run_timeline_ratio,
+            run_timeline_collapsed,
+            run_timeline_split_drag: None,
+            run_log_wrap,
+            run_log_line_numbers,
             collapsed_sidebar_projects,
             sidebar_filter: TextEdit::default(),
             sidebar_pinned_only: false,
@@ -7211,6 +7492,9 @@ impl State {
             pipeline_preview_seq: 0,
             run_detail_tab: RunDetailTab::Timeline,
             run_log_scroll_pending: false,
+            run_log_follow_scroll_pending: false,
+            run_log_request_seq: 0,
+            run_failure_jump_pending: None,
             run_failed_scroll_pending: None,
             collapsed_pipeline_projects: HashSet::new(),
             collapsed_pipeline_folders,
@@ -7984,9 +8268,12 @@ impl State {
             log: None,
             stage_overrides: HashMap::new(),
             artifacts_expanded: false,
+            ..RunView::default()
         });
         self.run_detail_tab = tab;
         self.run_log_scroll_pending = false;
+        self.run_log_follow_scroll_pending = false;
+        self.run_failure_jump_pending = None;
         self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
         self.load_run(key, org_url.to_string(), project.to_string(), id);
@@ -8096,6 +8383,8 @@ impl State {
         self.reset_jira_interaction();
         self.reset_pipeline_inspector_disclosures();
         self.run_log_scroll_pending = false;
+        self.run_log_follow_scroll_pending = false;
+        self.run_failure_jump_pending = None;
         self.run_failed_scroll_pending = None;
 
         self.selected_pipeline = selected_pipeline;
@@ -9723,6 +10012,8 @@ impl State {
         self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.run_failed_scroll_pending = None;
         self.run_log_scroll_pending = false;
+        self.run_log_follow_scroll_pending = false;
+        self.run_failure_jump_pending = None;
     }
 
     pub fn clear_pipeline_filters(&mut self) {
@@ -11468,9 +11759,12 @@ impl State {
                 log: None,
                 stage_overrides: HashMap::new(),
                 artifacts_expanded: false,
+                ..RunView::default()
             });
             s.run_detail_tab = RunDetailTab::Timeline;
             s.run_log_scroll_pending = false;
+            s.run_log_follow_scroll_pending = false;
+            s.run_failure_jump_pending = None;
             s.run_failed_scroll_pending = None;
             s.next_run_refresh = None;
             s.confirm_cancel = None;
@@ -28331,9 +28625,12 @@ impl State {
             log,
             stage_overrides: HashMap::new(),
             artifacts_expanded: false,
+            ..RunView::default()
         });
         self.run_detail_tab = RunDetailTab::Timeline;
         self.run_log_scroll_pending = false;
+        self.run_log_follow_scroll_pending = false;
+        self.run_failure_jump_pending = None;
         self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
         self.confirm_cancel = None;
@@ -28431,6 +28728,8 @@ impl State {
         self.next_run_refresh = None;
         self.run_failed_scroll_pending = None;
         self.run_log_scroll_pending = false;
+        self.run_log_follow_scroll_pending = false;
+        self.run_failure_jump_pending = None;
         self.pipeline_queue_confirm = None;
         self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
@@ -28507,18 +28806,6 @@ impl State {
         }
     }
 
-    /// Jump the open log to its first error-looking line and scroll it into view from `poll`.
-    pub fn jump_run_log_to_error(&mut self) {
-        let jumped = self
-            .run_view
-            .as_mut()
-            .and_then(|view| view.log.as_mut())
-            .is_some_and(RunLog::jump_to_error);
-        if jumped {
-            self.run_log_scroll_pending = true;
-        }
-    }
-
     /// Select the run detail's Timeline or Evidence tab. The tab is part of the location so
     /// Back/Forward restores the same run view.
     pub fn set_run_detail_tab(&mut self, tab: RunDetailTab) {
@@ -28535,6 +28822,184 @@ impl State {
         }
     }
 
+    /// Live resize of the run detail timeline split. The UI clamps against the measured split
+    /// width; the stored ratio keeps the same proportional split as the window changes.
+    pub fn set_run_timeline_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() {
+            self.run_timeline_ratio = ratio.clamp(RUN_TIMELINE_RATIO_MIN, RUN_TIMELINE_RATIO_MAX);
+        }
+    }
+
+    pub fn save_run_timeline_ratio(&mut self) {
+        let _ = self.db.set_pref(
+            RUN_TIMELINE_RATIO_PREF,
+            &self.run_timeline_ratio.to_string(),
+        );
+    }
+
+    /// Restore the default steps/log split and persist it. Used by the reset button and the
+    /// divider's double-click / Enter.
+    pub fn reset_run_timeline_ratio(&mut self) {
+        self.run_timeline_ratio = RUN_TIMELINE_RATIO_DEFAULT;
+        self.run_timeline_split_drag = None;
+        self.save_run_timeline_ratio();
+    }
+
+    pub fn toggle_run_timeline_collapsed(&mut self) {
+        self.run_timeline_collapsed = !self.run_timeline_collapsed;
+        let _ = self.db.set_pref(
+            RUN_TIMELINE_COLLAPSED_PREF,
+            if self.run_timeline_collapsed {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    }
+
+    /// Flip log wrapping and remember it for later runs. Long lines stay usable in both modes.
+    pub fn toggle_run_log_wrap(&mut self) {
+        self.run_log_wrap = !self.run_log_wrap;
+        let _ = self
+            .db
+            .set_pref(RUN_LOG_WRAP_PREF, if self.run_log_wrap { "1" } else { "0" });
+    }
+
+    /// Flip the line-number gutter and remember it for later runs.
+    pub fn toggle_run_log_line_numbers(&mut self) {
+        self.run_log_line_numbers = !self.run_log_line_numbers;
+        let _ = self.db.set_pref(
+            RUN_LOG_LINE_NUMBERS_PREF,
+            if self.run_log_line_numbers { "1" } else { "0" },
+        );
+    }
+
+    /// Copy the selected log's complete raw output through the shared clipboard confirmation.
+    pub fn copy_run_log(&mut self, tx: &mut Tx) {
+        let Some(text) = self
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .filter(|log| !log.loading && log.error.is_none() && !log.lines.is_empty())
+            .map(RunLog::copy_text)
+        else {
+            return;
+        };
+        self.copy_text(Some("run-log-copy"), &text, None, tx);
+    }
+
+    /// Pause or resume live log following from the log viewport's tail-gap observer. Returns
+    /// whether the visible follow state changed so the view rebuilds its scroll mode.
+    pub fn set_run_log_follow_paused(&mut self, paused: bool) -> bool {
+        let Some(view) = self.run_view.as_mut() else {
+            return false;
+        };
+        if !view.active() || view.log.as_ref().is_none() {
+            return false;
+        }
+        if view.log_follow_paused == paused {
+            return false;
+        }
+        view.log_follow_paused = paused;
+        if !paused {
+            self.run_log_follow_scroll_pending = true;
+        }
+        true
+    }
+
+    /// Resume live follow and jump the log viewport to the newest line from `poll`.
+    pub fn jump_to_latest_run_log(&mut self) {
+        let Some(view) = self.run_view.as_mut() else {
+            return;
+        };
+        if view.log.is_none() {
+            return;
+        }
+        view.log_follow_paused = false;
+        self.run_log_follow_scroll_pending = true;
+    }
+
+    /// Select the failed step's log if needed, then jump to its first error line. Loading logs
+    /// defer the jump to the reply; render never starts a request.
+    pub fn jump_to_run_failure(&mut self) {
+        let Some(record) = self
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .and_then(choose_auto_log)
+            .cloned()
+        else {
+            return;
+        };
+        let same = self
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .is_some_and(|log| log.record == record.id);
+        if !same {
+            self.select_log(&record, false);
+        }
+        let Some((key, log_record, request, loading, errored)) =
+            self.run_view.as_ref().and_then(|view| {
+                let log = view.log.as_ref()?;
+                (log.record == record.id).then(|| {
+                    (
+                        view.key.clone(),
+                        log.record.clone(),
+                        log.request,
+                        log.loading,
+                        log.error.is_some(),
+                    )
+                })
+            })
+        else {
+            self.run_failure_jump_pending = None;
+            return;
+        };
+        if loading && !errored {
+            self.run_failure_jump_pending = Some(RunFailureJump {
+                key,
+                record: log_record,
+                request,
+            });
+            return;
+        }
+        self.run_failure_jump_pending = None;
+        if errored {
+            return;
+        }
+        let jumped = self
+            .run_view
+            .as_mut()
+            .and_then(|view| view.log.as_mut())
+            .is_some_and(RunLog::jump_to_error);
+        if jumped {
+            self.run_log_scroll_pending = true;
+        }
+    }
+
+    /// Toggle the left steps pane's quick Failed-only filter.
+    pub fn toggle_run_step_failed_only(&mut self) {
+        if let Some(view) = self.run_view.as_mut() {
+            view.step_failed_only = !view.step_failed_only;
+        }
+    }
+
+    /// Clear only the left steps pane search text.
+    pub fn clear_run_step_query(&mut self) {
+        if let Some(view) = self.run_view.as_mut() {
+            view.step_query = TextEdit::default();
+        }
+    }
+
+    /// Clear the left steps pane filter text and failed-only toggle.
+    pub fn clear_run_step_filter(&mut self) {
+        if let Some(view) = self.run_view.as_mut() {
+            view.step_query = TextEdit::default();
+            view.step_failed_only = false;
+        }
+    }
+
     /// Expand or collapse one timeline stage group.
     pub fn toggle_run_stage(&mut self, stage_id: &str, default_expanded: bool) {
         let Some(view) = &mut self.run_view else {
@@ -28548,13 +29013,21 @@ impl State {
         view.stage_overrides.insert(stage_id.to_string(), !current);
     }
 
+    fn next_run_log_request(&mut self) -> u64 {
+        self.run_log_request_seq = self.run_log_request_seq.wrapping_add(1);
+        self.run_log_request_seq
+    }
+
     fn select_log(&mut self, record: &crate::model::TimelineRecord, auto_selected: bool) {
         let Some(log_id) = record.log_id else { return };
-        let Some(view) = &self.run_view else { return };
-        let Some(detail) = &view.detail else { return };
-        if view.log.as_ref().is_some_and(|log| log.record == record.id) {
+        if self
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .is_some_and(|log| log.record == record.id)
+        {
             // Selecting the already-open step takes ownership away from the automatic selection
-            // without clearing its search or starting a duplicate request.
+            // without clearing its search, pause state or starting a duplicate request.
             if !auto_selected
                 && let Some(view) = &mut self.run_view
                 && let Some(log) = &mut view.log
@@ -28563,11 +29036,20 @@ impl State {
             }
             return;
         }
-        let (org_url, project, build_id) = (
-            detail.run.org_url.clone(),
-            detail.run.project.clone(),
-            detail.run.id,
-        );
+        let Some((view_key, org_url, project, build_id)) =
+            self.run_view.as_ref().and_then(|view| {
+                let detail = view.detail.as_ref()?;
+                Some((
+                    view.key.clone(),
+                    detail.run.org_url.clone(),
+                    detail.run.project.clone(),
+                    detail.run.id,
+                ))
+            })
+        else {
+            return;
+        };
+        let request = self.next_run_log_request();
         let cache_key = format!("runlog|{org_url}|{project}|{build_id}|{log_id}");
         let cached = self
             .db
@@ -28580,14 +29062,20 @@ impl State {
             .and_then(|cache| age_secs(&cache.fetched_at))
             .is_some_and(|age| age < 600);
         if let Some(view) = &mut self.run_view {
-            view.log = Some(RunLog::new(
+            let mut log = RunLog::new(
                 record.id.clone(),
                 cached.map(|cache| cache.lines).unwrap_or_default(),
                 !fresh,
                 None,
                 auto_selected,
-            ));
+            );
+            log.request = request;
+            view.log = Some(log);
+            view.log_follow_paused = false;
         }
+        self.run_log_follow_scroll_pending = false;
+        self.run_log_scroll_pending = false;
+        self.run_failure_jump_pending = None;
         if fresh {
             return;
         }
@@ -28604,7 +29092,9 @@ impl State {
                     .run_log(&org_url, &project, build_id, log_id)
                     .map_err(|err| err.message());
                 shared.post(Msg::RunLog {
+                    key: view_key,
                     record: record_id,
+                    request,
                     cache_key: cache_key2,
                     result,
                 });
@@ -29913,7 +30403,9 @@ impl State {
                 true
             }
             Msg::RunLog {
+                key,
                 record,
+                request,
                 cache_key,
                 result,
             } => {
@@ -29925,21 +30417,60 @@ impl State {
                 {
                     let _ = self.db.cache_put(&cache_key, &payload);
                 }
+                let pending_matches =
+                    self.run_failure_jump_pending
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.key == key
+                                && pending.record == record
+                                && pending.request == request
+                        });
+                let mut follow_scroll = false;
+                let mut failed_jump = false;
+                let mut matched_current = false;
                 if let Some(view) = &mut self.run_view
-                    && let Some(log) = &mut view.log
-                    && log.record == record
+                    && view.key == key
                 {
-                    match result {
-                        Ok(lines) => {
-                            log.lines = lines;
-                            log.loading = false;
-                            log.error = None;
-                            log.refilter();
+                    let following = view.log_following();
+                    if let Some(log) = &mut view.log
+                        && log.record == record
+                        && log.request == request
+                    {
+                        matched_current = true;
+                        let was_syncing = log.syncing;
+                        match result {
+                            Ok(lines) => {
+                                log.loading = false;
+                                log.syncing = false;
+                                log.error = None;
+                                log.apply_refreshed_lines(lines);
+                                if following {
+                                    follow_scroll = true;
+                                }
+                                if pending_matches {
+                                    failed_jump = log.jump_to_error();
+                                }
+                            }
+                            Err(err) => {
+                                let keep_lines = was_syncing && !log.lines.is_empty();
+                                log.loading = false;
+                                log.syncing = false;
+                                if !keep_lines {
+                                    log.error = Some(err);
+                                }
+                            }
                         }
-                        Err(err) => {
-                            log.loading = false;
-                            log.error = Some(err);
+                    }
+                }
+                if matched_current {
+                    if pending_matches {
+                        self.run_failure_jump_pending = None;
+                        if failed_jump {
+                            self.run_log_scroll_pending = true;
                         }
+                    }
+                    if follow_scroll {
+                        self.run_log_follow_scroll_pending = true;
                     }
                 }
                 true
@@ -33131,7 +33662,9 @@ impl State {
     }
 
     /// Refresh the open run without touching `loading`, so background polls do not flash the
-    /// detail cards. The reply re-arms the next deadline when the run is still active.
+    /// detail cards. The reply re-arms the next deadline when the run is still active. An active
+    /// run also refreshes its selected task log in the same background cycle so live follow has
+    /// new lines to show without any render-time request.
     fn refresh_open_run(&mut self) {
         let Some(view) = &self.run_view else { return };
         let key = view.key.clone();
@@ -33140,6 +33673,70 @@ impl State {
         };
         let Ok(id) = id.parse::<i64>() else { return };
         self.load_run(&key, org_url, project, id);
+        self.refresh_open_log();
+    }
+
+    /// Re-fetch the selected task log while the open run is active. Skips when the log is still
+    /// loading, already syncing, or the task has no log id. The reply reuses `Msg::RunLog` so
+    /// cache writes, stale-record guards and search refiltering stay on the existing path.
+    fn refresh_open_log(&mut self) {
+        let prepared = {
+            let Some(view) = &self.run_view else { return };
+            if !view.active() {
+                return;
+            }
+            let Some(detail) = &view.detail else { return };
+            let Some(log) = &view.log else { return };
+            if log.loading || log.syncing || log.error.is_some() {
+                return;
+            }
+            let Some(record) = detail.records.iter().find(|record| record.id == log.record) else {
+                return;
+            };
+            let Some(log_id) = record.log_id else { return };
+            (
+                view.key.clone(),
+                log.record.clone(),
+                detail.run.org_url.clone(),
+                detail.run.project.clone(),
+                detail.run.id,
+                log_id,
+            )
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let (view_key, record, org_url, project, build_id, log_id) = prepared;
+        let request = self.next_run_log_request();
+        let cache_key = format!("runlog|{org_url}|{project}|{build_id}|{log_id}");
+        let shared = Arc::clone(&self.shared);
+        let worker_key = view_key.clone();
+        let worker_record = record.clone();
+        let spawned = thread::Builder::new()
+            .name("devbridge-run-log-live".into())
+            .spawn(move || {
+                let result = backend
+                    .run_log(&org_url, &project, build_id, log_id)
+                    .map_err(|err| err.message());
+                shared.post(Msg::RunLog {
+                    key: worker_key,
+                    record: worker_record,
+                    request,
+                    cache_key,
+                    result,
+                });
+            });
+        if spawned.is_ok()
+            && let Some(log) = self
+                .run_view
+                .as_mut()
+                .filter(|view| view.key == view_key)
+                .and_then(|view| view.log.as_mut())
+                .filter(|log| log.record == record)
+        {
+            log.request = request;
+            log.syncing = true;
+        }
     }
 
     /// The open PR whose policy evaluations are still queued or running.
@@ -33282,6 +33879,11 @@ impl State {
             if self.run_log_scroll_pending {
                 self.run_log_scroll_pending = false;
                 tx.scroll_into_view("run-log-error-jump-line");
+                changed = true;
+            }
+            if self.run_log_follow_scroll_pending {
+                self.run_log_follow_scroll_pending = false;
+                tx.scroll_to_bottom_instant("run-log-scroll");
                 changed = true;
             }
         }
@@ -33826,7 +34428,7 @@ fn task_or_step(record: &TimelineRecord) -> bool {
 /// Pick the log that best explains a failure: the first failed task or step, otherwise the first
 /// failed record. Records without a log id are skipped, and a run with no failures keeps the log
 /// panel closed until the user picks a task.
-fn choose_auto_log(detail: &RunDetail) -> Option<&TimelineRecord> {
+pub(crate) fn choose_auto_log(detail: &RunDetail) -> Option<&TimelineRecord> {
     let mut fallback = None;
     for record in &detail.records {
         if record.is_implicit_stage() || record.log_id.is_none() || !failed_record(record) {
@@ -52356,6 +52958,7 @@ stages:
             log: None,
             stage_overrides: HashMap::new(),
             artifacts_expanded: false,
+            ..RunView::default()
         });
         let detail_without_approval = RunDetail {
             run: running.clone(),
@@ -52924,5 +53527,777 @@ stages:
             "the fresh terminal preview detail is reused"
         );
         assert!(state.shared.drain().is_empty());
+    }
+    #[test]
+    fn run_timeline_and_log_prefs_restore_with_bounds_and_persist() {
+        let mut db = Store::open_in_memory().expect("in-memory store");
+        assert_eq!(load_run_timeline_ratio(&db), RUN_TIMELINE_RATIO_DEFAULT);
+        assert!(!load_run_timeline_collapsed(&db));
+
+        db.set_pref("run_timeline_ratio", "0.52").unwrap();
+        db.set_pref("run_timeline_collapsed", "1").unwrap();
+        assert_eq!(load_run_timeline_ratio(&db), 0.52);
+        assert!(load_run_timeline_collapsed(&db));
+        db.set_pref("run_timeline_ratio", "0.99").unwrap();
+        assert_eq!(load_run_timeline_ratio(&db), RUN_TIMELINE_RATIO_MAX);
+        db.set_pref("run_timeline_ratio", "0.01").unwrap();
+        assert_eq!(load_run_timeline_ratio(&db), RUN_TIMELINE_RATIO_MIN);
+        for invalid in ["", "wide", "NaN", "inf"] {
+            db.set_pref("run_timeline_ratio", invalid).unwrap();
+            assert_eq!(load_run_timeline_ratio(&db), RUN_TIMELINE_RATIO_DEFAULT);
+        }
+
+        let (lo, hi) = run_timeline_ratio_bounds(800.0);
+        assert!((lo - 0.25).abs() < 1e-4, "steps minimum width: {lo}");
+        assert!((hi - 0.58).abs() < 1e-4, "log minimum width: {hi}");
+        assert!((clamp_run_timeline_ratio(0.9, 800.0) - hi).abs() < 1e-4);
+        assert!((clamp_run_timeline_ratio(0.1, 800.0) - lo).abs() < 1e-4);
+        let (narrow_lo, narrow_hi) = run_timeline_ratio_bounds(420.0);
+        assert!((narrow_lo - narrow_hi).abs() < 1e-4);
+        assert!((narrow_lo - 0.4).abs() < 1e-4);
+        assert!((clamp_run_timeline_ratio(f32::NAN, 800.0) - 0.37).abs() < 1e-4);
+
+        let mut state = State::init();
+        assert_eq!(state.run_timeline_ratio, RUN_TIMELINE_RATIO_DEFAULT);
+        assert!(!state.run_timeline_collapsed);
+        assert!(state.run_log_wrap);
+        assert!(!state.run_log_line_numbers);
+
+        state.set_run_timeline_ratio(0.01);
+        assert_eq!(state.run_timeline_ratio, RUN_TIMELINE_RATIO_MIN);
+        state.set_run_timeline_ratio(0.99);
+        assert_eq!(state.run_timeline_ratio, RUN_TIMELINE_RATIO_MAX);
+        state.save_run_timeline_ratio();
+        assert_eq!(
+            state
+                .db
+                .pref("run_timeline_ratio")
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(RUN_TIMELINE_RATIO_MAX)
+        );
+        state.reset_run_timeline_ratio();
+        assert_eq!(state.run_timeline_ratio, RUN_TIMELINE_RATIO_DEFAULT);
+        assert_eq!(
+            state
+                .db
+                .pref("run_timeline_ratio")
+                .unwrap()
+                .and_then(|value| value.parse::<f32>().ok()),
+            Some(RUN_TIMELINE_RATIO_DEFAULT)
+        );
+
+        state.toggle_run_timeline_collapsed();
+        assert!(state.run_timeline_collapsed);
+        assert_eq!(
+            state.db.pref("run_timeline_collapsed").unwrap().as_deref(),
+            Some("1")
+        );
+        state.toggle_run_timeline_collapsed();
+        assert!(!state.run_timeline_collapsed);
+        assert_eq!(
+            state.db.pref("run_timeline_collapsed").unwrap().as_deref(),
+            Some("0")
+        );
+
+        state.toggle_run_log_wrap();
+        assert!(!state.run_log_wrap);
+        assert_eq!(state.db.pref("run_log_wrap").unwrap().as_deref(), Some("0"));
+        state.toggle_run_log_wrap();
+        assert!(state.run_log_wrap);
+        state.toggle_run_log_line_numbers();
+        assert!(state.run_log_line_numbers);
+        assert_eq!(
+            state.db.pref("run_log_line_numbers").unwrap().as_deref(),
+            Some("1")
+        );
+        state.toggle_run_log_line_numbers();
+        assert!(!state.run_log_line_numbers);
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
+    fn active_run_log_refresh_updates_lines_cache_and_stops_when_settled() {
+        let mut state = State::init();
+        let detail = detail_run(
+            "inProgress",
+            "none",
+            vec![timeline_record(
+                "build",
+                "Task",
+                "Build",
+                "succeeded",
+                Some(1640),
+            )],
+        );
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key,
+            detail: Some(detail),
+            loading: false,
+            log: Some(RunLog::new(
+                "build".into(),
+                vec!["old line".into()],
+                false,
+                None,
+                true,
+            )),
+            ..RunView::default()
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest =
+            crate::az_rest::AzRest::test_with_mock(move |_method, url, _body, _accept, _limit| {
+                seen.lock().expect("request log").push(url.to_string());
+                Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                    "value": ["fresh line 1", "fresh line 2"],
+                })))
+            });
+        state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+
+        state.refresh_open_log();
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(
+            log.syncing,
+            "background refresh shows Syncing while in flight"
+        );
+        assert_eq!(log.lines, vec!["old line".to_string()]);
+        state.refresh_open_log();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .is_some_and(|log| log.syncing)
+        {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| log.syncing)
+            {
+                assert!(Instant::now() < deadline, "live log worker timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.syncing);
+        assert!(!log.loading);
+        assert!(log.error.is_none());
+        assert_eq!(
+            log.lines,
+            vec!["fresh line 1".to_string(), "fresh line 2".to_string()]
+        );
+        assert_eq!(
+            requests.lock().expect("request log").len(),
+            1,
+            "a second refresh while syncing never overlaps"
+        );
+        let cache = state
+            .db
+            .cache_get("runlog|https://dev.azure.com/contoso|Platform|9001|1640")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(cache.contains("fresh line 2"));
+        assert!(
+            state.run_log_follow_scroll_pending,
+            "new live lines request a follow scroll"
+        );
+
+        state
+            .run_view
+            .as_mut()
+            .unwrap()
+            .detail
+            .as_mut()
+            .unwrap()
+            .run
+            .status = "completed".into();
+        state.run_log_follow_scroll_pending = false;
+        state.refresh_open_log();
+        assert!(
+            !state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| log.syncing),
+            "a settled run stops refreshing its log"
+        );
+        assert_eq!(requests.lock().expect("request log").len(), 1);
+    }
+
+    #[test]
+    fn live_follow_pause_resume_and_error_preserve_existing_lines() {
+        let mut state = State::init();
+        state.screen = Screen::Pipelines;
+        let detail = detail_run(
+            "inProgress",
+            "none",
+            vec![timeline_record(
+                "build",
+                "Task",
+                "Build",
+                "succeeded",
+                Some(1640),
+            )],
+        );
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key,
+            detail: Some(detail),
+            loading: false,
+            log: Some(RunLog::new(
+                "build".into(),
+                vec!["old line".into()],
+                false,
+                None,
+                true,
+            )),
+            ..RunView::default()
+        });
+
+        assert!(state.run_view.as_ref().is_some_and(RunView::log_following));
+        let view_key = state.run_view.as_ref().expect("view").key.clone();
+        let request = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log")
+            .request;
+        assert!(state.apply(Msg::RunLog {
+            key: view_key.clone(),
+            record: "build".into(),
+            request,
+            cache_key: "live-key".into(),
+            result: Ok(vec!["old line".into(), "new line".into()]),
+        }));
+        assert!(
+            state.run_log_follow_scroll_pending,
+            "following output requests a scroll to the new bottom"
+        );
+        let mut tx = Tx::default();
+        state.poll(0.0, &mut tx);
+        assert!(!state.run_log_follow_scroll_pending);
+
+        assert!(state.set_run_log_follow_paused(true));
+        assert!(!state.set_run_log_follow_paused(true));
+        assert!(!state.run_view.as_ref().is_some_and(RunView::log_following));
+        assert!(state.apply(Msg::RunLog {
+            key: view_key.clone(),
+            record: "build".into(),
+            request,
+            cache_key: "live-key".into(),
+            result: Ok(vec!["old line".into(), "new line".into(), "another".into()]),
+        }));
+        assert!(
+            !state.run_log_follow_scroll_pending,
+            "paused output never fights the reader's scroll position"
+        );
+        assert!(state.set_run_log_follow_paused(false));
+        assert!(state.run_log_follow_scroll_pending);
+        state.poll(0.0, &mut tx);
+        assert!(!state.run_log_follow_scroll_pending);
+
+        // A transient background refresh error keeps the loaded lines without replacing them.
+        if let Some(log) = state.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+            log.syncing = true;
+        }
+        assert!(state.apply(Msg::RunLog {
+            key: view_key.clone(),
+            record: "build".into(),
+            request,
+            cache_key: "live-key".into(),
+            result: Err("offline".into()),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.syncing);
+        assert!(log.error.is_none());
+        assert_eq!(log.lines.len(), 3);
+
+        // A first load failure still reports the log error state.
+        let mut initial = RunLog::new("build".into(), Vec::new(), true, None, true);
+        initial.syncing = false;
+        state.run_view.as_mut().unwrap().log = Some(initial);
+        assert!(state.apply(Msg::RunLog {
+            key: view_key,
+            record: "build".into(),
+            request: 0,
+            cache_key: "live-key".into(),
+            result: Err("offline".into()),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert_eq!(log.error.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn failure_jump_selects_failed_log_and_defers_until_lines_arrive() {
+        let mut state = State::init();
+        state.backend = None;
+        let records = vec![
+            timeline_record("checkout", "Task", "Checkout", "succeeded", Some(12)),
+            timeline_record("build", "Task", "Build solution", "failed", Some(11)),
+        ];
+        let detail = detail_run("completed", "failed", records);
+        cache_run_log(&mut state, &detail, 12, &["checked out"]);
+        cache_run_log(&mut state, &detail, 11, &["Build FAILED.", "error CS0246"]);
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            loading: false,
+            ..RunView::default()
+        });
+        let checkout = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .and_then(|detail| detail.records.iter().find(|record| record.id == "checkout"))
+            .cloned()
+            .unwrap();
+        state.load_log(&checkout);
+        assert_eq!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .map(|log| log.record.as_str()),
+            Some("checkout")
+        );
+        state.jump_to_run_failure();
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("failed log");
+        assert_eq!(log.record, "build");
+        assert_eq!(log.error_jump, Some(0));
+        assert!(state.run_log_scroll_pending);
+        assert!(state.shared.drain().is_empty());
+
+        // While an uncached failed log is loading, the jump waits for its reply.
+        let mut detail2 = detail_run(
+            "completed",
+            "failed",
+            vec![timeline_record(
+                "late",
+                "Task",
+                "Deploy",
+                "failed",
+                Some(77),
+            )],
+        );
+        detail2.run.id = 9001;
+        let key2 = detail2.run.key();
+        state.run_view = Some(RunView {
+            key: key2.clone(),
+            detail: Some(detail2),
+            loading: false,
+            ..RunView::default()
+        });
+        let late = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .and_then(|detail| detail.records.first())
+            .cloned()
+            .unwrap();
+        state.load_log(&late);
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| log.loading)
+        );
+        state.jump_to_run_failure();
+        let pending = state
+            .run_failure_jump_pending
+            .clone()
+            .expect("pending failure jump");
+        let late_request = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log")
+            .request;
+        assert_eq!(pending.key, key2);
+        assert_eq!(pending.record, "late");
+        assert_eq!(pending.request, late_request);
+        state.run_log_scroll_pending = false;
+        let cache_key = "runlog|https://dev.azure.com/contoso|Platform|9001|77".to_string();
+        assert!(state.apply(Msg::RunLog {
+            key: key2,
+            record: "late".into(),
+            request: late_request,
+            cache_key,
+            result: Ok(vec!["line".into(), "##[error]boom".into()]),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert_eq!(log.error_jump, Some(1));
+        assert!(state.run_log_scroll_pending);
+        assert!(state.run_failure_jump_pending.is_none());
+    }
+
+    #[test]
+    fn late_log_replies_from_another_run_or_request_are_ignored() {
+        let mut state = State::init();
+        let detail = detail_run(
+            "inProgress",
+            "none",
+            vec![timeline_record(
+                "build",
+                "Task",
+                "Build",
+                "succeeded",
+                Some(1640),
+            )],
+        );
+        let key = detail.run.key();
+        let mut log = RunLog::new(
+            "build".into(),
+            vec!["current line".into()],
+            false,
+            None,
+            true,
+        );
+        log.request = 5;
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            loading: false,
+            log: Some(log),
+            ..RunView::default()
+        });
+
+        assert!(state.apply(Msg::RunLog {
+            key: "https://dev.azure.com/contoso|Platform|other".into(),
+            record: "build".into(),
+            request: 5,
+            cache_key: "other-run-cache".into(),
+            result: Ok(vec!["wrong run line".into()]),
+        }));
+        assert_eq!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .map(|log| log.lines.clone()),
+            Some(vec!["current line".to_string()]),
+            "a reply from another run cannot overwrite the open run"
+        );
+        assert!(state.apply(Msg::RunLog {
+            key: key.clone(),
+            record: "build".into(),
+            request: 4,
+            cache_key: "stale-request-cache".into(),
+            result: Ok(vec!["stale request line".into()]),
+        }));
+        assert_eq!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .map(|log| log.lines.clone()),
+            Some(vec!["current line".to_string()]),
+            "a reply for an earlier request id of the same run is ignored"
+        );
+        assert!(state.apply(Msg::RunLog {
+            key,
+            record: "build".into(),
+            request: 5,
+            cache_key: "matching-cache".into(),
+            result: Ok(vec!["fresh line".into()]),
+        }));
+        assert_eq!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .map(|log| log.lines.clone()),
+            Some(vec!["fresh line".to_string()])
+        );
+    }
+
+    #[test]
+    fn failure_jump_pending_is_keyed_cleared_and_ignores_errored_logs() {
+        let mut state = State::init();
+        state.backend = None;
+        let records = vec![
+            timeline_record("late", "Task", "Deploy", "failed", Some(77)),
+            timeline_record("other", "Task", "Checkout", "succeeded", Some(78)),
+        ];
+        let detail = detail_run("completed", "failed", records);
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            loading: false,
+            ..RunView::default()
+        });
+        let late = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .and_then(|detail| detail.records.iter().find(|record| record.id == "late"))
+            .cloned()
+            .unwrap();
+        let other = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.detail.as_ref())
+            .and_then(|detail| detail.records.iter().find(|record| record.id == "other"))
+            .cloned()
+            .unwrap();
+        let detail_source = state.run_view.as_ref().unwrap().detail.clone().unwrap();
+        cache_run_log(&mut state, &detail_source, 78, &["checked out"]);
+
+        state.load_log(&late);
+        let request = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log")
+            .request;
+        state.jump_to_run_failure();
+        assert!(
+            state.run_failure_jump_pending.is_some(),
+            "loading failed log arms a keyed pending jump"
+        );
+
+        // A stale cross-run reply neither clears the pending jump nor applies to the log.
+        assert!(state.apply(Msg::RunLog {
+            key: "other|run|key".into(),
+            record: "late".into(),
+            request,
+            cache_key: "wrong-run".into(),
+            result: Ok(vec!["wrong".into()]),
+        }));
+        assert!(state.run_failure_jump_pending.is_some());
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| log.loading && log.lines.is_empty())
+        );
+
+        // The matching success reply with no error line clears pending without jumping.
+        state.run_log_scroll_pending = false;
+        assert!(state.apply(Msg::RunLog {
+            key: key.clone(),
+            record: "late".into(),
+            request,
+            cache_key: "no-error".into(),
+            result: Ok(vec!["plain line".into()]),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert!(!log.loading);
+        assert_eq!(log.error_jump, None);
+        assert!(state.run_failure_jump_pending.is_none());
+        assert!(!state.run_log_scroll_pending);
+
+        // Selecting another step clears an armed pending jump.
+        cache_run_log(&mut state, &detail_source, 77, &[]);
+        state
+            .run_view
+            .as_mut()
+            .unwrap()
+            .log
+            .as_mut()
+            .unwrap()
+            .lines
+            .clear();
+        state
+            .run_view
+            .as_mut()
+            .unwrap()
+            .log
+            .as_mut()
+            .unwrap()
+            .loading = true;
+        state.jump_to_run_failure();
+        assert!(state.run_failure_jump_pending.is_some());
+        state.load_log(&other);
+        assert!(
+            state.run_failure_jump_pending.is_none(),
+            "switching steps clears the deferred failure jump"
+        );
+
+        // An errored failed log does not arm a pending jump that can never resolve.
+        state.load_log(&late);
+        if let Some(log) = state.run_view.as_mut().and_then(|view| view.log.as_mut()) {
+            log.loading = false;
+            log.error = Some("offline".into());
+        }
+        state.jump_to_run_failure();
+        assert!(state.run_failure_jump_pending.is_none());
+        assert!(!state.run_log_scroll_pending);
+    }
+
+    #[test]
+    fn selecting_another_log_resets_live_follow_pause() {
+        let mut state = State::init();
+        let records = vec![
+            timeline_record("build", "Task", "Build", "succeeded", Some(11)),
+            timeline_record("test", "Task", "Test", "running", Some(12)),
+        ];
+        let detail = detail_run("inProgress", "none", records);
+        cache_run_log(&mut state, &detail, 11, &["build line"]);
+        cache_run_log(&mut state, &detail, 12, &["test line"]);
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key,
+            detail: Some(detail.clone()),
+            loading: false,
+            ..RunView::default()
+        });
+        let build = detail
+            .records
+            .iter()
+            .find(|record| record.id == "build")
+            .cloned()
+            .unwrap();
+        let test = detail
+            .records
+            .iter()
+            .find(|record| record.id == "test")
+            .cloned()
+            .unwrap();
+        state.load_log(&build);
+        assert!(state.set_run_log_follow_paused(true));
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.log_follow_paused)
+        );
+        state.load_log(&test);
+        let view = state.run_view.as_ref().expect("view");
+        assert_eq!(
+            view.log.as_ref().map(|log| log.record.as_str()),
+            Some("test")
+        );
+        assert!(
+            !view.log_follow_paused,
+            "selecting another step resets live follow to active"
+        );
+        assert!(view.log_following());
+    }
+
+    #[test]
+    fn background_log_refresh_preserves_search_match_and_error_jump() {
+        let mut state = State::init();
+        let detail = detail_run(
+            "inProgress",
+            "none",
+            vec![timeline_record(
+                "build",
+                "Task",
+                "Build",
+                "succeeded",
+                Some(1640),
+            )],
+        );
+        let key = detail.run.key();
+        let mut log = RunLog::new(
+            "build".into(),
+            vec![
+                "error one".into(),
+                "info line".into(),
+                "error two".into(),
+                "error three".into(),
+            ],
+            false,
+            None,
+            true,
+        );
+        log.request = 1;
+        state.run_view = Some(RunView {
+            key: key.clone(),
+            detail: Some(detail),
+            loading: false,
+            log: Some(log),
+            ..RunView::default()
+        });
+        state.run_view.as_mut().unwrap().log.as_mut().unwrap().query = TextEdit::new("error");
+        state.apply_run_log_filter();
+        let log = state.run_view.as_mut().unwrap().log.as_mut().unwrap();
+        assert_eq!(log.matched_lines(), 3);
+        log.active_match = 2;
+        assert_eq!(log.active_line(), Some(3));
+        assert!(state.apply(Msg::RunLog {
+            key: key.clone(),
+            record: "build".into(),
+            request: 1,
+            cache_key: "refresh-search".into(),
+            result: Ok(vec![
+                "error one".into(),
+                "info line".into(),
+                "error two".into(),
+            ]),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert_eq!(log.query.text, "error");
+        assert_eq!(log.matched_lines(), 2);
+        assert_eq!(log.matched_original, vec![0, 2]);
+        assert_eq!(
+            log.active_match, 1,
+            "active match clamps when its original line disappears"
+        );
+        assert_eq!(log.visible_text(), "error one\nerror two");
+
+        state.clear_run_log_query();
+        let log = state.run_view.as_mut().unwrap().log.as_mut().unwrap();
+        log.error_jump = Some(1);
+        assert!(state.apply(Msg::RunLog {
+            key,
+            record: "build".into(),
+            request: 1,
+            cache_key: "refresh-error-jump".into(),
+            result: Ok(vec![
+                "error one".into(),
+                "info line".into(),
+                "error two".into(),
+                "later line".into(),
+            ]),
+        }));
+        let log = state
+            .run_view
+            .as_ref()
+            .and_then(|view| view.log.as_ref())
+            .expect("log");
+        assert_eq!(log.error_jump, Some(1));
+        assert_eq!(log.total_lines(), 4);
     }
 }
