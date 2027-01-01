@@ -1,6 +1,8 @@
 //! Pipeline run detail: stage summary, timeline, log reader, trigger and cancel actions. The
 //! triage overview and inspector live in `pipeline_view.rs`; both share explicit `State` writes.
 
+use std::rc::Rc;
+
 use rune::{Color, El, ScrollSpec, Span, TextHighlight, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner,
@@ -283,11 +285,10 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
                 move |s: &mut State| s.set_run_detail_tab(tab),
             )
             .help(match tab {
-                RunDetailTab::Timeline => "Show the run timeline",
+                RunDetailTab::Timeline => "Show the run timeline and step logs",
                 RunDetailTab::Evidence => attention_help
                     .as_deref()
                     .unwrap_or("Show approvals, tests and artifacts"),
-                RunDetailTab::Log => "Show the selected task log",
             }),
         );
     }
@@ -295,12 +296,12 @@ fn run_detail(s: &State, k: &Kit, compact: bool) -> El {
     let panel = match s.run_detail_tab {
         RunDetailTab::Timeline => timeline_panel(k, view, compact),
         RunDetailTab::Evidence => evidence_panel(k, view, compact),
-        RunDetailTab::Log => log_card(k, view, compact),
     };
     page.child(panel)
 }
 
-/// The Timeline tab body: the stage summary and the collapsible timeline.
+/// The Timeline tab body: the stage summary above a two-column split that keeps the collapsible
+/// step list on the left and the selected step's log reader on the right.
 fn timeline_panel(k: &Kit, view: &RunView, compact: bool) -> El {
     let mut panel = col().w_full().gap(10.0);
     if !compact {
@@ -313,7 +314,29 @@ fn timeline_panel(k: &Kit, view: &RunView, compact: bool) -> El {
     {
         panel = panel.child(stepper);
     }
-    panel.child(timeline_card(k, view, compact))
+    panel.child(timeline_split(k, view, compact))
+}
+
+/// The steps share of the Timeline split; the log reader takes the remaining width.
+const TIMELINE_SPLIT_LEFT_GROW: f32 = 37.0;
+/// The log reader share of the Timeline split.
+const TIMELINE_SPLIT_RIGHT_GROW: f32 = 63.0;
+/// Compact run detail sits in the page scroller, so the split keeps a bounded height that fits
+/// both columns together beside the page header instead of collapsing to their content.
+const TIMELINE_SPLIT_COMPACT_HEIGHT: f32 = 360.0;
+
+fn timeline_split(k: &Kit, view: &RunView, compact: bool) -> El {
+    let mut split = row()
+        .key("run-timeline-split")
+        .w_full()
+        .gap(12.0)
+        .items_stretch();
+    if compact {
+        split = split.h(TIMELINE_SPLIT_COMPACT_HEIGHT);
+    } else {
+        split = split.grow(1.0).min_h(0.0);
+    }
+    split.child(timeline_card(k, view)).child(log_card(k, view))
 }
 
 /// Pending approvals and failed tests are real exceptions worth surfacing on the Evidence tab
@@ -862,22 +885,22 @@ fn timeline_display_rows(detail: &RunDetail) -> Vec<TimelineDisplayRow<'_>> {
     rows
 }
 
-fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
+fn timeline_card(k: &Kit, view: &RunView) -> El {
     let mut card = focus_list(padded_card(k).key("run-timeline"), "Timeline");
-    if !compact {
-        card = card.grow(1.0).min_h(0.0);
+    card = card
+        .w(0.0)
+        .grow(TIMELINE_SPLIT_LEFT_GROW)
+        .min_w(0.0)
+        .min_h(0.0);
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(card_title(k, "Timeline").grow(1.0));
+    if view.loading {
+        header = header.child(Spinner::new().size(12.0).build(k));
     }
-    card = card.child(
-        row()
-            .w_full()
-            .center_y()
-            .child(card_title(k, "Timeline").grow(1.0))
-            .child(if view.loading {
-                Spinner::new().size(12.0).build(k)
-            } else {
-                el()
-            }),
-    );
+    card = card.child(header);
     let Some(detail) = &view.detail else {
         if view.loading {
             return card.child(timeline_loading(k));
@@ -917,10 +940,11 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
         let compactable = is_stage && matches!(label, "Succeeded" | "Skipped");
         let has_children = rows.get(index + 1).is_some_and(|next| next.depth > depth);
         let expanded = view.stage_expanded(&record.id, compactable);
+        let selected_here = selected_log.as_deref() == Some(record.id.as_str());
         list = list.child(timeline_row(
             k,
             record,
-            selected_log.as_deref() == Some(record.id.as_str()),
+            selected_here,
             is_stage && has_children,
             expanded,
             depth,
@@ -935,17 +959,15 @@ fn timeline_card(k: &Kit, view: &RunView, compact: bool) -> El {
         index += 1;
     }
 
-    let mut scroll = col()
-        .w_full()
-        .scroll(ScrollSpec::default())
-        .child(list)
-        .scroll_bar(k);
-    scroll = if compact {
-        scroll.h(380.0)
-    } else {
-        scroll.grow(1.0).min_h(0.0)
-    };
-    card.child(scroll)
+    card.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list)
+            .scroll_bar(k),
+    )
 }
 
 fn timeline_row(
@@ -1029,9 +1051,26 @@ fn timeline_row(
         let stage_id = record.id.clone();
         let (label, _) = timeline_status(record);
         let compactable = matches!(label, "Succeeded" | "Skipped");
+        let press = Rc::new(move |s: &mut State| {
+            s.toggle_run_stage(&stage_id, !compactable);
+        });
+        let pointer = Rc::clone(&press);
+        let key_press = Rc::clone(&press);
         node = k
             .interactive(node)
-            .on_press(move |s: &mut State| s.toggle_run_stage(&stage_id, !compactable))
+            .on_press(move |s: &mut State| pointer(s))
+            .on_key(
+                move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if ev.key == rune::Key::Enter
+                        || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                    {
+                        key_press(s);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
             .help(if stage_expanded {
                 "Collapse this stage"
             } else {
@@ -1044,9 +1083,24 @@ fn timeline_row(
     } else if record.log_id.is_some() {
         let record = record.clone();
         let record_key = format!("run-record-{}", record.id);
+        let press = Rc::new(move |s: &mut State| s.load_log(&record));
+        let pointer = Rc::clone(&press);
+        let key_press = Rc::clone(&press);
         node = k
             .interactive(node)
-            .on_press(move |s: &mut State| s.load_log(&record))
+            .on_press(move |s: &mut State| pointer(s))
+            .on_key(
+                move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if ev.key == rune::Key::Enter
+                        || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                    {
+                        key_press(s);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
             .help(if failed {
                 "Show the failed task log"
             } else {
@@ -1058,54 +1112,61 @@ fn timeline_row(
             .focus_fill(k.c.hover)
             .no_focus_ring();
     } else {
-        node = node.key(format!("run-record-{}", record.id));
+        node = node
+            .key(format!("run-record-{}", record.id))
+            .help("This timeline step has no log");
     }
     node
 }
 
-fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
-    let mut card = padded_card(k).key("run-log");
-    if !compact {
-        card = card.grow(1.0).min_h(0.0);
-    }
-    let selected_record = view.detail.as_ref().and_then(|detail| {
-        view.log
-            .as_ref()
-            .and_then(|log| detail.records.iter().find(|r| r.id == log.record))
-            .or_else(|| failed_record(detail))
-    });
-    let selected_record_name = selected_record.map(|record| record.name.clone());
+/// The right-hand Timeline pane: a persistent log reader for the selected step. It keeps the
+/// failed-task callout, search, save and selection state visible even when the selected step's
+/// stage is collapsed out of the left list.
+fn log_card(k: &Kit, view: &RunView) -> El {
     let log = view.log.as_ref();
-    let can_save = log.is_some_and(|log| {
-        !log.loading
+    let record = log.and_then(|log| {
+        view.detail
+            .as_ref()
+            .and_then(|detail| detail.records.iter().find(|record| record.id == log.record))
+    });
+    let mut card = padded_card(k)
+        .key("run-log")
+        .w(0.0)
+        .grow(TIMELINE_SPLIT_RIGHT_GROW)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(8.0);
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(card_title(k, "Log"));
+    if let (Some(log), Some(record)) = (log, record) {
+        let (status, tone) = timeline_status(record);
+        let can_save = !log.loading
             && log.error.is_none()
             && !log.lines.is_empty()
             && !log.save.busy
-            && selected_record.and_then(|record| record.log_id).is_some()
-    });
-    let save_busy = log.is_some_and(|log| log.save.busy);
-    let log_spinner = log.is_some_and(|log| log.loading || log.save.busy);
-    card = card.child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
+            && record.log_id.is_some();
+        let save_busy = log.save.busy;
+        let log_spinner = log.loading || save_busy;
+        header = header
             .child(
-                col()
+                text(record.name.clone())
+                    .key("run-log-record-name")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(0.0)
-                    .child(card_title(k, "Log"))
-                    .child(
-                        text(
-                            selected_record_name
-                                .clone()
-                                .unwrap_or_else(|| "Select a task to read its log".into()),
-                        )
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .truncate(),
-                    ),
+                    .help(format!("Log for {}", record.name)),
+            )
+            .child(
+                text(status)
+                    .key("run-log-status")
+                    .font(k.ty.small)
+                    .color(tone_fg(k, tone))
+                    .truncate(),
             )
             .child(if log_spinner {
                 Spinner::new().size(12.0).build(k)
@@ -1122,72 +1183,94 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
                     .on_press(|s: &mut State| s.request_save_run_log())
                     .build(k)
                     .key("run-log-save"),
-            ),
-    );
-    if let Some(log) = log {
-        if let Some(error) = &log.save.error {
-            card = card.child(
-                text(error.clone())
-                    .font(k.ty.small)
-                    .color(k.c.danger.fg)
-                    .wrap_anywhere()
-                    .key("run-log-save-error"),
             );
-        }
-        if let Some(saved) = &log.save.saved_path {
-            let file_name = std::path::Path::new(saved)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(saved.as_str());
-            card = card.child(
-                text(format!("Saved {file_name}"))
-                    .font(k.ty.small)
-                    .color(tone_fg(k, Tone::Success))
-                    .truncate()
-                    .help(saved.clone())
-                    .key("run-log-save-saved"),
-            );
-        }
     }
-    if let Some(record) = selected_record {
-        let error_line = log.and_then(|log| {
-            first_error_line(&log.lines).and_then(|index| log.lines.get(index).cloned())
-        });
+    card = card.child(header);
+
+    let Some(log) = log else {
+        return card.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(4.0)
+                .child(
+                    text("Select a step to read its log")
+                        .key("run-log-hint")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text("Choose a step with a log in the timeline.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    };
+
+    if let Some(error) = &log.save.error {
+        card = card.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap_anywhere()
+                .key("run-log-save-error"),
+        );
+    }
+    if let Some(saved) = &log.save.saved_path {
+        let file_name = std::path::Path::new(saved)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(saved.as_str());
+        card = card.child(
+            text(format!("Saved {file_name}"))
+                .font(k.ty.small)
+                .color(tone_fg(k, Tone::Success))
+                .truncate()
+                .help(saved.clone())
+                .key("run-log-save-saved"),
+        );
+    }
+    let failed = record.is_some_and(|record| timeline_status(record).1 == Tone::Danger);
+    if failed && let Some(record) = record {
+        let error_line =
+            first_error_line(&log.lines).and_then(|index| log.lines.get(index).cloned());
         let tone = tone_fg(k, Tone::Danger);
         let can_jump = error_line.is_some();
-        let callout = col()
-            .w_full()
-            .key("run-failure-callout")
-            .padding(9.0)
-            .gap(2.0)
-            .radius(k.radius.md)
-            .fill(tone.alpha(0.09))
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(icon(&icons::ERROR, 13.0).color(tone))
-                    .child(
-                        text(format!("Failed task: {}", record.name))
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        Button::new("Jump to error")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .disabled(!can_jump)
-                            .on_press(|s: &mut State| s.jump_run_log_to_error())
-                            .build(k)
-                            .key("run-log-jump-error"),
-                    ),
-            )
-            .child(
-                if error_line.is_none() && log.is_some_and(|log| log.loading) {
+        let callout =
+            col()
+                .w_full()
+                .key("run-failure-callout")
+                .padding(9.0)
+                .gap(2.0)
+                .radius(k.radius.md)
+                .fill(tone.alpha(0.09))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::ERROR, 13.0).color(tone))
+                        .child(
+                            text(format!("Failed task: {}", record.name))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            Button::new("Jump to error")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .disabled(!can_jump)
+                                .on_press(|s: &mut State| s.jump_run_log_to_error())
+                                .build(k)
+                                .key("run-log-jump-error"),
+                        ),
+                )
+                .child(if error_line.is_none() && log.loading {
                     row()
                         .w_full()
                         .key("run-failure-line")
@@ -1203,19 +1286,9 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
                     .color(tone)
                     .wrap_anywhere()
                     .key("run-failure-line")
-                },
-            );
+                });
         card = card.child(callout);
     }
-
-    let Some(log) = log else {
-        return card.child(
-            text("No failed task log to show. Select a task in the timeline to read its log.")
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .padding(12.0),
-        );
-    };
     if let Some(error) = &log.error {
         return card.child(banner(k, Tone::Warning, "Log unavailable", error, None));
     }
@@ -1251,7 +1324,21 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
                 ),
         );
     }
-
+    if log.lines.is_empty() {
+        return card.child(
+            col()
+                .key("run-log-empty-lines")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .child(
+                    text("This step has no log output.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
     let visible = log.visible_text().to_string();
     let spans = log_line_spans(k, &visible);
     let highlights = log_highlights(k, log, &visible);
@@ -1264,45 +1351,23 @@ fn log_card(k: &Kit, view: &RunView, compact: bool) -> El {
         .selection_color(k.selection())
         .spans(spans)
         .text_highlights(highlights);
-    let mut scroll = col()
-        .w_full()
-        .scroll(ScrollSpec::default())
-        .child(
-            col()
-                .w_full()
-                .padding(12.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .selection_group(true)
-                .child(log_text),
-        )
-        .scroll_bar(k);
-    scroll = if compact {
-        scroll.h(380.0)
-    } else {
-        scroll.grow(1.0).min_h(0.0)
-    };
-    card.child(scroll)
-}
-
-fn failed_record(detail: &RunDetail) -> Option<&TimelineRecord> {
-    let mut fallback = None;
-    for record in &detail.records {
-        if record.is_implicit_stage() {
-            continue;
-        }
-        if !matches!(
-            record.result.to_ascii_lowercase().as_str(),
-            "failed" | "partiallysucceeded"
-        ) {
-            continue;
-        }
-        if record.kind.eq_ignore_ascii_case("task") || record.kind.eq_ignore_ascii_case("step") {
-            return Some(record);
-        }
-        fallback.get_or_insert(record);
-    }
-    fallback
+    card.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_01)
+                    .selection_group(true)
+                    .child(log_text),
+            )
+            .scroll_bar(k),
+    )
 }
 
 fn log_line_spans(k: &Kit, visible: &str) -> Vec<Span> {

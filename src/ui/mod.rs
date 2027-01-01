@@ -618,7 +618,7 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
     }
     // Pipelines overview and wide run detail own the full content height: their panes scroll
     // internally rather than sitting inside a page scroller. Compact run detail keeps the page
-    // scroller so its Timeline/Log panel retains a comfortable height below the metadata.
+    // scroller so its Timeline split retains a comfortable height below the metadata.
     if s.screen == Screen::Pipelines && (s.run_view.is_none() || !compact) {
         return col()
             .key("screen-pipelines-shell")

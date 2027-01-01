@@ -4299,15 +4299,17 @@ fn branch_stats_url(
     project_api(org_url, project, &path)
 }
 
-/// Repository-scoped branch policy configurations. With `repositoryId` set and `refName`
-/// omitted the endpoint returns every policy configuration that applies to the repository;
-/// `BranchPolicyScope::applies_to` resolves exact, prefix and default-branch scopes locally.
+/// Project branch policy configurations. The Policies service lives at `_apis/policy`, not under
+/// `_apis/git`; the latter returns no branch validations. The repository id narrows the request
+/// where the service supports it, and `parse_branch_policy_scopes` filters every scope locally so
+/// project-wide responses cannot leak another repository's policies. `BranchPolicyScope::applies_to`
+/// resolves exact, prefix, wildcard and default-branch scopes locally.
 fn branch_policy_configurations_url(org_url: &str, project: &str, repository_id: &str) -> String {
     project_api(
         org_url,
         project,
         &format!(
-            "git/policy/configurations?repositoryId={}&api-version=7.1-preview.1",
+            "policy/configurations?repositoryId={}&api-version=7.1-preview.1",
             encode_component(repository_id.trim())
         ),
     )
@@ -4468,12 +4470,13 @@ fn parse_branch_policy_scopes(value: &Value, repository_id: &str) -> Vec<BranchP
             Some(settings) => Some(settings.clone()),
             None => None,
         };
-        let Some(scopes) = settings
-            .as_ref()
-            .and_then(|settings| settings.get("scope"))
-            .and_then(Value::as_array)
-        else {
+        let Some(scope_value) = settings.as_ref().and_then(|settings| settings.get("scope")) else {
             continue;
+        };
+        let scopes: Vec<&Value> = match scope_value {
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(_) => vec![scope_value],
+            _ => continue,
         };
         for scope in scopes {
             let scope_repo = opt_s(scope, "repositoryId").unwrap_or_default();
@@ -4544,7 +4547,8 @@ fn parse_repo_commits(value: &Value) -> Vec<RepoCommit> {
 }
 
 /// Parse the commit changes response: `changes[].item.path` plus the change type at the entry.
-/// The returned flag says the raw list was capped before it reached the state layer.
+/// Folder placeholders have no file diff and are omitted from the changed-file list. The returned
+/// flag says the raw list was capped before it reached the state layer.
 fn parse_commit_changes(value: &Value) -> (Vec<RepoCommitChange>, bool) {
     let entries = value
         .get("changes")
@@ -4554,6 +4558,13 @@ fn parse_commit_changes(value: &Value) -> (Vec<RepoCommitChange>, bool) {
     let mut out = Vec::new();
     for entry in entries {
         let item = entry.get("item").unwrap_or(&Value::Null);
+        let is_folder = item
+            .get("isFolder")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| s(item, "gitObjectType").eq_ignore_ascii_case("tree"));
+        if is_folder {
+            continue;
+        }
         let original_path = opt_s(entry, "originalPath")
             .filter(|path| !path.is_empty())
             .or_else(|| opt_s(item, "originalPath").filter(|path| !path.is_empty()));
@@ -4568,13 +4579,10 @@ fn parse_commit_changes(value: &Value) -> (Vec<RepoCommitChange>, bool) {
             path: normalize_item_path(&path),
             original_path: original_path.map(|path| normalize_item_path(&path)),
             change_type: s(entry, "changeType"),
-            is_folder: item
-                .get("isFolder")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| s(item, "gitObjectType").eq_ignore_ascii_case("tree")),
+            is_folder: false,
         });
     }
-    let truncated = out.len() > crate::explorer::MAX_COMMIT_CHANGES;
+    let truncated = entries.len() > crate::explorer::MAX_COMMIT_CHANGES;
     out.truncate(crate::explorer::MAX_COMMIT_CHANGES);
     out.sort_by(|a, b| {
         a.path
@@ -6608,19 +6616,26 @@ mod tests {
         );
         assert_eq!(
             url,
-            "https://dev.azure.com/contoso/Platform/_apis/git/policy/configurations?repositoryId=repo-catalog&api-version=7.1-preview.1"
+            "https://dev.azure.com/contoso/Platform/_apis/policy/configurations?repositoryId=repo-catalog&api-version=7.1-preview.1"
         );
         let value = json!([
             {
                 "isEnabled": true,
                 "isDeleted": false,
+                "type": { "displayName": "Build" },
                 "settings": {
+                    "buildDefinitionId": 42,
                     "scope": [
                         { "refName": "refs/heads/main", "matchKind": "Exact", "repositoryId": "repo-catalog" },
-                        { "refName": "refs/heads/release/", "matchKind": "Prefix", "repositoryId": null },
+                        { "refName": "refs/heads/rc/", "matchKind": "Prefix", "repositoryId": "repo-catalog" },
                         { "refName": "refs/heads/other", "matchKind": "Exact", "repositoryId": "repo-other" }
                     ]
                 }
+            },
+            {
+                "isEnabled": true,
+                "isDeleted": false,
+                "settings": { "scope": { "refName": "refs/heads/release/", "matchKind": "Prefix", "repositoryId": null } }
             },
             {
                 "isEnabled": false,
@@ -6638,12 +6653,13 @@ mod tests {
             }
         ]);
         let scopes = parse_branch_policy_scopes(&value, "repo-catalog");
-        assert_eq!(scopes.len(), 3);
+        assert_eq!(scopes.len(), 4);
         assert_eq!(scopes[0].ref_name, "refs/heads/main");
+        assert_eq!(scopes[1].ref_name, "refs/heads/rc/");
         assert_eq!(scopes[1].match_kind, "Prefix");
-        assert!(scopes[1].repository_id.is_empty());
-        assert_eq!(scopes[2].match_kind, "DefaultBranch");
-        assert!(scopes[2].ref_name.is_empty());
+        assert!(scopes[2].repository_id.is_empty());
+        assert_eq!(scopes[3].match_kind, "DefaultBranch");
+        assert!(scopes[3].ref_name.is_empty());
     }
     #[test]
     fn repo_tree_url_encodes_scope_ref_and_kind() {
@@ -8934,7 +8950,7 @@ mod tests {
         assert!(sparse.parents.is_empty());
     }
     #[test]
-    fn parses_commit_changes_with_types_and_folders() {
+    fn parses_commit_changes_with_types_and_omits_folders() {
         let value = json!({
             "changeCounts": { "Add": 1, "Edit": 2 },
             "changes": [
@@ -8949,12 +8965,21 @@ mod tests {
                 {
                     "item": { "path": "/src/Catalog.Core", "isFolder": true, "gitObjectType": "tree" },
                     "changeType": "edit"
+                },
+                {
+                    "item": { "path": "/src/Catalog.Core/Products", "gitObjectType": "tree" },
+                    "changeType": "rename",
+                    "originalPath": "/src/Catalog/Legacy"
+                },
+                {
+                    "item": { "path": "/src/Catalog.Core/Search", "isFolder": true },
+                    "changeType": "add"
                 }
             ]
         });
         let (changes, truncated) = parse_commit_changes(&value);
         assert!(!truncated);
-        assert_eq!(changes.len(), 3);
+        assert_eq!(changes.len(), 2);
         assert_eq!(
             changes
                 .iter()
@@ -8962,7 +8987,17 @@ mod tests {
                 .map(RepoCommitChange::label),
             Some("Edited")
         );
-        assert!(changes.iter().any(|change| change.is_folder));
+        assert!(
+            changes.iter().all(|change| !change.is_folder),
+            "folder placeholders are not changed-file entries: {changes:?}"
+        );
+        assert!(
+            changes.iter().all(|change| !matches!(
+                change.path.as_str(),
+                "/src/Catalog.Core" | "/src/Catalog.Core/Products" | "/src/Catalog.Core/Search"
+            )),
+            "folder paths stay out of the change list: {changes:?}"
+        );
         assert!(changes.iter().all(|change| change.path.starts_with('/')));
     }
     #[test]

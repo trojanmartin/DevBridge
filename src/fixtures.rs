@@ -2647,11 +2647,15 @@ pub fn repository_commits(s: &mut State) {
         request: 1,
         commit: Some(commits[0].clone()),
         changes: vec![
+            // Azure DevOps can include folder placeholders alongside files; History must ignore
+            // them and list only actual file changes.
+            change("/src/Catalog.Api/Controllers", "edit", true),
             change(
                 "/src/Catalog.Api/Controllers/SearchController.cs",
                 "edit",
                 false,
             ),
+            change("/src/Catalog.Core/Search", "add", true),
             change("/src/Catalog.Core/Search/ISearchIndex.cs", "add", false),
             RepoCommitChange {
                 path: "/src/Catalog.Core/Search/SearchPage.cs".into(),
@@ -2669,7 +2673,9 @@ pub fn repository_commits(s: &mut State) {
                 "edit",
                 false,
             ),
+            change("/src/Catalog.Core/Legacy", "delete", true),
             change("/src/Catalog.Core/Legacy/LegacySearch.cs", "delete", false),
+            change("/assets", "rename", true),
             change("/assets/catalog-logo.png", "edit", false),
             change("/docs/architecture.md", "edit", false),
         ],
@@ -3646,7 +3652,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
     s.pr_authors.clear();
     s.pr_source_branch.clear();
     s.pr_target_branch.clear();
-    s.pr_sort = PrSort::Updated;
+    s.pr_sort = PrSort::Created;
     s.pr_group = PrGroup::Project;
     s.pr_followed_only = false;
     s.pr_presets_open = false;
@@ -3764,16 +3770,28 @@ pub fn pipelines(s: &mut State) {
         s.selected_pipeline = Some(pipeline.key());
     }
     let detail = failed_run_detail();
-    s.selected_pipeline_run = Some(detail.run.key());
-    s.run_detail_tab = crate::state::RunDetailTab::Log;
+    let key = detail.run.key();
+    let cache_key = format!(
+        "runlog|{}|{}|{}|1640",
+        detail.run.org_url, detail.run.project, detail.run.id
+    );
+    let payload = serde_json::json!({
+        "fetched_at": crate::model::now_iso(),
+        "lines": log_lines(),
+    });
+    let _ = s.db.cache_put(&cache_key, &payload.to_string());
+    s.selected_pipeline_run = Some(key.clone());
+    s.run_detail_tab = crate::state::RunDetailTab::Timeline;
     s.run_view = Some(RunView {
-        key: detail.run.key(),
-        detail: Some(detail),
+        key: key.clone(),
         loading: false,
-        error: None,
-        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
-        stage_overrides: std::collections::HashMap::new(),
-        artifacts_expanded: false,
+        ..RunView::default()
+    });
+    // Route through the normal message path so the scene shows the same automatic failed-log
+    // selection and log-pane reveal the app performs after a poll.
+    s.apply(crate::state::Msg::RunDetail {
+        key,
+        result: Ok(detail),
     });
 }
 

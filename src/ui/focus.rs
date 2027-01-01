@@ -84,9 +84,6 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         FocusTarget::RunDetail if s.run_detail_tab == RunDetailTab::Evidence => {
             "run-detail-tab-evidence".into()
         }
-        FocusTarget::RunDetail if s.run_detail_tab == RunDetailTab::Log => {
-            "run-detail-tab-log".into()
-        }
         FocusTarget::RunDetail if has_timeline_row(s) => "run-timeline".into(),
         FocusTarget::RunDetail if !has_run_detail(s) => "screen-run".into(),
         FocusTarget::RunDetail => "run-again".into(),

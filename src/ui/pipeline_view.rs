@@ -620,7 +620,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Large)
                 .icon(&icons::PIPELINE)
-                .help("Show or hide the Projects and folders tree")
+                .help("Show or hide the Pipelines tree")
                 .on_press(|s: &mut State| s.toggle_pipeline_compact_tree())
                 .build(k)
                 .key("pipeline-compact-tree-toggle"),
@@ -635,7 +635,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
         s,
         k,
         240.0,
-        "Filter runs, projects or folders…",
+        "Filter runs, pipelines or folders…",
         search_help,
     )
     .h(TOOLBAR_CONTROL_HEIGHT);
@@ -759,7 +759,7 @@ fn pipeline_scope_label(s: &State) -> String {
         }
         return folder;
     }
-    pipeline_project_label(s).unwrap_or_else(|| "Projects".into())
+    pipeline_project_label(s).unwrap_or_else(|| "Pipelines".into())
 }
 
 fn active_filter_chips(s: &State, k: &Kit) -> Vec<El> {
@@ -1239,7 +1239,7 @@ fn pipeline_tree_leaf_key(pipeline: &Pipeline) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Left tree: Pinned pipelines, projects, folders and definition leaves.
+// Left tree: Pinned pipelines, project groups, folders and definition leaves.
 
 fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
     let mut tree = focus_list(card(k).h_full(), "Pipeline tree").key("pipeline-tree");
@@ -1251,7 +1251,11 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
             .gap(6.0)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-            .child(card_title(k, "Projects").grow(1.0))
+            .child(
+                card_title(k, "Pipelines")
+                    .key("pipeline-tree-title")
+                    .grow(1.0),
+            )
             .child(
                 IconButton::new(&icons::MORE)
                     .variant(IconButtonVariant::GhostMuted)
@@ -1370,7 +1374,7 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
                     Color::TRANSPARENT
                 })
                 .child(tree_chevron_slot(Some(
-                    icon(&icons::PIPELINE, 12.0).color(k.c.icon_faint),
+                    icon(&icons::PIPELINE, 10.0).color(k.c.icon_faint),
                 )))
                 .child(tree_icon_slot(None))
                 .child(
@@ -1441,14 +1445,16 @@ fn tree_panel(s: &State, k: &Kit, scoped: &[PipelineRow<'_>]) -> El {
 
 const TREE_ROW_HEIGHT: f32 = 32.0;
 const TREE_ROW_PAD_RIGHT: f32 = 8.0;
-const TREE_INDENT_STEP: f32 = 12.0;
-const TREE_BASE_INSET: f32 = 3.0;
-const TREE_CHEVRON_SLOT: f32 = 14.0;
-const TREE_ICON_SLOT: f32 = 14.0;
-const TREE_GUTTER_GAP: f32 = 2.0;
+const TREE_INDENT_STEP: f32 = 8.0;
+const TREE_BASE_INSET: f32 = 5.0;
+const TREE_CHEVRON_SLOT: f32 = 10.0;
+const TREE_ICON_SLOT: f32 = 10.0;
+const TREE_GUTTER_GAP: f32 = 1.0;
 
-/// One leading-gutter template shared by every tree row: `base + depth` padding, a fixed
-/// chevron slot (empty for leaves and pinned rows), a fixed folder/icon slot, then the label.
+/// One leading-gutter template shared by every tree row: a compact `base + depth` inset, a
+/// fixed chevron slot (empty for leaves and pinned rows), a fixed folder/icon slot, then the
+/// label. The compact slots keep the label close to the row edge while preserving one grid for
+/// project, folder, leaf and pinned rows so hierarchy stays legible.
 fn tree_row_inset(depth: usize) -> f32 {
     TREE_BASE_INSET + depth as f32 * TREE_INDENT_STEP
 }
@@ -1518,7 +1524,7 @@ fn tree_project_header(
                     } else {
                         &icons::CHEVRON_DOWN
                     },
-                    12.0,
+                    10.0,
                     k.c.icon_faint,
                     if collapsed {
                         "Expand this project"
@@ -1654,9 +1660,15 @@ fn tree_pipeline_leaf(k: &Kit, s: &State, data: &PipelineRow<'_>, depth: usize) 
                     .help(pipeline.name.clone()),
             )
             .child(if paused {
-                text("Paused").font(k.ty.small).color(k.c.text_faint)
+                text("Paused")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .ml(2.0)
             } else if disabled {
-                text("Disabled").font(k.ty.small).color(k.c.text_faint)
+                text("Disabled")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .ml(2.0)
             } else {
                 el()
             }),
@@ -1697,7 +1709,7 @@ fn tree_folder_header(
             } else {
                 &icons::CHEVRON_DOWN
             },
-            11.0,
+            10.0,
             k.c.icon_faint,
             if collapsed {
                 "Expand folder"
@@ -1717,7 +1729,7 @@ fn tree_folder_header(
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(tree_chevron_slot(toggle))
         .child(tree_icon_slot(Some(
-            icon(&FOLDER_ICON, 11.0).color(k.c.icon_faint),
+            icon(&FOLDER_ICON, 10.0).color(k.c.icon_faint),
         )));
     k.interactive(
         header.child(
@@ -2384,7 +2396,7 @@ fn inspector_run(s: &State, k: &Kit, data: RunRow<'_>, pipelines: &[&Pipeline]) 
                         Button::new("Inspect failure")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .help("Open this run's detail on the Log tab")
+                            .help("Open this run's detail at the failed step log")
                             .on_press(move |s: &mut State| {
                                 s.open_pipeline_run_log(&inspect_run);
                             })

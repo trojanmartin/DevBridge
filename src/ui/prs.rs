@@ -19,8 +19,8 @@ use crate::model::{
     relative_time,
 };
 use crate::state::{
-    CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrSort, PrTab, PrView,
-    Screen, SortDirection, State,
+    CommentComposer, MentionSurface, PrActionKind, PrActivityKind, PrGroup, PrTab, PrView, Screen,
+    State,
 };
 
 /// Option id for a filter combobox's "all" row. Filter values never use it.
@@ -240,45 +240,25 @@ fn pr_target_branch_filter_state(s: &mut State) -> &mut ComboboxState {
     &mut s.pr_target_branch_filter
 }
 
-fn pr_sort_filter_state(s: &mut State) -> &mut ComboboxState {
-    &mut s.pr_sort_filter
+fn pr_group_filter_state(s: &mut State) -> &mut ComboboxState {
+    &mut s.pr_group_filter
 }
 
-fn pr_presentation_id(sort: PrSort, direction: SortDirection, group: PrGroup) -> String {
-    let direction = if direction.is_desc() { "desc" } else { "asc" };
-    format!("{}|{}|{}", sort.id(), direction, group.id())
+fn pr_group_options() -> Vec<ComboboxOption> {
+    PrGroup::ALL
+        .into_iter()
+        .map(|group| ComboboxOption {
+            id: group.id().to_string(),
+            label: group.label().to_string(),
+            detail: group.detail().to_string(),
+            disabled: false,
+        })
+        .collect()
 }
 
-fn pr_presentation_label(sort: PrSort, direction: SortDirection, group: PrGroup) -> String {
-    let arrow = if direction.is_desc() { "↓" } else { "↑" };
-    format!("{} {arrow} · {}", sort.label(), group.label())
-}
-
-fn pr_presentation_options() -> Vec<ComboboxOption> {
-    let mut options = Vec::new();
-    for sort in PrSort::ALL {
-        for direction in [SortDirection::Desc, SortDirection::Asc] {
-            for group in PrGroup::ALL {
-                options.push(ComboboxOption {
-                    id: pr_presentation_id(sort, direction, group),
-                    label: pr_presentation_label(sort, direction, group),
-                    detail: format!(
-                        "{}; {}; {}",
-                        sort.detail(),
-                        direction.label(),
-                        group.detail()
-                    ),
-                    disabled: false,
-                });
-            }
-        }
-    }
-    options
-}
-
-fn pr_presentation_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
-    let open = s.pr_sort_filter.is_open();
-    let label = pr_presentation_label(s.pr_sort, s.pr_sort_direction, s.pr_group);
+fn pr_group_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
+    let open = s.pr_group_filter.is_open();
+    let label = format!("Group by: {}", s.pr_group.label());
     let chevron: &'static rune::Icon = if open {
         k.glyph.chevron_up
     } else {
@@ -297,7 +277,7 @@ fn pr_presentation_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
         .border(1.0, k.c.border_base)
         .hover(k.c.hover)
         .role("combobox")
-        .label(format!("Sort and grouping: {label}"))
+        .label(label.clone())
         .has_popup(rune::HasPopup::Listbox)
         .expanded(open)
         .focusable(true)
@@ -306,7 +286,7 @@ fn pr_presentation_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
     field
         .focus_within_ring(1.0, -1.0, k.c.border_focus)
         .focus_within_flat()
-        .child(icon(&icons::SWAP, 13.0).color(k.c.icon_muted))
+        .child(icon(&icons::FOLDER, 13.0).color(k.c.icon_muted))
         .child(
             text(label)
                 .font(k.ty.small_medium)
@@ -319,40 +299,26 @@ fn pr_presentation_trigger(s: &State, k: &Kit, key: &str, width: f32) -> El {
         .child(icon(chevron, 11.0).color(k.c.icon_faint))
 }
 
-/// One presentation control replacing the separate Sort and Group by fields. Direction is part of
-/// the chosen option, so the trigger reads `Updated ↓ · Project` at a glance.
-fn pr_presentation_select(s: &State, k: &Kit, width: f32, layers: &mut Vec<El>) -> El {
-    let key = "pr-presentation";
-    let options = pr_presentation_options();
-    let current = pr_presentation_id(s.pr_sort, s.pr_sort_direction, s.pr_group);
-    let trigger = pr_presentation_trigger(s, k, key, width);
-    Combobox::new(key, &s.pr_sort_filter, &options, pr_sort_filter_state)
-        .label("Sort and grouping")
-        .current(Some(current.as_str()))
-        .placeholder("Sort and grouping")
-        .search_placeholder("Search sort and grouping…")
-        .empty_message("No matching options")
+/// One compact grouping control in the inbox toolbar. Ordering stays fixed to creation date
+/// descending, so the toolbar no longer offers a sort field or direction toggle.
+fn pr_group_select(s: &State, k: &Kit, width: f32, layers: &mut Vec<El>) -> El {
+    let key = "pr-group-select";
+    let options = pr_group_options();
+    let current = s.pr_group.id();
+    let trigger = pr_group_trigger(s, k, key, width);
+    Combobox::new(key, &s.pr_group_filter, &options, pr_group_filter_state)
+        .label("Group by")
+        .current(Some(current))
+        .placeholder("Group by")
+        .search_placeholder("Search grouping…")
+        .empty_message("No matching groupings")
         .width(width)
-        .max_height(320.0)
+        .max_height(240.0)
         .trigger(trigger)
         .on_choose(|s: &mut State, id: &str, _| {
-            let mut parts = id.split('|');
-            let Some(sort) = parts.next().and_then(PrSort::from_id) else {
-                return;
-            };
-            let Some(direction) = parts.next().and_then(|value| match value {
-                "asc" => Some(SortDirection::Asc),
-                "desc" => Some(SortDirection::Desc),
-                _ => None,
-            }) else {
-                return;
-            };
-            let Some(group) = parts.next().and_then(PrGroup::from_id) else {
-                return;
-            };
-            s.pr_sort = sort;
-            s.pr_sort_direction = direction;
-            s.pr_group = group;
+            if let Some(group) = PrGroup::from_id(id) {
+                s.pr_group = group;
+            }
         })
         .build(k, layers)
 }
@@ -936,7 +902,7 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
     ))
     .role("button")
     .expanded(open)
-    .help("Save the current filters, sort and grouping, or apply a saved view")
+    .help("Save the current filters and grouping, or apply a saved view")
     .focusable(true)
     .focus_fill(k.c.hover)
     .focus_ring(2.0, -1.0, k.c.border_focus)
@@ -951,6 +917,86 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
     })
 }
 
+/// One saved-view chip. The star/check glyph marks the preset that exactly matches the current
+/// inbox; one press applies that view in place. Deletion stays in the **Views** popover so a
+/// stray chip press can never lose a saved view.
+fn pr_saved_view_chip(
+    s: &State,
+    k: &Kit,
+    index: usize,
+    preset: &crate::state::PrFilterPreset,
+) -> El {
+    let active = s.pr_preset_matches(preset);
+    let name = preset.name.clone();
+    let summary = pr_preset_summary(preset);
+    let fg = if active {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    };
+    k.interactive(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .gap(6.0)
+            .center()
+            .radius(13.0)
+            .border(
+                1.0,
+                if active {
+                    k.c.border_active
+                } else {
+                    k.c.border_base
+                },
+            )
+            .fill(if active {
+                k.c.bg_accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
+            .child(
+                text(name.clone())
+                    .font(k.ty.small_medium)
+                    .color(fg)
+                    .truncate()
+                    .max_w(170.0)
+                    .key(format!("pr-saved-view-{index}-label"))
+                    .help_when_truncated(name.clone()),
+            ),
+    )
+    .key(format!("pr-saved-view-{index}"))
+    .role("button")
+    .label(format!("Apply saved view {name}"))
+    .help(summary)
+    .focusable(true)
+    .press_on_return()
+    .on_press(move |s: &mut State| s.apply_pr_preset(index))
+}
+
+/// One-click saved-view shortcuts below the inbox toolbar. The chips scroll in one row so even
+/// the full preset limit never pushes the list down. It only exists while a view is saved; the
+/// toolbar's **Views** trigger keeps saving and deleting.
+fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
+    let mut chips = row().gap(6.0).center_y();
+    for (index, preset) in s.pr_presets.iter().enumerate() {
+        chips = chips.child(pr_saved_view_chip(s, k, index, preset));
+    }
+    row()
+        .key("pr-saved-views")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().key("pr-saved-view-strip")
+                .min_w(0.0)
+                .grow(1.0)
+                .scroll_x()
+                .scroll_edge_fade(16.0)
+                .child(chips),
+        )
+}
+
 pub(crate) fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
     let mut parts = vec![preset.view.short().to_string()];
     parts.extend(summary_values(preset.projects.iter().filter_map(|key| {
@@ -958,10 +1004,6 @@ pub(crate) fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String
     })));
     parts.extend(summary_values(preset.repos.iter().cloned()));
     parts.extend(summary_values(preset.authors.iter().cloned()));
-    let direction = preset
-        .sort_direction
-        .unwrap_or_else(|| preset.sort.default_direction());
-    parts.push(format!("{} {}", preset.sort.label(), direction.short()));
     parts.push(preset.group.label().to_string());
     parts.join(", ")
 }
@@ -1082,7 +1124,7 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
             Button::new("Save current view")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .help("Save the current view, filters, sort and grouping")
+                .help("Save the current view, filters and grouping")
                 .disabled(name_empty)
                 .on_press(|s: &mut State| s.save_pr_preset())
                 .build(k)
@@ -1446,7 +1488,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             super::shortcut_label("mod+f"),
             super::shortcut_label("mod+k")
         );
-        let presentation_width = if compact { 172.0 } else { 206.0 };
+        let group_width = if compact { 156.0 } else { 184.0 };
         let toolbar = row()
             .key("pr-inbox-toolbar")
             .w_full()
@@ -1461,13 +1503,16 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 search_help,
             ))
             .child(pr_views_trigger(s, k))
-            .child(pr_presentation_select(s, k, presentation_width, layers));
+            .child(pr_group_select(s, k, group_width, layers));
         let header = col()
             .w_full()
             .gaps(6.0, 8.0)
             .child(pr_view_tabs(s, k, compact, &counts, summary))
             .child(toolbar);
         page = page.child(header);
+        if !s.pr_presets.is_empty() {
+            page = page.child(pr_saved_views_strip(s, k));
+        }
     }
 
     if let Some(error) = &s.sync.error {
@@ -5008,11 +5053,12 @@ fn pr_thread_card(
     let menu_open = menu.is_some_and(|menu| menu.is_thread(thread.id));
     let busy = comments.thread_busy == Some(thread.id);
     let collapsed = comments.collapsed_threads.contains(&thread.id);
+    // Overview threads sit flat in the comments section: no extra inset card inside the
+    // overview card. Only replies are nested, once, under a single thread indent line.
     let mut card = col()
         .w_full()
         .min_w(0.0)
-        .padding(10.0)
-        .gap(7.0)
+        .gap(6.0)
         .key(format!("pr-comment-thread-{}", thread.id))
         .selection_group(true);
 
@@ -5268,7 +5314,7 @@ fn pr_thread_card(
         }
     }
     if !replies.is_empty() {
-        let mut column = col().w_full().min_w(0.0).gap(10.0).pt(2.0);
+        let mut column = col().w_full().min_w(0.0).gap(8.0).pt(1.0);
         for reply in replies {
             column = column.child(reply);
         }
@@ -5278,7 +5324,7 @@ fn pr_thread_card(
                 .min_w(0.0)
                 .items_stretch()
                 .child(el().w(1.0).fill(k.c.border_muted.alpha(0.7)))
-                .child(col().grow(1.0).min_w(0.0).pl(10.0).child(column)),
+                .child(col().grow(1.0).min_w(0.0).pl(8.0).child(column)),
         );
     }
 

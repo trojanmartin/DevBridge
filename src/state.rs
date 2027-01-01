@@ -128,6 +128,10 @@ const PR_FILTER_PRESETS_PREF: &str = "pr_filter_presets";
 const PIPELINE_RECENT_RUN_SECS: i64 = 24 * 60 * 60;
 /// Cached branch lists are a fetched detail, not workspace state, so they live in the cache table.
 const BRANCH_CACHE_TTL_SECS: i64 = 600;
+/// Version the branch cache key. Older builds read the wrong policy endpoint and stored
+/// `protection_loaded: true` with no protected branches; a new prefix discards those rows so the
+/// picker reloads real branch policies instead of trusting an empty result until the TTL expires.
+const BRANCH_CACHE_VERSION: &str = "branches|v2|";
 /// The repository README reuses its in-memory result for this long before a background
 /// revalidation. The data is read-only and bounded; stale values stay visible while loading.
 const REPO_README_TTL: Duration = Duration::from_secs(300);
@@ -480,64 +484,16 @@ impl PrView {
     }
 }
 
-/// Ordering for the global pull-request inbox. The default keeps the freshest activity first.
+/// Legacy inbox ordering kept for saved-view and session JSON compatibility. The global inbox
+/// always orders rows by creation date descending, regardless of any stored sort field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrSort {
-    #[default]
     Updated,
+    #[default]
     Created,
     Number,
     Title,
-}
-
-impl PrSort {
-    pub const ALL: [PrSort; 4] = [
-        PrSort::Updated,
-        PrSort::Created,
-        PrSort::Number,
-        PrSort::Title,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PrSort::Updated => "Updated",
-            PrSort::Created => "Created",
-            PrSort::Number => "Pull request number",
-            PrSort::Title => "Title",
-        }
-    }
-
-    pub fn detail(self) -> &'static str {
-        match self {
-            PrSort::Updated => "Activity time",
-            PrSort::Created => "Creation time",
-            PrSort::Number => "Pull-request number",
-            PrSort::Title => "Title",
-        }
-    }
-
-    /// Natural direction when this sort is selected. Dates and numbers read newest/highest first;
-    /// titles read A–Z.
-    pub fn default_direction(self) -> SortDirection {
-        match self {
-            PrSort::Updated | PrSort::Created | PrSort::Number => SortDirection::Desc,
-            PrSort::Title => SortDirection::Asc,
-        }
-    }
-
-    pub fn id(self) -> &'static str {
-        match self {
-            PrSort::Updated => "updated",
-            PrSort::Created => "created",
-            PrSort::Number => "number",
-            PrSort::Title => "title",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|sort| sort.id() == id)
-    }
 }
 
 /// Ascending or descending order for a sortable list.
@@ -554,13 +510,6 @@ impl SortDirection {
         match self {
             SortDirection::Asc => "Ascending",
             SortDirection::Desc => "Descending",
-        }
-    }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            SortDirection::Asc => "Asc",
-            SortDirection::Desc => "Desc",
         }
     }
 
@@ -618,8 +567,10 @@ impl PrGroup {
     }
 }
 
-/// A named snapshot of the inbox's view, filters, sort and grouping. Saved presets live in one
-/// JSON pref so they survive a restart and are never fetched.
+/// A named snapshot of the inbox's view, filters and grouping. Legacy sort fields stay in the
+/// schema so older saved-view JSON still loads, but applying a view always keeps the fixed
+/// creation-date-descending inbox order. Saved presets live in one JSON pref so they survive a
+/// restart and are never fetched.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrFilterPreset {
     pub name: String,
@@ -5178,27 +5129,25 @@ pub enum PipelineRunPrTitleState {
     Failed,
 }
 
-/// The run detail's Timeline / Evidence / Log switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The run detail's Timeline / Evidence switch. Task logs render inline with the selected
+/// timeline step instead of in a separate tab. Older payloads that still carry a persisted
+/// `"log"` value map to Timeline so saved state stays readable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunDetailTab {
     #[default]
+    #[serde(alias = "log")]
     Timeline,
     Evidence,
-    Log,
 }
 
 impl RunDetailTab {
-    pub const ALL: [RunDetailTab; 3] = [
-        RunDetailTab::Timeline,
-        RunDetailTab::Evidence,
-        RunDetailTab::Log,
-    ];
+    pub const ALL: [RunDetailTab; 2] = [RunDetailTab::Timeline, RunDetailTab::Evidence];
 
     pub fn slug(self) -> &'static str {
         match self {
             RunDetailTab::Timeline => "timeline",
             RunDetailTab::Evidence => "evidence",
-            RunDetailTab::Log => "log",
         }
     }
 
@@ -5206,7 +5155,6 @@ impl RunDetailTab {
         match self {
             RunDetailTab::Timeline => "Timeline",
             RunDetailTab::Evidence => "Evidence",
-            RunDetailTab::Log => "Log",
         }
     }
 }
@@ -5957,7 +5905,8 @@ pub struct State {
     pub scope_project: Option<String>,
     pub expanded_orgs: HashSet<String>,
     pub pr_view: PrView,
-    /// Ordering for the global inbox rows. Transient, like the sort control it backs.
+    /// Legacy stored ordering fields kept for session compatibility. The inbox always renders by
+    /// creation date descending, so these never change row order.
     pub pr_sort: PrSort,
     pub pr_sort_direction: SortDirection,
     /// Group headers for the global inbox. Project grouping is the default.
@@ -5979,7 +5928,7 @@ pub struct State {
     pub pr_author_filter: ComboboxState,
     pub pr_source_branch_filter: ComboboxState,
     pub pr_target_branch_filter: ComboboxState,
-    pub pr_sort_filter: ComboboxState,
+    pub pr_group_filter: ComboboxState,
     /// Named inbox view presets, persisted as one JSON pref.
     pub pr_presets: Vec<PrFilterPreset>,
     /// The inline saved-views popover. Transient.
@@ -6139,8 +6088,8 @@ pub struct State {
     /// Compact layout's run inspector surface, opened by activating a run row. Clicking a run
     /// previews it here; the full run detail only opens from an explicit Open run action.
     pub pipeline_inspector_open: bool,
-    /// Transient disclosures in the run inspector. Both start closed and reset when the
-    /// inspected run changes.
+    /// Transient disclosures in the run inspector. Run details starts closed, Parameters starts
+    /// expanded, and both reset when the inspected run changes.
     pub pipeline_inspector_details_open: bool,
     pub pipeline_inspector_parameters_open: bool,
     /// Transient Pipelines filter popover, tree overflow menu and run-row action menu.
@@ -6149,14 +6098,13 @@ pub struct State {
     pub pipeline_run_menu: Option<PipelineRun>,
     /// The pipeline definition whose more-options menu is open, if any. Transient.
     pub pipeline_detail_menu: Option<Pipeline>,
-    /// Compact layout's collapsible Projects drawer.
+    /// Compact layout's collapsible Pipelines tree drawer.
     pub pipeline_compact_tree_open: bool,
     /// Wide overview inspector preview, populated from focus/selection and poll reads only.
     pub pipeline_preview: Option<RunPreview>,
     pipeline_preview_seq: u64,
-    /// Run detail Timeline / Evidence / Log switch; user tab choices survive later polls.
+    /// Run detail Timeline / Evidence switch; user tab choices survive later polls.
     pub run_detail_tab: RunDetailTab,
-    run_detail_tab_user: bool,
     run_log_scroll_pending: bool,
     run_failed_scroll_pending: Option<String>,
     /// Collapsed project sections in the Pipelines overview, keyed by `Project::key()`.
@@ -7022,8 +6970,8 @@ impl State {
             scope_project: None,
             expanded_orgs,
             pr_view: PrView::Open,
-            pr_sort: PrSort::default(),
-            pr_sort_direction: PrSort::default().default_direction(),
+            pr_sort: PrSort::Created,
+            pr_sort_direction: SortDirection::Desc,
             pr_group: PrGroup::default(),
             pr_projects: Vec::new(),
             pr_repos: Vec::new(),
@@ -7036,7 +6984,7 @@ impl State {
             pr_author_filter: ComboboxState::default(),
             pr_source_branch_filter: ComboboxState::default(),
             pr_target_branch_filter: ComboboxState::default(),
-            pr_sort_filter: ComboboxState::default(),
+            pr_group_filter: ComboboxState::default(),
             pr_presets,
             pr_presets_open: false,
             pr_preset_name: TextEdit::default(),
@@ -7120,7 +7068,7 @@ impl State {
             pipeline_detail_open: false,
             pipeline_inspector_open: false,
             pipeline_inspector_details_open: false,
-            pipeline_inspector_parameters_open: false,
+            pipeline_inspector_parameters_open: true,
             pipeline_filters_open: false,
             pipeline_tree_menu: false,
             pipeline_run_menu: None,
@@ -7129,7 +7077,6 @@ impl State {
             pipeline_preview: None,
             pipeline_preview_seq: 0,
             run_detail_tab: RunDetailTab::Timeline,
-            run_detail_tab_user: false,
             run_log_scroll_pending: false,
             run_failed_scroll_pending: None,
             collapsed_pipeline_projects: HashSet::new(),
@@ -7376,8 +7323,8 @@ impl State {
             pr_projects: self.pr_projects.clone(),
             pr_repos: self.pr_repos.clone(),
             pr_authors: self.pr_authors.clone(),
-            pr_sort: Some(self.pr_sort),
-            pr_sort_direction: Some(self.pr_sort_direction),
+            pr_sort: Some(PrSort::Created),
+            pr_sort_direction: Some(SortDirection::Desc),
             pr_group: Some(self.pr_group),
             pr_followed_only: Some(self.pr_followed_only),
             selected_repo: self.selected_repo.clone(),
@@ -7431,10 +7378,10 @@ impl State {
         self.pr_projects = session.pr_projects.clone();
         self.pr_repos = session.pr_repos.clone();
         self.pr_authors = session.pr_authors.clone();
-        self.pr_sort = session.pr_sort.unwrap_or_default();
-        self.pr_sort_direction = session
-            .pr_sort_direction
-            .unwrap_or_else(|| self.pr_sort.default_direction());
+        // The inbox sort is fixed to creation date descending; older sessions may carry a
+        // different sort, which is ignored instead of changing the row order.
+        self.pr_sort = PrSort::Created;
+        self.pr_sort_direction = SortDirection::Desc;
         self.pr_group = session.pr_group.unwrap_or_default();
         self.pr_followed_only = session.pr_followed_only.unwrap_or(false);
         self.selected_repo = session.selected_repo.clone();
@@ -7593,8 +7540,8 @@ impl State {
             pr_projects: self.pr_projects.clone(),
             pr_repos: self.pr_repos.clone(),
             pr_authors: self.pr_authors.clone(),
-            pr_sort: self.pr_sort,
-            pr_sort_direction: self.pr_sort_direction,
+            pr_sort: PrSort::Created,
+            pr_sort_direction: SortDirection::Desc,
             pr_group: self.pr_group,
             pr_followed_only: self.pr_followed_only,
             repo_pr_filter: self.repo_pr_filter,
@@ -7904,7 +7851,6 @@ impl State {
             artifacts_expanded: false,
         });
         self.run_detail_tab = tab;
-        self.run_detail_tab_user = true;
         self.run_log_scroll_pending = false;
         self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
@@ -7972,8 +7918,8 @@ impl State {
         self.pr_projects = location.pr_projects.clone();
         self.pr_repos = location.pr_repos.clone();
         self.pr_authors = location.pr_authors.clone();
-        self.pr_sort = location.pr_sort;
-        self.pr_sort_direction = location.pr_sort_direction;
+        self.pr_sort = PrSort::Created;
+        self.pr_sort_direction = SortDirection::Desc;
         self.pr_group = location.pr_group;
         self.pr_followed_only = location.pr_followed_only;
         self.repo_pr_filter = location.repo_pr_filter;
@@ -9597,14 +9543,14 @@ impl State {
         self.pipeline_inspector_details_open = !self.pipeline_inspector_details_open;
     }
 
-    /// Toggle the inspector's collapsed parameter list.
+    /// Toggle the inspector's parameter list, which starts expanded for each run.
     pub fn toggle_pipeline_inspector_parameters(&mut self) {
         self.pipeline_inspector_parameters_open = !self.pipeline_inspector_parameters_open;
     }
 
     fn reset_pipeline_inspector_disclosures(&mut self) {
         self.pipeline_inspector_details_open = false;
-        self.pipeline_inspector_parameters_open = false;
+        self.pipeline_inspector_parameters_open = true;
     }
 
     /// Include or hide Azure DevOps `system.*` run parameters. Local display preference only;
@@ -10079,16 +10025,15 @@ impl State {
             prs.retain(|pr| pr.matches_search(query));
         }
 
-        let descending = self.pr_sort_direction.is_desc();
+        // The inbox always orders by PR creation date, newest first. Tie-breakers keep the
+        // order deterministic when two rows share the same timestamp.
         prs.sort_by(|a, b| {
-            let order = match self.pr_sort {
-                PrSort::Updated => a.activity_time().cmp(b.activity_time()),
-                PrSort::Created => a.created.cmp(&b.created),
-                PrSort::Number => a.id.cmp(&b.id),
-                PrSort::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-            };
-            let order = if descending { order.reverse() } else { order };
-            order.then_with(|| b.id.cmp(&a.id))
+            b.created
+                .cmp(&a.created)
+                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| a.org_url.cmp(&b.org_url))
+                .then_with(|| a.project.cmp(&b.project))
+                .then_with(|| a.repo.cmp(&b.repo))
         });
         // Keep each group's rows together while preserving the chosen sort inside it. `sort_by_key`
         // and `sort_by` are stable, so rows that already share a group keep the order above.
@@ -11233,7 +11178,6 @@ impl State {
                 artifacts_expanded: false,
             });
             s.run_detail_tab = RunDetailTab::Timeline;
-            s.run_detail_tab_user = false;
             s.run_log_scroll_pending = false;
             s.run_failed_scroll_pending = None;
             s.next_run_refresh = None;
@@ -11462,7 +11406,10 @@ impl State {
     pub fn set_pr_sort(&mut self, sort: PrSort) {
         if self.pr_sort != sort {
             self.pr_sort = sort;
-            self.pr_sort_direction = sort.default_direction();
+            self.pr_sort_direction = match sort {
+                PrSort::Title => SortDirection::Asc,
+                PrSort::Updated | PrSort::Created | PrSort::Number => SortDirection::Desc,
+            };
         }
     }
 
@@ -11545,7 +11492,7 @@ impl State {
         self.pr_author_filter.close();
         self.pr_source_branch_filter.close();
         self.pr_target_branch_filter.close();
-        self.pr_sort_filter.close();
+        self.pr_group_filter.close();
     }
 
     pub fn close_pr_presets(&mut self) {
@@ -11561,17 +11508,13 @@ impl State {
         }
     }
 
-    /// Whether a saved preset exactly describes the current view, filters, sort and grouping.
+    /// Whether a saved preset exactly describes the current view, filters and grouping. Legacy
+    /// sort fields are ignored because the inbox order is always creation date descending.
     pub fn pr_preset_matches(&self, preset: &PrFilterPreset) -> bool {
-        let direction = preset
-            .sort_direction
-            .unwrap_or_else(|| preset.sort.default_direction());
         self.pr_view == preset.view
             && same_multi_filter(&self.pr_projects, &preset.projects)
             && same_multi_filter(&self.pr_repos, &preset.repos)
             && same_multi_filter(&self.pr_authors, &preset.authors)
-            && self.pr_sort == preset.sort
-            && self.pr_sort_direction == direction
             && self.pr_group == preset.group
     }
 
@@ -11609,8 +11552,8 @@ impl State {
             projects: self.pr_projects.clone(),
             repos: self.pr_repos.clone(),
             authors: self.pr_authors.clone(),
-            sort: self.pr_sort,
-            sort_direction: Some(self.pr_sort_direction),
+            sort: PrSort::Created,
+            sort_direction: Some(SortDirection::Desc),
             group: self.pr_group,
         });
         self.pr_presets = normalize_pr_filter_presets(std::mem::take(&mut self.pr_presets));
@@ -11629,10 +11572,9 @@ impl State {
         self.pr_projects = preset.projects;
         self.pr_repos = preset.repos;
         self.pr_authors = preset.authors;
-        self.pr_sort = preset.sort;
-        self.pr_sort_direction = preset
-            .sort_direction
-            .unwrap_or_else(|| preset.sort.default_direction());
+        // Applying a view never changes the fixed creation-date-descending inbox order.
+        self.pr_sort = PrSort::Created;
+        self.pr_sort_direction = SortDirection::Desc;
         self.pr_group = preset.group;
         self.pr_followed_only = false;
         self.pr_source_branch.clear();
@@ -11642,7 +11584,7 @@ impl State {
         self.pr_author_filter.close();
         self.pr_source_branch_filter.close();
         self.pr_target_branch_filter.close();
-        self.pr_sort_filter.close();
+        self.pr_group_filter.close();
         self.pr_cursor = None;
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
@@ -11674,7 +11616,7 @@ impl State {
             || self.pr_author_filter.search().focused
             || self.pr_source_branch_filter.search().focused
             || self.pr_target_branch_filter.search().focused
-            || self.pr_sort_filter.search().focused
+            || self.pr_group_filter.search().focused
             || self.pr_preset_name.focused
     }
 
@@ -12058,20 +12000,42 @@ impl State {
     }
 
     /// Abandoned rows loaded for the Abandoned view, narrowed to selected projects and synced
-    /// repositories. Cached rows and repeated page rows are dropped so the view never
-    /// double-counts.
-    pub fn pr_inbox_abandoned_rows_for_view(&self) -> Vec<&PullRequest> {
+    /// repositories. This includes rows from the lazy abandoned pages as well as any abandoned
+    /// rows already present in cached snapshots or other loaded history tracks, deduplicated by
+    /// pull-request key so the visible list and tab count always agree.
+    pub fn pr_inbox_abandoned_rows_for_view<'a>(&'a self) -> Vec<&'a PullRequest> {
         let mut rows: Vec<&PullRequest> = Vec::new();
-        for pr in &self.pr_inbox_abandoned.rows {
+        let mut seen: HashSet<(&str, &str, i64)> = HashSet::new();
+        let mut push = |pr: &'a PullRequest| {
             if !pr.is_abandoned()
                 || self.selected_project(&pr.org_url, &pr.project).is_none()
                 || !self.repo_allowed(&pr.org_url, &pr.project, &pr.repo)
-                || self.pr_is_cached(pr)
-                || rows.iter().any(|existing| existing.key() == pr.key())
             {
-                continue;
+                return;
             }
-            rows.push(pr);
+            if seen.insert((pr.org_url.as_str(), pr.project.as_str(), pr.id)) {
+                rows.push(pr);
+            }
+        };
+        for snapshot in self.all_snapshots() {
+            for pr in snapshot
+                .prs_open
+                .iter()
+                .chain(snapshot.prs_merged.iter())
+                .filter(|pr| pr.is_abandoned())
+            {
+                push(pr);
+            }
+        }
+        for pr in self
+            .pr_inbox_open
+            .rows
+            .iter()
+            .chain(self.pr_inbox_history.rows.iter())
+            .chain(self.pr_inbox_abandoned.rows.iter())
+            .filter(|pr| pr.is_abandoned())
+        {
+            push(pr);
         }
         rows
     }
@@ -22994,7 +22958,7 @@ impl State {
     ) -> String {
         self.snapshot(org_url, project)
             .and_then(|snapshot| snapshot.repos.iter().find(|repo| repo.name == repo_name))
-            .map(|repo| repo.default_branch.trim().to_string())
+            .map(|repo| crate::model::strip_ref(repo.default_branch.trim()))
             .unwrap_or_default()
     }
 
@@ -24280,7 +24244,7 @@ impl State {
         if self.repo_branches.contains_key(&key) {
             return;
         }
-        let cache_key = format!("branches|{key}");
+        let cache_key = branch_cache_key(&key);
         let cached = self
             .db
             .cache_get(&cache_key)
@@ -24335,7 +24299,7 @@ impl State {
         {
             return;
         }
-        let cache_key = format!("branches|{key}");
+        let cache_key = branch_cache_key(&key);
         let cached = self
             .db
             .cache_get(&cache_key)
@@ -27880,7 +27844,6 @@ impl State {
             artifacts_expanded: false,
         });
         self.run_detail_tab = RunDetailTab::Timeline;
-        self.run_detail_tab_user = false;
         self.run_log_scroll_pending = false;
         self.run_failed_scroll_pending = None;
         self.next_run_refresh = None;
@@ -27891,7 +27854,6 @@ impl State {
         self.auto_select_log();
         if let Some(tab) = tab {
             self.run_detail_tab = tab;
-            self.run_detail_tab_user = true;
         }
         if needs_load {
             self.load_run(&key, run.org_url.clone(), run.project.clone(), run.id);
@@ -27910,10 +27872,10 @@ impl State {
         self.open_pipeline_run_with_tab(run, RunDetailTab::Evidence);
     }
 
-    /// Open the run detail directly on its Log tab from the inspector's failure hint, reusing
-    /// the preview's loaded detail/log when it already holds this run.
+    /// Open the run detail on Timeline from the inspector's failure hint, keeping the preview's
+    /// loaded detail/log so the failed step's log is visible in the right pane immediately.
     pub fn open_pipeline_run_log(&mut self, run: &PipelineRun) {
-        self.open_pipeline_run_with_tab(run, RunDetailTab::Log);
+        self.open_pipeline_run_with_tab(run, RunDetailTab::Timeline);
     }
 
     fn open_pipeline_run_with_tab(&mut self, run: &PipelineRun, tab: RunDetailTab) {
@@ -28022,6 +27984,8 @@ impl State {
             .ok();
     }
 
+    /// Select a timeline record's log for the Timeline tab's right-hand log reader. Records
+    /// without a log are inert; the existing log selection stays where it was.
     pub fn load_log(&mut self, record: &crate::model::TimelineRecord) {
         self.select_log(record, false);
     }
@@ -28066,7 +28030,7 @@ impl State {
         }
     }
 
-    /// Select the run detail's Timeline, Evidence or Log tab. The tab is part of the location so
+    /// Select the run detail's Timeline or Evidence tab. The tab is part of the location so
     /// Back/Forward restores the same run view.
     pub fn set_run_detail_tab(&mut self, tab: RunDetailTab) {
         if self.run_detail_tab == tab {
@@ -28076,11 +28040,9 @@ impl State {
             self.navigation_batch(|s| {
                 s.begin_navigation();
                 s.run_detail_tab = tab;
-                s.run_detail_tab_user = true;
             });
         } else {
             self.run_detail_tab = tab;
-            self.run_detail_tab_user = true;
         }
     }
 
@@ -28101,17 +28063,14 @@ impl State {
         let Some(log_id) = record.log_id else { return };
         let Some(view) = &self.run_view else { return };
         let Some(detail) = &view.detail else { return };
-        if view
-            .log
-            .as_ref()
-            .is_some_and(|log| log.record == record.id && log.loading)
-        {
-            // Clicking the log that is already loading takes ownership away from the automatic
-            // selection without starting a duplicate request.
-            if let Some(view) = &mut self.run_view
+        if view.log.as_ref().is_some_and(|log| log.record == record.id) {
+            // Selecting the already-open step takes ownership away from the automatic selection
+            // without clearing its search or starting a duplicate request.
+            if !auto_selected
+                && let Some(view) = &mut self.run_view
                 && let Some(log) = &mut view.log
             {
-                log.auto_selected = auto_selected;
+                log.auto_selected = false;
             }
             return;
         }
@@ -28179,9 +28138,6 @@ impl State {
         }
         let record = record.clone();
         self.select_log(&record, true);
-        if !self.run_detail_tab_user {
-            self.run_detail_tab = RunDetailTab::Log;
-        }
         self.run_failed_scroll_pending = Some(record.id.clone());
     }
 
@@ -31588,7 +31544,7 @@ impl State {
                             protected: state.protected.iter().cloned().collect(),
                             protection_loaded: state.protection_loaded,
                         }) {
-                            let _ = self.db.cache_put(&format!("branches|{key}"), &payload);
+                            let _ = self.db.cache_put(&branch_cache_key(&key), &payload);
                         }
                     }
                     Err(error) => state.error = Some(error),
@@ -32827,7 +32783,9 @@ impl State {
         changed |= self.start_pending_log_save(tx);
         if self.screen == Screen::Pipelines && self.run_view.is_some() {
             if let Some(record_id) = self.run_failed_scroll_pending.take() {
-                tx.scroll_into_view(format!("run-record-{record_id}"));
+                // Keep the selected step's reveal inside the left steps pane so compact run
+                // detail does not jump its page scroller away from the top.
+                tx.scroll_into_view_in("run-timeline", format!("run-record-{record_id}"));
                 changed = true;
             }
             if self.run_log_scroll_pending {
@@ -33391,10 +33349,14 @@ fn choose_auto_log(detail: &RunDetail) -> Option<&TimelineRecord> {
     fallback
 }
 
-/// Key for the in-memory branch cache. The same key (prefixed with `branches|`) names the SQLite
+/// Key for the in-memory branch cache. The same key (prefixed and versioned) names the SQLite
 /// cache row.
 pub(crate) fn branch_key(org_url: &str, project: &str, repository: &str) -> String {
     format!("{org_url}|{project}|{repository}")
+}
+
+fn branch_cache_key(key: &str) -> String {
+    format!("{BRANCH_CACHE_VERSION}{key}")
 }
 
 /// Fetch the running-runs poll for one project. Active-only requests fall back once to the full
@@ -37155,7 +37117,12 @@ mod tests {
             second.pr_authors.first().map(String::as_str),
             Some("alex@contoso.com")
         );
-        assert_eq!(second.pr_sort, PrSort::Number);
+        assert_eq!(
+            second.pr_sort,
+            PrSort::Created,
+            "legacy saved sort is normalized to the fixed inbox order"
+        );
+        assert_eq!(second.pr_sort_direction, SortDirection::Desc);
         assert_eq!(second.pr_group, PrGroup::Repository);
         assert!(second.pr_followed_only);
         assert_eq!(
@@ -37195,8 +37162,8 @@ mod tests {
         assert!(state.pr_projects.is_empty());
         assert_eq!(
             state.pr_sort,
-            PrSort::Updated,
-            "old payloads use the default"
+            PrSort::Created,
+            "the inbox always restores the creation-date order"
         );
         assert_eq!(state.pr_group, PrGroup::Project);
         assert!(!state.pr_followed_only);
@@ -37215,7 +37182,7 @@ mod tests {
         seed(&mut state);
         state.restore_session(unknown);
         assert_eq!(state.pr_view, PrView::Open);
-        assert_eq!(state.pr_sort, PrSort::Updated);
+        assert_eq!(state.pr_sort, PrSort::Created);
         assert_eq!(state.pr_group, PrGroup::Project);
     }
     #[test]
@@ -37895,7 +37862,7 @@ mod tests {
         state
             .db
             .cache_put(
-                &format!("branches|{org_url}|Platform|GatewayApi"),
+                &branch_cache_key(&branch_key(&org_url, "Platform", "GatewayApi")),
                 &serde_json::to_string(&cache).unwrap(),
             )
             .unwrap();
@@ -37933,7 +37900,7 @@ mod tests {
         state
             .db
             .cache_put(
-                &format!("branches|{org_url}|Platform|GatewayApi"),
+                &branch_cache_key(&branch_key(&org_url, "Platform", "GatewayApi")),
                 &serde_json::to_string(&cache).unwrap(),
             )
             .unwrap();
@@ -37956,6 +37923,214 @@ mod tests {
                 .is_some_and(|error| error.contains("No Azure DevOps provider")),
             "expected a clear provider error: {:?}",
             cached.error
+        );
+    }
+    #[test]
+    fn legacy_unversioned_branch_cache_is_ignored_after_policy_route_fix() {
+        let mut state = State::init();
+        state.backend = None;
+        let org_url = org().url;
+        let key = branch_key(&org_url, "Platform", "GatewayApi");
+        let legacy = BranchCache {
+            fetched_at: now_iso(),
+            branches: vec!["main".into(), "rc/2.58".into()],
+            commits: HashMap::new(),
+            protected: Vec::new(),
+            protection_loaded: true,
+        };
+        state
+            .db
+            .cache_put(
+                &format!("branches|{key}"),
+                &serde_json::to_string(&legacy).unwrap(),
+            )
+            .unwrap();
+
+        state.load_repo_branches(&org_url, "Platform", "GatewayApi");
+
+        let cached = state.repo_branches.get(&key).expect("branch state");
+        assert!(
+            cached.branches.is_empty(),
+            "the old cache row must not hide policy protection"
+        );
+        assert!(!cached.protection_loaded);
+        assert!(
+            cached
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No Azure DevOps provider"))
+        );
+    }
+    #[test]
+    fn repo_branch_load_uses_policy_configurations_and_protects_exact_and_wildcard_branches() {
+        let mut state = State::init();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let rest = crate::az_rest::AzRest::test_with_mock(
+            move |_method, url, _body, _accept, _limit| {
+                seen.lock().expect("request log").push(url.to_string());
+                if url.contains("/_apis/policy/configurations?") {
+                    assert!(
+                        url.contains("repositoryId=repo-catalog"),
+                        "policy read keeps the repository scope: {url}"
+                    );
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "count": 5,
+                        "value": [
+                            {
+                                "id": 1,
+                                "isEnabled": true,
+                                "isDeleted": false,
+                                "type": { "displayName": "Build" },
+                                "settings": {
+                                    "buildDefinitionId": 42,
+                                    "scope": [{
+                                        "refName": "refs/heads/main",
+                                        "matchKind": "Exact",
+                                        "repositoryId": "repo-catalog"
+                                    }]
+                                }
+                            },
+                            {
+                                "id": 2,
+                                "isEnabled": true,
+                                "isDeleted": false,
+                                "type": { "displayName": "Build" },
+                                "settings": {
+                                    "buildDefinitionId": 43,
+                                    "scope": [{
+                                        "refName": "refs/heads/rc/",
+                                        "matchKind": "Prefix",
+                                        "repositoryId": "repo-catalog"
+                                    }]
+                                }
+                            },
+                            {
+                                "id": 3,
+                                "isEnabled": true,
+                                "isDeleted": false,
+                                "settings": { "scope": [{
+                                    "refName": "refs/heads/main",
+                                    "matchKind": "Exact",
+                                    "repositoryId": "repo-other"
+                                }] }
+                            },
+                            {
+                                "id": 4,
+                                "isEnabled": false,
+                                "isDeleted": false,
+                                "settings": { "scope": [{
+                                    "refName": "refs/heads/feature/x",
+                                    "matchKind": "Exact",
+                                    "repositoryId": "repo-catalog"
+                                }] }
+                            },
+                            {
+                                "id": 5,
+                                "isEnabled": true,
+                                "isDeleted": false,
+                                "settings": { "scope": [{
+                                    "refName": "refs/heads/feature/disabled",
+                                    "matchKind": "Exact",
+                                    "repositoryId": "repo-catalog"
+                                }] }
+                            }
+                        ]
+                    })))
+                } else if url.contains("/refs?filter=heads/") {
+                    Ok(crate::az_rest::MockReply::json(serde_json::json!({
+                        "value": [
+                            { "name": "refs/heads/rc/v2.58", "objectId": "3333333333333333333333333333333333333333" },
+                            { "name": "refs/heads/feature/x", "objectId": "2222222222222222222222222222222222222222" },
+                            { "name": "refs/heads/main", "objectId": "1111111111111111111111111111111111111111" }
+                        ]
+                    })))
+                } else {
+                    panic!("unexpected branch load URL {url}")
+                }
+            },
+        );
+        state.backend = Some(crate::backend::Backend::test_with_rest(rest));
+        let org_url = org().url;
+        state.snapshots.insert(
+            Snapshot::key(&org_url, "Platform"),
+            Snapshot {
+                org_url: org_url.clone(),
+                project: "Platform".into(),
+                repos: vec![Repo {
+                    org_url: org_url.clone(),
+                    org_name: "contoso".into(),
+                    project: "Platform".into(),
+                    id: "repo-catalog".into(),
+                    name: "Catalog".into(),
+                    default_branch: "refs/heads/main".into(),
+                    ..Repo::default()
+                }],
+                ..Snapshot::default()
+            },
+        );
+        let key = branch_key(&org_url, "Platform", "Catalog");
+
+        state.load_repo_branches(&org_url, "Platform", "Catalog");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            for msg in state.shared.drain() {
+                state.apply(msg);
+            }
+            if state
+                .repo_branches
+                .get(&key)
+                .is_some_and(|branch| !branch.loading)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "branch worker timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let branch = state.repo_branches.get(&key).expect("branch state");
+        assert_eq!(branch.branches, ["feature/x", "main", "rc/v2.58"]);
+        assert!(branch.protection_loaded);
+        assert!(branch.is_protected("main"));
+        assert!(branch.is_protected("rc/v2.58"));
+        assert!(!branch.is_protected("feature/x"));
+
+        let entries = state.branch_picker_entries(&org_url, "Platform", "Catalog");
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["main", "rc/v2.58", "feature/x"]);
+        assert!(entries[0].is_default && entries[0].is_protected);
+        assert!(!entries[1].is_default && entries[1].is_protected);
+        assert!(!entries[2].is_default && !entries[2].is_protected);
+
+        let requests = requests.lock().expect("request log");
+        assert!(
+            requests
+                .iter()
+                .any(|url| url.contains("/_apis/policy/configurations?")),
+            "the branch load must read the policy configurations service: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|url| url.contains("git/policy/configurations")),
+            "the obsolete git policy route returns no branch validations: {requests:?}"
+        );
+
+        let cached = state
+            .db
+            .cache_get(&branch_cache_key(&key))
+            .expect("cache read")
+            .expect("versioned branch cache row");
+        let cache: BranchCache = serde_json::from_str(&cached).expect("branch cache");
+        assert!(cache.protection_loaded);
+        assert!(cache.protected.contains(&"main".to_string()));
+        assert!(cache.protected.contains(&"rc/v2.58".to_string()));
+        assert!(
+            state
+                .db
+                .cache_get(&format!("branches|{key}"))
+                .expect("legacy cache read")
+                .is_none()
         );
     }
     #[test]
@@ -38435,6 +38610,50 @@ mod tests {
             .expect("user log survives");
         assert_eq!(log.record, "checkout");
         assert!(!log.auto_selected);
+    }
+    #[test]
+    fn loading_a_record_without_a_log_id_keeps_the_selected_log() {
+        let mut state = State::init();
+        state.backend = None;
+        let detail = detail_run(
+            "completed",
+            "failed",
+            vec![
+                timeline_record("job", "Job", "Agent job", "failed", None),
+                timeline_record("task", "Task", "Build solution", "failed", Some(31)),
+            ],
+        );
+        cache_run_log(&mut state, &detail, 31, &["error CS0246"]);
+        let key = detail.run.key();
+        state.run_view = Some(RunView {
+            key,
+            detail: Some(detail.clone()),
+            ..RunView::default()
+        });
+        let task = detail
+            .records
+            .iter()
+            .find(|record| record.id == "task")
+            .cloned()
+            .expect("task");
+        state.load_log(&task);
+        let job = detail
+            .records
+            .iter()
+            .find(|record| record.id == "job")
+            .cloned()
+            .expect("job");
+        state.load_log(&job);
+        assert_eq!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .map(|log| log.record.as_str()),
+            Some("task")
+        );
+        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
+        assert!(state.shared.drain().is_empty());
     }
     #[test]
     fn a_failure_that_appears_on_a_later_poll_loads_its_log_without_a_click() {
@@ -39328,6 +39547,50 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_view_rows_include_snapshot_and_history_rows() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests_inbox(&mut state);
+        state.screen = Screen::PullRequests;
+        state.pr_view = PrView::Abandoned;
+        state.pr_inbox_abandoned = PrInboxAbandoned::default();
+
+        let snapshot = state
+            .snapshots
+            .values_mut()
+            .find(|snapshot| !snapshot.prs_open.is_empty())
+            .expect("fixture snapshot");
+        let template = snapshot.prs_open[0].clone();
+        let mut snapshot_abandoned = template.clone();
+        snapshot_abandoned.id = 99_001;
+        snapshot_abandoned.status = "abandoned".into();
+        snapshot_abandoned.title = "abandoned snapshot row".into();
+        snapshot_abandoned.created = "2026-11-01T11:00:00Z".into();
+        snapshot.prs_merged.push(snapshot_abandoned.clone());
+
+        let mut history_abandoned = template;
+        history_abandoned.id = 99_002;
+        history_abandoned.status = "abandoned".into();
+        history_abandoned.title = "abandoned history row".into();
+        history_abandoned.created = "2026-11-01T12:00:00Z".into();
+        state.pr_inbox_history.rows.push(history_abandoned.clone());
+
+        let rows = state.pr_inbox_abandoned_rows_for_view();
+        assert_eq!(
+            rows.len(),
+            2,
+            "snapshot and history abandoned rows are included"
+        );
+        assert!(rows.iter().any(|pr| pr.id == snapshot_abandoned.id));
+        assert!(rows.iter().any(|pr| pr.id == history_abandoned.id));
+        let visible = state.visible_prs();
+        assert_eq!(
+            visible.iter().map(|pr| pr.id).collect::<Vec<_>>(),
+            vec![history_abandoned.id, snapshot_abandoned.id],
+            "the Abandoned list shows the same rows newest created first"
+        );
+    }
+
+    #[test]
     fn repository_open_pages_show_rows_missed_by_the_project_snapshot() {
         let (mut state, repo) = history_state();
         state.repo_pr_filter = RepoPrFilter::Open;
@@ -39626,7 +39889,7 @@ mod tests {
             state.pr_authors.first().map(String::as_str),
             Some("alex@contoso.com")
         );
-        assert_eq!(state.pr_sort, PrSort::Number);
+        assert_eq!(state.pr_sort, PrSort::Created);
         assert_eq!(state.pr_group, PrGroup::Repository);
         assert!(state.pr_followed_only);
         assert_eq!(state.repo_pr_filter, RepoPrFilter::Abandoned);
@@ -39635,7 +39898,7 @@ mod tests {
         state.go_forward();
         assert_eq!(state.screen, Screen::PullRequests);
         assert_eq!(state.selected_pr.as_deref(), Some(pr.key().as_str()));
-        assert_eq!(state.pr_sort, PrSort::Number);
+        assert_eq!(state.pr_sort, PrSort::Created);
         assert_eq!(state.pr_group, PrGroup::Repository);
         assert!(state.pr_followed_only);
         assert_eq!(state.repo_pr_filter, RepoPrFilter::Abandoned);
@@ -41959,7 +42222,7 @@ stages:
         state
             .db
             .cache_put(
-                &format!("branches|{branch}"),
+                &branch_cache_key(&branch),
                 &serde_json::to_string(&BranchCache {
                     fetched_at: now_iso(),
                     branches: vec!["main".into(), "feature/background".into()],
@@ -47619,7 +47882,11 @@ stages:
             state.pr_authors.first().map(String::as_str),
             Some("alex@contoso.com")
         );
-        assert_eq!(state.pr_sort, PrSort::Title);
+        assert_eq!(
+            state.pr_sort,
+            PrSort::Created,
+            "applying a saved view resets any legacy sort to creation date desc"
+        );
         assert_eq!(state.pr_sort_direction, SortDirection::Desc);
         assert_eq!(state.pr_group, PrGroup::None);
         assert!(state.pr_cursor.is_none());
@@ -51472,8 +51739,15 @@ stages:
         state.auto_select_log();
         assert_eq!(
             state.run_detail_tab,
-            RunDetailTab::Log,
-            "a failed run still auto-selects its log"
+            RunDetailTab::Timeline,
+            "a failed run auto-selects its log in the Timeline split without changing tabs"
+        );
+        assert!(
+            state
+                .run_view
+                .as_ref()
+                .and_then(|view| view.log.as_ref())
+                .is_some_and(|log| log.auto_selected && log.record == "6")
         );
         state.set_run_detail_tab(RunDetailTab::Evidence);
         state.auto_select_log();
@@ -51486,11 +51760,22 @@ stages:
         assert_eq!(RunDetailTab::Evidence.label(), "Evidence");
         assert_eq!(
             RunDetailTab::ALL,
-            [
-                RunDetailTab::Timeline,
-                RunDetailTab::Evidence,
-                RunDetailTab::Log
-            ]
+            [RunDetailTab::Timeline, RunDetailTab::Evidence]
+        );
+    }
+
+    #[test]
+    fn legacy_persisted_log_tab_maps_to_timeline() {
+        let legacy: RunDetailTab =
+            serde_json::from_str("\"log\"").expect("legacy log tab still parses");
+        assert_eq!(legacy, RunDetailTab::Timeline);
+        let timeline: RunDetailTab = serde_json::from_str("\"timeline\"").expect("timeline parses");
+        assert_eq!(timeline, RunDetailTab::Timeline);
+        let evidence: RunDetailTab = serde_json::from_str("\"evidence\"").expect("evidence parses");
+        assert_eq!(evidence, RunDetailTab::Evidence);
+        assert_eq!(
+            serde_json::to_string(&RunDetailTab::Timeline).expect("serialized"),
+            "\"timeline\""
         );
     }
 
@@ -51524,7 +51809,7 @@ stages:
     }
 
     #[test]
-    fn inspector_failure_hint_opens_the_run_on_log_without_a_fetch() {
+    fn inspector_failure_hint_opens_the_run_on_timeline_with_the_inline_log_without_a_fetch() {
         let mut state = State::init();
         crate::fixtures::pipelines_overview(&mut state);
         let run = state
@@ -51534,8 +51819,8 @@ stages:
             .map(|detail| detail.run.clone())
             .expect("previewed run");
         state.open_pipeline_run_log(&run);
-        assert_eq!(state.run_detail_tab, RunDetailTab::Log);
-        assert_eq!(state.run_detail_tab.slug(), "log");
+        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
+        assert_eq!(state.run_detail_tab.slug(), "timeline");
         assert!(
             state
                 .run_view

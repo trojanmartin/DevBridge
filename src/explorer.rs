@@ -249,7 +249,9 @@ impl RepoCommitDetailState {
 
     pub fn change(&self, path: &str) -> Option<&RepoCommitChange> {
         let path = normalize_item_path(path);
-        self.changes.iter().find(|change| change.path == path)
+        self.changes
+            .iter()
+            .find(|change| !change.is_folder && change.path == path)
     }
 
     pub fn split_available(&self, path: &str) -> bool {
@@ -491,6 +493,7 @@ impl RepoCommitsState {
         detail.loading = false;
         match result {
             Ok((commit, mut changes, truncated)) => {
+                changes.retain(|change| !change.is_folder);
                 changes.truncate(MAX_COMMIT_CHANGES);
                 detail.commit = Some(commit);
                 detail.changes = changes;
@@ -2802,6 +2805,47 @@ mod tests {
             state.begin_file_diff("abc", "/src/main.rs").is_none(),
             "a cached diff is reused"
         );
+    }
+
+    #[test]
+    fn commit_detail_omits_folder_changes() {
+        let mut state = RepoCommitsState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
+        let request = state.begin_detail("abc").expect("detail");
+        assert!(state.apply_detail(
+            "abc",
+            request,
+            Ok((
+                commit("abc"),
+                vec![
+                    RepoCommitChange {
+                        path: "/src".into(),
+                        change_type: "edit".into(),
+                        is_folder: true,
+                        ..RepoCommitChange::default()
+                    },
+                    RepoCommitChange {
+                        path: "/src/nested".into(),
+                        change_type: "rename".into(),
+                        original_path: Some("/src/old/nested".into()),
+                        is_folder: true,
+                    },
+                    RepoCommitChange {
+                        path: "/src/nested/lib.rs".into(),
+                        change_type: "rename".into(),
+                        original_path: Some("/src/lib.rs".into()),
+                        is_folder: false,
+                    },
+                ],
+                false,
+            )),
+        ));
+        let detail = state.detail.as_ref().expect("detail");
+        assert_eq!(detail.changes.len(), 1);
+        assert_eq!(detail.changes[0].path, "/src/nested/lib.rs");
+        assert!(!detail.changes[0].is_folder);
+        assert!(detail.change("/src").is_none());
+        assert!(detail.change("/src/nested").is_none());
+        assert!(detail.change("/src/nested/lib.rs").is_some());
     }
 
     #[test]

@@ -243,12 +243,56 @@ impl BranchPolicyScope {
         } else {
             format!("refs/heads/{}", raw_scope.trim_start_matches('/'))
         };
+        let wildcard = scope.contains(['*', '?']);
         match kind.as_str() {
-            "exact" | "" => target == scope,
-            "prefix" => target.starts_with(&scope),
+            "exact" | "" => {
+                if wildcard {
+                    ref_pattern_matches(&scope, &target)
+                } else {
+                    target == scope
+                }
+            }
+            "prefix" => {
+                if wildcard {
+                    // Azure DevOps stores `rc/*` as `refs/heads/rc/` with `Prefix`; tolerate the
+                    // literal wildcard form too, including a bare `rc/*`.
+                    ref_pattern_matches(&scope, &target)
+                } else {
+                    target.starts_with(&scope)
+                }
+            }
             _ => false,
         }
     }
+}
+
+/// Match a ref against a branch-policy pattern. `*` matches any run of characters and `?` one.
+fn ref_pattern_matches(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut pi, mut vi) = (0, 0);
+    let mut star: Option<usize> = None;
+    let mut star_value = 0;
+    while vi < value.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == value[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            star_value = vi;
+            pi += 1;
+        } else if let Some(star_index) = star {
+            pi = star_index + 1;
+            star_value += 1;
+            vi = star_value;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 /// Expand policy scopes into the repository's protected branch names, including the default
@@ -2358,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_policy_scopes_mark_exact_prefix_and_default_branches_protected() {
+    fn branch_policy_scopes_mark_exact_prefix_wildcard_and_default_branches_protected() {
         let scopes = vec![
             BranchPolicyScope {
                 repository_id: "repo-1".into(),
@@ -2380,6 +2424,16 @@ mod tests {
                 ref_name: "refs/heads/other".into(),
                 match_kind: "Exact".into(),
             },
+            BranchPolicyScope {
+                repository_id: "repo-1".into(),
+                ref_name: "refs/heads/rc/*".into(),
+                match_kind: "Prefix".into(),
+            },
+            BranchPolicyScope {
+                repository_id: "repo-1".into(),
+                ref_name: "rc/*".into(),
+                match_kind: "Prefix".into(),
+            },
         ];
         assert!(scopes[0].applies_to("repo-1", "main", "release/7.2"));
         assert!(!scopes[0].applies_to("repo-1", "main", "feature/login"));
@@ -2388,15 +2442,25 @@ mod tests {
         assert!(scopes[2].applies_to("repo-1", "main", "main"));
         assert!(!scopes[2].applies_to("repo-1", "main", "release/7.2"));
         assert!(!scopes[3].applies_to("repo-1", "main", "other"));
+        assert!(scopes[4].applies_to("repo-1", "main", "rc/2.58"));
+        assert!(!scopes[4].applies_to("repo-1", "main", "rcx/2.58"));
+        assert!(scopes[4].applies_to("repo-1", "main", "rc/2.59"));
+        assert!(scopes[5].applies_to("repo-1", "main", "rc/2.58"));
+        assert!(!scopes[5].applies_to("repo-1", "main", "release/7.2"));
 
         let branches = vec![
             "main".to_string(),
             "release/7.2".to_string(),
+            "rc/2.58".to_string(),
             "feature/login".to_string(),
         ];
         assert_eq!(
             protected_branches(&scopes, "repo-1", "main", &branches),
-            vec!["main".to_string(), "release/7.2".to_string()]
+            vec![
+                "main".to_string(),
+                "release/7.2".to_string(),
+                "rc/2.58".to_string()
+            ]
         );
     }
     #[test]

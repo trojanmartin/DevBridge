@@ -2877,7 +2877,12 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
             .child(section_label(k, "Changed files"))
             .child(el().grow(1.0)),
     );
-    if detail.changes.is_empty() {
+    let changes: Vec<&RepoCommitChange> = detail
+        .changes
+        .iter()
+        .filter(|change| !change.is_folder)
+        .collect();
+    if changes.is_empty() {
         content = content.child(compact_notice(
             k,
             "No changed files",
@@ -2885,7 +2890,7 @@ fn repo_commit_detail(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState)
         ));
     } else {
         let mut files = col().w_full().gap(1.0);
-        for change in &detail.changes {
+        for change in changes {
             files = files.child(commit_change_row(k, repo, change));
         }
         content = content.child(files);
@@ -2939,11 +2944,7 @@ fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
         .gap(7.0)
         .center_y()
         .radius(k.radius.sm)
-        .child(if change.is_folder {
-            icon(&icons::FOLDER, 12.0).color(k.c.icon_faint)
-        } else {
-            icon(&icons::FILE, 12.0).color(k.c.icon_faint)
-        })
+        .child(icon(&icons::FILE, 12.0).color(k.c.icon_faint))
         .child(
             text(change.path.clone())
                 .font(k.ty.mono)
@@ -2967,9 +2968,6 @@ fn commit_change_row(k: &Kit, repo: &Repo, change: &RepoCommitChange) -> El {
                 .max_w(180.0)
                 .truncate(),
         );
-    }
-    if change.is_folder {
-        return line.key(format!("repo-commit-folder-{}", change.path));
     }
     let repo = repo.clone();
     let path = change.path.clone();
