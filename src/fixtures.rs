@@ -3915,6 +3915,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
+            ..Default::default()
         },
         PrFilterPreset {
             name: "My merged work".into(),
@@ -3925,6 +3926,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             sort: PrSort::Created,
             sort_direction: None,
             group: PrGroup::None,
+            ..Default::default()
         },
         PrFilterPreset {
             name: "Catalog open PRs".into(),
@@ -3935,6 +3937,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             sort: PrSort::Title,
             sort_direction: None,
             group: PrGroup::Repository,
+            ..Default::default()
         },
         PrFilterPreset {
             name: "All open by project".into(),
@@ -3945,6 +3948,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
+            ..Default::default()
         },
         PrFilterPreset {
             name: "Everything waiting on my review across Platform and Web".into(),
@@ -3955,6 +3959,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Repository,
+            ..Default::default()
         },
         PrFilterPreset {
             name: "Recent activity".into(),
@@ -3965,6 +3970,7 @@ pub fn pull_requests_saved_views(s: &mut State) {
             sort: PrSort::Updated,
             sort_direction: None,
             group: PrGroup::Project,
+            ..Default::default()
         },
     ];
     s.pr_view = PrView::Open;
@@ -3984,6 +3990,62 @@ pub fn pull_requests_saved_views(s: &mut State) {
 pub fn pull_requests_saved_views_light(s: &mut State) {
     pull_requests_saved_views(s);
     s.theme = ThemeChoice::Light;
+}
+
+/// The saved-view inbox with one chip's management menu open. Opening the menu never applies the
+/// view, so the active chip stays "All open by project" while the menu shows Anchored below its
+/// own chip.
+pub fn pull_requests_saved_view_menu(s: &mut State) {
+    pull_requests_saved_views(s);
+    s.open_pr_preset_menu(2);
+}
+
+/// The saved-view inbox with the inline rename editor open on one chip.
+pub fn pull_requests_saved_view_rename(s: &mut State) {
+    pull_requests_saved_views(s);
+    s.begin_pr_preset_rename(2);
+}
+
+/// The pull-request inbox with three visible rows selected and the contextual bulk action bar
+/// visible. One selected row is already read so both Mark read and Mark unread are enabled.
+pub fn pull_requests_bulk_selection(s: &mut State) {
+    pull_requests_inbox(s);
+    let rows: Vec<PullRequest> = s.visible_prs().into_iter().take(3).cloned().collect();
+    if let Some(first) = rows.first() {
+        s.mark_pr_seen(first);
+    }
+    for pr in &rows {
+        s.toggle_pr_selected(pr);
+    }
+}
+
+/// The always-visible filter strip with active filters, a search query and a matching saved view
+/// so the active-filter summary names both the saved view and the custom filters.
+pub fn pull_requests_active_filters(s: &mut State) {
+    pull_requests_inbox(s);
+    let platform = s
+        .projects
+        .iter()
+        .find(|project| project.name == "Platform")
+        .map(Project::key)
+        .expect("fixture Platform project");
+    s.pr_view = PrView::Open;
+    s.pr_projects = vec![platform.clone()];
+    s.pr_repos = vec!["Catalog".into()];
+    s.pr_group = PrGroup::Project;
+    s.search = rune::TextEdit::new("pagination");
+    s.pr_presets = vec![PrFilterPreset {
+        name: "Catalog open PRs".into(),
+        view: PrView::Open,
+        projects: vec![platform],
+        repos: vec!["Catalog".into()],
+        authors: Vec::new(),
+        sort: PrSort::Created,
+        sort_direction: Some(crate::state::SortDirection::Desc),
+        group: PrGroup::Project,
+        search: "pagination".into(),
+        ..Default::default()
+    }];
 }
 
 /// Older completed pull requests already loaded past the recent snapshot, shown with the lazy
@@ -6288,6 +6350,37 @@ pub fn pr_detail(s: &mut State) {
 /// PR detail with the Review details sheet open on a resolved reviewer group (including the
 /// signed-in user), a second group still loading its members, and an individual approved
 /// reviewer. The Reviewers card keeps its concise group summaries behind the sheet.
+/// The active PR overview with the checks & review blocker summary showing a failed blocking
+/// check, its run/re-run actions and the waiting required reviewer.
+pub fn pr_blockers(s: &mut State) {
+    pr_detail(s);
+    s.pr_tab = PrTab::Overview;
+    s.pr_description_open = true;
+}
+
+/// The active PR overview with every reported check and reviewer approval green, showing the
+/// healthy readiness summary.
+pub fn pr_blockers_healthy(s: &mut State) {
+    pr_detail(s);
+    s.pr_tab = PrTab::Overview;
+    if let Some(detail) = s.pr_detail.as_mut() {
+        for policy in &mut detail.policies {
+            policy.status = "approved".into();
+        }
+    }
+    for snapshot in s.snapshots.values_mut() {
+        for pr in snapshot.prs_open.iter_mut() {
+            if pr.id == 31_915 {
+                for reviewer in &mut pr.reviewers {
+                    reviewer.vote = 10;
+                    reviewer.is_reapprove = false;
+                }
+            }
+        }
+    }
+    s.pr_tab = PrTab::Overview;
+}
+
 pub fn pr_detail_reviewer_groups(s: &mut State) {
     pr_detail(s);
     s.group_members.insert(

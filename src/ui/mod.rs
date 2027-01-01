@@ -313,6 +313,26 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             tx.focus("pr-preset-trigger", false);
             return true;
         }
+        // The chip management menu and its inline rename editor are modal to the keyboard. Escape
+        // closes only the closest surface and returns focus to the chip's ⋯ button, and the
+        // rename field keeps receiving ordinary typing while it owns focus.
+        if ev.key == rune::Key::Escape && s.pr_preset_rename.is_some() {
+            let index = s
+                .pr_preset_rename
+                .as_ref()
+                .map(|rename| rename.index)
+                .unwrap_or_default();
+            s.cancel_pr_preset_rename();
+            tx.focus(format!("pr-saved-view-more-{index}"), false);
+            return true;
+        }
+        if ev.key == rune::Key::Escape
+            && let Some(index) = s.pr_preset_menu
+        {
+            s.close_pr_preset_menu();
+            tx.focus(format!("pr-saved-view-more-{index}"), false);
+            return true;
+        }
         // A thread header's `⋯` or a comment's own `⋯` is inline too. Escape dismisses it before
         // the diff workspace handles the key, so the first press never leaves the viewer.
         if !pr_nav_blocked(s) && ev.key == rune::Key::Escape && s.close_comment_menus() {
@@ -655,14 +675,34 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
         Screen::Releases => releases::view(s, k, compact),
         Screen::Setup => col(),
     };
-    col()
+    let pr_header_open = s.selected_pr.is_some()
+        && matches!(s.screen, Screen::PullRequests | Screen::Repositories)
+        && matches!(
+            s.pr_tab,
+            crate::state::PrTab::Overview
+                | crate::state::PrTab::Commits
+                | crate::state::PrTab::Updates
+        );
+    let mut scroller = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(body.w_full().padding(24.0))
-        .scroll_bar(k)
+        .scroll(ScrollSpec::default());
+    if pr_header_open {
+        // Leave room for the sticky PR header when page scroll reveals a keyed target (find,
+        // review links, comment controls) so it never lands underneath the header.
+        let clearance = rune::memo::layout("pr-shell-header")
+            .map(|rect| rect[3] + 8.0)
+            .filter(|height| height.is_finite() && *height > 40.0)
+            .unwrap_or(PR_STICKY_HEADER_FALLBACK);
+        scroller = scroller.scroll_margin(clearance);
+    }
+    scroller.child(body.w_full().padding(24.0)).scroll_bar(k)
 }
+
+/// First-frame clearance below the topbar for a revealed element in a PR overview before
+/// `pr-shell-header` has measured its own height.
+const PR_STICKY_HEADER_FALLBACK: f32 = 148.0;
 
 /// The shell's stable page title: the section or open repository, never a detail object.
 fn topbar_title(s: &State) -> String {
@@ -1413,6 +1453,9 @@ pub(crate) fn page_search_field(
         .on_edit(|s: &mut State| {
             s.disarm_pr_inbox_auto_load();
             s.page_search_mut()
+        })
+        .on_input_change(|s: &mut State, _: &mut Tx| {
+            s.pr_selection_changed();
         });
     let clear = k
         .interactive(
@@ -1959,6 +2002,25 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.pr_presets_open && ev.key == rune::Key::Escape {
         s.close_pr_presets();
         tx.focus("pr-preset-trigger", false);
+        return true;
+    }
+
+    if ev.key == rune::Key::Escape && s.pr_preset_rename.is_some() {
+        let index = s
+            .pr_preset_rename
+            .as_ref()
+            .map(|rename| rename.index)
+            .unwrap_or_default();
+        s.cancel_pr_preset_rename();
+        tx.focus(format!("pr-saved-view-more-{index}"), false);
+        return true;
+    }
+
+    if ev.key == rune::Key::Escape
+        && let Some(index) = s.pr_preset_menu
+    {
+        s.close_pr_preset_menu();
+        tx.focus(format!("pr-saved-view-more-{index}"), false);
         return true;
     }
 

@@ -274,6 +274,22 @@ fn main() {
                 "pull-requests-saved-views-light",
                 fixtures::pull_requests_saved_views_light,
             ),
+            (
+                "pull-requests-saved-view-menu",
+                fixtures::pull_requests_saved_view_menu,
+            ),
+            (
+                "pull-requests-saved-view-rename",
+                fixtures::pull_requests_saved_view_rename,
+            ),
+            (
+                "pull-requests-bulk-selection",
+                fixtures::pull_requests_bulk_selection,
+            ),
+            (
+                "pull-requests-active-filters",
+                fixtures::pull_requests_active_filters,
+            ),
             ("pull-requests-history", fixtures::pull_requests_history),
             ("pr-activity", fixtures::pr_activity),
             ("pipelines", fixtures::pipelines),
@@ -386,6 +402,8 @@ fn main() {
             ("jira-link-many", fixtures::jira_link_many),
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
+            ("pr-blockers", fixtures::pr_blockers),
+            ("pr-blockers-healthy", fixtures::pr_blockers_healthy),
             (
                 "pr-detail-reviewer-groups",
                 fixtures::pr_detail_reviewer_groups,
@@ -2779,6 +2797,22 @@ mod tests {
                 "pull-requests-saved-views-light",
                 fixtures::pull_requests_saved_views_light,
             ),
+            (
+                "pull-requests-saved-view-menu",
+                fixtures::pull_requests_saved_view_menu,
+            ),
+            (
+                "pull-requests-saved-view-rename",
+                fixtures::pull_requests_saved_view_rename,
+            ),
+            (
+                "pull-requests-bulk-selection",
+                fixtures::pull_requests_bulk_selection,
+            ),
+            (
+                "pull-requests-active-filters",
+                fixtures::pull_requests_active_filters,
+            ),
             ("pull-requests-history", fixtures::pull_requests_history),
             ("pr-activity", fixtures::pr_activity),
             ("pipelines", fixtures::pipelines),
@@ -2891,6 +2925,8 @@ mod tests {
             ("jira-link-many", fixtures::jira_link_many),
             ("jira-create", fixtures::jira_create),
             ("pr-detail", fixtures::pr_detail),
+            ("pr-blockers", fixtures::pr_blockers),
+            ("pr-blockers-healthy", fixtures::pr_blockers_healthy),
             (
                 "pr-detail-reviewer-groups",
                 fixtures::pr_detail_reviewer_groups,
@@ -5707,7 +5743,15 @@ mod tests {
             });
             runtime.frame(1.0 / 60.0);
 
-            assert!(runtime.find("pr-filter-clear-all").is_some(), "{size:?}");
+            // These filters match no followed rows, so the empty card owns the single Clear action.
+            assert!(
+                runtime.find("pr-filter-clear-all").is_none(),
+                "{size:?} empty state has one clear action"
+            );
+            assert!(
+                runtime.find("pr-followed-empty-clear").is_some(),
+                "{size:?}"
+            );
             for key in [
                 "pr-project-filter-clear",
                 "pr-repo-filter-clear",
@@ -40007,6 +40051,8 @@ and @Alex Morgan. Unknown PROJ-99999, #99999 and @Nobody stay plain.";
                 );
 
                 // A pill link keeps the existing external routing.
+                runtime.update(|_, tx| tx.scroll_into_view(body));
+                settle(&mut runtime);
                 let (x, y) = runtime
                     .find("https://example.com/runbook")
                     .unwrap_or_else(|| panic!("pill link at {theme} {size:?}"));
@@ -40626,10 +40672,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             sort: state::PrSort::Updated,
             sort_direction: None,
             group: state::PrGroup::Project,
+            ..Default::default()
         };
         assert_eq!(
             ui::prs::pr_preset_summary(&preset),
-            "Open, Platform +2, Catalog +1, alex@contoso.com, Project"
+            "Open view, project Platform +2, repository Catalog +1, author alex@contoso.com, grouped by project"
         );
     }
     #[test]
@@ -40878,7 +40925,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert_eq!(
                 element_info(&runtime, "pr-saved-view-1").help.as_deref(),
-                Some("Merged, Platform, alex@contoso.com, None"),
+                Some("Merged view, project Platform, author alex@contoso.com, no grouping"),
                 "{size:?} chips carry the saved-view summary"
             );
             runtime.state.shared.drain();
@@ -41019,6 +41066,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                         sort: state::PrSort::Updated,
                         sort_direction: None,
                         group: state::PrGroup::Project,
+                        ..Default::default()
                     })
                     .collect();
             });
@@ -41267,7 +41315,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?}"
             );
 
-            click(&mut runtime, "pr-filter-clear-all");
+            click(&mut runtime, "pr-followed-empty-clear");
             assert!(!runtime.state.pr_followed_only, "{size:?}");
             assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
             assert_eq!(
@@ -45342,7 +45390,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     fn pr_comment_thread_disclosure_and_menu_stay_independent() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pr_detail, size);
-            scroll_key_into_view(&mut runtime, "pr-thread-collapse-9106", size);
+            runtime.update(|_, tx| tx.scroll_into_view("pr-thread-collapse-9106"));
+            settle(&mut runtime);
             let row = element_info(&runtime, "pr-thread-collapse-9106");
             assert_eq!(row.role, "button", "{size:?}");
             assert_eq!(row.expanded, Some(true), "{size:?}");
@@ -48736,5 +48785,1801 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             Some("feature/login-redirect"),
             "Enter on the row activation button chooses the branch"
         );
+    }
+    #[test]
+    fn pr_saved_view_chip_menu_renames_updates_reorders_and_deletes_without_applying() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
+            runtime.state.shared.drain();
+            let in_flight = runtime.state.sync.in_flight;
+            assert!(runtime.find("pr-saved-view-more-0").is_some(), "{size:?}");
+
+            // Right-click opens the same menu without applying anything.
+            let chip = keyed_rect(&runtime, "pr-saved-view-0");
+            runtime.secondary_down(chip[0] + chip[2] * 0.35, chip[1] + chip[3] / 2.0);
+            runtime.secondary_up(chip[0] + chip[2] * 0.35, chip[1] + chip[3] / 2.0);
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-preset-menu-card").is_some(), "{size:?}");
+            assert_eq!(runtime.state.pr_preset_menu, Some(0), "{size:?}");
+            assert!(
+                runtime.state.pr_authors.is_empty(),
+                "{size:?} right-click never applies"
+            );
+            assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-menu-rename"),
+                "{size:?} menu opens on its first item"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.pr_preset_menu.is_none(), "{size:?}");
+            assert_ne!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-menu-rename"),
+                "{size:?} Escape leaves the closed menu"
+            );
+
+            // The overflow button opens the menu too; opening it never applies the saved view.
+            click(&mut runtime, "pr-saved-view-more-0");
+            assert!(runtime.find("pr-preset-menu-card").is_some(), "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-menu-rename"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.state.pr_preset_menu.is_none(), "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-0"),
+                "{size:?} Escape returns focus to the chip's menu button"
+            );
+            click(&mut runtime, "pr-saved-view-more-0");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-menu-rename"),
+                "{size:?}"
+            );
+            assert!(!disabled(&runtime, "pr-saved-view-menu-update"), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Down));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-menu-update"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(runtime.state.pr_preset_menu.is_none(), "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-0"),
+                "{size:?} update closes the menu and restores focus to the chip menu button"
+            );
+            assert_eq!(runtime.state.pr_presets[0].name, "Review queue", "{size:?}");
+            assert!(
+                runtime.state.pr_presets[0].authors.is_empty(),
+                "{size:?} update replaces the saved filters with the current ones"
+            );
+            assert_eq!(runtime.state.pr_presets[0].group, state::PrGroup::Project);
+            assert!(
+                runtime
+                    .state
+                    .pr_preset_matches(&runtime.state.pr_presets[0]),
+                "{size:?} update makes the preset match every saved field"
+            );
+            let persisted = state::parse_pr_filter_presets(
+                &runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .unwrap_or_default(),
+            );
+            assert!(persisted[0].authors.is_empty(), "{size:?} update persists");
+
+            // Boundary moves are disabled rather than hidden.
+            let scroll_chip = |runtime: &mut Runtime<State>, index: usize| {
+                runtime.update(|_, tx| tx.scroll_into_view(format!("pr-saved-view-more-{index}")));
+                settle(runtime);
+            };
+            click(&mut runtime, "pr-saved-view-more-0");
+            assert!(
+                disabled(&runtime, "pr-saved-view-menu-move-left"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            let last = runtime.state.pr_presets.len() - 1;
+            scroll_chip(&mut runtime, last);
+            click(&mut runtime, &format!("pr-saved-view-more-{last}"));
+            assert!(
+                disabled(&runtime, "pr-saved-view-menu-move-right"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+
+            // Reorder moves the preset and persists the new order.
+            let before: Vec<String> = runtime
+                .state
+                .pr_presets
+                .iter()
+                .map(|preset| preset.name.clone())
+                .collect();
+            scroll_chip(&mut runtime, 2);
+            click(&mut runtime, "pr-saved-view-more-2");
+            click(&mut runtime, "pr-saved-view-menu-move-left");
+            assert_eq!(runtime.state.pr_preset_menu, None, "{size:?}");
+            assert_eq!(runtime.state.pr_presets[1].name, before[2], "{size:?}");
+            assert_eq!(runtime.state.pr_presets[2].name, before[1], "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-1"),
+                "{size:?} focus follows the moved chip"
+            );
+            let persisted = state::parse_pr_filter_presets(
+                &runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .unwrap_or_default(),
+            );
+            assert_eq!(persisted[1].name, before[2], "{size:?} order persisted");
+
+            // Rename through the inline editor with real typing and Enter.
+            scroll_chip(&mut runtime, 0);
+            click(&mut runtime, "pr-saved-view-more-0");
+            click(&mut runtime, "pr-saved-view-menu-rename");
+            assert!(runtime.find("pr-preset-rename-card").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .presented_focus_key()
+                    .is_some_and(|key| key == "input" || key == "pr-preset-rename-input"),
+                "{size:?} rename focuses its field: {:?}",
+                runtime.presented_focus_key()
+            );
+            runtime.update(|s, _| {
+                s.pr_preset_rename.as_mut().expect("rename open").name = rune::TextEdit::default();
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(disabled(&runtime, "pr-preset-rename-save"), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(
+                runtime.state.pr_preset_rename.is_some(),
+                "{size:?} empty no-op"
+            );
+            type_text(&mut runtime, "Renamed view");
+            runtime.frame(1.0 / 60.0);
+            assert!(!disabled(&runtime, "pr-preset-rename-save"), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(runtime.state.pr_preset_rename.is_none(), "{size:?}");
+            assert_eq!(runtime.state.pr_presets[0].name, "Renamed view", "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-0"),
+                "{size:?}"
+            );
+            let persisted = state::parse_pr_filter_presets(
+                &runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .unwrap_or_default(),
+            );
+            assert_eq!(
+                persisted[0].name, "Renamed view",
+                "{size:?} rename persists"
+            );
+
+            // Duplicate names are refused with the same error as Save current view; empty names
+            // keep Save disabled; Cancel/Escape leave the preset unchanged.
+            let duplicate = runtime.state.pr_presets[1].name.clone();
+            scroll_chip(&mut runtime, 0);
+            click(&mut runtime, "pr-saved-view-more-0");
+            click(&mut runtime, "pr-saved-view-menu-rename");
+            runtime.update(|s, _| {
+                s.pr_preset_rename.as_mut().expect("rename open").name =
+                    rune::TextEdit::new(duplicate.clone());
+            });
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-preset-rename-save");
+            assert!(runtime.state.pr_preset_rename.is_some(), "{size:?}");
+            assert_eq!(runtime.state.pr_presets[0].name, "Renamed view", "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-preset-rename-error").as_deref(),
+                Some("A saved view with that name already exists."),
+                "{size:?} duplicate rename shows an inline error"
+            );
+            assert!(
+                disabled(&runtime, "pr-preset-rename-save"),
+                "{size:?} invalid rename disables Save until the name changes"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.error && toast.text.contains("already exists")),
+                "{size:?}"
+            );
+            runtime.update(|s, _| {
+                s.pr_preset_rename.as_mut().expect("rename open").name = rune::TextEdit::new("   ");
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(disabled(&runtime, "pr-preset-rename-save"), "{size:?}");
+            click(&mut runtime, "pr-preset-rename-cancel");
+            assert!(runtime.state.pr_preset_rename.is_none(), "{size:?}");
+            assert_eq!(runtime.state.pr_presets[0].name, "Renamed view", "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-0"),
+                "{size:?}"
+            );
+
+            // Escape cancels the rename editor, leaves the name untouched and returns focus.
+            click(&mut runtime, "pr-saved-view-more-0");
+            click(&mut runtime, "pr-saved-view-menu-rename");
+            assert!(runtime.find("pr-preset-rename-card").is_some(), "{size:?}");
+            runtime.update(|s, _| {
+                s.pr_preset_rename.as_mut().expect("rename open").name =
+                    rune::TextEdit::new("Unsaved rename");
+            });
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(
+                runtime.state.pr_preset_rename.is_none(),
+                "{size:?} Escape closes rename"
+            );
+            assert_eq!(
+                runtime.state.pr_presets[0].name, "Renamed view",
+                "{size:?} Escape leaves the saved name untouched"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-0"),
+                "{size:?} Escape returns focus to the chip menu button"
+            );
+
+            // Delete removes the saved view and keeps the current filters untouched.
+            let view_before = runtime.state.pr_view;
+            let authors_before = runtime.state.pr_authors.clone();
+            scroll_chip(&mut runtime, 0);
+            click(&mut runtime, "pr-saved-view-more-0");
+            click(&mut runtime, "pr-saved-view-menu-delete");
+            assert_eq!(runtime.state.pr_presets.len(), 5, "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .pr_presets
+                    .iter()
+                    .all(|preset| preset.name != "Renamed view"),
+                "{size:?}"
+            );
+            assert_eq!(runtime.state.pr_view, view_before, "{size:?}");
+            assert_eq!(runtime.state.pr_authors, authors_before, "{size:?}");
+            assert_eq!(
+                state::parse_pr_filter_presets(
+                    &runtime
+                        .state
+                        .db
+                        .pref("pr_filter_presets")
+                        .unwrap()
+                        .unwrap_or_default(),
+                )
+                .len(),
+                5,
+                "{size:?} delete persists"
+            );
+            assert!(!runtime.state.pr_presets_open, "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} chip management starts no worker work"
+            );
+            assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+        }
+    }
+    #[test]
+    fn pr_bulk_selection_reconciles_and_actions_are_explicit() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.state.backend = None;
+            runtime.frame(1.0 / 60.0);
+            runtime.state.shared.drain();
+            let in_flight = runtime.state.sync.in_flight;
+            let order: Vec<crate::model::PullRequest> = ui::prs::visible_prs(&runtime.state)
+                .into_iter()
+                .take(2)
+                .cloned()
+                .collect();
+            assert!(order.len() == 2, "{size:?}");
+            let first_key = order[0].key();
+            let second_key = order[1].key();
+            assert!(runtime.find("pr-select-all").is_some(), "{size:?}");
+            assert!(runtime.find("pr-bulk-bar").is_none(), "{size:?}");
+
+            // A row checkbox selects without opening the pull request.
+            click(&mut runtime, &ui::prs::pr_row_select_key(&order[0]));
+            assert!(runtime.state.pr_selected.contains(&first_key), "{size:?}");
+            assert_eq!(runtime.state.selected_pr, None, "{size:?}");
+            assert!(runtime.find("pr-bulk-bar").is_some(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-bulk-count").as_deref(),
+                Some("1 selected"),
+                "{size:?}"
+            );
+            assert!(!disabled(&runtime, "pr-bulk-mark-read"), "{size:?}");
+            assert!(
+                disabled(&runtime, "pr-bulk-mark-unread"),
+                "{size:?} nothing seen yet"
+            );
+
+            // Header select-all covers every visible row, then clears all.
+            click(&mut runtime, "pr-select-all");
+            let visible = ui::prs::visible_prs(&runtime.state).len();
+            assert_eq!(runtime.state.pr_selected.len(), visible, "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .visible_prs()
+                    .iter()
+                    .all(|pr| runtime.state.pr_row_selected(pr)),
+                "{size:?}"
+            );
+            click(&mut runtime, "pr-select-all");
+            assert!(runtime.state.pr_selected.is_empty(), "{size:?}");
+            assert!(runtime.find("pr-bulk-bar").is_none(), "{size:?}");
+
+            // Select two rows, mark read then unread.
+            click(&mut runtime, &ui::prs::pr_row_select_key(&order[0]));
+            click(&mut runtime, &ui::prs::pr_row_select_key(&order[1]));
+            assert_eq!(runtime.state.pr_selected.len(), 2, "{size:?}");
+            click(&mut runtime, "pr-bulk-mark-read");
+            assert!(runtime.state.pr_seen.contains_key(&first_key), "{size:?}");
+            assert!(runtime.state.pr_seen.contains_key(&second_key), "{size:?}");
+            assert!(disabled(&runtime, "pr-bulk-mark-read"), "{size:?}");
+            assert!(!disabled(&runtime, "pr-bulk-mark-unread"), "{size:?}");
+            click(&mut runtime, "pr-bulk-mark-unread");
+            assert!(!runtime.state.pr_seen.contains_key(&first_key), "{size:?}");
+            assert!(!runtime.state.pr_seen.contains_key(&second_key), "{size:?}");
+            assert!(
+                runtime.state.db.load_pr_seen().unwrap().is_empty(),
+                "{size:?}"
+            );
+            assert!(!disabled(&runtime, "pr-bulk-mark-read"), "{size:?}");
+            assert!(disabled(&runtime, "pr-bulk-mark-unread"), "{size:?}");
+
+            // Copy links copies the canonical URLs explicitly, with busy and error states.
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            assert!(
+                clipboard.content().is_none(),
+                "{size:?} render never copies"
+            );
+            click(&mut runtime, "pr-bulk-copy-links");
+            settle(&mut runtime);
+            let expected = format!(
+                "{}\n{}",
+                crate::model::canonical_web_url(&order[0].web_url),
+                crate::model::canonical_web_url(&order[1].web_url)
+            );
+            assert_eq!(
+                clipboard
+                    .content()
+                    .map(|content| content.text().to_string()),
+                Some(expected),
+                "{size:?}"
+            );
+            assert!(!runtime.state.pr_bulk_copy_busy, "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| !toast.error && toast.text.contains("Copied 2")),
+                "{size:?}"
+            );
+            runtime.update(|s, _| s.pr_bulk_copy_busy = true);
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-bulk-busy").is_some(), "{size:?}");
+            assert!(disabled(&runtime, "pr-bulk-copy-links"), "{size:?}");
+            assert!(has_text(&runtime, "Copying…"), "{size:?}");
+            runtime.update(|s, _| s.pr_bulk_copy_busy = false);
+            runtime.frame(1.0 / 60.0);
+            clipboard.fail_writes(Some("denied"));
+            click(&mut runtime, "pr-bulk-copy-links");
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .state
+                    .pr_bulk_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("Could not copy")),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-bulk-error").is_some(), "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.error),
+                "{size:?}"
+            );
+            assert!(!runtime.state.pr_bulk_copy_busy, "{size:?}");
+            click(&mut runtime, "pr-bulk-error-dismiss");
+            assert!(runtime.state.pr_bulk_error.is_none(), "{size:?}");
+            clipboard.fail_writes(None);
+
+            // Open in browser is explicit and opens every selected PR's browser URL.
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+            click(&mut runtime, "pr-bulk-open-browser");
+            assert_eq!(
+                runtime.take_url_requests(),
+                vec![
+                    crate::model::browser_web_url(&order[0].web_url),
+                    crate::model::browser_web_url(&order[1].web_url),
+                ],
+                "{size:?}"
+            );
+            assert_eq!(runtime.state.selected_pr, None, "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} bulk actions start no worker work"
+            );
+            assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+
+            // Selection reconciles when a filter narrows the visible rows and never resurrects.
+            runtime.update(|s, _| s.set_pr_repo_selection(vec!["Catalog".into()]));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.pr_selected.len(), 1, "{size:?}");
+            assert_eq!(
+                runtime.state.pr_selected.iter().next().map(String::as_str),
+                Some(second_key.as_str()),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.find("pr-bulk-bar").is_some(),
+                ui::prs::visible_prs(&runtime.state)
+                    .iter()
+                    .any(|pr| pr.key() == second_key),
+                "{size:?}"
+            );
+            runtime.update(|s, _| s.set_pr_repo_selection(Vec::new()));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.state.pr_selected.len(),
+                1,
+                "{size:?} no resurrection"
+            );
+            assert!(runtime.state.pr_selected.contains(&second_key), "{size:?}");
+            runtime.update(|s, _| s.clear_pr_selection());
+            runtime.frame(1.0 / 60.0);
+
+            // Typing in the page search reconciles selection immediately.
+            runtime.update(|_, tx| tx.focus("search", false));
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, &ui::prs::pr_row_select_key(&order[0]));
+            assert!(runtime.state.pr_selected.contains(&first_key), "{size:?}");
+            click(&mut runtime, "search");
+            type_text(&mut runtime, "pagination");
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} search drops hidden selected rows"
+            );
+            assert!(runtime.find("pr-bulk-bar").is_none(), "{size:?}");
+            // Clear via the filter summary's Clear all.
+            click(&mut runtime, "pr-filter-clear-all");
+            assert!(runtime.state.search.text.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_selected.is_empty(), "{size:?}");
+
+            // Switching view tabs drops selection; switching back does not restore it.
+            let visible_first = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let first_box = ui::prs::pr_row_select_key(&visible_first);
+            runtime.update(|_, tx| tx.scroll_into_view(&first_box));
+            settle(&mut runtime);
+            click(&mut runtime, &first_box);
+            assert!(runtime.state.pr_selected.contains(&visible_first.key()));
+            click(&mut runtime, "tab-Merged");
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} tab change reconciles selection"
+            );
+            click(&mut runtime, "tab-Open");
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} returning to the tab keeps the selection empty"
+            );
+
+            // Loading an older page keeps selected visible rows and select-all includes the new row.
+            let lazy = historical_open_pr(&runtime.state);
+            let cached = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let cached_box = ui::prs::pr_row_select_key(&cached);
+            runtime.update(|_, tx| tx.scroll_into_view(&cached_box));
+            settle(&mut runtime);
+            click(&mut runtime, &cached_box);
+            assert!(
+                runtime.state.pr_selected.contains(&cached.key()),
+                "{size:?}"
+            );
+            runtime.update(|s, _| {
+                s.pr_inbox_open = state::PrInboxOpen {
+                    scope: "test".into(),
+                    loading: true,
+                    page: 0,
+                    ..state::PrInboxOpen::default()
+                };
+                assert!(s.apply(state::Msg::PrInboxOpenPage {
+                    scope: "test".into(),
+                    page: 0,
+                    result: Ok(state::PrInboxOpenPage {
+                        rows: vec![lazy.clone(), cached.clone()],
+                        has_more: true,
+                    }),
+                }));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.contains(&cached.key()),
+                "{size:?} loading more pages preserves an existing selection"
+            );
+            click(&mut runtime, "pr-select-all");
+            assert!(
+                runtime.state.pr_selected.contains(&lazy.key()),
+                "{size:?} select-all includes newly loaded rows"
+            );
+            runtime.update(|s, _| s.clear_pr_selection());
+            runtime.frame(1.0 / 60.0);
+
+            // J/K row navigation and A approve still work from a selected row's checkbox.
+            runtime.update(|s, _| {
+                s.pr_inbox_open = state::PrInboxOpen::default();
+                s.pr_cursor = None;
+                s.set_pr_cursor(ui::prs::visible_prs(s)[0].key());
+                s.request_key_focus(ui::prs::pr_row_key(ui::prs::visible_prs(s)[0]));
+            });
+            runtime.frame(1.0 / 60.0);
+            let rows: Vec<crate::model::PullRequest> = ui::prs::visible_prs(&runtime.state)
+                .into_iter()
+                .take(2)
+                .cloned()
+                .collect();
+            click(&mut runtime, &ui::prs::pr_row_select_key(&rows[0]));
+            assert!(runtime.state.pr_selected.contains(&rows[0].key()));
+            press(&mut runtime, plain_key(rune::Key::Text("j".into())));
+            assert_eq!(
+                runtime.state.pr_cursor.as_deref(),
+                Some(rows[1].key().as_str()),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.pr_selected.contains(&rows[0].key()),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Text("k".into())));
+            assert_eq!(
+                runtime.state.pr_cursor.as_deref(),
+                Some(rows[0].key().as_str()),
+                "{size:?}"
+            );
+            runtime.update(|s, _| s.toast = None);
+            runtime.update(|s, _| {
+                s.pr_cursor = Some(rows[0].key());
+                s.request_key_focus(ui::prs::pr_row_select_key(&rows[0]));
+            });
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Text("a".into())));
+            assert!(
+                runtime.state.toast.as_ref().is_some_and(
+                    |toast| toast.error && toast.text.contains("No Azure DevOps provider")
+                ),
+                "{size:?} A still approves the focused/selected row"
+            );
+            assert!(
+                runtime.state.pr_selected.contains(&rows[0].key()),
+                "{size:?}"
+            );
+            assert_eq!(runtime.state.selected_pr, None, "{size:?}");
+        }
+
+        // Opening a saved view also reconciles bulk selection.
+        let mut runtime = render_sized(fixtures::pull_requests_saved_views, (1360.0, 860.0));
+        let first = ui::prs::visible_prs(&runtime.state)[0].clone();
+        click(&mut runtime, &ui::prs::pr_row_select_key(&first));
+        assert!(runtime.state.pr_selected.contains(&first.key()));
+        click(&mut runtime, "pr-saved-view-1");
+        assert!(runtime.state.pr_selected.is_empty());
+        assert!(runtime.find("pr-bulk-bar").is_none());
+    }
+    #[test]
+    fn pr_detail_header_stays_sticky_and_shows_elevation_when_scrolled() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            for (fixture, label) in [
+                (fixtures::pull_requests as fn(&mut State), "global"),
+                (fixtures::pr_blockers, "repository"),
+            ] {
+                let mut runtime = render_sized(fixture, size);
+                let header_before = keyed_rect(&runtime, "pr-shell-header");
+                let tabs_before = keyed_rect(&runtime, "pr-tabs");
+                assert_eq!(
+                    element_text(&runtime, "pr-shell-number").as_deref(),
+                    Some("#31915"),
+                    "{label} {size:?}"
+                );
+                assert!(
+                    tabs_before[1] >= header_before[1] + header_before[3] - 0.5,
+                    "{label} {size:?} tabs sit below the header"
+                );
+                assert!(
+                    runtime
+                        .presented_pose("pr-shell-header")
+                        .is_some_and(|pose| pose.shadows().is_empty()),
+                    "{label} {size:?} header is flat at rest"
+                );
+                let shell = keyed_rect(&runtime, "shell");
+                runtime.wheel(
+                    shell[0] + shell[2] * 0.65,
+                    shell[1] + shell[3] * 0.7,
+                    -1600.0,
+                );
+                for _ in 0..8 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                let header = keyed_rect(&runtime, "pr-shell-header");
+                let info = element_info(&runtime, "pr-shell-header");
+                assert!(
+                    info.stuck > 1.0,
+                    "{label} {size:?} header sticks when the overview scrolls: {}",
+                    info.stuck
+                );
+                assert!(
+                    header[1] >= 55.0,
+                    "{label} {size:?} header sticks below the 56pt topbar: {header:?}"
+                );
+                assert!(
+                    header[1] + header[3] <= size.1,
+                    "{label} {size:?} stuck header stays on screen: {header:?}"
+                );
+                assert!(
+                    header[1] < header_before[1] - 1.0,
+                    "{label} {size:?} header moved from its resting place: {header_before:?} -> {header:?}"
+                );
+                assert!(
+                    info.fill.a >= 0.99,
+                    "{label} {size:?} stuck header has an opaque fill: {}",
+                    info.fill.a
+                );
+                assert!(
+                    runtime
+                        .presented_pose("pr-shell-header")
+                        .is_some_and(|pose| !pose.shadows().is_empty()),
+                    "{label} {size:?} stuck header draws its elevation"
+                );
+                assert_eq!(
+                    element_info(&runtime, "pr-tabs").stuck,
+                    0.0,
+                    "{label} {size:?} tabs scroll normally and do not crowd the header"
+                );
+                for key in [
+                    "pr-shell-number",
+                    "pr-shell-title",
+                    "pr-checks-summary",
+                    "pr-approve",
+                    "pr-action-menu",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= header[0] - 0.5
+                            && rect[1] >= header[1] - 0.5
+                            && rect[0] + rect[2] <= header[0] + header[2] + 0.5
+                            && rect[1] + rect[3] <= header[1] + header[3] + 0.5,
+                        "{label} {size:?} {key} stays visible inside the stuck header: {rect:?} vs {header:?}"
+                    );
+                }
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{label} {size:?} scrolling starts no work"
+                );
+                // Programmatic reveal leaves the target clear of the stuck header.
+                runtime.update(|_, tx| tx.scroll_into_view("pr-description-toggle"));
+                settle(&mut runtime);
+                let target = keyed_rect(&runtime, "pr-description-toggle");
+                let header = keyed_rect(&runtime, "pr-shell-header");
+                assert!(
+                    target[1] >= header[1] + header[3] - 0.5,
+                    "{label} {size:?} revealed content lands below the stuck header: {target:?} vs {header:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn pr_blocker_summary_surfaces_actions_healthy_and_edge_states() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_blockers, size);
+            runtime.state.shared.drain();
+            let in_flight = runtime.state.sync.in_flight;
+            assert!(runtime.find("pr-blocker-summary").is_some(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-blocker-headline").as_deref(),
+                Some("2 blockers"),
+                "{size:?}"
+            );
+            for key in [
+                "pr-blocker-check-policy-eval-catalog-ci",
+                "pr-blocker-reviewers-waiting",
+                "pr-blocker-run-eval-catalog-ci",
+                "pr-blocker-rerun-eval-catalog-ci",
+                "pr-blocker-review-details",
+                "pr-blocker-ado",
+            ] {
+                assert!(runtime.find(key).is_some(), "{size:?} missing {key}");
+            }
+            // The queued required-reviewers policy is represented by the reviewer row, not
+            // double-counted as a separate check.
+            assert!(
+                runtime.find("pr-blocker-check-policy-row-1").is_none(),
+                "{size:?} reviewer gate policy is deduped while the reviewer row is shown"
+            );
+            // No synthetic actions exist for the queued policy without a build id.
+            assert!(runtime.find("pr-blocker-run-eval-queued-review").is_none());
+            assert!(runtime.find("pr-blocker-run-policy-row-1").is_none());
+            let summary = keyed_rect(&runtime, "pr-blocker-summary");
+            assert!(
+                summary[0] >= 0.0 && summary[0] + summary[2] <= size.0 + 0.5,
+                "{size:?} blocker summary fits horizontally: {summary:?}"
+            );
+            for key in [
+                "pr-blocker-check-policy-eval-catalog-ci",
+                "pr-blocker-reviewers-waiting",
+                "pr-blocker-run-eval-catalog-ci",
+                "pr-blocker-ado",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= summary[0] - 0.5
+                        && rect[0] + rect[2] <= summary[0] + summary[2] + 0.5
+                        && rect[1] >= summary[1] - 0.5
+                        && rect[1] + rect[3] <= summary[1] + summary[3] + 0.5,
+                    "{size:?} {key} escapes the blocker summary: {rect:?} vs {summary:?}"
+                );
+            }
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} rendering the blocker summary starts no work"
+            );
+            assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+
+            // Direct actions open the real run, review sheet and Azure DevOps browser URL.
+            let pr = runtime.state.selected_pr_ref().expect("fixture PR").clone();
+            assert_eq!(
+                click_and_take_urls(&mut runtime, "pr-blocker-ado"),
+                vec![crate::model::browser_web_url(&pr.web_url)],
+                "{size:?}"
+            );
+            click(&mut runtime, "pr-blocker-review-details");
+            assert!(runtime.find("pr-review-sheet").is_some(), "{size:?}");
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-review-sheet").is_none(), "{size:?}");
+
+            // Re-run reports its error inline in the summary and leaves the PR open.
+            runtime.update(|s, _| s.toast = None);
+            click(&mut runtime, "pr-blocker-rerun-eval-catalog-ci");
+            assert!(
+                runtime
+                    .find("pr-blocker-rerun-error-eval-catalog-ci")
+                    .is_some(),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.error && toast.text.contains("provider")),
+                "{size:?}"
+            );
+            assert!(runtime.state.selected_pr.is_some(), "{size:?}");
+
+            // Opening the cached run navigates to the pipeline run view.
+            click(&mut runtime, "pr-blocker-run-eval-catalog-ci");
+            assert_eq!(runtime.state.screen, Screen::Pipelines, "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .run_view
+                    .as_ref()
+                    .is_some_and(|view| view.key.ends_with("|8842")),
+                "{size:?}"
+            );
+
+            // Healthy, empty, loading and error states are distinct and actionable only when real.
+            let mut healthy = render_sized(fixtures::pr_blockers_healthy, size);
+            assert_eq!(
+                element_text(&healthy, "pr-blocker-headline").as_deref(),
+                Some("No blockers"),
+                "{size:?}"
+            );
+            assert!(healthy.find("pr-blockers-healthy").is_some(), "{size:?}");
+            assert!(
+                healthy
+                    .find("pr-blocker-check-policy-eval-catalog-ci")
+                    .is_none(),
+                "{size:?}"
+            );
+            assert!(
+                healthy.find("pr-blocker-review-details").is_none(),
+                "{size:?}"
+            );
+            assert!(healthy.find("pr-blocker-checks-ok").is_none(), "{size:?}");
+            assert!(
+                has_text_containing(&healthy, "All 3 checks passed"),
+                "{size:?}"
+            );
+            assert!(healthy.find("pr-blocker-ado").is_some(), "{size:?}");
+            assert!(healthy.state.shared.drain().is_empty(), "{size:?}");
+
+            healthy.update(|s, _| {
+                if let Some(detail) = &mut s.pr_detail {
+                    detail.policies.clear();
+                }
+            });
+            healthy.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&healthy, "pr-blocker-headline").as_deref(),
+                Some("No blockers"),
+                "{size:?}"
+            );
+            assert!(has_text(&healthy, "No checks reported."), "{size:?}");
+            assert!(
+                healthy.find("pr-blocker-checks-empty").is_none(),
+                "{size:?} healthy empty state is not repeated"
+            );
+
+            let mut loading = render_sized(fixtures::pr_blockers, size);
+            loading.update(|s, _| {
+                let key = s.selected_pr_ref().expect("fixture PR").key();
+                s.pr_detail = Some(state::PrDetail {
+                    key,
+                    loading: true,
+                    ..state::PrDetail::default()
+                });
+            });
+            loading.frame(1.0 / 60.0);
+            assert!(
+                loading.find("pr-blocker-checks-loading").is_some(),
+                "{size:?}"
+            );
+            assert_ne!(
+                element_text(&loading, "pr-blocker-headline").as_deref(),
+                Some("No blockers"),
+                "{size:?}"
+            );
+            assert!(loading.find("pr-blockers-healthy").is_none(), "{size:?}");
+
+            let mut errored = render_sized(fixtures::pr_blockers, size);
+            errored.update(|s, _| {
+                let key = s.selected_pr_ref().expect("fixture PR").key();
+                s.pr_detail = Some(state::PrDetail {
+                    key,
+                    loading: false,
+                    policies: Vec::new(),
+                    error: Some("Azure DevOps returned HTTP 500".into()),
+                });
+            });
+            errored.frame(1.0 / 60.0);
+            assert!(
+                errored.find("pr-blocker-checks-error").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                element_text(&errored, "pr-blocker-checks-error-detail")
+                    .is_some_and(|text| text.contains("HTTP 500")),
+                "{size:?}"
+            );
+            assert_ne!(
+                element_text(&errored, "pr-blocker-headline").as_deref(),
+                Some("No blockers"),
+                "{size:?}"
+            );
+            assert!(errored.find("pr-blockers-healthy").is_none(), "{size:?}");
+            assert!(
+                errored.state.shared.drain().is_empty(),
+                "{size:?} edge states start no work"
+            );
+        }
+
+        // Long policy/reviewer names truncate inside the compact summary without escaping it.
+        let mut long = render_sized(fixtures::pr_blockers, (1040.0, 680.0));
+        long.update(|s, _| {
+            for snapshot in s.snapshots.values_mut() {
+                for pr in snapshot.prs_open.iter_mut() {
+                    if pr.id == 31_915 {
+                        pr.reviewers = vec![crate::model::Reviewer {
+                            name:
+                                "Alexandra-Maria Kovačević-Sørensen (External Platform Reviewers)"
+                                    .into(),
+                            unique_name: "external-review@contoso.com".into(),
+                            vote: 0,
+                            required: true,
+                            ..crate::model::Reviewer::default()
+                        }];
+                    }
+                }
+            }
+            if let Some(detail) = &mut s.pr_detail {
+                detail.policies = vec![crate::model::Policy {
+                    name: "Build: Platform Release Validation With An Extremely Long Policy Name"
+                        .into(),
+                    kind: "Build".into(),
+                    status: "rejected".into(),
+                    blocking: true,
+                    evaluation_id: "eval-long-build".into(),
+                    build_id: Some(8842),
+                    ..crate::model::Policy::default()
+                }];
+            }
+        });
+        long.frame(1.0 / 60.0);
+        let summary = keyed_rect(&long, "pr-blocker-summary");
+        for key in [
+            "pr-blocker-check-policy-eval-long-build",
+            "pr-blocker-reviewers-waiting",
+            "pr-blocker-run-eval-long-build",
+        ] {
+            let rect = keyed_rect(&long, key);
+            assert!(
+                rect[0] >= summary[0] - 0.5
+                    && rect[0] + rect[2] <= summary[0] + summary[2] + 0.5
+                    && rect[1] + rect[3] <= summary[1] + summary[3] + 0.5,
+                "{key} escapes the compact summary: {rect:?} vs {summary:?}"
+            );
+        }
+    }
+    #[test]
+    fn pr_active_filter_summary_clears_keyboard_and_saved_view_interplay() {
+        let summary_parts = |runtime: &Runtime<State>| -> Vec<String> {
+            keyed_prefix_elements(runtime, "pr-filter-summary-part-")
+                .into_iter()
+                .filter_map(|element| element.text)
+                .collect()
+        };
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_active_filters, size);
+            runtime.state.shared.drain();
+            let shell = keyed_rect(&runtime, "shell");
+            assert!(runtime.find("pr-filters").is_some(), "{size:?}");
+            assert!(runtime.find("pr-filter-summary").is_some(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-filter-summary-view").as_deref(),
+                Some("Saved view “Catalog open PRs”"),
+                "{size:?}"
+            );
+            let parts = summary_parts(&runtime);
+            for expected in [
+                "Project: Platform",
+                "Repository: Catalog",
+                "Search: “pagination”",
+            ] {
+                assert!(
+                    parts.iter().any(|part| part == expected),
+                    "{size:?} summary missing {expected:?}: {parts:?}"
+                );
+            }
+            assert_eq!(
+                element_text(&runtime, "pr-filter-summary-count").as_deref(),
+                Some("1 pull request"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views: Catalog open PRs"),
+                "{size:?}"
+            );
+            assert!(
+                element_info(&runtime, "pr-saved-view-0").fill.a > 0.0,
+                "{size:?} the matching chip is active"
+            );
+            for key in [
+                "pr-filter-summary",
+                "pr-filter-clear-all",
+                "pr-project-filter-clear",
+                "pr-repo-filter-clear",
+                "search-clear",
+            ] {
+                let rect = keyed_rect(&runtime, key);
+                assert!(
+                    rect[0] >= shell[0] - 0.5 && rect[0] + rect[2] <= shell[0] + shell[2] + 0.5,
+                    "{size:?} {key} stays inside the shell: {rect:?}"
+                );
+            }
+            assert!(
+                element_info(&runtime, "pr-repo-filter-clear").focusable,
+                "{size:?} per-filter clear is keyboard focusable"
+            );
+
+            // Saved views capture the page search too, so clearing it breaks the exact match and
+            // drops only Search from the active-filter line.
+            click(&mut runtime, "search-clear");
+            assert!(runtime.state.search.text.is_empty(), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-summary-view").is_none(),
+                "{size:?} saved view name clears when the search no longer matches"
+            );
+            let after_search = summary_parts(&runtime);
+            assert_eq!(
+                after_search,
+                vec![
+                    "Project: Platform".to_string(),
+                    "Repository: Catalog".to_string()
+                ],
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views"),
+                "{size:?} clearing the saved search breaks the saved-view match"
+            );
+            assert!(
+                !runtime
+                    .state
+                    .pr_preset_matches(&runtime.state.pr_presets[0]),
+                "{size:?} the saved view no longer matches"
+            );
+            settle(&mut runtime);
+            assert_eq!(
+                element_info(&runtime, "pr-saved-view-0").fill.a,
+                0.0,
+                "{size:?} the chip is no longer active"
+            );
+
+            // A keyboard clear on one filter keeps the other dimensions intact.
+            runtime.update(|_, tx| tx.focus("pr-repo-filter-clear", false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-repo-filter-clear"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert_eq!(runtime.state.pr_projects.len(), 1, "{size:?}");
+            assert_eq!(
+                summary_parts(&runtime),
+                vec!["Project: Platform".to_string()],
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-filter-summary-view").is_none(), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.find("pr-project-filter-clear").is_some(),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-repo-filter-clear").is_none(), "{size:?}");
+
+            click(&mut runtime, "pr-filter-clear-all");
+            assert!(runtime.state.pr_projects.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_repos.is_empty(), "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
+            assert!(runtime.state.search.text.is_empty(), "{size:?}");
+            assert!(runtime.find("pr-filter-summary").is_none(), "{size:?}");
+            assert!(runtime.find("pr-filter-clear-all").is_none(), "{size:?}");
+            assert!(
+                runtime.find("pr-filters").is_some(),
+                "{size:?} strip stays visible"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views"),
+                "{size:?}"
+            );
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} filter actions start no worker work"
+            );
+        }
+    }
+    #[test]
+    fn new_pr_workflow_scenes_render_without_work() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let menu = render_sized(fixtures::pull_requests_saved_view_menu, size);
+            assert!(menu.find("pr-preset-menu-card").is_some(), "{size:?}");
+            assert_eq!(menu.state.pr_preset_menu, Some(2), "{size:?}");
+            assert!(
+                menu.state.pr_authors.is_empty(),
+                "{size:?} scene never applies the view"
+            );
+            assert!(menu.state.shared.drain().is_empty(), "{size:?}");
+
+            let rename = render_sized(fixtures::pull_requests_saved_view_rename, size);
+            assert!(rename.find("pr-preset-rename-card").is_some(), "{size:?}");
+            assert!(rename.state.pr_preset_rename.is_some(), "{size:?}");
+            assert!(rename.state.shared.drain().is_empty(), "{size:?}");
+
+            let bulk = render_sized(fixtures::pull_requests_bulk_selection, size);
+            assert!(bulk.find("pr-bulk-bar").is_some(), "{size:?}");
+            assert_eq!(bulk.state.pr_selected.len(), 3, "{size:?}");
+            let count = element_text(&bulk, "pr-bulk-count").expect("bulk count");
+            assert!(count.starts_with("3 selected"), "{size:?} {count:?}");
+            assert!(bulk.state.shared.drain().is_empty(), "{size:?}");
+
+            let filters = render_sized(fixtures::pull_requests_active_filters, size);
+            assert!(filters.find("pr-filter-summary").is_some(), "{size:?}");
+            assert!(filters.state.shared.drain().is_empty(), "{size:?}");
+
+            let blocked = render_sized(fixtures::pr_blockers, size);
+            assert!(blocked.find("pr-blocker-summary").is_some(), "{size:?}");
+            assert!(blocked.state.shared.drain().is_empty(), "{size:?}");
+
+            let healthy = render_sized(fixtures::pr_blockers_healthy, size);
+            assert!(healthy.find("pr-blockers-healthy").is_some(), "{size:?}");
+            assert!(healthy.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+    #[test]
+    fn pr_saved_views_capture_followed_branches_and_search_end_to_end() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            let platform = project_key(&runtime.state, "Platform");
+            runtime.update(|s, _| {
+                s.pr_view = state::PrView::Open;
+                s.pr_projects = vec![platform.clone()];
+                s.pr_followed_only = true;
+                s.pr_source_branch = "feat".into();
+                s.pr_target_branch = "main".into();
+                s.search = rune::TextEdit::new("pagination");
+                s.pr_group = state::PrGroup::Repository;
+                s.pr_preset_name = rune::TextEdit::new("Every filter");
+                s.save_pr_preset();
+            });
+            runtime.frame(1.0 / 60.0);
+            let saved = runtime.state.pr_presets[0].clone();
+            assert_eq!(saved.name, "Every filter", "{size:?}");
+            assert!(saved.followed_only, "{size:?}");
+            assert_eq!(saved.source_branch, "feat", "{size:?}");
+            assert_eq!(saved.target_branch, "main", "{size:?}");
+            assert_eq!(saved.search, "pagination", "{size:?}");
+            assert_eq!(saved.group, state::PrGroup::Repository, "{size:?}");
+            let summary = ui::prs::pr_preset_summary(&saved);
+            for expected in [
+                "following only",
+                "source branch feat",
+                "target branch main",
+                "search “pagination”",
+            ] {
+                assert!(
+                    summary.contains(expected),
+                    "{size:?} summary missing {expected:?}: {summary:?}"
+                );
+            }
+            let payload = runtime
+                .state
+                .db
+                .pref("pr_filter_presets")
+                .unwrap()
+                .expect("saved pref");
+            let persisted = state::parse_pr_filter_presets(&payload);
+            assert!(persisted[0].followed_only, "{size:?} followed persisted");
+            assert_eq!(persisted[0].source_branch, "feat", "{size:?}");
+            assert_eq!(persisted[0].target_branch, "main", "{size:?}");
+            assert_eq!(persisted[0].search, "pagination", "{size:?}");
+
+            // Clear all filters, then apply the saved chip and verify every field returns.
+            runtime.update(|s, _| {
+                s.pr_followed_only = false;
+                s.pr_source_branch.clear();
+                s.pr_target_branch.clear();
+                s.search = rune::TextEdit::default();
+                s.pr_projects.clear();
+                s.pr_group = state::PrGroup::Project;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                !runtime
+                    .state
+                    .pr_preset_matches(&runtime.state.pr_presets[0]),
+                "{size:?}"
+            );
+            settle(&mut runtime);
+            click(&mut runtime, "pr-saved-view-0");
+            assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
+            assert_eq!(runtime.state.pr_projects, vec![platform], "{size:?}");
+            assert!(runtime.state.pr_followed_only, "{size:?}");
+            assert_eq!(runtime.state.pr_source_branch, "feat", "{size:?}");
+            assert_eq!(runtime.state.pr_target_branch, "main", "{size:?}");
+            assert_eq!(runtime.state.search.text, "pagination", "{size:?}");
+            assert_eq!(
+                runtime.state.pr_group,
+                state::PrGroup::Repository,
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-preset-trigger-label").as_deref(),
+                Some("Views: Every filter"),
+                "{size:?}"
+            );
+            assert!(
+                runtime
+                    .state
+                    .pr_preset_matches(&runtime.state.pr_presets[0]),
+                "{size:?} full equality includes search and branch filters"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-filter-summary-view").as_deref(),
+                Some("Saved view “Every filter”"),
+                "{size:?}"
+            );
+            let filter_facts: Vec<String> =
+                keyed_prefix_elements(&runtime, "pr-filter-summary-part-")
+                    .into_iter()
+                    .filter_map(|element| element.text)
+                    .collect();
+            for expected in [
+                "Project: Platform",
+                "Following",
+                "Source: feat",
+                "Target: main",
+                "Search: “pagination”",
+            ] {
+                assert!(
+                    filter_facts.iter().any(|part| part == expected),
+                    "{size:?} filter summary missing {expected:?}: {filter_facts:?}"
+                );
+            }
+
+            // Update is disabled only on full equality; changing the search alone enables it.
+            click(&mut runtime, "pr-saved-view-more-0");
+            assert!(
+                disabled(&runtime, "pr-saved-view-menu-update"),
+                "{size:?} full equality disables Update"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            runtime.update(|s, _| {
+                s.search = rune::TextEdit::new("catalog");
+                s.pr_followed_only = false;
+            });
+            runtime.frame(1.0 / 60.0);
+            click(&mut runtime, "pr-saved-view-more-0");
+            assert!(
+                !disabled(&runtime, "pr-saved-view-menu-update"),
+                "{size:?} search/followed mismatch enables Update"
+            );
+            click(&mut runtime, "pr-saved-view-menu-update");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-saved-view-more-0"),
+                "{size:?} update returns focus to the chip menu button"
+            );
+            let persisted = state::parse_pr_filter_presets(
+                &runtime
+                    .state
+                    .db
+                    .pref("pr_filter_presets")
+                    .unwrap()
+                    .unwrap_or_default(),
+            );
+            assert!(!persisted[0].followed_only, "{size:?}");
+            assert_eq!(persisted[0].search, "catalog", "{size:?}");
+            assert_eq!(persisted[0].source_branch, "feat", "{size:?}");
+            assert!(
+                runtime
+                    .state
+                    .pr_preset_matches(&runtime.state.pr_presets[0]),
+                "{size:?}"
+            );
+
+            // Legacy JSON without the new fields defaults safely.
+            let legacy = state::parse_pr_filter_presets(r#"[{"name":"Legacy"}]"#);
+            assert_eq!(legacy.len(), 1);
+            assert!(!legacy[0].followed_only, "{size:?}");
+            assert!(legacy[0].source_branch.is_empty(), "{size:?}");
+            assert!(legacy[0].target_branch.is_empty(), "{size:?}");
+            assert!(legacy[0].search.is_empty(), "{size:?}");
+            runtime.update(|s, _| {
+                s.pr_followed_only = false;
+                s.pr_source_branch.clear();
+                s.pr_target_branch.clear();
+                s.search = rune::TextEdit::default();
+                s.pr_projects.clear();
+                s.pr_group = state::PrGroup::Project;
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_preset_matches(&legacy[0]),
+                "{size:?} legacy preset matches an unfiltered inbox"
+            );
+        }
+    }
+    #[test]
+    fn pr_saved_view_chip_controls_are_siblings_and_rename_clears_inline_error_on_edit() {
+        let mut runtime = render_sized(fixtures::pull_requests_saved_views, (1360.0, 860.0));
+        assert!(runtime.find("pr-saved-view-chip-0").is_some());
+        let apply = element_info(&runtime, "pr-saved-view-0");
+        let more = element_info(&runtime, "pr-saved-view-more-0");
+        assert_eq!(apply.role, "button");
+        assert_eq!(more.role, "button");
+        assert!(apply.focusable && more.focusable);
+        assert!(
+            apply
+                .label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("Apply saved view"))
+        );
+        assert!(
+            more.label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("Manage saved view"))
+        );
+        // Clicking the sibling manage control never applies the chip.
+        click(&mut runtime, "pr-saved-view-more-1");
+        assert!(runtime.state.pr_view == state::PrView::Open);
+        assert!(runtime.state.pr_authors.is_empty());
+        press(&mut runtime, plain_key(rune::Key::Escape));
+
+        // Open rename on chip 0, force a duplicate error, then type to clear it inline.
+        click(&mut runtime, "pr-saved-view-more-0");
+        click(&mut runtime, "pr-saved-view-menu-rename");
+        let duplicate = runtime.state.pr_presets[1].name.clone();
+        runtime.update(|s, _| {
+            s.pr_preset_rename.as_mut().expect("rename open").name =
+                rune::TextEdit::new(duplicate.clone());
+        });
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "pr-preset-rename-save");
+        assert_eq!(
+            element_text(&runtime, "pr-preset-rename-error").as_deref(),
+            Some("A saved view with that name already exists.")
+        );
+        assert!(disabled(&runtime, "pr-preset-rename-save"));
+        runtime.update(|_, tx| tx.focus("pr-preset-rename-input", false));
+        runtime.frame(1.0 / 60.0);
+        press(&mut runtime, plain_key(rune::Key::Backspace));
+        assert!(
+            runtime
+                .state
+                .pr_preset_rename
+                .as_ref()
+                .is_some_and(|rename| rename.error.is_none()),
+            "editing the name clears the inline duplicate error"
+        );
+        assert!(runtime.find("pr-preset-rename-error").is_none());
+        assert!(!disabled(&runtime, "pr-preset-rename-save"));
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.state.pr_preset_rename.is_none());
+        assert_eq!(runtime.presented_focus_key(), Some("pr-saved-view-more-0"));
+    }
+    #[test]
+    fn pr_bulk_bar_is_sticky_and_confirms_many_browser_opens() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.state.backend = None;
+            runtime.update(|s, _| {
+                let template = s.all_open_prs()[0].clone();
+                let snapshot_key =
+                    crate::model::Snapshot::key(&template.org_url, &template.project);
+                if let Some(snapshot) = s.snapshots.get_mut(&snapshot_key) {
+                    for index in 0..10 {
+                        let mut extra = template.clone();
+                        extra.id = 41_000 + index;
+                        extra.title = format!("feat: extra long-list pull request {index}");
+                        extra.created = "2024-01-01T00:00:00Z".into();
+                        snapshot.prs_open.push(extra);
+                    }
+                }
+            });
+            runtime.frame(1.0 / 60.0);
+            let first = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let first_box = ui::prs::pr_row_select_key(&first);
+            runtime.update(|_, tx| tx.scroll_into_view(&first_box));
+            settle(&mut runtime);
+            click(&mut runtime, &first_box);
+            assert!(runtime.state.pr_selected.contains(&first.key()));
+
+            // Focus on a row checkbox updates the list cursor.
+            let second = ui::prs::visible_prs(&runtime.state)[1].clone();
+            let second_box = ui::prs::pr_row_select_key(&second);
+            runtime.update(|_, tx| tx.focus(&second_box, false));
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                runtime.state.pr_cursor.as_deref(),
+                Some(second.key().as_str()),
+                "{size:?} checkbox focus moves the cursor"
+            );
+
+            let shell = keyed_rect(&runtime, "shell");
+            runtime.wheel(
+                shell[0] + shell[2] * 0.65,
+                shell[1] + shell[3] * 0.7,
+                -900.0,
+            );
+            for _ in 0..8 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let table = keyed_rect(&runtime, "pr-table-header");
+            let bar = keyed_rect(&runtime, "pr-bulk-bar");
+            let bar_info = element_info(&runtime, "pr-bulk-bar");
+            let ti = element_info(&runtime, "pr-table-header");
+            assert!(ti.stuck > 0.5, "{size:?} table header sticks");
+            assert!(
+                bar_info.stuck > 0.5,
+                "{size:?} bulk bar sticks under the table header"
+            );
+            assert!(
+                bar[1] >= table[1] + table[3] - 0.5 && bar[1] <= table[1] + table[3] + 1.5,
+                "{size:?} bulk bar parks right below the sticky table header: {bar:?} vs {table:?}"
+            );
+            assert!(
+                bar[0] >= shell[0] - 0.5 && bar[0] + bar[2] <= shell[0] + shell[2] + 0.5,
+                "{size:?} sticky bar stays inside the shell: {bar:?}"
+            );
+            assert!(
+                bar_info.fill.a >= 0.99,
+                "{size:?} sticky bar has an opaque fill: {}",
+                bar_info.fill.a
+            );
+            assert!(
+                runtime
+                    .presented_pose("pr-bulk-bar")
+                    .is_some_and(|pose| !pose.shadows().is_empty()),
+                "{size:?} stuck bar shows elevation"
+            );
+
+            // Selecting every visible row now exceeds the browser-open confirmation threshold.
+            click(&mut runtime, "pr-select-all");
+            let visible: Vec<crate::model::PullRequest> = ui::prs::visible_prs(&runtime.state)
+                .into_iter()
+                .cloned()
+                .collect();
+            assert!(visible.len() > 3, "{size:?}");
+            assert!(runtime.take_url_requests().is_empty(), "{size:?}");
+            click(&mut runtime, "pr-bulk-open-browser");
+            assert!(
+                runtime.take_url_requests().is_empty(),
+                "{size:?} many browser opens require confirmation first"
+            );
+            assert_eq!(
+                runtime.state.pr_bulk_open_confirm,
+                Some(visible.len()),
+                "{size:?}"
+            );
+            let confirm = runtime
+                .find("pr-bulk-open-confirm-text")
+                .expect("confirmation copy");
+            let _ = confirm;
+            assert!(
+                has_text_containing(
+                    &runtime,
+                    &format!("Open {} pull requests in Azure DevOps?", visible.len())
+                ),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-bulk-open-confirm-yes").is_some());
+            click(&mut runtime, "pr-bulk-open-cancel");
+            assert!(runtime.state.pr_bulk_open_confirm.is_none());
+            assert!(runtime.take_url_requests().is_empty());
+
+            click(&mut runtime, "pr-bulk-open-browser");
+            assert_eq!(runtime.state.pr_bulk_open_confirm, Some(visible.len()));
+            click(&mut runtime, "pr-bulk-open-confirm-yes");
+            let urls = runtime.take_url_requests();
+            assert_eq!(urls.len(), visible.len(), "{size:?}");
+            for (url, pr) in urls.iter().zip(visible.iter()) {
+                assert_eq!(url, &crate::model::browser_web_url(&pr.web_url), "{size:?}");
+            }
+            assert!(runtime.state.pr_bulk_open_confirm.is_none(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "{size:?} opening browser URLs starts no worker work"
+            );
+        }
+    }
+    #[test]
+    fn pr_bulk_selection_reconciles_on_sync_and_snapshot_refresh() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.state.backend = None;
+            runtime.frame(1.0 / 60.0);
+            let catalog = ui::prs::visible_prs(&runtime.state)
+                .into_iter()
+                .find(|pr| pr.repo == "Catalog")
+                .cloned()
+                .expect("Catalog fixture PR");
+            let catalog_box = ui::prs::pr_row_select_key(&catalog);
+            runtime.update(|_, tx| tx.scroll_into_view(&catalog_box));
+            settle(&mut runtime);
+            click(&mut runtime, &catalog_box);
+            assert!(runtime.state.pr_selected.contains(&catalog.key()));
+            let org_url = catalog.org_url.clone();
+            let project = catalog.project.clone();
+            runtime.update(|s, _| {
+                s.set_repo_synced(
+                    &org_url,
+                    &project,
+                    "Catalog",
+                    false,
+                    &["GatewayApi".into(), "Catalog".into(), "Shared".into()],
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} un-syncing a repository drops its selected rows"
+            );
+            assert!(runtime.state.pr_bulk_open_confirm.is_none(), "{size:?}");
+            runtime.update(|s, _| {
+                s.set_repo_synced(
+                    &org_url,
+                    &project,
+                    "Catalog",
+                    true,
+                    &["GatewayApi".into(), "Catalog".into(), "Shared".into()],
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} re-syncing does not resurrect the stale selection"
+            );
+
+            // Snapshot refresh keeps selection only while the row remains visible, and drops it
+            // when a poll replaces the snapshot without that row.
+            let other = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let other_box = ui::prs::pr_row_select_key(&other);
+            runtime.update(|_, tx| tx.scroll_into_view(&other_box));
+            settle(&mut runtime);
+            click(&mut runtime, &other_box);
+            assert!(runtime.state.pr_selected.contains(&other.key()));
+            let snap_key = crate::model::Snapshot::key(&other.org_url, &other.project);
+            let existing = runtime
+                .state
+                .snapshots
+                .get(&snap_key)
+                .cloned()
+                .expect("fixture snapshot");
+            let keep = existing.clone();
+            runtime.update(|s, _| {
+                assert!(s.apply(state::Msg::Snapshot(Box::new(keep))));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.contains(&other.key()),
+                "{size:?} refresh keeps a still-visible selected row"
+            );
+            let mut removed = runtime
+                .state
+                .snapshots
+                .get(&snap_key)
+                .cloned()
+                .expect("snapshot");
+            removed.prs_open.retain(|pr| pr.key() != other.key());
+            runtime.update(|s, _| {
+                assert!(s.apply(state::Msg::Snapshot(Box::new(removed))));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} snapshot replacement drops a removed selected row"
+            );
+            assert!(runtime.state.pr_bulk_open_confirm.is_none(), "{size:?}");
+            assert!(runtime.find("pr-bulk-bar").is_none(), "{size:?}");
+
+            // Syncing an entire project off also clears the selection.
+            let remaining = ui::prs::visible_prs(&runtime.state)[0].clone();
+            let remaining_box = ui::prs::pr_row_select_key(&remaining);
+            runtime.update(|_, tx| tx.scroll_into_view(&remaining_box));
+            settle(&mut runtime);
+            click(&mut runtime, &remaining_box);
+            assert!(runtime.state.pr_selected.contains(&remaining.key()));
+            let org_url = remaining.org_url.clone();
+            let project = remaining.project.clone();
+            runtime.update(|s, _| {
+                s.set_all_repos_synced(
+                    &org_url,
+                    &project,
+                    &["GatewayApi".into(), "Catalog".into(), "Shared".into()],
+                    false,
+                );
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.pr_selected.is_empty(),
+                "{size:?} un-syncing all repositories clears selection"
+            );
+        }
+    }
+    #[test]
+    fn pr_inbox_empty_state_has_one_clear_action_and_no_load_more_footer() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pull_requests_inbox, size);
+            runtime.update(|s, _| {
+                s.search = rune::TextEdit::new("no-such-pr-title-zzz");
+            });
+            runtime.frame(1.0 / 60.0);
+            settle(&mut runtime);
+            assert!(runtime.state.visible_prs().is_empty(), "{size:?}");
+            assert!(
+                has_text(&runtime, "No pull requests match your search"),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-empty-clear-filters").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Clear search"), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-clear-all").is_none(),
+                "{size:?} empty state owns the single clear action"
+            );
+            assert!(
+                runtime.find("pr-inbox-open-footer").is_none()
+                    && runtime.find("pr-inbox-open-load").is_none(),
+                "{size:?} no load-more footer under an empty search result"
+            );
+            assert!(has_text_containing(&runtime, "Clear search"), "{size:?}");
+            click(&mut runtime, "pr-empty-clear-filters");
+            assert!(runtime.state.search.text.is_empty(), "{size:?}");
+            assert!(!ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
+            assert!(runtime.find("pr-filter-summary").is_none(), "{size:?}");
+
+            runtime.update(|s, _| {
+                s.set_pr_author_selection(vec!["nobody@example.com".into()]);
+            });
+            runtime.frame(1.0 / 60.0);
+            settle(&mut runtime);
+            assert!(runtime.state.visible_prs().is_empty(), "{size:?}");
+            assert!(
+                has_text(&runtime, "No pull requests match your filters"),
+                "{size:?}"
+            );
+            assert!(runtime.find("pr-empty-clear-filters").is_some(), "{size:?}");
+            assert!(has_text(&runtime, "Clear filters"), "{size:?}");
+            assert!(
+                runtime.find("pr-filter-clear-all").is_none(),
+                "{size:?} no duplicate clear action above the empty card"
+            );
+            assert!(
+                runtime.find("pr-inbox-open-footer").is_none()
+                    && runtime.find("pr-inbox-open-load").is_none(),
+                "{size:?} no load-more footer under an empty filter result"
+            );
+            click(&mut runtime, "pr-empty-clear-filters");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
+            assert!(!ui::prs::visible_prs(&runtime.state).is_empty(), "{size:?}");
+            assert!(runtime.find("pr-filter-summary").is_none(), "{size:?}");
+        }
+    }
+    #[test]
+    fn pr_blocker_summary_separates_optional_checks_and_shows_stale_cached_policies() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Optional failed check: visible with its actions, not counted, not hard red.
+            let mut optional = render_sized(fixtures::pr_blockers, size);
+            optional.update(|s, _| {
+                for snapshot in s.snapshots.values_mut() {
+                    for pr in snapshot.prs_open.iter_mut() {
+                        if pr.id == 31_915 {
+                            for reviewer in &mut pr.reviewers {
+                                reviewer.vote = 10;
+                                reviewer.is_reapprove = false;
+                            }
+                        }
+                    }
+                }
+                if let Some(detail) = &mut s.pr_detail {
+                    for policy in &mut detail.policies {
+                        if policy.name == "Build: Catalog CI" {
+                            policy.blocking = false;
+                        }
+                        if policy.name == "Required reviewers" {
+                            policy.status = "approved".into();
+                        }
+                    }
+                }
+            });
+            optional.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&optional, "pr-blocker-headline").as_deref(),
+                Some("Optional check failed"),
+                "{size:?}"
+            );
+            assert!(
+                has_text_containing(&optional, "Optional check"),
+                "{size:?} optional check row names its non-blocking role"
+            );
+            assert!(
+                optional
+                    .find("pr-blocker-check-policy-eval-catalog-ci")
+                    .is_some(),
+                "{size:?} optional failed check keeps its row and actions"
+            );
+            assert!(optional.find("pr-blockers-healthy").is_none(), "{size:?}");
+            assert!(
+                !optional
+                    .state
+                    .pr_detail
+                    .as_ref()
+                    .expect("detail")
+                    .policies
+                    .iter()
+                    .any(|policy| policy.blocking && policy.failed()),
+                "{size:?}"
+            );
+
+            // Error with cached policies: warning is shown, cached checks remain actionable and
+            // completion-gating data stays visible instead of being hidden behind the error.
+            let mut stale = render_sized(fixtures::pr_blockers, size);
+            stale.update(|s, _| {
+                if let Some(detail) = &mut s.pr_detail {
+                    detail.error = Some("Azure DevOps returned HTTP 500".into());
+                }
+            });
+            stale.frame(1.0 / 60.0);
+            assert!(
+                stale.find("pr-blocker-checks-error").is_some(),
+                "{size:?} stale error warning"
+            );
+            assert!(
+                has_text_containing(&stale, "Showing the last cached checks."),
+                "{size:?}"
+            );
+            assert!(
+                has_text_containing(&stale, "Checks could not be refreshed"),
+                "{size:?}"
+            );
+            assert_eq!(
+                element_text(&stale, "pr-blocker-headline").as_deref(),
+                Some("2 blockers"),
+                "{size:?} cached failing check and reviewer still count"
+            );
+            assert!(
+                stale
+                    .find("pr-blocker-check-policy-eval-catalog-ci")
+                    .is_some(),
+                "{size:?} cached policy row stays visible"
+            );
+            assert!(
+                stale.find("pr-blocker-run-eval-catalog-ci").is_some(),
+                "{size:?} cached check actions stay visible"
+            );
+            assert!(
+                stale.find("pr-blocker-reviewers-waiting").is_some(),
+                "{size:?}"
+            );
+
+            // Error with no cached policies and no reviewer blockers says checks could not load,
+            // not that they are still loading.
+            let mut error_only = render_sized(fixtures::pr_blockers_healthy, size);
+            error_only.update(|s, _| {
+                if let Some(detail) = &mut s.pr_detail {
+                    detail.policies.clear();
+                    detail.error = Some("Azure DevOps returned HTTP 500".into());
+                }
+            });
+            error_only.frame(1.0 / 60.0);
+            assert_eq!(
+                element_text(&error_only, "pr-blocker-headline").as_deref(),
+                Some("Review readiness"),
+                "{size:?}"
+            );
+            assert!(
+                has_text_containing(&error_only, "Checks could not be loaded"),
+                "{size:?} error copy is distinct from not-loaded-yet copy"
+            );
+            assert!(
+                !has_text_containing(&error_only, "not loaded yet"),
+                "{size:?}"
+            );
+            assert!(
+                error_only.find("pr-blocker-checks-error").is_some(),
+                "{size:?}"
+            );
+            assert!(
+                error_only.find("pr-blocker-checks-pending").is_none(),
+                "{size:?}"
+            );
+            assert!(
+                error_only.find("pr-blocker-checks-empty").is_none(),
+                "{size:?}"
+            );
+        }
     }
 }

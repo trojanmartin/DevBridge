@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, Shadow, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, CopyButton,
     IconButton, IconButtonVariant, Kit, Placement, ScrollBar, Spinner, TextArea, TextInput,
@@ -28,6 +28,7 @@ const PR_FILTER_ALL: &str = "__all__";
 
 /// Column geometry shared by the wide inbox header, rows and their sticky offset.
 const PR_TABLE_HEADER_H: f32 = 30.0;
+const PR_SELECT_COLUMN_W: f32 = 22.0;
 const PR_REVIEW_COLUMN_W: f32 = 104.0;
 const PR_READINESS_COLUMN_W: f32 = 164.0;
 const PR_ROW_ACTIONS_W: f32 = 188.0;
@@ -36,6 +37,12 @@ const PR_ROW_ACTIONS_COMPACT_W: f32 = 212.0;
 const PR_ROW_PRIMARY_SLOT_W: f32 = 100.0;
 const PR_ROW_ACTION_SLOT_W: f32 = 24.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
+/// Opening more than this many selected PRs in the browser asks for an explicit count
+/// confirmation instead of launching a large batch of tabs on the first press.
+const PR_BULK_OPEN_CONFIRM_THRESHOLD: usize = 3;
+/// First-frame height estimate for the sticky bulk bar before its layout is measured, used as
+/// the sticky offset for group headers under it.
+const PR_BULK_BAR_FALLBACK_H: f32 = 44.0;
 
 /// Below this PR detail card width the Overview comments header switches to compact, count-free
 /// filter labels and splits its controls across rows so the Comment action stays inside the card.
@@ -101,6 +108,11 @@ pub(crate) fn pr_row_key(pr: &PullRequest) -> String {
     format!("pr-{}-{}-{}", pr.org_url, pr.project, pr.id)
 }
 
+/// The stable key of one inbox row's bulk-selection checkbox, scoped by org, project and PR id.
+pub(crate) fn pr_row_select_key(pr: &PullRequest) -> String {
+    format!("pr-row-select-{}-{}-{}", pr.org_url, pr.project, pr.id)
+}
+
 /// Select the previous pull request in the visible list, clamping at the top. With no
 /// cursor this starts at the bottom. Returns whether a PR list was on screen.
 pub(crate) fn pr_prev(s: &mut State) -> bool {
@@ -155,10 +167,18 @@ fn focused_pr(s: &State, focused: Option<&str>) -> Option<PullRequest> {
     if let Some(focused) = focused
         && focused != "pr-inbox-list"
     {
-        return rows
+        if let Some(pr) = rows
             .iter()
             .find(|pr| pr_row_key(pr) == focused)
-            .map(|pr| (*pr).clone());
+            .map(|pr| (*pr).clone())
+        {
+            return Some(pr);
+        }
+        // A row's own checkbox is a focusable control inside the row, not a row key. Keep the
+        // cursor row as the J/K/A target while the checkbox owns focus.
+        if !focused.starts_with("pr-row-select-") {
+            return None;
+        }
     }
     s.pr_cursor
         .as_ref()
@@ -430,20 +450,36 @@ fn pr_filter_trigger(
         );
     let has_clear = clear.is_some();
     if let Some(clear) = clear {
+        let clear_up = clear.clone();
         trigger = trigger.child(
             k.interactive(
                 row()
-                    .size(18.0, 18.0)
+                    .size(20.0, 20.0)
                     .center()
-                    .radius(4.0)
-                    .child(icon(&icons::CLOSE, 10.0).color(k.c.icon_muted)),
+                    .radius(5.0)
+                    .hover(k.c.hover)
+                    .child(icon(&icons::CLOSE, 11.0).color(k.c.icon_muted)),
             )
             .key(clear_key)
             .role("button")
             .label(format!("Clear {label} filter"))
-            .help(format!("Clear {label} filter"))
-            .focusable(false)
-            .on_press(move |s: &mut State| clear(s)),
+            .help(format!("Clear the {label} filter"))
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .focus_ring(2.0, -1.0, k.c.border_focus)
+            .on_press(move |s: &mut State| clear(s))
+            .on_key(
+                move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if ev.key == rune::Key::Enter
+                        || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+                    {
+                        clear_up(s);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ),
         );
     }
     trigger = trigger.child(icon(chevron, 11.0).color(k.c.icon_faint));
@@ -918,8 +954,10 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
 }
 
 /// One saved-view chip. The star/check glyph marks the preset that exactly matches the current
-/// inbox; one press applies that view in place. Deletion stays in the **Views** popover so a
-/// stray chip press can never lose a saved view.
+/// inbox; one press on the chip body applies that view in place. The nested `⋯` button (or a
+/// secondary click anywhere on the chip) opens the management menu without applying it, so a
+/// saved view can be renamed, refreshed from the current filters, reordered or deleted right
+/// where it lives while the Views panel keeps saving and deleting.
 fn pr_saved_view_chip(
     s: &State,
     k: &Kit,
@@ -927,6 +965,7 @@ fn pr_saved_view_chip(
     preset: &crate::state::PrFilterPreset,
 ) -> El {
     let active = s.pr_preset_matches(preset);
+    let renaming = s.pr_preset_renaming(index);
     let name = preset.name.clone();
     let summary = pr_preset_summary(preset);
     let fg = if active {
@@ -934,44 +973,101 @@ fn pr_saved_view_chip(
     } else {
         k.c.text_muted
     };
-    k.interactive(
-        row()
-            .h(26.0)
-            .px(9.0)
-            .gap(6.0)
-            .center()
-            .radius(13.0)
-            .border(
-                1.0,
-                if active {
-                    k.c.border_active
+    let manage_help = if renaming {
+        "Finish or cancel renaming this saved view"
+    } else {
+        "Rename, update with the current filters, reorder or delete this saved view"
+    };
+    let more_key = format!("pr-saved-view-more-{index}");
+    let more = k
+        .interactive(
+            row()
+                .size(22.0, 22.0)
+                .center()
+                .radius(11.0)
+                .hover(k.c.hover)
+                .child(icon(&icons::MORE, 12.0).color(fg)),
+        )
+        .key(more_key)
+        .role("button")
+        .label(format!("Manage saved view {name}"))
+        .help(manage_help)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -1.0, k.c.border_focus)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            s.open_pr_preset_menu(index);
+            tx.focus_when_shown("pr-saved-view-menu-rename", true);
+        })
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
+                    s.open_pr_preset_menu(index);
+                    tx.focus_when_shown("pr-saved-view-menu-rename", true);
+                    true
                 } else {
-                    k.c.border_base
-                },
-            )
-            .fill(if active {
-                k.c.bg_accent.alpha(0.16)
-            } else {
-                Color::TRANSPARENT
-            })
-            .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
-            .child(
-                text(name.clone())
-                    .font(k.ty.small_medium)
-                    .color(fg)
-                    .truncate()
-                    .max_w(170.0)
-                    .key(format!("pr-saved-view-{index}-label"))
-                    .help_when_truncated(name.clone()),
-            ),
-    )
-    .key(format!("pr-saved-view-{index}"))
-    .role("button")
-    .label(format!("Apply saved view {name}"))
-    .help(summary)
-    .focusable(true)
-    .press_on_return()
-    .on_press(move |s: &mut State| s.apply_pr_preset(index))
+                    false
+                }
+            },
+        );
+    let apply = k
+        .interactive(
+            row()
+                .h(26.0)
+                .px(9.0)
+                .gap(5.0)
+                .center()
+                .radius(13.0)
+                .border(
+                    1.0,
+                    if renaming {
+                        k.c.border_focus
+                    } else if active {
+                        k.c.border_active
+                    } else {
+                        k.c.border_base
+                    },
+                )
+                .fill(if active {
+                    k.c.bg_accent.alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(k.c.hover)
+                .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
+                .child(
+                    text(name.clone())
+                        .font(k.ty.small_medium)
+                        .color(fg)
+                        .truncate()
+                        .max_w(170.0)
+                        .key(format!("pr-saved-view-{index}-label"))
+                        .help_when_truncated(name.clone()),
+                ),
+        )
+        .key(format!("pr-saved-view-{index}"))
+        .role("button")
+        .label(format!("Apply saved view {name}"))
+        .help(summary)
+        .focusable(true)
+        .press_on_return()
+        .on_press(move |s: &mut State| s.apply_pr_preset(index))
+        .on_secondary_press(move |s: &mut State, _press, tx: &mut rune::Tx| {
+            if s.pr_preset_menuing(index) {
+                s.close_pr_preset_menu();
+                return;
+            }
+            s.open_pr_preset_menu(index);
+            tx.focus_when_shown("pr-saved-view-menu-rename", true);
+        });
+    // Apply and manage are sibling controls inside a non-focusable container rather than one
+    // button nested inside another, so each has a clear focus target and accessible name.
+    row()
+        .key(format!("pr-saved-view-chip-{index}"))
+        .gap(2.0)
+        .center_y()
+        .child(apply)
+        .child(more)
 }
 
 /// One-click saved-view shortcuts below the inbox toolbar. The chips scroll in one row so even
@@ -998,14 +1094,39 @@ fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
 }
 
 pub(crate) fn pr_preset_summary(preset: &crate::state::PrFilterPreset) -> String {
-    let mut parts = vec![preset.view.short().to_string()];
-    parts.extend(summary_values(preset.projects.iter().filter_map(|key| {
-        key.rsplit_once('|').map(|(_, name)| name.to_string())
-    })));
-    parts.extend(summary_values(preset.repos.iter().cloned()));
-    parts.extend(summary_values(preset.authors.iter().cloned()));
-    parts.push(preset.group.label().to_string());
-    parts.join(", ")
+    let mut parts = Vec::new();
+    if let Some(projects) = summary_values(
+        preset
+            .projects
+            .iter()
+            .filter_map(|key| key.rsplit_once('|').map(|(_, name)| name.to_string())),
+    ) {
+        parts.push(format!("project {projects}"));
+    }
+    if let Some(repos) = summary_values(preset.repos.iter().cloned()) {
+        parts.push(format!("repository {repos}"));
+    }
+    if let Some(authors) = summary_values(preset.authors.iter().cloned()) {
+        parts.push(format!("author {authors}"));
+    }
+    if preset.followed_only {
+        parts.push("following only".into());
+    }
+    if !preset.source_branch.trim().is_empty() {
+        parts.push(format!("source branch {}", preset.source_branch.trim()));
+    }
+    if !preset.target_branch.trim().is_empty() {
+        parts.push(format!("target branch {}", preset.target_branch.trim()));
+    }
+    if !preset.search.trim().is_empty() {
+        parts.push(format!("search “{}”", preset.search.trim()));
+    }
+    let grouping = match preset.group {
+        crate::state::PrGroup::None => "no grouping".to_string(),
+        group => format!("grouped by {}", group.label().to_lowercase()),
+    };
+    parts.push(grouping);
+    format!("{} view, {}", preset.view.short(), parts.join(", "))
 }
 
 /// Summarise a multi-value filter compactly: the first value, then `+N` for the rest.
@@ -1174,7 +1295,7 @@ fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3], summary:
                 Some(count),
                 s.pr_view == view,
                 format!("tab-{}", view.label()),
-                move |s: &mut State| s.pr_view = view,
+                move |s: &mut State| s.set_pr_view(view),
             )
             .label(format!("{}, {count}", view.label())),
         );
@@ -1374,6 +1495,142 @@ fn pr_inbox_abandoned_footer(s: &State, k: &Kit) -> El {
     footer
 }
 
+/// Compact filter value summary for the active-filter line: first value, then `+N` like the
+/// trigger chips, so long multi-selects never flood the inbox above the list.
+fn active_filter_values(labels: &[String]) -> String {
+    match labels {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first} +{}", rest.len()),
+    }
+}
+
+/// A plain-text summary of the always-visible filter strip's active state. It names the matching
+/// saved view when the current view exactly matches one, then lays out each active filter and
+/// page search as separate gapped spans, and shows how many pull requests are visible. When the
+/// result is empty the empty-state card owns the single Clear action, so this line omits its own.
+/// This is a line of text, not a chip tray or a popover: the filter controls stay in the strip.
+fn pr_active_filter_summary(
+    s: &State,
+    k: &Kit,
+    query: &str,
+    project_labels: &[String],
+    repo_labels: &[String],
+    author_labels: &[String],
+    visible_count: usize,
+) -> Option<El> {
+    let active_count = s.pr_inbox_active_filter_count();
+    if active_count == 0 && query.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !project_labels.is_empty() {
+        parts.push(format!("Project: {}", active_filter_values(project_labels)));
+    }
+    if !repo_labels.is_empty() {
+        parts.push(format!("Repository: {}", active_filter_values(repo_labels)));
+    }
+    if !author_labels.is_empty() {
+        parts.push(format!("Author: {}", active_filter_values(author_labels)));
+    }
+    if !s.pr_source_branch.trim().is_empty() {
+        parts.push(format!("Source: {}", s.pr_source_branch.trim()));
+    }
+    if !s.pr_target_branch.trim().is_empty() {
+        parts.push(format!("Target: {}", s.pr_target_branch.trim()));
+    }
+    if s.pr_followed_only {
+        parts.push("Following".into());
+    }
+    if !query.is_empty() {
+        parts.push(format!("Search: “{query}”"));
+    }
+    let matched = s
+        .pr_presets
+        .iter()
+        .find(|preset| s.pr_preset_matches(preset));
+    let mut facts = row()
+        .key("pr-filter-summary-facts")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap();
+    if let Some(preset) = matched {
+        let label = format!("Saved view “{}”", preset.name);
+        facts = facts.child(
+            text(label.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .help(label)
+                .key("pr-filter-summary-view"),
+        );
+    }
+    for (index, part) in parts.iter().enumerate() {
+        facts = facts.child(
+            text(part.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .help(part.clone())
+                .key(format!("pr-filter-summary-part-{index}")),
+        );
+    }
+    let line = row()
+        .key("pr-filter-summary")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(facts)
+        .child(
+            text(pr_count_label(visible_count))
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .key("pr-filter-summary-count"),
+        );
+    if visible_count == 0 {
+        return Some(line);
+    }
+    let clear = k
+        .interactive(
+            row()
+                .h(22.0)
+                .px(6.0)
+                .center()
+                .radius(k.radius.sm)
+                .hover(k.c.hover)
+                .child(
+                    text("Clear all")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_accent),
+                ),
+        )
+        .key("pr-filter-clear-all")
+        .role("button")
+        .label("Clear all pull request filters")
+        .help("Clear every pull request filter and the page search")
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -1.0, k.c.border_focus)
+        .on_press(|s: &mut State| {
+            s.clear_page_search();
+            s.clear_pr_inbox_filters();
+        })
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
+                s.clear_page_search();
+                s.clear_pr_inbox_filters();
+                true
+            } else {
+                false
+            }
+        });
+    Some(line.child(clear))
+}
+
 pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     let query = s.search.text.trim();
     let (open, merged) = s.all_prs();
@@ -1399,6 +1656,12 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .as_ref()
         .and_then(|key| prs.iter().find(|pr| &pr.key() == key))
         .copied();
+    let selected_rows: Vec<&PullRequest> = prs
+        .iter()
+        .copied()
+        .filter(|pr| s.pr_row_selected(pr))
+        .collect();
+    let selected_visible = selected_rows.len();
     let (unread_new, unread_updated) = s.pr_activity_counts();
 
     let total =
@@ -1505,6 +1768,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .child(pr_views_trigger(s, k))
             .child(pr_group_select(s, k, group_width, layers));
         let header = col()
+            .key("pr-inbox-header")
             .w_full()
             .gaps(6.0, 8.0)
             .child(pr_view_tabs(s, k, compact, &counts, summary))
@@ -1516,7 +1780,9 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     }
 
     if let Some(error) = &s.sync.error {
-        page = page.child(offline_banner(k, error, |s: &mut State| s.refresh_all()));
+        page = page.child(
+            offline_banner(k, error, |s: &mut State| s.refresh_all()).key("pr-offline-banner"),
+        );
     }
 
     if selected.is_none() {
@@ -1555,7 +1821,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 empty_message: "No matching projects",
                 options: project_options,
                 selected: &s.pr_projects,
-                selected_labels: selected_project_labels,
+                selected_labels: selected_project_labels.clone(),
                 width: 162.0 * scale,
             },
             &s.pr_project_filter,
@@ -1580,7 +1846,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 empty_message: "No matching repositories",
                 options: repo_options,
                 selected: &s.pr_repos,
-                selected_labels: selected_repo_labels,
+                selected_labels: selected_repo_labels.clone(),
                 width: 174.0 * scale,
             },
             &s.pr_repo_filter,
@@ -1605,7 +1871,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 empty_message: "No matching authors",
                 options: author_options,
                 selected: &s.pr_authors,
-                selected_labels: selected_author_labels,
+                selected_labels: selected_author_labels.clone(),
                 width: 152.0 * scale,
             },
             &s.pr_author_filter,
@@ -1658,17 +1924,18 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             layers,
         ));
         filters = filters.child(pr_following_filter_toggle(s, k));
-        if s.pr_inbox_active_filter_count() > 0 || !query.is_empty() {
-            filters = filters.child(
-                text_action(k, "Reset", k.c.text_accent, |s: &mut State| {
-                    s.clear_page_search();
-                    s.clear_pr_inbox_filters();
-                })
-                .key("pr-filter-clear-all")
-                .help("Clear every pull request filter and the page search"),
-            );
-        }
         page = page.child(filters);
+        if let Some(summary) = pr_active_filter_summary(
+            s,
+            k,
+            query,
+            &selected_project_labels,
+            &selected_repo_labels,
+            &selected_author_labels,
+            prs.len(),
+        ) {
+            page = page.child(summary);
+        }
     }
 
     if prs.is_empty()
@@ -1681,13 +1948,16 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         && s.pr_source_branch.trim().is_empty()
         && s.pr_target_branch.trim().is_empty()
     {
-        page = page.child(loading_state(k, "Loading pull requests from Azure DevOps…"));
+        page = page.child(
+            loading_state(k, "Loading pull requests from Azure DevOps…").key("pr-inbox-loading"),
+        );
         return page;
     }
 
     if prs.is_empty() {
         let active_filters = s.pr_inbox_active_filter_count();
-        if s.pr_followed_only && active_filters <= 1 {
+        let has_query = !query.is_empty();
+        if s.pr_followed_only && active_filters <= 1 && !has_query {
             page = page.child(
                 padded_card(k).child(empty_state(
                     k,
@@ -1704,33 +1974,20 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                     ),
                 )),
             );
-        } else if active_filters > 0 {
-            let mut active_names: Vec<&str> = Vec::new();
-            if !s.pr_projects.is_empty() {
-                active_names.push("Project");
-            }
-            if !s.pr_repos.is_empty() {
-                active_names.push("Repository");
-            }
-            if !s.pr_authors.is_empty() {
-                active_names.push("Author");
-            }
-            if !s.pr_source_branch.trim().is_empty() {
-                active_names.push("Source branch");
-            }
-            if !s.pr_target_branch.trim().is_empty() {
-                active_names.push("Target branch");
-            }
-            if s.pr_followed_only {
-                active_names.push("Following");
-            }
-            if !query.is_empty() {
-                active_names.push("Search");
-            }
-            let description = format!(
-                "Active filters: {}. Clear them to see every pull request.",
-                active_names.join(", ")
-            );
+        } else if active_filters > 0 || has_query {
+            let (title, description, action_label) = if active_filters > 0 {
+                (
+                    "No pull requests match your filters",
+                    "Change or clear the filters to see more pull requests.",
+                    "Clear filters",
+                )
+            } else {
+                (
+                    "No pull requests match your search",
+                    "Change or clear the search to see more pull requests.",
+                    "Clear search",
+                )
+            };
             let clear_key = if s.pr_followed_only {
                 "pr-followed-empty-clear"
             } else {
@@ -1740,10 +1997,10 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 padded_card(k).child(empty_state(
                     k,
                     &icons::PULL_REQUEST,
-                    "No pull requests match your filters",
-                    &description,
+                    title,
+                    description,
                     Some(
-                        Button::new("Clear filters")
+                        Button::new(action_label)
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press(|s: &mut State| {
@@ -1756,36 +2013,43 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 )),
             );
         } else {
-            let title = if !query.is_empty() {
-                "No pull requests match your search"
-            } else {
-                match s.pr_view {
-                    PrView::Open => "No open pull requests",
-                    PrView::Merged => "No merged pull requests",
-                    PrView::Abandoned => "No abandoned pull requests",
-                }
+            let title = match s.pr_view {
+                PrView::Open => "No open pull requests",
+                PrView::Merged => "No merged pull requests",
+                PrView::Abandoned => "No abandoned pull requests",
             };
             page = page.child(padded_card(k).child(empty_state(
                 k,
                 &icons::PULL_REQUEST,
                 title,
-                "Try another view or filter.",
+                "Try another view.",
                 None,
             )));
-        }
-        if s.pr_view == PrView::Merged {
-            page = page.child(pr_inbox_history_footer(s, k));
-        }
-        if s.pr_view == PrView::Open {
-            page = page.child(pr_inbox_open_footer(s, k));
-        }
-        if s.pr_view == PrView::Abandoned {
-            page = page.child(pr_inbox_abandoned_footer(s, k));
         }
         return page;
     }
 
-    let mut list = focus_list(card(k), "Pull requests").key("pr-inbox-list");
+    let all_visible_selected = !prs.is_empty() && selected_visible == prs.len();
+    let some_visible_selected = selected_visible > 0 && !all_visible_selected;
+    let select_all = pr_select_checkbox(
+        k,
+        all_visible_selected,
+        some_visible_selected,
+        "pr-select-all",
+        if all_visible_selected {
+            "Clear selection for visible pull requests"
+        } else {
+            "Select all visible pull requests"
+        },
+        if prs.is_empty() {
+            "No visible pull requests to select"
+        } else if all_visible_selected {
+            "Clear the selection for every visible pull request"
+        } else {
+            "Select every visible pull request"
+        },
+        |s: &mut State| s.toggle_pr_select_all_visible(),
+    );
     let mut header = row()
         .key("pr-table-header")
         .w_full()
@@ -1795,6 +2059,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .center_y()
         .sticky_top(0.0)
         .fill(k.c.bg_base)
+        .child(row().w(PR_SELECT_COLUMN_W).center().child(select_all))
         .child(
             text("Pull request")
                 .font(k.ty.small_medium)
@@ -1824,8 +2089,21 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             )
             .child(el().w(13.0).h(13.0));
     }
-    list = list.child(header);
 
+    let bulk_bar =
+        (selected.is_none() && selected_visible > 0).then(|| pr_bulk_bar(s, k, &selected_rows));
+    let bulk_offset = if bulk_bar.is_some() {
+        let measured = rune::memo::layout("pr-bulk-bar")
+            .map(|rect| rect[3])
+            .filter(|height| height.is_finite() && *height > 0.0)
+            .unwrap_or(PR_BULK_BAR_FALLBACK_H);
+        PR_TABLE_HEADER_H + measured
+    } else {
+        PR_TABLE_HEADER_H
+    };
+    // The header select-all is outside the roving list focus group, so initial focus and Up/Down
+    // still land on the first PR row while the checkbox remains a normal Tab stop.
+    let mut rows = focus_list(col().w_full().min_w(0.0), "Pull requests").key("pr-inbox-list");
     let group_key = |pr: &PullRequest| match s.pr_group {
         PrGroup::Project => format!("{}|{}", pr.org_url, pr.project),
         PrGroup::Repository => format!("{}|{}|{}", pr.org_url, pr.project, pr.repo),
@@ -1835,10 +2113,17 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     for pr in &prs {
         let key = group_key(pr);
         if s.pr_group != PrGroup::None && current_group.as_deref() != Some(key.as_str()) {
-            list = list.child(pr_group_header(k, pr, s.pr_group, &key, compact));
+            rows = rows.child(pr_group_header(
+                k,
+                pr,
+                s.pr_group,
+                &key,
+                compact,
+                bulk_offset,
+            ));
             current_group = Some(key);
         }
-        list = list.child(pr_row(
+        rows = rows.child(pr_row(
             s,
             k,
             pr,
@@ -1847,14 +2132,19 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         ));
     }
     if selected.is_none() && s.pr_view == PrView::Merged {
-        list = list.child(pr_inbox_history_footer(s, k));
+        rows = rows.child(pr_inbox_history_footer(s, k));
     }
     if selected.is_none() && s.pr_view == PrView::Open {
-        list = list.child(pr_inbox_open_footer(s, k));
+        rows = rows.child(pr_inbox_open_footer(s, k));
     }
     if selected.is_none() && s.pr_view == PrView::Abandoned {
-        list = list.child(pr_inbox_abandoned_footer(s, k));
+        rows = rows.child(pr_inbox_abandoned_footer(s, k));
     }
+    let mut list_card = card(k).key("pr-inbox-list-card").w_full().child(header);
+    if let Some(bulk_bar) = bulk_bar {
+        list_card = list_card.child(bulk_bar);
+    }
+    let list = list_card.child(rows);
     let list = highlight_filter_matches(list, k, &[s.search.text.as_str()], "filter-hit-pr-inbox");
 
     // An opened PR owns the full page at every width. That keeps the shared header the same
@@ -1882,6 +2172,332 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     }
 }
 
+/// A 22pt hit target around the inbox's 17pt checkbox. Supports checked, mixed (header
+/// select-all with a partial selection) and unchecked states with checkbox accessibility,
+/// keyboard activation and a visible focus ring.
+fn pr_select_checkbox(
+    k: &Kit,
+    checked: bool,
+    mixed: bool,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    help: impl Into<String>,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let key = key.into();
+    let box_el = if mixed {
+        el().size(17.0, 17.0)
+            .radius(5.0)
+            .center()
+            .border(1.0, k.c.border_active)
+            .fill(k.c.bg_accent)
+            .child(el().w(9.0).h(2.0).radius(1.0).fill(k.c.text_contrast))
+    } else {
+        checkbox(k, checked)
+    };
+    let action: Rc<dyn Fn(&mut State)> = Rc::new(on_press);
+    let press_action = action.clone();
+    let mut target = k
+        .interactive(
+            row()
+                .size(22.0, 22.0)
+                .center()
+                .radius(5.0)
+                .hover(k.c.hover)
+                .child(box_el),
+        )
+        .key(key)
+        .role("checkbox")
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .focus_fill(k.c.hover)
+        .focus_ring(2.0, -1.0, k.c.border_focus)
+        .on_press(move |s: &mut State| press_action(s));
+    target = if mixed {
+        target.checked_mixed()
+    } else {
+        target.checked(checked)
+    };
+    target.on_key(
+        move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
+                action(s);
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
+/// The contextual bulk action bar above the inbox list. It appears only while at least one
+/// visible row is selected, shows the accurate selected count, and offers only safe app-local or
+/// explicit browser actions: Clear, Mark read/unread, Copy links and Open in browser. No remote
+/// write is started without its own confirmation flow.
+fn pr_bulk_bar(s: &State, k: &Kit, selected: &[&PullRequest]) -> El {
+    let count = selected.len();
+    let models = s.selected_pr_models();
+    let (any_unread, any_seen) = s.pr_selection_readiness(&models);
+    let link_count = selected
+        .iter()
+        .filter(|pr| !pr.web_url.trim().is_empty())
+        .count();
+    let busy = s.pr_bulk_copy_busy;
+    let actions_disabled = busy;
+
+    let clear = {
+        let mut action = k.interactive(
+            row()
+                .h(24.0)
+                .px(6.0)
+                .center()
+                .radius(k.radius.sm)
+                .hover(k.c.hover)
+                .child(text("Clear").font(k.ty.small_medium).color(k.c.text_muted)),
+        );
+        action = action
+            .key("pr-bulk-clear")
+            .role("button")
+            .label("Clear bulk selection")
+            .help("Clear the selected pull requests")
+            .focusable(true)
+            .focus_fill(k.c.hover)
+            .focus_ring(2.0, -1.0, k.c.border_focus)
+            .on_press(|s: &mut State| s.clear_pr_selection())
+            .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
+                if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
+                    s.clear_pr_selection();
+                    true
+                } else {
+                    false
+                }
+            });
+        action
+    };
+    let mark_read = Button::new("Mark read")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(&icons::CHECK)
+        .help("Mark the selected pull requests read")
+        .disabled(actions_disabled || !any_unread)
+        .on_press(|s: &mut State| {
+            let prs = s.selected_pr_models();
+            s.mark_prs_read(&prs);
+            s.pr_selection_changed();
+        })
+        .build(k)
+        .key("pr-bulk-mark-read");
+    let mark_unread = Button::new("Mark unread")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(&icons::BELL)
+        .help("Mark the selected pull requests unread")
+        .disabled(actions_disabled || !any_seen)
+        .on_press(|s: &mut State| {
+            let prs = s.selected_pr_models();
+            s.mark_prs_unread(&prs);
+            s.pr_selection_changed();
+        })
+        .build(k)
+        .key("pr-bulk-mark-unread");
+    let copy_links = Button::new(if busy { "Copying…" } else { "Copy links" })
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(&icons::LINK)
+        .help(if link_count == 1 {
+            "Copy the selected pull request's Azure DevOps link"
+        } else {
+            "Copy the selected pull requests' Azure DevOps links"
+        })
+        .disabled(actions_disabled || link_count == 0)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            let prs = s.selected_pr_models();
+            s.copy_pr_bulk_links(&prs, tx);
+        })
+        .build(k)
+        .key("pr-bulk-copy-links");
+    let open_browser = Button::new("Open in browser")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(&icons::EXTERNAL)
+        .help(if link_count == 1 {
+            "Open the selected pull request in Azure DevOps in the default browser".to_string()
+        } else if link_count > PR_BULK_OPEN_CONFIRM_THRESHOLD {
+            format!(
+                "Open the {} selected pull requests in Azure DevOps after confirming the count",
+                link_count
+            )
+        } else {
+            "Open the selected pull requests in Azure DevOps in the default browser".to_string()
+        })
+        .disabled(actions_disabled || link_count == 0)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            let urls = pr_bulk_browser_urls(s);
+            if urls.is_empty() {
+                return;
+            }
+            if urls.len() > PR_BULK_OPEN_CONFIRM_THRESHOLD
+                && s.pr_bulk_open_confirm != Some(urls.len())
+            {
+                s.pr_bulk_error = None;
+                s.pr_bulk_open_confirm = Some(urls.len());
+                return;
+            }
+            perform_pr_bulk_open(s, tx);
+        })
+        .build(k)
+        .key("pr-bulk-open-browser");
+
+    let mut header = row().w_full().min_w(0.0).gap(8.0).center_y().flex_wrap();
+    if busy {
+        header = header.child(
+            Spinner::new()
+                .size(12.0)
+                .build(k)
+                .key("pr-bulk-busy")
+                .label("Copying selected pull request links"),
+        );
+    }
+    header = header
+        .child(
+            text(format!("{count} selected"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_accent)
+                .key("pr-bulk-count"),
+        )
+        .child(clear)
+        .child(el().grow(1.0))
+        .child(mark_read)
+        .child(mark_unread)
+        .child(copy_links)
+        .child(open_browser);
+
+    let mut bar = col()
+        .key("pr-bulk-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .px(10.0)
+        .py(7.0)
+        .sticky_top(PR_TABLE_HEADER_H)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.bg_accent.alpha(0.45))
+        // Opaque tint so scrolling rows and group headers never show through the stuck bar.
+        .fill(opaque_over(k.c.bg_base, k.c.bg_accent.alpha(0.12)))
+        .stuck_shadow(Shadow {
+            y: 1.0,
+            blur: 8.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if k.dark { 0.28 } else { 0.10 }),
+            ..Shadow::default()
+        })
+        .child(header);
+    if let Some(confirm_count) = s.pr_bulk_open_confirm {
+        bar = bar.child(
+            row()
+                .key("pr-bulk-open-confirm")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(icon(&icons::EXTERNAL, 12.0).color(k.c.text_accent))
+                .child(
+                    text(format!(
+                        "Open {confirm_count} pull requests in Azure DevOps? This opens {confirm_count} browser tabs."
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .key("pr-bulk-open-confirm-text"),
+                )
+                .child(
+                    Button::new(format!("Open {confirm_count} tabs"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .help(format!(
+                            "Open all {confirm_count} selected pull requests in the default browser"
+                        ))
+                        .disabled(busy || link_count == 0)
+                        .on_press(|s: &mut State, tx: &mut rune::Tx| perform_pr_bulk_open(s, tx))
+                        .build(k)
+                        .key("pr-bulk-open-confirm-yes"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Keep the selected pull requests and open no browser tabs")
+                        .on_press(|s: &mut State| s.pr_bulk_open_confirm = None)
+                        .build(k)
+                        .key("pr-bulk-open-cancel"),
+                ),
+        );
+    }
+    if let Some(error) = &s.pr_bulk_error {
+        bar = bar.child(
+            row()
+                .key("pr-bulk-error-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::WARNING, 12.0).color(k.c.danger.fg))
+                .child(
+                    text(error.clone())
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .key("pr-bulk-error")
+                        .help(error.clone()),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help("Dismiss this bulk-action error")
+                        .on_press(|s: &mut State| s.pr_bulk_error = None)
+                        .build(k)
+                        .key("pr-bulk-error-dismiss"),
+                ),
+        );
+    }
+    bar
+}
+
+fn pr_bulk_browser_urls(s: &State) -> Vec<String> {
+    s.selected_pr_models()
+        .into_iter()
+        .map(|pr| pr.web_url.trim().to_string())
+        .filter(|url| !url.is_empty())
+        .collect()
+}
+
+/// Open the selected PRs in the browser only after the caller has either stayed within the
+/// confirmation threshold or confirmed the explicit count shown in the bulk bar.
+fn perform_pr_bulk_open(s: &mut State, tx: &mut rune::Tx) {
+    let urls = pr_bulk_browser_urls(s);
+    if urls.is_empty() {
+        s.pr_bulk_open_confirm = None;
+        return;
+    }
+    s.pr_bulk_open_confirm = None;
+    s.pr_bulk_error = None;
+    for url in &urls {
+        open_external(tx, url);
+    }
+    let message = if urls.len() == 1 {
+        "Opened pull request in Azure DevOps".to_string()
+    } else {
+        format!("Opened {} pull requests in Azure DevOps", urls.len())
+    };
+    s.toast(message, false);
+}
+
 pub(crate) fn activity_tone(kind: PrActivityKind) -> Tone {
     match kind {
         PrActivityKind::New => Tone::Info,
@@ -1889,7 +2505,14 @@ pub(crate) fn activity_tone(kind: PrActivityKind) -> Tone {
     }
 }
 
-fn pr_group_header(k: &Kit, pr: &PullRequest, mode: PrGroup, group_key: &str, compact: bool) -> El {
+fn pr_group_header(
+    k: &Kit,
+    pr: &PullRequest,
+    mode: PrGroup,
+    group_key: &str,
+    compact: bool,
+    sticky_top: f32,
+) -> El {
     let (title, subtitle, title_key) = match mode {
         PrGroup::Repository => (
             pr.repo.as_str(),
@@ -1911,7 +2534,7 @@ fn pr_group_header(k: &Kit, pr: &PullRequest, mode: PrGroup, group_key: &str, co
         .center_y()
         .fill(k.c.layer_01)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .sticky_top(PR_TABLE_HEADER_H)
+        .sticky_top(sticky_top)
         .child(icon(&icons::REPO, 13.0).color(k.c.icon_muted))
         .child(
             text(title.to_string())
@@ -1989,6 +2612,14 @@ fn readiness(
         retry,
         running,
     }
+}
+
+/// Whether a policy is Azure DevOps's reviewer gate. Those evaluations mirror the reviewer rows
+/// in the same summary, so they are de-duplicated while reviewer blockers are shown.
+fn policy_is_reviewer_gate(policy: &Policy) -> bool {
+    let kind = policy.kind.to_ascii_lowercase();
+    let name = policy.name.to_ascii_lowercase();
+    kind.contains("reviewer") || name.contains("reviewer")
 }
 
 fn policy_name_list<'a>(policies: impl Iterator<Item = &'a Policy>, limit: usize) -> String {
@@ -2751,6 +3382,30 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         .child(action_slot(PR_ROW_ACTION_SLOT_W, copy))
         .child(action_slot(PR_ROW_ACTION_SLOT_W, more));
 
+    let bulk_selected = s.pr_row_selected(pr);
+    let select_pr = pr.clone();
+    let select_focus_pr = pr.clone();
+    let select = pr_select_checkbox(
+        k,
+        bulk_selected,
+        false,
+        pr_row_select_key(pr),
+        if bulk_selected {
+            format!("Deselect pull request #{}", pr.id)
+        } else {
+            format!("Select pull request #{}", pr.id)
+        },
+        format!("#{} {}", pr.id, pr.title),
+        move |s: &mut State| {
+            s.set_pr_cursor(select_pr.key());
+            s.toggle_pr_selected(&select_pr);
+        },
+    )
+    .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
+        if focused && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
+            s.set_pr_cursor(select_focus_pr.key());
+        }
+    });
     let mut row = row()
         .w_full()
         .min_h(if compact { 72.0 } else { 64.0 })
@@ -2761,11 +3416,12 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         .hover_group()
         .hover_fill(k.c.layer_02)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .fill(if selected || cursor {
+        .fill(if selected || cursor || bulk_selected {
             selection_fill(k)
         } else {
             Color::TRANSPARENT
         })
+        .child(row().w(PR_SELECT_COLUMN_W).center().child(select))
         .child(state_marker)
         .child(info);
     if !compact {
@@ -2886,7 +3542,28 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     // labels plain on the Diff tab and copyable everywhere else.
     let copyable = s.pr_tab != PrTab::Diff;
     let copy_text = |el: El| if copyable { selectable_text(k, el) } else { el };
-    let mut card = padded_card(k).w_full().gap(5.0).key("pr-shell-header");
+    let mut card = padded_card(k)
+        .w_full()
+        .gap(5.0)
+        .key("pr-shell-header")
+        .sticky_top(0.0)
+        // Opaque fill plus an elevation/hairline only while the header is actually stuck: the
+        // page pads content by 24pt, and a stuck header pins flush to the scroll viewport below
+        // the topbar so nothing scrolling beneath it shows through.
+        .stuck_shadow(Shadow {
+            y: 0.5,
+            blur: 0.0,
+            spread: 0.0,
+            color: k.c.border_base,
+            ..Shadow::default()
+        })
+        .stuck_shadow(Shadow {
+            y: 2.0,
+            blur: 10.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(if k.dark { 0.30 } else { 0.12 }),
+            ..Shadow::default()
+        });
     if copyable {
         card = card.selection_group(true);
     }
@@ -2942,16 +3619,28 @@ fn pr_shell_header(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
         .child(el().w(1.0).h(16.0).fill(k.c.border_muted))
         .child(action_menu);
 
-    let title = row().key("pr-shell-title-row").w_full().child(copy_text(
-        text(pr.title.clone())
-            .w_full()
-            .min_w(0.0)
-            .truncate()
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base)
-            .key("pr-shell-title")
-            .help(pr.title.clone()),
-    ));
+    let title = row()
+        .key("pr-shell-title-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(copy_text(
+            text(format!("#{}", pr.id))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_accent)
+                .key("pr-shell-number"),
+        ))
+        .child(copy_text(
+            text(pr.title.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .key("pr-shell-title")
+                .help(pr.title.clone()),
+        ));
 
     let target_label = format!("into {}", pr.target);
     let mut meta = row()
@@ -3853,24 +4542,578 @@ fn overview_layout(s: &State, k: &Kit, pr: &PullRequest, wide: bool, narrow_comm
         if s.jira.enabled {
             rail = rail.child(jira_detail_card(s, k, pr, true));
         }
-        row()
-            .w_full()
-            .gap(PR_DETAIL_RAIL_GAP)
-            .items_start()
-            .child(
-                pr_detail_card(s, k, pr, false, narrow_comments)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(rail)
+        let mut page = col().w_full().min_w(0.0).gap(12.0);
+        if pr.is_active() {
+            page = page.child(pr_blocker_summary(s, k, pr));
+        }
+        page.child(
+            row()
+                .w_full()
+                .gap(PR_DETAIL_RAIL_GAP)
+                .items_start()
+                .child(
+                    pr_detail_card(s, k, pr, false, narrow_comments)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(rail),
+        )
     } else {
         let mut panel = col().w_full().gap(12.0);
+        if pr.is_active() {
+            panel = panel.child(pr_blocker_summary(s, k, pr));
+        }
         panel = panel.child(pr_detail_card(s, k, pr, true, narrow_comments));
         if s.jira.enabled {
             panel = panel.child(jira_detail_card(s, k, pr, false));
         }
         panel
     }
+}
+
+/// One concise blocker line: a tone icon, a title/detail column that truncates with a full
+/// tooltip, an optional extra detail (for inline rerun errors), and trailing actions.
+#[allow(clippy::too_many_arguments)]
+fn blocker_row(
+    k: &Kit,
+    glyph: &'static rune::Icon,
+    tone: Tone,
+    key: String,
+    title: String,
+    detail: String,
+    extra: Option<(String, String)>,
+    actions: Option<El>,
+) -> El {
+    let mut column = col().grow(1.0).min_w(0.0).gap(1.0);
+    let mut summary = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+        text(title.clone())
+            .font(k.ty.small_medium)
+            .color(tone_fg(k, tone))
+            .truncate()
+            .help(title)
+            .shrink(),
+    );
+    if !detail.is_empty() {
+        summary = summary.child(
+            text(detail.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help(detail),
+        );
+    } else {
+        summary = summary.child(el().grow(1.0));
+    }
+    column = column.child(summary);
+    if let Some((error_key, error)) = extra {
+        column = column.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .help(error)
+                .key(error_key),
+        );
+    }
+    let mut line = row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(glyph, 12.0).color(tone_fg(k, tone)))
+        .child(column);
+    if let Some(actions) = actions {
+        line = line.child(actions);
+    }
+    line
+}
+
+fn reviewer_request_summary(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        _ => {
+            let (last, rest) = names.split_last().expect("non-empty names");
+            format!("{} and {last}", rest.join(", "))
+        }
+    }
+}
+
+/// The Overview's actionable readiness summary. It reads only cached PR detail and reviewers and
+/// surfaces failing/required checks plus reviewer requests with the same actions the Checks &
+/// policies and Review details panes already own; it never invents URLs or starts work on render.
+fn pr_blocker_summary(s: &State, k: &Kit, pr: &PullRequest) -> El {
+    let detail = s.pr_detail.as_ref().filter(|detail| detail.key == pr.key());
+    let policies: &[Policy] = detail
+        .map(|detail| detail.policies.as_slice())
+        .unwrap_or(&[]);
+    let checks_loading = detail.is_some_and(|detail| detail.loading && detail.policies.is_empty());
+    let checks_known = detail.is_some() && !checks_loading;
+    let checks_error = detail
+        .and_then(|detail| detail.error.as_deref())
+        .filter(|_| !checks_loading)
+        .map(str::to_owned);
+    let review = pr.review_summary();
+    let draft = pr.is_active() && pr.draft;
+    let conflicts = pr.is_active() && pr.has_conflicts();
+
+    let reviewer_waiting = !review.required_pending.is_empty();
+    let reviewer_rejected = !review.rejected.is_empty();
+    let reviewer_reapproval = !review.reapproval.is_empty();
+    let reviewer_blockers = reviewer_waiting || reviewer_rejected || reviewer_reapproval;
+
+    // Blocking policies are blockers. A reviewer-gate policy is represented by the reviewer rows
+    // (which carry the names and the same actions), so skip it while reviewer blockers are shown
+    // to avoid double-counting the same gate. Failed optional policies stay visible with their
+    // real actions but never count as blockers or turn the summary red.
+    let mut blocking_attention: Vec<&Policy> = Vec::new();
+    for policy in policies
+        .iter()
+        .filter(|policy| policy.blocking && !policy.passed())
+    {
+        if reviewer_blockers && policy_is_reviewer_gate(policy) {
+            continue;
+        }
+        blocking_attention.push(policy);
+    }
+    let mut optional_failed: Vec<&Policy> = Vec::new();
+    for policy in policies
+        .iter()
+        .filter(|policy| !policy.blocking && policy.failed())
+    {
+        if !blocking_attention
+            .iter()
+            .any(|existing| std::ptr::eq(*existing, policy))
+        {
+            optional_failed.push(policy);
+        }
+    }
+    let mut check_rows: Vec<(&Policy, bool)> = Vec::new();
+    for policy in blocking_attention.iter().take(4) {
+        check_rows.push((*policy, true));
+    }
+    for policy in optional_failed
+        .iter()
+        .take(4usize.saturating_sub(check_rows.len()))
+    {
+        check_rows.push((*policy, false));
+    }
+    let total_check_rows = blocking_attention.len() + optional_failed.len();
+    let hidden_checks = total_check_rows.saturating_sub(check_rows.len());
+
+    let hard_blocker =
+        conflicts || reviewer_rejected || blocking_attention.iter().any(|policy| policy.failed());
+    let blocker_rows = usize::from(draft)
+        + usize::from(conflicts)
+        + blocking_attention.len()
+        + usize::from(reviewer_waiting)
+        + usize::from(reviewer_rejected)
+        + usize::from(reviewer_reapproval);
+    let healthy = !draft
+        && !conflicts
+        && blocking_attention.is_empty()
+        && optional_failed.is_empty()
+        && !reviewer_blockers
+        && checks_known
+        && checks_error.is_none();
+    let tone = if healthy {
+        Tone::Success
+    } else if hard_blocker {
+        Tone::Danger
+    } else {
+        Tone::Warning
+    };
+    let headline = if healthy {
+        "No blockers".to_string()
+    } else if blocker_rows == 0 {
+        if optional_failed.len() > 1 {
+            "Optional checks failed".to_string()
+        } else if optional_failed.len() == 1 {
+            "Optional check failed".to_string()
+        } else {
+            "Review readiness".to_string()
+        }
+    } else if blocker_rows == 1 {
+        "1 blocker".to_string()
+    } else {
+        format!("{blocker_rows} blockers")
+    };
+
+    let mut actions = row().gap(4.0).center_y().shrink();
+    if reviewer_blockers {
+        let target = pr.clone();
+        actions = actions.child(
+            Button::new("Review details")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Review required reviewers, reapprovals and reviewer groups")
+                .on_press(move |s: &mut State| s.open_pr_review_sheet(&target))
+                .build(k)
+                .key("pr-blocker-review-details"),
+        );
+    }
+    if !pr.web_url.trim().is_empty() {
+        let url = pr.web_url.clone();
+        actions = actions.child(
+            Button::new("View in Azure DevOps")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .icon(&icons::EXTERNAL)
+                .help("Open this pull request's checks in Azure DevOps in the default browser")
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                    open_external(tx, &url);
+                })
+                .build(k)
+                .key("pr-blocker-ado"),
+        );
+    }
+
+    let header = row()
+        .key("pr-blocker-summary-header")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(icon_tile(
+            22.0,
+            if healthy {
+                &icons::CHECK
+            } else if hard_blocker {
+                &icons::ERROR
+            } else {
+                &icons::WARNING
+            },
+            12.0,
+            tone_fg(k, tone),
+            tone_fg(k, tone).alpha(0.14),
+        ))
+        .child(
+            text(headline)
+                .font(k.ty.ui_medium)
+                .color(tone_fg(k, tone))
+                .key("pr-blocker-headline")
+                .shrink(),
+        )
+        .child(el().grow(1.0))
+        .child(actions);
+
+    let mut body = col().w_full().min_w(0.0).gap(4.0);
+    if healthy {
+        body = body.child(
+            row()
+                .key("pr-blockers-healthy")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::CHECK, 12.0).color(k.c.success.fg))
+                .child(
+                    text(if policies.is_empty() {
+                        "No checks reported.".to_string()
+                    } else {
+                        format!("All {} checks passed.", policies.len())
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+                ),
+        );
+    }
+    if draft {
+        let busy = s.vote_busy(pr);
+        let target = pr.clone();
+        body = body.child(blocker_row(
+            k,
+            &icons::WARNING,
+            Tone::Warning,
+            "pr-blocker-draft".into(),
+            "Draft pull request".into(),
+            "Publish this draft before it can merge.".into(),
+            None,
+            Some(
+                Button::new("Publish")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .help("Publish this draft as ready for review")
+                    .disabled(busy)
+                    .on_press(move |s: &mut State| {
+                        s.open_pr_action(&target, PrActionKind::SetDraft { draft: false })
+                    })
+                    .build(k)
+                    .key("pr-blocker-publish"),
+            ),
+        ));
+    }
+    if conflicts {
+        body = body.child(blocker_row(
+            k,
+            &icons::WARNING,
+            Tone::Warning,
+            "pr-blocker-conflicts".into(),
+            "Merge conflicts".into(),
+            "Resolve conflicts before completing.".into(),
+            None,
+            Some(
+                Button::new("View conflicts")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .help("Open the Conflicts tab to resolve merge conflicts")
+                    .on_press(|s: &mut State| s.show_pr_conflicts_tab())
+                    .build(k)
+                    .key("pr-blocker-view-conflicts"),
+            ),
+        ));
+    }
+
+    // Checks / policies state.
+    if checks_loading {
+        body = body.child(
+            row()
+                .key("pr-blocker-checks-loading")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Loading checks and policies…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if detail.is_none() {
+        body = body.child(blocker_row(
+            k,
+            &icons::CLOCK,
+            Tone::Muted,
+            "pr-blocker-checks-pending".into(),
+            "Checks not loaded yet".into(),
+            String::new(),
+            None,
+            None,
+        ));
+    } else {
+        if let Some(error) = checks_error.clone() {
+            let (title, detail_text) = if policies.is_empty() {
+                (
+                    "Checks could not be loaded",
+                    "Azure DevOps did not return policy evaluations.",
+                )
+            } else {
+                (
+                    "Checks could not be refreshed",
+                    "Showing the last cached checks.",
+                )
+            };
+            body = body.child(blocker_row(
+                k,
+                &icons::WARNING,
+                Tone::Warning,
+                "pr-blocker-checks-error".into(),
+                title.into(),
+                detail_text.into(),
+                Some(("pr-blocker-checks-error-detail".into(), error)),
+                None,
+            ));
+        }
+        if !check_rows.is_empty() {
+            for (index, (policy, blocking)) in check_rows.iter().enumerate() {
+                let policy_key = policy_row_key(policy, index);
+                let failed = policy.failed();
+                let running = policy.running();
+                let (tone, glyph) = if failed && *blocking {
+                    (Tone::Danger, &icons::ERROR)
+                } else if failed {
+                    (Tone::Warning, &icons::WARNING)
+                } else if running {
+                    (Tone::Info, &icons::CLOCK)
+                } else {
+                    (Tone::Warning, &icons::WARNING)
+                };
+                let detail = if failed {
+                    if *blocking {
+                        "Blocking check failed"
+                    } else {
+                        "Optional check failed"
+                    }
+                } else if running {
+                    if *blocking {
+                        "Blocking check running"
+                    } else {
+                        "Optional check running"
+                    }
+                } else if *blocking {
+                    "Blocking check pending"
+                } else {
+                    "Optional check pending"
+                };
+                let mut row_actions = row().gap(4.0).center_y().shrink();
+                if policy.is_build()
+                    && let Some(build_id) = policy.build_id.filter(|id| *id > 0)
+                {
+                    let pr_for_run = pr.clone();
+                    let policy_for_run = (*policy).clone();
+                    row_actions = row_actions.child(
+                        Button::new(format!("Run #{build_id}"))
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::PIPELINE)
+                            .help(format!("Open build run #{build_id} in DevBridge"))
+                            .on_press(move |s: &mut State| {
+                                s.open_policy_run(&pr_for_run, &policy_for_run)
+                            })
+                            .build(k)
+                            .key(policy_action_key("pr-blocker-run", policy)),
+                    );
+                }
+                if policy.can_rerun() && pr.is_active() {
+                    let key = policy_action_key("pr-blocker-rerun", policy);
+                    if s.policy_rerun_busy(policy) {
+                        row_actions = row_actions.child(
+                            row()
+                                .key(key)
+                                .gap(4.0)
+                                .center_y()
+                                .child(Spinner::new().size(11.0).build(k))
+                                .child(text("Re-running").font(k.ty.small).color(k.c.text_muted))
+                                .help("Re-running this policy evaluation…"),
+                        );
+                    } else {
+                        let pr_for_rerun = pr.clone();
+                        let policy_for_rerun = (*policy).clone();
+                        row_actions = row_actions.child(
+                            Button::new("Re-run")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .icon(&icons::REFRESH)
+                                .help("Re-run this failed policy evaluation")
+                                .on_press(move |s: &mut State| {
+                                    s.requeue_policy(&pr_for_rerun, &policy_for_rerun)
+                                })
+                                .build(k)
+                                .key(key),
+                        );
+                    }
+                }
+                let extra = s.policy_rerun_error(policy).map(|error| {
+                    (
+                        policy_action_key("pr-blocker-rerun-error", policy),
+                        error.to_string(),
+                    )
+                });
+                body = body.child(blocker_row(
+                    k,
+                    glyph,
+                    tone,
+                    format!("pr-blocker-check-{policy_key}"),
+                    policy.name.clone(),
+                    detail.into(),
+                    extra,
+                    Some(row_actions),
+                ));
+            }
+            if hidden_checks > 0 {
+                body = body.child(
+                    text(format!("+{hidden_checks} more in Checks & policies below"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .key("pr-blocker-checks-more"),
+                );
+            }
+        } else if policies.is_empty() {
+            if !healthy && checks_error.is_none() {
+                body = body.child(blocker_row(
+                    k,
+                    &icons::INFO,
+                    Tone::Muted,
+                    "pr-blocker-checks-empty".into(),
+                    "No checks reported".into(),
+                    "Azure DevOps returned no policy checks for this pull request.".into(),
+                    None,
+                    None,
+                ));
+            }
+        } else if !healthy {
+            body = body.child(
+                row()
+                    .key("pr-blocker-checks-ok")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&icons::CHECK, 12.0).color(k.c.success.fg))
+                    .child(
+                        text(if checks_error.is_some() {
+                            format!("All {} cached checks passed", policies.len())
+                        } else {
+                            format!("All {} checks passed", policies.len())
+                        })
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                    ),
+            );
+        }
+    }
+
+    // Reviewer requests stay concise and point at the existing Review details sheet in the
+    // header action; no synthetic reviewer URLs are shown.
+    if reviewer_rejected {
+        body = body.child(blocker_row(
+            k,
+            &icons::CLOSE,
+            Tone::Danger,
+            "pr-blocker-reviewers-rejected".into(),
+            "Changes requested".into(),
+            format!("Rejected by {}", join_names(&review.rejected)),
+            None,
+            None,
+        ));
+    }
+    if reviewer_waiting {
+        let names = join_names(&review.required_pending);
+        body = body.child(blocker_row(
+            k,
+            &icons::CLOCK,
+            Tone::Warning,
+            "pr-blocker-reviewers-waiting".into(),
+            if review.required_pending.len() == 1 {
+                "Waiting on a required reviewer".into()
+            } else {
+                "Waiting on required reviewers".into()
+            },
+            names,
+            None,
+            None,
+        ));
+    }
+    if reviewer_reapproval {
+        body = body.child(blocker_row(
+            k,
+            &icons::REFRESH,
+            Tone::Warning,
+            "pr-blocker-reviewers-reapproval".into(),
+            "Reapproval needed".into(),
+            reviewer_request_summary(&review.reapproval),
+            None,
+            None,
+        ));
+    }
+
+    card(k)
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(6.0)
+        .key("pr-blocker-summary")
+        .child(header)
+        .child(body)
 }
 
 /// Bounded image previews and review context live in one right-side sheet so the Overview stays
